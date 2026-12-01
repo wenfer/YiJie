@@ -21,9 +21,12 @@ var l2Manifest = plugin.Manifest{
 	ID:              "example-l2-storage",
 	Name:            "yijie L2 扩展网盘示例插件",
 	Version:         "0.3.0",
-	ContractVersion: "1.1",
+	ContractVersion: "1.2",
 	Entrypoint:      "example-l2-plugin",
-	Description:     "独立示例 L1+L2 插件：提供 ListDir/GetPlayURL 及 L2 Search/AddOffline/Download/TaskStatus。",
+	Description:     "独立示例 L1+L2 插件（v1.2 沙箱感知）：提供 ListDir/GetPlayURL 及 L2 Search/AddOffline/Download/TaskStatus。",
+	Sandbox: &plugin.SandboxMeta{
+		RequireOutboundProxy: true,
+	},
 	Capabilities: []string{
 		"L1.ListDir",
 		"L1.GetPlayURL",

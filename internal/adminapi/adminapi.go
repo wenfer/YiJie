@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -1410,8 +1411,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"telemetry_retention_days": c.TelemetryRetention,
 		"trusted_proxies":          c.TrustedProxies,
 		"allowed_lan_hosts":        c.AllowedLANHosts,
-		"enable_transcoding":       c.EnableTranscoding,
-		"transcode_backend":        c.TranscodeBackend,
+		"enable_transcoding":             c.EnableTranscoding,
+		"enable_experimental_hw_backends": c.EnableExperimentalHWBackends,
+		"transcode_backend":              c.TranscodeBackend,
 		"transcode_device":         c.TranscodeDevice,
 		"transcode_format":         c.TranscodeFormat,
 		"transcode_preset":         c.TranscodePreset,
@@ -1446,8 +1448,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		LogLevel                *string  `json:"log_level"`
 		PlayedThresholdPct      *float64 `json:"played_threshold_pct"`
 		ResumeMinPct            *float64 `json:"resume_min_pct"`
-		EnableTranscoding       *bool    `json:"enable_transcoding"`
-		TranscodeBackend        *string  `json:"transcode_backend"`
+		EnableTranscoding            *bool    `json:"enable_transcoding"`
+		EnableExperimentalHWBackends *bool    `json:"enable_experimental_hw_backends"`
+		TranscodeBackend             *string  `json:"transcode_backend"`
 		TranscodeDevice         *string  `json:"transcode_device"`
 		TranscodeFormat         *string  `json:"transcode_format"`
 		TranscodePreset         *string  `json:"transcode_preset"`
@@ -1504,8 +1507,15 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if req.EnableTranscoding != nil {
 			c.EnableTranscoding = *req.EnableTranscoding
 		}
+		if req.EnableExperimentalHWBackends != nil {
+			c.EnableExperimentalHWBackends = *req.EnableExperimentalHWBackends
+		}
 		if req.TranscodeBackend != nil && strings.TrimSpace(*req.TranscodeBackend) != "" {
-			c.TranscodeBackend = strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
+			bk := strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
+			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp") && !c.EnableExperimentalHWBackends {
+				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项（FR-57）", bk)
+			}
+			c.TranscodeBackend = bk
 		}
 		if req.TranscodeDevice != nil {
 			c.TranscodeDevice = strings.TrimSpace(*req.TranscodeDevice)

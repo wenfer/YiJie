@@ -438,6 +438,10 @@ func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeConfig bo
 }
 
 func (m *Manager) StartEnabledPlugins(ctx context.Context) {
+	if m.sandboxHost.Level == sandbox.LevelNone && m.events != nil {
+		m.events.RecordAlert(ctx, "warning", "sandbox", "PLUGIN_SANDBOX_NONE",
+			"宿主机无内核隔离层（仅进程与资源限额），启用第三方插件存在高风险，请核查内核或容器参数")
+	}
 	list, err := m.ListPlugins(ctx)
 	if err != nil {
 		return

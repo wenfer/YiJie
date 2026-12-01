@@ -67,10 +67,13 @@ func ProbeSubtitleCodec(ctx context.Context, ffprobeBin, filePath string, stream
 	return ""
 }
 
-// BackendStatus describes a hardware acceleration backend probe result (FR-46 / FR-48).
+// BackendStatus describes a hardware acceleration backend probe result (FR-46 / FR-48 / FR-57).
 type BackendStatus struct {
 	Backend           string `json:"backend"` // QSV, VAAPI, NVENC, RKMPP
 	Requirement       string `json:"requirement"`
+	Tier              string `json:"tier"`            // verified, experimental (planned backends omitted per FR-57)
+	TierLabel         string `json:"tier_label"`      // 已验证 / 实验
+	DefaultEnabled    bool   `json:"default_enabled"` // experimental backends default disabled (FR-57)
 	Detected          bool   `json:"detected"`
 	UsableV01         bool   `json:"usable_v01"` // Always false for historical V0.1 boundary
 	UsableV02         bool   `json:"usable_v02"` // Verified by real ffmpeg execution (D23 / FR-48)
@@ -271,6 +274,8 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 		st := BackendStatus{
 			Backend:      backend,
 			Requirement:  req,
+			Tier:         "experimental",
+			TierLabel:    "实验",
 			Detected:     detected,
 			DevicePath:   devPath,
 			CheckedAtUTC: now,
@@ -283,7 +288,14 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 			st.Reason = fmt.Sprintf("检测到设备节点 %s，但未找到可用的 ffmpeg", devPath)
 			return st
 		}
-		return verifyBackendReal(ctx, ffPath, st)
+		res := verifyBackendReal(ctx, ffPath, st)
+		// FR-57: only VAAPI holds verified hardware baseline; QSV/NVENC/RKMPP remain experimental until reference TC-HW passes.
+		if backend == "VAAPI" && res.UsableV02 {
+			res.Tier = "verified"
+			res.TierLabel = "已验证"
+			res.DefaultEnabled = true
+		}
+		return res
 	}
 
 	return []BackendStatus{

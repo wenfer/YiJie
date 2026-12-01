@@ -12,6 +12,7 @@ export function PlaybackProbe() {
   const [err, setErr] = useState('')
 
   const [enableTranscoding, setEnableTranscoding] = useState(true)
+  const [enableExperimentalHW, setEnableExperimentalHW] = useState(false)
   const [backend, setBackend] = useState('auto')
   const [devicePath, setDevicePath] = useState('')
   const [format, setFormat] = useState('ts')
@@ -33,6 +34,7 @@ export function PlaybackProbe() {
       setSessions(sess || [])
       if (s) {
         setEnableTranscoding(Boolean(s.enable_transcoding))
+        setEnableExperimentalHW(Boolean(s.enable_experimental_hw_backends))
         setBackend(s.transcode_backend || 'auto')
         setDevicePath(s.transcode_device || '')
         setFormat(s.transcode_format || 'ts')
@@ -75,6 +77,7 @@ export function PlaybackProbe() {
         method: 'PUT',
         body: JSON.stringify({
           enable_transcoding: enableTranscoding,
+          enable_experimental_hw_backends: enableExperimentalHW,
           transcode_backend: backend,
           transcode_device: devicePath,
           transcode_format: format,
@@ -144,11 +147,17 @@ export function PlaybackProbe() {
             <span className={`tag ${probe.ffmpeg_found ? 'ok' : 'warn'}`}>ffmpeg: {probe.ffmpeg_found ? probe.ffmpeg_version : probe.ffmpeg_error}</span>
           </div>
           <table>
-            <thead><tr><th>加速后端</th><th>版本要求</th><th>设备节点</th><th>检测状态</th><th>V0.2 10-bit 实测</th><th>说明</th></tr></thead>
+            <thead><tr><th>加速后端</th><th>分级 (FR-57)</th><th>版本要求</th><th>设备节点</th><th>检测状态</th><th>V0.2 10-bit 实测</th><th>说明</th></tr></thead>
             <tbody>
               {(probe.hardware_results || []).map((h: any) => (
                 <tr key={h.backend}>
                   <td><strong>{h.backend}</strong></td>
+                  <td>
+                    <span className={`tag ${h.tier === 'verified' ? 'ok' : 'warn'}`}>
+                      {h.tier_label || (h.tier === 'verified' ? '已验证' : '实验')}
+                      {h.tier !== 'verified' ? '（默认关闭）' : ''}
+                    </span>
+                  </td>
                   <td>{h.requirement}</td>
                   <td><code>{h.device_path || '-'}</code></td>
                   <td><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
@@ -177,13 +186,19 @@ export function PlaybackProbe() {
             </label>
             <label>优先加速后端
               <select value={backend} onChange={(e) => setBackend(e.target.value)}>
-                <option value="auto">auto（自动探测并回退）</option>
-                <option value="vaapi">vaapi</option>
-                <option value="qsv">qsv</option>
-                <option value="nvenc">nvenc</option>
-                <option value="rkmpp">rkmpp</option>
+                <option value="auto">auto（优先已验证 VAAPI 并自动回退）</option>
+                <option value="vaapi">vaapi（已验证）</option>
+                <option value="qsv" disabled={!enableExperimentalHW}>qsv（实验 - 默认关闭）</option>
+                <option value="nvenc" disabled={!enableExperimentalHW}>nvenc（实验 - 默认关闭）</option>
+                <option value="rkmpp" disabled={!enableExperimentalHW}>rkmpp（实验 - 默认关闭）</option>
                 <option value="software">software（纯 libx264）</option>
               </select>
+            </label>
+            <label>实验级硬解后端（FR-57）
+              <span className="row" style={{ gap: 6, paddingTop: 6 }}>
+                <input type="checkbox" checked={enableExperimentalHW} onChange={(e) => setEnableExperimentalHW(e.target.checked)} style={{ width: 'auto' }} />
+                手动开启实验级后端（QSV / NVENC / RKMPP）
+              </span>
             </label>
             <label>设备节点路径<input value={devicePath} onChange={(e) => setDevicePath(e.target.value)} placeholder="留空自动识别 /dev/dri/renderD128" /></label>
             <label>HLS 封装格式

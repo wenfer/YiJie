@@ -232,7 +232,7 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		requested = "auto"
 	}
 
-	stages := buildBackendLadder(requested, c.TranscodeDevice, req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0))
+	stages := buildBackendLadder(requested, c.TranscodeDevice, req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0), c.EnableExperimentalHWBackends)
 	if len(stages) == 0 {
 		stages = []string{"software"}
 	}
@@ -722,7 +722,7 @@ func normalizeFormat(reqFmt, defFmt string) string {
 	return "ts"
 }
 
-func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn bool) []string {
+func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowExperimental bool) []string {
 	switch requested {
 	case "software", "sw", "libx264":
 		return []string{"software"}
@@ -732,17 +732,28 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn bool) []
 		}
 		return []string{"vaapi", "vaapi_upload", "software"}
 	case "qsv":
+		if !allowExperimental {
+			return []string{"software"}
+		}
 		return []string{"qsv", "software"}
 	case "nvenc":
+		if !allowExperimental {
+			return []string{"software"}
+		}
 		return []string{"nvenc", "software"}
 	case "rkmpp":
+		if !allowExperimental {
+			return []string{"software"}
+		}
 		return []string{"rkmpp", "software"}
 	default: // "auto"
-		if _, err := os.Stat("/dev/nvidia0"); err == nil {
-			return []string{"nvenc", "software"}
-		}
-		if _, err := os.Stat("/dev/mpp_service"); err == nil && runtime.GOARCH == "arm64" {
-			return []string{"rkmpp", "software"}
+		if allowExperimental {
+			if _, err := os.Stat("/dev/nvidia0"); err == nil {
+				return []string{"nvenc", "software"}
+			}
+			if _, err := os.Stat("/dev/mpp_service"); err == nil && runtime.GOARCH == "arm64" {
+				return []string{"rkmpp", "software"}
+			}
 		}
 		if devicePath != "" {
 			if _, err := os.Stat(devicePath); err == nil {

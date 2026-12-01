@@ -207,5 +207,21 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if l2Rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for missing L2 plugin, got %d", l2Rec.Code)
 	}
+
+	// FR-57: experimental backends (qsv/nvenc/rkmpp) are rejected by default until explicitly enabled.
+	expFailReq := httptest.NewRequest("PUT", "/api/v1/system/settings", bytes.NewReader([]byte(`{"transcode_backend":"qsv"}`)))
+	expFailReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	expFailRec := httptest.NewRecorder()
+	srv.ServeHTTP(expFailRec, expFailReq)
+	if expFailRec.Code != http.StatusBadRequest {
+		t.Fatalf("FR-57 expected 400 saving experimental backend without opt-in, got %d", expFailRec.Code)
+	}
+	expOkReq := httptest.NewRequest("PUT", "/api/v1/system/settings", bytes.NewReader([]byte(`{"enable_experimental_hw_backends":true,"transcode_backend":"qsv"}`)))
+	expOkReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	expOkRec := httptest.NewRecorder()
+	srv.ServeHTTP(expOkRec, expOkReq)
+	if expOkRec.Code != http.StatusOK {
+		t.Fatalf("FR-57 expected 200 after opting into experimental backends, got %d: %s", expOkRec.Code, expOkRec.Body.String())
+	}
 	_ = exportedBundle
 }

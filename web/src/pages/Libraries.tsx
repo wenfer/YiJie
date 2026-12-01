@@ -41,6 +41,12 @@ export default function Libraries({ onSelectItem }: Props) {
 
   useEffect(() => { load() }, [libFilter, onlyMissing, onlyNeedsConfirm])
 
+  useEffect(() => {
+    if (!libs.some((l) => l.scan_status === 'scanning')) return
+    const timer = setTimeout(load, 1000)
+    return () => clearTimeout(timer)
+  }, [libs])
+
   const createLib = async (e: React.FormEvent) => {
     e.preventDefault()
     setErr(''); setMsg('')

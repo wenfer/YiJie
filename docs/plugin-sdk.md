@@ -14,7 +14,8 @@
 |---|---|---|
 | `1.0` | 支持 | V0.1 冻结基线，含 `Handshake`、`Health`、`ListDir`、`GetPlayURL` |
 | `1.1` | 支持 | V0.3 兼容扩展，在 L1 基础上支持可选 `ExtendedPlugin` L2 接口与能力发现 |
-| `0.9` 及以下 / 未支持版本 | 拒绝加载 | 安装与启动阶段直接拒绝并提示版本不兼容 |
+| `1.2` | 支持 | V0.3 RC OS 沙箱感知契约（支持 `manifest.sandbox` 声明与 `plugin.HTTPClient()` UDS 出站代理） |
+| `0.9` 及以下 / 未支持版本 | 拒绝加载 | 安装与安装/启动阶段直接拒绝并提示版本不兼容 |
 
 ## 2. 快速构建与运行示例插件
 
@@ -51,9 +52,9 @@ tar -czf example-l2-storage-0.3.0.tar.gz manifest.json -C bin example-l2-plugin
   - `L2.TaskStatus` -> `TaskStatus(task_id)`：返回异步任务 `status`（`pending`/`running`/`completed`/`failed`）、`progress_pct`、`output_path`、`message`。
 - SDK 提供 `plugin.HasCapability(capabilities, target)` 辅助函数；`yijie` 核心负责统一校验插件登录/配置状态、权限范围（`CheckPathPermission` / `CheckNetworkPermission`）、取消超时与本地调用计数统计，而**不**将资源搜索站点解析器或下载器写入核心二进制。
 
-## 5. 安全与运行模型（DEC-04）
+## 5. Linux 5 层 OS 沙箱与运行模型（DEC-12 / FR-56 / V0.3 RC）
 
-- 插件作为受信任独立子进程运行，凭据通过主服务 AES-256-GCM 主密钥（`0600`）加密落盘。
-- `sdk/plugin` 提供 `CheckNetworkPermission` 与 `CheckPathPermission` 运行时辅助校验。
-- 核心严禁在日志、错误输出或配置导出包中明文输出 `Cookie`、`token`、`tmdb_api_key` 或带签名直链。
+- 核心通过 `yijie sandbox-exec` 对插件施加 5 层 Linux 隔离：进程隔离（`no_new_privs`、`Pdeathsig`、环境变量清理）、资源限额（cgroup v2 / `prlimit`）、Landlock 文件系统白名单、seccomp-bpf 高危系统调用拦截、user/net namespace 仅保留 `lo`。
+- **出站网络**：沙箱内插件禁止直连外网或宿主私网，插件开发者必须调用 `plugin.HTTPClient(timeout...)`（自动经核心通过 `YIJIE_OUTBOUND_PROXY_SOCK` 注入的 Unix socket 代理执行 `network_domains` 与 SSRF 校验；非 Go 语言插件可通过该 UDS 走标准 HTTP / `CONNECT` 代理）。
+- 插件配置与凭据通过主服务 AES-256-GCM 主密钥（`0600`）加密落盘；严禁在日志、错误输出或导出包中明文输出 `Cookie`、`token`、`tmdb_api_key` 或带签名直链。
 - 插件安装、升级与调用统计仅记录于本地 SQLite `telemetry_events` 表，严禁向外部上报任何数据。
