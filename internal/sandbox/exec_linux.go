@@ -1,0 +1,363 @@
+//go:build linux
+
+package sandbox
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/unix"
+)
+
+const (
+	auditArchX86_64  uint32 = 0xc000003e
+	auditArchAArch64 uint32 = 0xc00000b7
+
+	seccompRetKillProcess uint32 = 0x80000000
+	seccompRetErrno       uint32 = 0x00050000
+	seccompRetAllow       uint32 = 0x7fff0000
+)
+
+// Policy defines the per-plugin OS sandbox parameters enforced by `yijie sandbox-exec`.
+type Policy struct {
+	PluginID       string   `json:"plugin_id"`
+	WorkDir        string   `json:"work_dir"`
+	DataDir        string   `json:"data_dir"`
+	SockDir        string   `json:"sock_dir"`
+	ReadDirs       []string `json:"read_dirs,omitempty"`
+	WriteDirs      []string `json:"write_dirs,omitempty"`
+	EnableNetNS    bool     `json:"enable_netns"`
+	EnableLandlock bool     `json:"enable_landlock"`
+	EnableSeccomp  bool     `json:"enable_seccomp"`
+	MaxOpenFiles   uint64   `json:"max_open_files,omitempty"`
+	MaxMemBytes    uint64   `json:"max_mem_bytes,omitempty"`
+	MaxPids        int      `json:"max_pids,omitempty"`
+	Env            []string `json:"env,omitempty"`
+}
+
+// BuildSandboxedCmd wraps targetBin behind `<yijieBin> sandbox-exec --policy <policyFile> -- <targetBin> [args...]`.
+// Note: CLONE_NEWUSER|CLONE_NEWNET must be passed via SysProcAttr.Cloneflags so the kernel applies namespaces
+// inside fork before Go spawns OS threads in the helper process.
+func BuildSandboxedCmd(yijieBin, policyPath, targetBin string, targetArgs []string, pol Policy) (*exec.Cmd, error) {
+	data, err := json.MarshalIndent(pol, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(policyPath, data, 0o600); err != nil {
+		return nil, err
+	}
+
+	args := append([]string{"sandbox-exec", "--policy", policyPath, "--", targetBin}, targetArgs...)
+	cmd := exec.Command(yijieBin, args...)
+	cmd.Dir = pol.WorkDir
+	cmd.Env = pol.Env
+
+	sysAttr := &syscall.SysProcAttr{
+		Setpgid:   true,
+		Pdeathsig: syscall.SIGKILL,
+	}
+	if pol.EnableNetNS {
+		sysAttr.Cloneflags = syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET
+		sysAttr.UidMappings = []syscall.SysProcIDMap{{ContainerID: os.Getuid(), HostID: os.Getuid(), Size: 1}}
+		sysAttr.GidMappings = []syscall.SysProcIDMap{{ContainerID: os.Getgid(), HostID: os.Getgid(), Size: 1}}
+	}
+	cmd.SysProcAttr = sysAttr
+	return cmd, nil
+}
+
+// ApplyAndExec applies pdeathsig, no_new_privs, cgroup/prlimit, Landlock, and seccomp-bpf,
+// then replaces the current process via execve(targetArgs[0], ...).
+func ApplyAndExec(policyPath string, targetArgs []string) error {
+	if len(targetArgs) == 0 {
+		return errors.New("sandbox-exec: missing target binary")
+	}
+	raw, err := os.ReadFile(policyPath)
+	if err != nil {
+		return fmt.Errorf("read sandbox policy: %w", err)
+	}
+	var pol Policy
+	if err := json.Unmarshal(raw, &pol); err != nil {
+		return fmt.Errorf("parse sandbox policy: %w", err)
+	}
+	targetBin := targetArgs[0]
+
+	// 1. Process isolation: die with parent & prevent privilege escalation.
+	_ = unix.Prctl(unix.PR_SET_PDEATHSIG, uintptr(unix.SIGKILL), 0, 0, 0)
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return fmt.Errorf("PR_SET_NO_NEW_PRIVS failed: %w", err)
+	}
+
+	// Bring up loopback inside isolated network namespace (only lo exists; no host/WAN routes).
+	if pol.EnableNetNS {
+		_ = bringUpLoopback()
+	}
+
+	// 2. Resource limits: cgroup v2 when delegated + prlimit enforcement.
+	applyResourceLimits(pol)
+
+	// 3. Filesystem isolation: Landlock ruleset (stays active across execve).
+	if pol.EnableLandlock {
+		if err := applyLandlock(pol, targetBin); err != nil {
+			return fmt.Errorf("landlock restrict failed: %w", err)
+		}
+	}
+
+	// 4. Syscall filter: seccomp-bpf (stays active across execve).
+	if pol.EnableSeccomp {
+		if err := applySeccomp(); err != nil {
+			return fmt.Errorf("seccomp restrict failed: %w", err)
+		}
+	}
+
+	env := pol.Env
+	if len(env) == 0 {
+		env = os.Environ()
+	}
+	return unix.Exec(targetBin, targetArgs, env)
+}
+
+func bringUpLoopback() error {
+	fd, err := unix.Socket(unix.AF_INET, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	ifreq := make([]byte, 40)
+	copy(ifreq, "lo")
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCGIFFLAGS, uintptr(unsafe.Pointer(&ifreq[0]))); errno != 0 {
+		return errno
+	}
+	flags := *(*uint16)(unsafe.Pointer(&ifreq[16]))
+	flags |= unix.IFF_UP | unix.IFF_LOOPBACK | unix.IFF_RUNNING
+	*(*uint16)(unsafe.Pointer(&ifreq[16])) = flags
+	if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), unix.SIOCSIFFLAGS, uintptr(unsafe.Pointer(&ifreq[0]))); errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+func applyResourceLimits(pol Policy) {
+	maxFiles := pol.MaxOpenFiles
+	if maxFiles == 0 {
+		maxFiles = 256
+	}
+	_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: maxFiles, Max: maxFiles})
+
+	if pol.MaxMemBytes > 0 {
+		// Cap RLIMIT_DATA (heap growth) to MaxMemBytes; keep RLIMIT_AS large enough for Go's virtual reservation,
+		// or enforce strict cgroup memory.max if delegated.
+		_ = unix.Setrlimit(unix.RLIMIT_DATA, &unix.Rlimit{Cur: pol.MaxMemBytes, Max: pol.MaxMemBytes})
+	}
+	_ = unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 0, Max: 0})
+
+	// Best-effort cgroup v2 attachment if writable (non-root fallback is prlimit above).
+	if probeCgroupV2Writable() {
+		raw, err := os.ReadFile("/proc/self/cgroup")
+		if err == nil {
+			rel := ""
+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+				parts := strings.SplitN(line, ":", 3)
+				if len(parts) == 3 && parts[0] == "0" {
+					rel = strings.TrimPrefix(parts[2], "/")
+					break
+				}
+			}
+			cgDir := filepath.Join("/sys/fs/cgroup", rel, fmt.Sprintf("yijie-plugin-%s-%d", pol.PluginID, os.Getpid()))
+			if os.Mkdir(cgDir, 0o755) == nil {
+				if pol.MaxMemBytes > 0 {
+					_ = os.WriteFile(filepath.Join(cgDir, "memory.max"), []byte(fmt.Sprintf("%d", pol.MaxMemBytes)), 0o644)
+				}
+				if pol.MaxPids > 0 {
+					_ = os.WriteFile(filepath.Join(cgDir, "pids.max"), []byte(fmt.Sprintf("%d", pol.MaxPids)), 0o644)
+				}
+				_ = os.WriteFile(filepath.Join(cgDir, "cgroup.procs"), []byte(fmt.Sprintf("%d", os.Getpid())), 0o644)
+			}
+		}
+	}
+}
+
+func applyLandlock(pol Policy, targetBin string) error {
+	abi, err := probeLandlockABI()
+	if err != nil || abi < 1 {
+		return fmt.Errorf("landlock unavailable: %w", err)
+	}
+
+	const (
+		fsExecute    = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE)
+		fsWriteFile  = uint64(unix.LANDLOCK_ACCESS_FS_WRITE_FILE)
+		fsReadFile   = uint64(unix.LANDLOCK_ACCESS_FS_READ_FILE)
+		fsReadDir    = uint64(unix.LANDLOCK_ACCESS_FS_READ_DIR)
+		fsRemoveDir  = uint64(unix.LANDLOCK_ACCESS_FS_REMOVE_DIR)
+		fsRemoveFile = uint64(unix.LANDLOCK_ACCESS_FS_REMOVE_FILE)
+		fsMakeChar   = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_CHAR)
+		fsMakeDir    = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_DIR)
+		fsMakeReg    = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_REG)
+		fsMakeSock   = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_SOCK)
+		fsMakeFifo   = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_FIFO)
+		fsMakeBlock  = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_BLOCK)
+		fsMakeSym    = uint64(unix.LANDLOCK_ACCESS_FS_MAKE_SYM)
+	)
+	handled := fsExecute | fsWriteFile | fsReadFile | fsReadDir | fsRemoveDir | fsRemoveFile |
+		fsMakeChar | fsMakeDir | fsMakeReg | fsMakeSock | fsMakeFifo | fsMakeBlock | fsMakeSym
+	if abi >= 2 {
+		handled |= unix.LANDLOCK_ACCESS_FS_REFER
+	}
+	if abi >= 3 {
+		handled |= unix.LANDLOCK_ACCESS_FS_TRUNCATE
+	}
+
+	attr := unix.LandlockRulesetAttr{Access_fs: handled}
+	rfd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&attr)), unsafe.Sizeof(attr), 0)
+	if errno != 0 {
+		return errno
+	}
+	rulesetFD := int(rfd)
+	defer unix.Close(rulesetFD)
+
+	roAccess := fsExecute | fsReadFile | fsReadDir
+	rwAccess := handled &^ (fsMakeChar | fsMakeBlock)
+
+	addPathRule := func(path string, access uint64) error {
+		path = filepath.Clean(path)
+		if path == "" || path == "/" {
+			return nil // NEVER grant root '/' inside sandbox!
+		}
+		fd, oErr := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+		if oErr != nil {
+			if os.IsNotExist(oErr) {
+				return nil
+			}
+			return oErr
+		}
+		defer unix.Close(fd)
+
+		st := unix.Stat_t{}
+		if unix.Fstat(fd, &st) == nil && (st.Mode&unix.S_IFMT) != unix.S_IFDIR {
+			// For regular files (e.g., /etc/ld.so.cache, /dev/null), restrict to file-safe flags.
+			access &= (fsExecute | fsReadFile | fsWriteFile | unix.LANDLOCK_ACCESS_FS_TRUNCATE)
+		}
+		pb := unix.LandlockPathBeneathAttr{
+			Allowed_access: access,
+			Parent_fd:      int32(fd),
+		}
+		_, _, aErrno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, uintptr(rulesetFD), unix.LANDLOCK_RULE_PATH_BENEATH, uintptr(unsafe.Pointer(&pb)), 0, 0, 0)
+		if aErrno != 0 {
+			return fmt.Errorf("landlock add rule %s: %w", path, aErrno)
+		}
+		return nil
+	}
+
+	// Minimal Linux system runtime paths needed to exec ELF binaries and verify TLS certs.
+	roPaths := []string{
+		"/usr", "/lib", "/lib64", "/bin",
+		"/etc/ssl", "/etc/ca-certificates", "/etc/ld.so.cache", "/etc/hosts", "/etc/resolv.conf",
+		"/proc/self",
+		targetBin,
+	}
+	roPaths = append(roPaths, pol.ReadDirs...)
+	for _, p := range roPaths {
+		if err := addPathRule(p, roAccess); err != nil {
+			return err
+		}
+	}
+
+	rwPaths := []string{pol.WorkDir, pol.DataDir, pol.SockDir, "/dev/null", "/dev/urandom"}
+	rwPaths = append(rwPaths, pol.WriteDirs...)
+	for _, p := range rwPaths {
+		if err := addPathRule(p, rwAccess); err != nil {
+			return err
+		}
+	}
+
+	_, _, rErrno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, uintptr(rulesetFD), 0, 0)
+	if rErrno != 0 {
+		return rErrno
+	}
+	return nil
+}
+
+func applySeccomp() error {
+	var expectedArch uint32
+	switch runtime.GOARCH {
+	case "amd64":
+		expectedArch = auditArchX86_64
+	case "arm64":
+		expectedArch = auditArchAArch64
+	default:
+		return fmt.Errorf("unsupported arch %s for seccomp", runtime.GOARCH)
+	}
+
+	blocked := []uint32{
+		unix.SYS_PTRACE,
+		unix.SYS_PROCESS_VM_READV,
+		unix.SYS_PROCESS_VM_WRITEV,
+		unix.SYS_MOUNT,
+		unix.SYS_UMOUNT2,
+		unix.SYS_PIVOT_ROOT,
+		unix.SYS_KEXEC_LOAD,
+		unix.SYS_KEXEC_FILE_LOAD,
+		unix.SYS_BPF,
+		unix.SYS_INIT_MODULE,
+		unix.SYS_FINIT_MODULE,
+		unix.SYS_DELETE_MODULE,
+		unix.SYS_REBOOT,
+		unix.SYS_SWAPON,
+		unix.SYS_SWAPOFF,
+		unix.SYS_SETTIMEOFDAY,
+		unix.SYS_ADJTIMEX,
+		unix.SYS_UNSHARE,
+		unix.SYS_SETNS,
+	}
+
+	// BPF program layout:
+	// 0: ld seccomp_data.arch (offset 4)
+	// 1: jeq expectedArch -> +1, else kill
+	// 2: ret kill_process
+	// 3: ld seccomp_data.nr (offset 0)
+	// 4..4+N-1: jeq nr[i] -> jump to EPERM, else next
+	// 4+N: ret ALLOW
+	// 4+N+1: ret EPERM
+	const (
+		bpfLD  = 0x00
+		bpfW   = 0x00
+		bpfABS = 0x20
+		bpfJMP = 0x05
+		bpfJEQ = 0x10
+		bpfK   = 0x00
+		bpfRET = 0x06
+	)
+	n := len(blocked)
+	prog := make([]unix.SockFilter, 0, n+6)
+	prog = append(prog,
+		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: 4},
+		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 1, Jf: 0, K: expectedArch},
+		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetKillProcess},
+		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: 0},
+	)
+	for i, nr := range blocked {
+		// Remaining instructions before EPERM return at index (4 + n + 1): (4 + n + 1) - (4 + i) - 1 = n - i
+		jt := uint8(n - i)
+		prog = append(prog, unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: jt, Jf: 0, K: nr})
+	}
+	prog = append(prog,
+		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
+		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetErrno | uint32(unix.EPERM)},
+	)
+
+	fprog := unix.SockFprog{
+		Len:    uint16(len(prog)),
+		Filter: &prog[0],
+	}
+	if err := unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&fprog)), 0, 0); err != nil {
+		return err
+	}
+	return nil
+}

@@ -1,0 +1,912 @@
+//go:build linux
+
+package transcode
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"yijie/internal/config"
+	"yijie/internal/crypto"
+	"yijie/internal/mediautil"
+	"yijie/internal/telemetry"
+)
+
+var (
+	ErrTranscodeDisabled = errors.New("转码功能已关闭")
+	ErrConcurrencyLimit  = errors.New("已达到最大并发转码上限")
+	ErrLowDiskSpace      = errors.New("转码临时目录可用空间不足，已暂停新会话")
+	ErrFFmpegUnavailable = errors.New("未找到可用的 ffmpeg 可执行文件")
+)
+
+// SessionRequest defines parameters to start or reuse an on-demand HLS transcoding session (FR-48~52).
+type SessionRequest struct {
+	PlaySessionID       string
+	UserID              string
+	DeviceID            string
+	ItemID              string
+	MediaSourceID       string
+	InputPath           string
+	Format              string // "ts" or "fmp4"
+	MaxBitrate          int64  // bits per second
+	StartTicks          int64  // Jellyfin ticks (10,000,000 ticks/sec)
+	SubtitleFile        string // external text subtitle path for burn-in (D25)
+	SubtitleStreamIndex int    // embedded subtitle stream index (<0 if none)
+	SubtitleCodec       string // e.g., srt, ass, vtt, pgssub, dvd_subtitle
+	SubtitleMethod      string // "Encode" to burn in
+	ForceBackend        string // optional explicit backend override
+}
+
+// SessionInfo describes an active or historical transcode session for runtime APIs & Admin UI.
+type SessionInfo struct {
+	ID               string `json:"id"`
+	PlaySessionID    string `json:"play_session_id"`
+	UserID           string `json:"user_id"`
+	DeviceID         string `json:"device_id,omitempty"`
+	ItemID           string `json:"item_id"`
+	MediaSourceID    string `json:"media_source_id"`
+	Format           string `json:"format"`
+	RequestedBackend string `json:"requested_backend"`
+	ActualBackend    string `json:"actual_backend"`
+	FallbackReason   string `json:"fallback_reason,omitempty"`
+	Bitrate          int64  `json:"bitrate"`
+	StartTicks       int64  `json:"start_ticks"`
+	SubtitleMethod   string `json:"subtitle_method,omitempty"`
+	ThrottleSecs     int    `json:"throttle_secs"`
+	Throttled        bool   `json:"throttled"`
+	ThrottleCount    int    `json:"throttle_count"`
+	BufferedAheadSec int    `json:"buffered_ahead_sec"`
+	Status           string `json:"status"`
+	TempDir          string `json:"temp_dir"`
+	StartedAt        string `json:"started_at"`
+	LastAccessAt     string `json:"last_access_at"`
+}
+
+type activeSession struct {
+	info          SessionInfo
+	mu            sync.Mutex
+	cmd           *exec.Cmd
+	pid           int
+	doneCh        chan struct{}
+	stopMonCh     chan struct{}
+	waitErr       error
+	stopped       bool
+	throttled     bool
+	throttleSecs  int
+	lastServedSeg int
+	lastAcc       time.Time
+}
+
+// Manager orchestrates bounded ffmpeg HLS transcode processes, staged hardware->software fallback, and cleanup (D22/D24/D25).
+type Manager struct {
+	db     *sql.DB
+	cfg    *config.Manager
+	events *telemetry.EventStore
+	logger *slog.Logger
+
+	mu       sync.Mutex
+	sessions map[string]*activeSession // id -> session
+
+	// Hooks for deterministic unit testing of low-disk and backend failure injection.
+	DiskFreeFn   func(string) (uint64, error)
+	LookPathFn   func(string) (string, error)
+	InjectFailHW bool
+}
+
+func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
+	return &Manager{
+		db:         db,
+		cfg:        cfg,
+		events:     events,
+		logger:     logger,
+		sessions:   make(map[string]*activeSession),
+		DiskFreeFn: mediautil.DiskFreeBytes,
+		LookPathFn: exec.LookPath,
+	}
+}
+
+// ActiveCount returns the number of currently running transcode processes (also used to throttle preview thumbnail tasks per FR-53).
+func (m *Manager) ActiveCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, s := range m.sessions {
+		if s.info.Status == "running" {
+			n++
+		}
+	}
+	return n
+}
+
+// ListActive returns all active and recently stopped in-memory sessions sorted newest first.
+func (m *Manager) ListActive() []SessionInfo {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]SessionInfo, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		s.mu.Lock()
+		cp := s.info
+		cp.LastAccessAt = s.lastAcc.UTC().Format(time.RFC3339)
+		s.mu.Unlock()
+		out = append(out, cp)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
+	return out
+}
+
+// StartOrReuse starts (or reuses/seeks) an on-demand HLS transcoding session with concurrency cap, low-disk guard, and hardware->software fallback.
+func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (SessionInfo, error) {
+	c := m.cfg.Get()
+	if !c.EnableTranscoding {
+		return SessionInfo{}, ErrTranscodeDisabled
+	}
+
+	req.Format = normalizeFormat(req.Format, c.TranscodeFormat)
+	if req.PlaySessionID == "" {
+		req.PlaySessionID = crypto.RandomGUID()
+	}
+
+	// Reuse matching active session or stop superseded session on Seek (StartTicks changed).
+	m.mu.Lock()
+	for id, s := range m.sessions {
+		if s.info.PlaySessionID == req.PlaySessionID && s.info.ItemID == req.ItemID && s.info.Status == "running" {
+			if s.info.StartTicks == req.StartTicks && s.info.Format == req.Format && s.info.Bitrate == req.MaxBitrate && s.info.SubtitleMethod == req.SubtitleMethod {
+				s.mu.Lock()
+				s.lastAcc = time.Now().UTC()
+				info := s.info
+				s.mu.Unlock()
+				m.mu.Unlock()
+				return info, nil
+			}
+			// Seek or parameter change: tear down old session first cleanly so we don't leak processes or exhaust concurrency quota.
+			delete(m.sessions, id)
+			m.mu.Unlock()
+			m.terminateSession(s)
+			m.mu.Lock()
+			break
+		}
+	}
+
+	maxConc := c.TranscodeMaxConcurrent
+	if maxConc <= 0 {
+		maxConc = 2
+	}
+	runningCnt := 0
+	for _, s := range m.sessions {
+		if s.info.Status == "running" {
+			runningCnt++
+		}
+	}
+	m.mu.Unlock()
+
+	if runningCnt >= maxConc {
+		return SessionInfo{}, fmt.Errorf("%w (%d/%d)", ErrConcurrencyLimit, runningCnt, maxConc)
+	}
+
+	tempRoot := m.cfg.TranscodeDir()
+	if err := os.MkdirAll(tempRoot, 0o750); err != nil {
+		return SessionInfo{}, fmt.Errorf("create transcode root: %w", err)
+	}
+	minFreeMB := c.TranscodeMinFreeMB
+	if minFreeMB <= 0 {
+		minFreeMB = 1024
+	}
+	if freeBytes, err := m.DiskFreeFn(tempRoot); err == nil {
+		if freeBytes < uint64(minFreeMB)*1024*1024 {
+			if m.events != nil {
+				m.events.RecordAlert(ctx, "error", "transcode", "TRANSCODE_LOW_DISK",
+					fmt.Sprintf("转码临时目录空间不足 (%d MB < %d MB)，已暂停新转码会话", freeBytes/(1024*1024), minFreeMB))
+			}
+			return SessionInfo{}, ErrLowDiskSpace
+		}
+	}
+
+	ffBin := c.FFmpegPath
+	if ffBin == "" {
+		ffBin = "ffmpeg"
+	}
+	ffPath, err := m.LookPathFn(ffBin)
+	if err != nil {
+		return SessionInfo{}, ErrFFmpegUnavailable
+	}
+
+	requested := strings.ToLower(strings.TrimSpace(req.ForceBackend))
+	if requested == "" {
+		requested = strings.ToLower(strings.TrimSpace(c.TranscodeBackend))
+	}
+	if requested == "" {
+		requested = "auto"
+	}
+
+	stages := buildBackendLadder(requested, c.TranscodeDevice, req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0))
+	if len(stages) == 0 {
+		stages = []string{"software"}
+	}
+
+	sessID := crypto.RandomGUID()
+	sessDir := filepath.Join(tempRoot, sessID)
+	var fallbackReasons []string
+	var running *activeSession
+	var finalErr error
+
+	for idx, stage := range stages {
+		_ = os.RemoveAll(sessDir)
+		if err := os.MkdirAll(sessDir, 0o750); err != nil {
+			finalErr = err
+			break
+		}
+
+		if m.InjectFailHW && stage != "software" {
+			reason := fmt.Sprintf("stage %s failed (injected hardware error)", stage)
+			fallbackReasons = append(fallbackReasons, reason)
+			m.recordHWFallback(ctx, req, stage, reason, idx+1 < len(stages))
+			continue
+		}
+
+		s, startErr := m.spawnAndWaitFirstSegment(ctx, ffPath, sessID, sessDir, req, c, requested, stage, strings.Join(fallbackReasons, "; "))
+		if startErr == nil {
+			running = s
+			break
+		}
+		reason := fmt.Sprintf("%s: %s", stage, startErr.Error())
+		fallbackReasons = append(fallbackReasons, reason)
+		finalErr = startErr
+		if stage != "software" && idx+1 < len(stages) {
+			m.recordHWFallback(ctx, req, stage, reason, true)
+		}
+	}
+
+	if running == nil {
+		_ = os.RemoveAll(sessDir)
+		m.persistSessionRow(SessionInfo{
+			ID:               sessID,
+			PlaySessionID:    req.PlaySessionID,
+			UserID:           req.UserID,
+			DeviceID:         req.DeviceID,
+			ItemID:           req.ItemID,
+			MediaSourceID:    req.MediaSourceID,
+			Format:           req.Format,
+			RequestedBackend: requested,
+			ActualBackend:    "failed",
+			FallbackReason:   strings.Join(fallbackReasons, "; "),
+			Bitrate:          req.MaxBitrate,
+			StartTicks:       req.StartTicks,
+			SubtitleMethod:   req.SubtitleMethod,
+			Status:           "failed",
+			TempDir:          sessDir,
+			StartedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+		}, req.SubtitleStreamIndex, fmt.Sprintf("%v", finalErr))
+		return SessionInfo{}, fmt.Errorf("transcode failed: %w", finalErr)
+	}
+
+	m.mu.Lock()
+	m.sessions[sessID] = running
+	m.mu.Unlock()
+	m.persistSessionRow(running.info, req.SubtitleStreamIndex, "")
+	return running.info, nil
+}
+
+func (m *Manager) recordHWFallback(ctx context.Context, req SessionRequest, failedStage, reason string, willRetrySW bool) {
+	if m.logger != nil {
+		m.logger.Warn("hardware transcode stage failed; falling back", "item_id", req.ItemID, "stage", failedStage, "will_retry", willRetrySW, "reason", reason)
+	}
+	if m.events != nil {
+		m.events.RecordAlert(ctx, "warning", "transcode", "TRANSCODE_HW_FALLBACK",
+			fmt.Sprintf("硬件转码阶段 %s 失败（%s），已自动降级回退继续播放", failedStage, clipMsg(reason)))
+		m.events.RecordEvent(ctx, "transcode_fallback", map[string]any{
+			"item_id":      req.ItemID,
+			"failed_stage": failedStage,
+			"reason":       clipMsg(reason),
+		})
+	}
+}
+
+func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, sessDir string, req SessionRequest, c config.Config, requested, stage, fallbackReason string) (*activeSession, error) {
+	args := BuildFFmpegArgs(ffPath, sessDir, req, c, stage)
+	cmd := exec.Command(ffPath, args[1:]...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &limitedWriter{buf: &stderrBuf, maxBytes: 16 * 1024}
+	cmd.Stdout = nil
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	as := &activeSession{
+		info: SessionInfo{
+			ID:               sessID,
+			PlaySessionID:    req.PlaySessionID,
+			UserID:           req.UserID,
+			DeviceID:         req.DeviceID,
+			ItemID:           req.ItemID,
+			MediaSourceID:    req.MediaSourceID,
+			Format:           req.Format,
+			RequestedBackend: requested,
+			ActualBackend:    stage,
+			FallbackReason:   fallbackReason,
+			Bitrate:          req.MaxBitrate,
+			StartTicks:       req.StartTicks,
+			SubtitleMethod:   req.SubtitleMethod,
+			ThrottleSecs:     c.TranscodeThrottleSecs,
+			Status:           "running",
+			TempDir:          sessDir,
+			StartedAt:        time.Now().UTC().Format(time.RFC3339Nano),
+		},
+		cmd:           cmd,
+		pid:           cmd.Process.Pid,
+		doneCh:        make(chan struct{}),
+		stopMonCh:     make(chan struct{}),
+		throttleSecs:  c.TranscodeThrottleSecs,
+		lastServedSeg: -1,
+		lastAcc:       time.Now().UTC(),
+	}
+
+	go func() {
+		as.waitErr = cmd.Wait()
+		as.mu.Lock()
+		if !as.stopped && as.info.Status == "running" {
+			if as.waitErr != nil {
+				as.info.Status = "failed"
+			}
+		}
+		as.mu.Unlock()
+		close(as.doneCh)
+	}()
+
+	// Wait until playlist + first media segment appear (or ffmpeg fails early / context cancels).
+	playlistPath := filepath.Join(sessDir, "stream.m3u8")
+	firstSeg := filepath.Join(sessDir, "seg_00000.ts")
+	if req.Format == "fmp4" {
+		firstSeg = filepath.Join(sessDir, "seg_00000.m4s")
+	}
+
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ticker := time.NewTicker(40 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if playlistReady(playlistPath, firstSeg, req.Format == "fmp4", sessDir) {
+			if as.throttleSecs > 0 {
+				go m.runThrottleLoop(as)
+			}
+			return as, nil
+		}
+		select {
+		case <-ctx.Done():
+			m.terminateSession(as)
+			return nil, ctx.Err()
+		case <-as.doneCh:
+			// Short inputs might finish transcoding completely before 40ms poll ticks; double check if output IS ready!
+			if playlistReady(playlistPath, firstSeg, req.Format == "fmp4", sessDir) && as.waitErr == nil {
+				return as, nil
+			}
+			msg := strings.TrimSpace(stderrBuf.String())
+			if msg == "" && as.waitErr != nil {
+				msg = as.waitErr.Error()
+			}
+			return nil, errors.New(clipMsg(msg))
+		case <-deadline.C:
+			m.terminateSession(as)
+			msg := strings.TrimSpace(stderrBuf.String())
+			if msg == "" {
+				msg = "ffmpeg first HLS segment timed out"
+			}
+			return nil, errors.New(clipMsg(msg))
+		case <-ticker.C:
+		}
+	}
+}
+
+func playlistReady(playlistPath, firstSeg string, isFMP4 bool, sessDir string) bool {
+	pInfo, err := os.Stat(playlistPath)
+	if err != nil || pInfo.Size() == 0 {
+		return false
+	}
+	sInfo, err := os.Stat(firstSeg)
+	if err != nil || sInfo.Size() == 0 {
+		return false
+	}
+	if isFMP4 {
+		iInfo, iErr := os.Stat(filepath.Join(sessDir, "init.mp4"))
+		if iErr != nil || iInfo.Size() == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// GetSession returns an active session directory and updates its last access timestamp.
+func (m *Manager) GetSession(id string) (SessionInfo, bool) {
+	m.mu.Lock()
+	s, ok := m.sessions[id]
+	m.mu.Unlock()
+	if !ok {
+		return SessionInfo{}, false
+	}
+	s.mu.Lock()
+	s.lastAcc = time.Now().UTC()
+	cp := s.info
+	s.mu.Unlock()
+	return cp, true
+}
+
+// ResolveSegmentPath safely locates a segment or playlist inside an active transcode session directory and updates throttle consumer position (FR-51 / D24).
+func (m *Manager) ResolveSegmentPath(transcodeID, filename string) (string, error) {
+	m.mu.Lock()
+	s, ok := m.sessions[transcodeID]
+	m.mu.Unlock()
+	if !ok {
+		return "", os.ErrNotExist
+	}
+	cleanName := filepath.Base(filepath.Clean(filename))
+	if cleanName == "." || cleanName == ".." || cleanName != filename || strings.ContainsAny(filename, `/\`) {
+		return "", os.ErrPermission
+	}
+
+	s.mu.Lock()
+	s.lastAcc = time.Now().UTC()
+	if segIdx, ok := parseSegmentIndex(cleanName); ok && segIdx > s.lastServedSeg {
+		s.lastServedSeg = segIdx
+	}
+	m.evaluateThrottleLocked(s)
+	tempDir := s.info.TempDir
+	s.mu.Unlock()
+
+	return filepath.Join(tempDir, cleanName), nil
+}
+
+const hlsSegmentDurationSec = 4
+
+func parseSegmentIndex(name string) (int, bool) {
+	if !strings.HasPrefix(name, "seg_") {
+		return 0, false
+	}
+	dot := strings.IndexByte(name, '.')
+	if dot <= 4 {
+		return 0, false
+	}
+	idx, err := strconv.Atoi(name[4:dot])
+	if err != nil || idx < 0 {
+		return 0, false
+	}
+	return idx, true
+}
+
+func highestGeneratedSegment(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return -1
+	}
+	maxIdx := -1
+	for _, e := range entries {
+		if idx, ok := parseSegmentIndex(e.Name()); ok && idx > maxIdx {
+			maxIdx = idx
+		}
+	}
+	return maxIdx
+}
+
+func (m *Manager) runThrottleLoop(s *activeSession) {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.doneCh:
+			return
+		case <-s.stopMonCh:
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			m.evaluateThrottleLocked(s)
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) evaluateThrottleLocked(s *activeSession) {
+	if s.stopped || s.pid <= 0 || s.throttleSecs <= 0 {
+		return
+	}
+	select {
+	case <-s.doneCh:
+		return
+	default:
+	}
+
+	maxGen := highestGeneratedSegment(s.info.TempDir)
+	if maxGen < 0 {
+		return
+	}
+	generatedSec := (maxGen + 1) * hlsSegmentDurationSec
+	servedSec := 0
+	if s.lastServedSeg >= 0 {
+		servedSec = (s.lastServedSeg + 1) * hlsSegmentDurationSec
+	}
+	aheadSec := generatedSec - servedSec
+	if aheadSec < 0 {
+		aheadSec = 0
+	}
+	s.info.BufferedAheadSec = aheadSec
+
+	resumeLimit := s.throttleSecs / 2
+	if resumeLimit < hlsSegmentDurationSec {
+		resumeLimit = hlsSegmentDurationSec
+	}
+
+	if aheadSec >= s.throttleSecs && !s.throttled {
+		if err := syscall.Kill(-s.pid, syscall.SIGSTOP); err == nil {
+			s.throttled = true
+			s.info.Throttled = true
+			s.info.ThrottleCount++
+		}
+	} else if aheadSec <= resumeLimit && s.throttled {
+		if err := syscall.Kill(-s.pid, syscall.SIGCONT); err == nil {
+			s.throttled = false
+			s.info.Throttled = false
+		}
+	}
+}
+
+// StopSession terminates a transcode process and reclaims its temporary HLS directory.
+func (m *Manager) StopSession(transcodeID string) bool {
+	m.mu.Lock()
+	s, ok := m.sessions[transcodeID]
+	if ok {
+		delete(m.sessions, transcodeID)
+	}
+	m.mu.Unlock()
+	if !ok {
+		return false
+	}
+	m.terminateSession(s)
+	return true
+}
+
+// StopByPlaySessionOrDevice handles DELETE /Videos/ActiveEncodings (FR-51), stopping matching processes and cleaning temp files.
+func (m *Manager) StopByPlaySessionOrDevice(playSessionID, deviceID string) int {
+	m.mu.Lock()
+	var targets []*activeSession
+	for id, s := range m.sessions {
+		if (playSessionID != "" && s.info.PlaySessionID == playSessionID) ||
+			(deviceID != "" && s.info.DeviceID == deviceID) ||
+			(playSessionID == "" && deviceID == "") {
+			targets = append(targets, s)
+			delete(m.sessions, id)
+		}
+	}
+	m.mu.Unlock()
+
+	for _, s := range targets {
+		m.terminateSession(s)
+	}
+	return len(targets)
+}
+
+// ShutdownAll kills all active transcode subprocesses and removes their temp directories during graceful server shutdown.
+func (m *Manager) ShutdownAll() {
+	m.mu.Lock()
+	all := make([]*activeSession, 0, len(m.sessions))
+	for id, s := range m.sessions {
+		all = append(all, s)
+		delete(m.sessions, id)
+	}
+	m.mu.Unlock()
+	for _, s := range all {
+		m.terminateSession(s)
+	}
+}
+
+// PruneIdle stops finished/idle transcode sessions older than maxIdle and deletes orphaned temp dirs.
+func (m *Manager) PruneIdle(maxIdle time.Duration) int {
+	if maxIdle <= 0 {
+		maxIdle = 10 * time.Minute
+	}
+	cutoff := time.Now().UTC().Add(-maxIdle)
+	m.mu.Lock()
+	var expired []*activeSession
+	for id, s := range m.sessions {
+		s.mu.Lock()
+		isDone := false
+		select {
+		case <-s.doneCh:
+			isDone = true
+		default:
+		}
+		if s.lastAcc.Before(cutoff) || (isDone && s.lastAcc.Before(time.Now().UTC().Add(-2*time.Minute))) {
+			expired = append(expired, s)
+			delete(m.sessions, id)
+		}
+		s.mu.Unlock()
+	}
+	m.mu.Unlock()
+
+	for _, s := range expired {
+		m.terminateSession(s)
+	}
+	return len(expired)
+}
+
+func (m *Manager) terminateSession(s *activeSession) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.stopped = true
+	s.info.Status = "stopped"
+	s.info.Throttled = false
+	wasThrottled := s.throttled
+	s.throttled = false
+	pid := s.pid
+	tempDir := s.info.TempDir
+	stopMonCh := s.stopMonCh
+	s.mu.Unlock()
+
+	if stopMonCh != nil {
+		close(stopMonCh)
+	}
+	if pid > 0 {
+		if wasThrottled {
+			_ = syscall.Kill(-pid, syscall.SIGCONT)
+		}
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		select {
+		case <-s.doneCh:
+		case <-time.After(1500 * time.Millisecond):
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			select {
+			case <-s.doneCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+	}
+	if tempDir != "" {
+		_ = os.RemoveAll(tempDir)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if m.db != nil {
+		_, _ = m.db.Exec(`UPDATE transcode_sessions SET status = 'stopped', stopped_at = ? WHERE id = ?`, now, s.info.ID)
+	}
+	if m.events != nil {
+		m.events.RecordEvent(context.Background(), "transcode_session_closed", map[string]any{
+			"session_id":      s.info.ID,
+			"item_id":         s.info.ItemID,
+			"actual_backend":  s.info.ActualBackend,
+			"fallback_reason": s.info.FallbackReason,
+		})
+	}
+}
+
+func (m *Manager) persistSessionRow(info SessionInfo, subIdx int, exitErr string) {
+	if m.db == nil {
+		return
+	}
+	_, _ = m.db.Exec(`
+		INSERT INTO transcode_sessions(id, play_session_id, user_id, item_id, media_source_id, format, requested_backend, actual_backend, fallback_reason, bitrate, start_ticks, subtitle_index, subtitle_method, status, exit_error, temp_dir, started_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			actual_backend = excluded.actual_backend,
+			fallback_reason = excluded.fallback_reason,
+			status = excluded.status,
+			exit_error = excluded.exit_error
+	`, info.ID, info.PlaySessionID, info.UserID, info.ItemID, info.MediaSourceID, info.Format, info.RequestedBackend, info.ActualBackend, info.FallbackReason, info.Bitrate, info.StartTicks, subIdx, info.SubtitleMethod, info.Status, exitErr, info.TempDir, info.StartedAt)
+}
+
+func normalizeFormat(reqFmt, defFmt string) string {
+	f := strings.ToLower(strings.TrimSpace(reqFmt))
+	if f == "fmp4" || f == "m4s" || f == "mp4" {
+		return "fmp4"
+	}
+	if f == "ts" || f == "mpegts" {
+		return "ts"
+	}
+	if strings.EqualFold(defFmt, "fmp4") {
+		return "fmp4"
+	}
+	return "ts"
+}
+
+func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn bool) []string {
+	switch requested {
+	case "software", "sw", "libx264":
+		return []string{"software"}
+	case "vaapi":
+		if hasSubtitleBurnIn {
+			return []string{"vaapi_upload", "software"}
+		}
+		return []string{"vaapi", "vaapi_upload", "software"}
+	case "qsv":
+		return []string{"qsv", "software"}
+	case "nvenc":
+		return []string{"nvenc", "software"}
+	case "rkmpp":
+		return []string{"rkmpp", "software"}
+	default: // "auto"
+		if _, err := os.Stat("/dev/nvidia0"); err == nil {
+			return []string{"nvenc", "software"}
+		}
+		if _, err := os.Stat("/dev/mpp_service"); err == nil && runtime.GOARCH == "arm64" {
+			return []string{"rkmpp", "software"}
+		}
+		if devicePath != "" {
+			if _, err := os.Stat(devicePath); err == nil {
+				if hasSubtitleBurnIn {
+					return []string{"vaapi_upload", "software"}
+				}
+				return []string{"vaapi", "vaapi_upload", "software"}
+			}
+		} else if _, err := os.Stat("/dev/dri/renderD128"); err == nil {
+			if hasSubtitleBurnIn {
+				return []string{"vaapi_upload", "software"}
+			}
+			return []string{"vaapi", "vaapi_upload", "software"}
+		}
+		return []string{"software"}
+	}
+}
+
+// BuildFFmpegArgs constructs the full ffmpeg CLI invocation for the given backend stage, container format, seek offset, and subtitle burn-in.
+func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config, stage string) []string {
+	args := []string{ffPath, "-y", "-hide_banner", "-loglevel", "error"}
+
+	device := strings.TrimSpace(c.TranscodeDevice)
+	if device == "" {
+		device = "/dev/dri/renderD128"
+	}
+
+	switch stage {
+	case "vaapi":
+		args = append(args, "-init_hw_device", "vaapi=va:"+device, "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi", "-hwaccel_device", "va")
+	case "vaapi_upload":
+		args = append(args, "-init_hw_device", "vaapi=va:"+device)
+	case "qsv":
+		args = append(args, "-init_hw_device", "qsv=hw", "-hwaccel", "qsv")
+	case "nvenc":
+		args = append(args, "-hwaccel", "cuda")
+	}
+
+	if req.StartTicks > 0 {
+		sec := float64(req.StartTicks) / 10_000_000.0
+		args = append(args, "-ss", fmt.Sprintf("%.3f", sec))
+	}
+
+	args = append(args, "-i", req.InputPath)
+
+	// Subtitle burn-in configuration (D25 / FR-52).
+	burnInText := req.SubtitleMethod == "Encode" && req.SubtitleFile != ""
+	burnInBitmap := req.SubtitleMethod == "Encode" && req.SubtitleFile == "" && req.SubtitleStreamIndex >= 0 && isBitmapSubtitleCodec(req.SubtitleCodec)
+	burnInEmbeddedText := req.SubtitleMethod == "Encode" && req.SubtitleFile == "" && req.SubtitleStreamIndex >= 0 && !burnInBitmap
+
+	var vfParts []string
+	if burnInText {
+		vfParts = append(vfParts, "subtitles="+escapeFFmpegFilterPath(req.SubtitleFile))
+	} else if burnInEmbeddedText {
+		vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(req.InputPath), req.SubtitleStreamIndex))
+	}
+
+	if burnInBitmap {
+		filterGraph := fmt.Sprintf("[0:v:0][0:%d]overlay,format=yuv420p[v]", req.SubtitleStreamIndex)
+		if stage == "vaapi_upload" {
+			filterGraph = fmt.Sprintf("[0:v:0][0:%d]overlay,format=nv12,hwupload[v]", req.SubtitleStreamIndex)
+		}
+		args = append(args, "-filter_complex", filterGraph, "-map", "[v]", "-map", "0:a:0?")
+	} else {
+		switch stage {
+		case "vaapi":
+			vfParts = append(vfParts, "scale_vaapi=format=nv12")
+		case "vaapi_upload":
+			vfParts = append(vfParts, "format=nv12,hwupload")
+		default:
+			vfParts = append(vfParts, "format=yuv420p")
+		}
+		if len(vfParts) > 0 {
+			args = append(args, "-vf", strings.Join(vfParts, ","))
+		}
+		args = append(args, "-map", "0:v:0", "-map", "0:a:0?")
+	}
+
+	preset := strings.TrimSpace(c.TranscodePreset)
+	if preset == "" {
+		preset = "veryfast"
+	}
+	switch stage {
+	case "vaapi", "vaapi_upload":
+		args = append(args, "-c:v", "h264_vaapi")
+	case "qsv":
+		args = append(args, "-c:v", "h264_qsv", "-preset", preset)
+	case "nvenc":
+		args = append(args, "-c:v", "h264_nvenc", "-preset", preset)
+	case "rkmpp":
+		args = append(args, "-c:v", "h264_rkmpp")
+	default:
+		args = append(args, "-c:v", "libx264", "-preset", preset)
+	}
+
+	if req.MaxBitrate > 0 {
+		vBitrate := int64(float64(req.MaxBitrate) * 0.85)
+		if vBitrate < 128000 {
+			vBitrate = 128000
+		}
+		maxRate := vBitrate
+		bufSize := vBitrate * 2
+		args = append(args, "-b:v", strconv.FormatInt(vBitrate, 10), "-maxrate", strconv.FormatInt(maxRate, 10), "-bufsize", strconv.FormatInt(bufSize, 10))
+	}
+
+	args = append(args,
+		"-c:a", "aac", "-ac", "2", "-b:a", "128k",
+		"-f", "hls",
+		"-hls_time", "4",
+		"-hls_list_size", "0",
+		"-hls_playlist_type", "event",
+	)
+
+	if req.Format == "fmp4" {
+		args = append(args,
+			"-hls_segment_type", "fmp4",
+			"-hls_fmp4_init_filename", "init.mp4",
+			"-hls_segment_filename", filepath.Join(outDir, "seg_%05d.m4s"),
+		)
+	} else {
+		args = append(args,
+			"-hls_segment_type", "mpegts",
+			"-hls_segment_filename", filepath.Join(outDir, "seg_%05d.ts"),
+		)
+	}
+
+	args = append(args, filepath.Join(outDir, "stream.m3u8"))
+	return args
+}
+
+func isBitmapSubtitleCodec(codec string) bool {
+	c := strings.ToLower(strings.TrimSpace(codec))
+	return c == "pgssub" || c == "hdmv_pgs_subtitle" || c == "dvd_subtitle" || c == "dvdsub" || c == "dvbsub" || c == "dvb_subtitle"
+}
+
+func escapeFFmpegFilterPath(p string) string {
+	// Escape characters significant to Linux ffmpeg filtergraph option parsing (colons, quotes, backslashes).
+	r := strings.ReplaceAll(p, `\`, `\\`)
+	r = strings.ReplaceAll(r, `:`, `\:`)
+	r = strings.ReplaceAll(r, `'`, `\'`)
+	return "'" + r + "'"
+}
+
+func clipMsg(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 280 {
+		return s[:280] + "..."
+	}
+	return s
+}
+
+type limitedWriter struct {
+	buf      *bytes.Buffer
+	maxBytes int
+}
+
+func (w *limitedWriter) Write(p []byte) (int, error) {
+	if w.buf.Len() < w.maxBytes {
+		rem := w.maxBytes - w.buf.Len()
+		if len(p) > rem {
+			_, _ = w.buf.Write(p[:rem])
+		} else {
+			_, _ = w.buf.Write(p)
+		}
+	}
+	return len(p), nil
+}

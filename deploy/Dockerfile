@@ -1,0 +1,43 @@
+# Multi-stage Dockerfile for yijie (linux/amd64 & linux/arm64, Linux-only per DEC-20)
+FROM node:22-alpine AS web-builder
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+FROM golang:1.22-alpine AS go-builder
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+COPY --from=web-builder /src/web/dist ./web/dist
+ARG TARGETARCH=amd64
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/yijie ./cmd/yijie && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/example-plugin ./cmd/example-plugin
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg fontconfig fonts-noto-cjk wget && \
+    fc-cache -fv && \
+    rm -rf /var/lib/apt/lists/* && \
+    groupadd -g 1000 yijie && useradd -u 1000 -g yijie -m -s /usr/sbin/nologin yijie
+
+WORKDIR /app
+COPY --from=go-builder /out/yijie /usr/local/bin/yijie
+COPY --from=go-builder /out/example-plugin /usr/local/share/yijie/example-plugin
+
+RUN mkdir -p /config /data /media && chown -R yijie:yijie /config /data /app
+
+ENV YIJIE_CONFIG_DIR=/config \
+    YIJIE_DATA_DIR=/data \
+    YIJIE_LISTEN=:8096
+
+EXPOSE 8096 7359/udp
+VOLUME ["/config", "/data"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8096/System/Ping >/dev/null || exit 1
+
+USER yijie
+ENTRYPOINT ["/usr/local/bin/yijie"]
+CMD ["serve"]

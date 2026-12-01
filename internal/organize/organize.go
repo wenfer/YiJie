@@ -1,0 +1,941 @@
+//go:build linux
+
+package organize
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"yijie/internal/config"
+	"yijie/internal/crypto"
+	"yijie/internal/library"
+	"yijie/internal/mediautil"
+	"yijie/internal/telemetry"
+)
+
+type Mode string
+
+const (
+	ModeHardlink Mode = "hardlink"
+	ModeMove     Mode = "move"
+	ModeCopy     Mode = "copy"
+)
+
+type WatchDir struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	SourcePath      string `json:"source_path"`
+	TargetLibraryID string `json:"target_library_id"`
+	TargetRootPath  string `json:"target_root_path"`
+	Mode            Mode   `json:"mode"`
+	NamingTemplate  string `json:"naming_template"`
+	MinSizeMB       int64  `json:"min_size_mb"`
+	StableSeconds   int    `json:"stable_seconds"`
+	AutoExecute     bool   `json:"auto_execute"`
+	Enabled         bool   `json:"enabled"`
+	Status          string `json:"status"`
+	LastError       string `json:"last_error,omitempty"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+type OrganizeTask struct {
+	ID            string  `json:"id"`
+	WatchDirID    string  `json:"watch_dir_id"`
+	SourcePath    string  `json:"source_path"`
+	SourceSize    int64   `json:"source_size"`
+	SourceMtime   int64   `json:"source_mtime"`
+	ParsedTitle   string  `json:"parsed_title"`
+	ParsedYear    int     `json:"parsed_year,omitempty"`
+	ParsedType    string  `json:"parsed_type"`
+	ParsedSeason  int     `json:"parsed_season,omitempty"`
+	ParsedEpisode int     `json:"parsed_episode,omitempty"`
+	Confidence    float64 `json:"confidence"`
+	PlannedMode   string  `json:"planned_mode"`
+	ActualMode    string  `json:"actual_mode,omitempty"`
+	TargetPath    string  `json:"target_path"`
+	Status        string  `json:"status"`
+	Reason        string  `json:"reason,omitempty"`
+	RolledBackAt  string  `json:"rolled_back_at,omitempty"`
+	CreatedAt     string  `json:"created_at"`
+	UpdatedAt     string  `json:"updated_at"`
+}
+
+type PreviewItem struct {
+	SourcePath    string  `json:"source_path"`
+	TargetPath    string  `json:"target_path"`
+	PlannedMode   string  `json:"planned_mode"`
+	ParsedTitle   string  `json:"parsed_title"`
+	ParsedYear    int     `json:"parsed_year,omitempty"`
+	ParsedType    string  `json:"parsed_type"`
+	ParsedSeason  int     `json:"parsed_season,omitempty"`
+	ParsedEpisode int     `json:"parsed_episode,omitempty"`
+	Confidence    float64 `json:"confidence"`
+	NeedsConfirm  bool    `json:"needs_confirm"`
+	Conflict      bool    `json:"conflict"`
+	Reason        string  `json:"reason,omitempty"`
+}
+
+type stabilityEntry struct {
+	size      int64
+	mtime     int64
+	firstSeen time.Time
+}
+
+// Service implements directory watching, stability detection, preview, execution, and single-item rollback (D05).
+type Service struct {
+	db         *sql.DB
+	cfg        *config.Manager
+	libSvc     *library.Service
+	events     *telemetry.EventStore
+	now        func() time.Time
+	freeFn     func(path string) (uint64, error)
+	onNewItems func(ctx context.Context, itemIDs []string)
+	mu         sync.Mutex
+	seen       map[string]stabilityEntry
+}
+
+func NewService(db *sql.DB, cfg *config.Manager, libSvc *library.Service, events *telemetry.EventStore) *Service {
+	return &Service{
+		db:     db,
+		cfg:    cfg,
+		libSvc: libSvc,
+		events: events,
+		now:    func() time.Time { return time.Now().UTC() },
+		freeFn: diskFreeBytes,
+		seen:   make(map[string]stabilityEntry),
+	}
+}
+
+func (s *Service) WithClock(fn func() time.Time)               { s.now = fn }
+func (s *Service) WithFreeSpaceFn(fn func(string) (uint64, error)) { s.freeFn = fn }
+func (s *Service) SetOnNewItems(fn func(ctx context.Context, itemIDs []string)) {
+	s.onNewItems = fn
+}
+
+func (s *Service) CreateWatchDir(ctx context.Context, wd WatchDir) (*WatchDir, error) {
+	wd.Name = strings.TrimSpace(wd.Name)
+	wd.SourcePath = filepath.Clean(strings.TrimSpace(wd.SourcePath))
+	wd.TargetRootPath = filepath.Clean(strings.TrimSpace(wd.TargetRootPath))
+	if wd.Name == "" {
+		return nil, errors.New("watch directory name required")
+	}
+	if wd.Mode != ModeHardlink && wd.Mode != ModeMove && wd.Mode != ModeCopy {
+		wd.Mode = ModeHardlink
+	}
+	if err := library.ValidateDirAccessible(wd.SourcePath, wd.Mode == ModeMove); err != nil {
+		return nil, fmt.Errorf("监控目录校验失败: %w", err)
+	}
+	if err := library.ValidateDirAccessible(wd.TargetRootPath, true); err != nil {
+		return nil, fmt.Errorf("目标媒体库目录校验失败: %w", err)
+	}
+	if wd.MinSizeMB <= 0 {
+		wd.MinSizeMB = s.cfg.Get().WatchMinSizeMB
+	}
+	if wd.StableSeconds <= 0 {
+		wd.StableSeconds = s.cfg.Get().WatchStableSeconds
+	}
+
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	wd.ID = crypto.StableGUID("watchdir", wd.SourcePath)
+	wd.Status = "active"
+	wd.Enabled = true
+	wd.CreatedAt = now
+	wd.UpdatedAt = now
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO watch_dirs(id, name, source_path, target_library_id, target_root_path, mode, naming_template, min_size_mb, stable_seconds, auto_execute, enabled, status, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 'active', ?, ?)
+	`, wd.ID, wd.Name, wd.SourcePath, wd.TargetLibraryID, wd.TargetRootPath, string(wd.Mode), wd.NamingTemplate, wd.MinSizeMB, wd.StableSeconds, boolInt(wd.AutoExecute), now, now)
+	if err != nil {
+		return nil, err
+	}
+	return &wd, nil
+}
+
+func (s *Service) ListWatchDirs(ctx context.Context) ([]WatchDir, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, name, source_path, target_library_id, target_root_path, mode, naming_template, min_size_mb, stable_seconds, auto_execute, enabled, status, last_error, created_at, updated_at
+		FROM watch_dirs ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WatchDir
+	for rows.Next() {
+		var w WatchDir
+		var autoEx, en int
+		if err := rows.Scan(&w.ID, &w.Name, &w.SourcePath, &w.TargetLibraryID, &w.TargetRootPath, &w.Mode, &w.NamingTemplate, &w.MinSizeMB, &w.StableSeconds, &autoEx, &en, &w.Status, &w.LastError, &w.CreatedAt, &w.UpdatedAt); err == nil {
+			w.AutoExecute = autoEx != 0
+			w.Enabled = en != 0
+			out = append(out, w)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) DeleteWatchDir(ctx context.Context, id string) error {
+	_, err := s.db.ExecContext(ctx, `DELETE FROM watch_dirs WHERE id = ?`, id)
+	return err
+}
+
+// PollOnce checks all enabled watch directories for newly stabilized media files (FR-02).
+func (s *Service) PollOnce(ctx context.Context) (int, error) {
+	dirs, err := s.ListWatchDirs(ctx)
+	if err != nil {
+		return 0, err
+	}
+	created := 0
+	for _, wd := range dirs {
+		if !wd.Enabled {
+			continue
+		}
+		if err := library.ValidateDirAccessible(wd.SourcePath, false); err != nil {
+			_, _ = s.db.ExecContext(ctx, `UPDATE watch_dirs SET status = 'paused', last_error = ?, updated_at = ? WHERE id = ?`, err.Error(), s.now().UTC().Format(time.RFC3339Nano), wd.ID)
+			if s.events != nil {
+				s.events.RecordAlert(ctx, "error", "organize", "WATCH_DIR_INACCESSIBLE", fmt.Sprintf("监控目录 %s 不可访问，已暂停: %v", wd.SourcePath, err))
+			}
+			continue
+		}
+		if wd.Status != "active" {
+			_, _ = s.db.ExecContext(ctx, `UPDATE watch_dirs SET status = 'active', last_error = '', updated_at = ? WHERE id = ?`, s.now().UTC().Format(time.RFC3339Nano), wd.ID)
+		}
+
+		minBytes := wd.MinSizeMB * 1024 * 1024
+		stableDur := time.Duration(wd.StableSeconds) * time.Second
+		now := s.now().UTC()
+
+		_ = filepath.WalkDir(wd.SourcePath, func(path string, d fs.DirEntry, walkErr error) error {
+			if ctx.Err() != nil || walkErr != nil {
+				return nil
+			}
+			if d.IsDir() {
+				if strings.HasPrefix(d.Name(), ".") {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if !isOrganizableVideo(path) {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || info.Size() < minBytes {
+				return nil
+			}
+
+			// Skip if already recorded as an active/completed task for this source+size+mtime.
+			if s.hasProcessedTask(ctx, path, info.Size(), info.ModTime().Unix()) {
+				return nil
+			}
+
+			s.mu.Lock()
+			st, ok := s.seen[path]
+			if !ok || st.size != info.Size() || st.mtime != info.ModTime().Unix() {
+				s.seen[path] = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now}
+				s.mu.Unlock()
+				return nil
+			}
+			elapsed := now.Sub(st.firstSeen)
+			s.mu.Unlock()
+
+			if elapsed < stableDur {
+				return nil
+			}
+
+			task, err := s.createOrganizeTask(ctx, wd, path, info.Size(), info.ModTime().Unix())
+			if err != nil {
+				return nil
+			}
+			created++
+			if wd.AutoExecute && task.Status == "pending" {
+				_, _ = s.ExecuteTask(ctx, task.ID)
+			}
+			return nil
+		})
+	}
+	return created, nil
+}
+
+func (s *Service) hasProcessedTask(ctx context.Context, path string, size, mtime int64) bool {
+	var cnt int
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM organize_tasks WHERE source_path = ? AND source_size = ? AND source_mtime = ? AND status != 'rolled_back'`,
+		path, size, mtime,
+	).Scan(&cnt)
+	return cnt > 0
+}
+
+func (s *Service) createOrganizeTask(ctx context.Context, wd WatchDir, srcPath string, size, mtime int64) (*OrganizeTask, error) {
+	parsed := mediautil.ParseFilename(srcPath)
+	targetPath, err := BuildTargetPath(wd.TargetRootPath, wd.NamingTemplate, srcPath, parsed)
+	status := "pending"
+	reason := ""
+	if err != nil {
+		status = "failed"
+		reason = err.Error()
+	} else if parsed.Ambiguous || parsed.Confidence < 0.6 {
+		status = "needs_confirm"
+		reason = "识别置信度低，等待人工确认: " + parsed.Reason
+	} else if _, statErr := os.Stat(targetPath); statErr == nil {
+		reason = "目标文件已存在"
+	}
+
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	id := crypto.RandomGUID()
+	var yearArg, seaArg, epArg any
+	if parsed.Year > 0 {
+		yearArg = parsed.Year
+	}
+	if parsed.Season > 0 {
+		seaArg = parsed.Season
+	}
+	if parsed.Episode > 0 {
+		epArg = parsed.Episode
+	}
+
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO organize_tasks(id, watch_dir_id, source_path, source_size, source_mtime, parsed_title, parsed_year, parsed_type, parsed_season, parsed_episode, confidence, planned_mode, target_path, status, reason, created_at, updated_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, id, wd.ID, srcPath, size, mtime, parsed.Title, yearArg, parsed.Type, seaArg, epArg, parsed.Confidence, string(wd.Mode), targetPath, status, reason, now, now)
+	if err != nil {
+		return nil, err
+	}
+	return &OrganizeTask{
+		ID:            id,
+		WatchDirID:    wd.ID,
+		SourcePath:    srcPath,
+		SourceSize:    size,
+		SourceMtime:   mtime,
+		ParsedTitle:   parsed.Title,
+		ParsedYear:    parsed.Year,
+		ParsedType:    parsed.Type,
+		ParsedSeason:  parsed.Season,
+		ParsedEpisode: parsed.Episode,
+		Confidence:    parsed.Confidence,
+		PlannedMode:   string(wd.Mode),
+		TargetPath:    targetPath,
+		Status:        status,
+		Reason:        reason,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}, nil
+}
+
+// PreviewWatchDir computes read-only organization previews without touching disk (FR-05).
+func (s *Service) PreviewWatchDir(ctx context.Context, watchDirID string) ([]PreviewItem, error) {
+	wd, err := s.getWatchDir(ctx, watchDirID)
+	if err != nil {
+		return nil, err
+	}
+	if err := library.ValidateDirAccessible(wd.SourcePath, false); err != nil {
+		return nil, err
+	}
+	minBytes := wd.MinSizeMB * 1024 * 1024
+	var out []PreviewItem
+	_ = filepath.WalkDir(wd.SourcePath, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() || !isOrganizableVideo(path) {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil || info.Size() < minBytes {
+			return nil
+		}
+		parsed := mediautil.ParseFilename(path)
+		target, bErr := BuildTargetPath(wd.TargetRootPath, wd.NamingTemplate, path, parsed)
+		conflict := false
+		reason := parsed.Reason
+		if bErr != nil {
+			reason = bErr.Error()
+		} else if _, stErr := os.Stat(target); stErr == nil {
+			conflict = true
+			reason = "目标已存在"
+		}
+		out = append(out, PreviewItem{
+			SourcePath:    path,
+			TargetPath:    target,
+			PlannedMode:   string(wd.Mode),
+			ParsedTitle:   parsed.Title,
+			ParsedYear:    parsed.Year,
+			ParsedType:    parsed.Type,
+			ParsedSeason:  parsed.Season,
+			ParsedEpisode: parsed.Episode,
+			Confidence:    parsed.Confidence,
+			NeedsConfirm:  parsed.Ambiguous || parsed.Confidence < 0.6,
+			Conflict:      conflict,
+			Reason:        reason,
+		})
+		return nil
+	})
+	return out, nil
+}
+
+// ConfirmTask updates a needs_confirm task with user-specified title/year/season/episode and sets status to pending.
+func (s *Service) ConfirmTask(ctx context.Context, taskID, title string, year, season, episode int, typ string) (*OrganizeTask, error) {
+	t, err := s.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	wd, err := s.getWatchDir(ctx, t.WatchDirID)
+	if err != nil {
+		return nil, err
+	}
+	if typ != "Episode" {
+		typ = "Movie"
+	}
+	parsed := mediautil.ParsedMedia{
+		Title:   strings.TrimSpace(title),
+		Year:    year,
+		Type:    typ,
+		Season:  season,
+		Episode: episode,
+	}
+	target, err := BuildTargetPath(wd.TargetRootPath, wd.NamingTemplate, t.SourcePath, parsed)
+	if err != nil {
+		return nil, err
+	}
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE organize_tasks SET parsed_title = ?, parsed_year = ?, parsed_type = ?, parsed_season = ?, parsed_episode = ?, confidence = 1.0, target_path = ?, status = 'pending', reason = '', updated_at = ?
+		WHERE id = ?
+	`, parsed.Title, nullableInt(year), parsed.Type, nullableInt(season), nullableInt(episode), target, now, taskID)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetTask(ctx, taskID)
+}
+
+// ExecuteTask runs a single pending/failed organize task safely (FR-04/05, EX-02/03/14).
+func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask, error) {
+	t, err := s.GetTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	wd, err := s.getWatchDir(ctx, t.WatchDirID)
+	if err != nil {
+		return nil, err
+	}
+	if t.Status == "completed" {
+		return t, nil
+	}
+	if t.Status == "needs_confirm" {
+		return nil, errors.New("任务处于待确认状态，请先确认识别信息")
+	}
+
+	// Re-check source file exists and has not changed during wait.
+	srcInfo, err := os.Stat(t.SourcePath)
+	if err != nil {
+		return s.failTask(ctx, taskID, fmt.Sprintf("源文件不可访问: %v", err))
+	}
+
+	// Strict path containment check (D17 / FR-04).
+	if err := ensureInsideRoot(wd.TargetRootPath, t.TargetPath); err != nil {
+		return s.failTask(ctx, taskID, err.Error())
+	}
+
+	// Target already exists -> skip without overwriting (FR-04 / EX-02).
+	if _, err := os.Stat(t.TargetPath); err == nil {
+		now := s.now().UTC().Format(time.RFC3339Nano)
+		_, _ = s.db.ExecContext(ctx, `UPDATE organize_tasks SET status = 'skipped', reason = '目标已存在', updated_at = ? WHERE id = ?`, now, taskID)
+		return s.GetTask(ctx, taskID)
+	}
+
+	// Check free disk space >= MinFreeSpaceMB (+ source size for copy) (EX-14).
+	minFreeBytes := uint64(s.cfg.Get().MinFreeSpaceMB) * 1024 * 1024
+	if freeBytes, err := s.freeFn(wd.TargetRootPath); err == nil {
+		needed := minFreeBytes
+		if Mode(t.PlannedMode) != ModeHardlink {
+			needed += uint64(srcInfo.Size())
+		}
+		if freeBytes < needed {
+			if s.events != nil {
+				s.events.RecordAlert(ctx, "error", "organize", "DISK_LOW", fmt.Sprintf("目标目录 %s 可用空间不足，暂停整理", wd.TargetRootPath))
+			}
+			return s.failTask(ctx, taskID, "磁盘可用空间不足（EX-14）")
+		}
+	}
+
+	if err := os.MkdirAll(filepath.Dir(t.TargetPath), 0o755); err != nil {
+		return s.failTask(ctx, taskID, fmt.Sprintf("创建目标目录失败: %v", err))
+	}
+	// Re-verify symlink containment after MkdirAll before writing (V0.1-BLOCK-01).
+	if err := ensureInsideRoot(wd.TargetRootPath, t.TargetPath); err != nil {
+		return s.failTask(ctx, taskID, err.Error())
+	}
+
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	_, _ = s.db.ExecContext(ctx, `UPDATE organize_tasks SET status = 'executing', updated_at = ? WHERE id = ?`, now, taskID)
+
+	actualMode := Mode(t.PlannedMode)
+	reason := ""
+
+	switch actualMode {
+	case ModeHardlink:
+		err := os.Link(t.SourcePath, t.TargetPath)
+		if err != nil {
+			if isCrossDeviceErr(err) {
+				// FR-04 / EX-03: cross-filesystem hardlink falls back to atomic copy with reason.
+				if cErr := atomicCopyFile(ctx, t.SourcePath, t.TargetPath); cErr != nil {
+					return s.failTask(ctx, taskID, fmt.Sprintf("跨盘降级复制失败: %v", cErr))
+				}
+				actualMode = ModeCopy
+				reason = "跨文件系统硬链接不可用，已自动改为复制"
+			} else {
+				return s.failTask(ctx, taskID, fmt.Sprintf("硬链接失败: %v", err))
+			}
+		}
+	case ModeCopy:
+		if err := atomicCopyFile(ctx, t.SourcePath, t.TargetPath); err != nil {
+			return s.failTask(ctx, taskID, fmt.Sprintf("复制失败: %v", err))
+		}
+	case ModeMove:
+		if err := os.Rename(t.SourcePath, t.TargetPath); err != nil {
+			if isCrossDeviceErr(err) {
+				if cErr := atomicCopyFile(ctx, t.SourcePath, t.TargetPath); cErr != nil {
+					return s.failTask(ctx, taskID, fmt.Sprintf("跨盘移动复制失败: %v", cErr))
+				}
+				if rmErr := os.Remove(t.SourcePath); rmErr != nil {
+					_ = os.Remove(t.TargetPath)
+					return s.failTask(ctx, taskID, fmt.Sprintf("移动删除源文件失败: %v", rmErr))
+				}
+				reason = "跨文件系统移动已通过原子复制+删除完成"
+			} else {
+				return s.failTask(ctx, taskID, fmt.Sprintf("移动失败: %v", err))
+			}
+		}
+	}
+
+	tgtInfo, err := os.Stat(t.TargetPath)
+	if err != nil {
+		return s.failTask(ctx, taskID, fmt.Sprintf("验证落盘文件失败: %v", err))
+	}
+	tgtHash, _ := fastFileHash(t.TargetPath)
+	tgtInode := fileInode(tgtInfo)
+
+	doneAt := s.now().UTC().Format(time.RFC3339Nano)
+	_, err = s.db.ExecContext(ctx, `
+		UPDATE organize_tasks
+		SET actual_mode = ?, target_size = ?, target_mtime = ?, target_inode = ?, target_sha256 = ?, status = 'completed', reason = ?, updated_at = ?
+		WHERE id = ?
+	`, string(actualMode), tgtInfo.Size(), tgtInfo.ModTime().Unix(), tgtInode, tgtHash, reason, doneAt, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.events != nil {
+		s.events.RecordEvent(ctx, "organize_executed", map[string]any{
+			"task_id":     taskID,
+			"mode":        string(actualMode),
+			"result":      "completed",
+			"rolled_back": false,
+		})
+	}
+	if s.libSvc != nil && wd.TargetLibraryID != "" {
+		if sum, sErr := s.libSvc.ScanLibrary(ctx, wd.TargetLibraryID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
+			s.onNewItems(ctx, sum.NewItemIDs)
+		}
+	}
+	return s.GetTask(ctx, taskID)
+}
+
+// RollbackTask safely reverts a single completed organize task (FR-06 / DEC-01).
+func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTask, error) {
+	var (
+		t                        OrganizeTask
+		tgtSize, tgtMtime        int64
+		tgtInode, tgtHash, wdID  string
+		year, season, ep         sql.NullInt64
+		rolledBackAt             sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, watch_dir_id, source_path, source_size, source_mtime, parsed_title, parsed_year, parsed_type, parsed_season, parsed_episode,
+		       confidence, planned_mode, actual_mode, target_path, target_size, target_mtime, target_inode, target_sha256, status, reason, rolled_back_at, created_at, updated_at
+		FROM organize_tasks WHERE id = ?
+	`, taskID).Scan(
+		&t.ID, &wdID, &t.SourcePath, &t.SourceSize, &t.SourceMtime, &t.ParsedTitle, &year, &t.ParsedType, &season, &ep,
+		&t.Confidence, &t.PlannedMode, &t.ActualMode, &t.TargetPath, &tgtSize, &tgtMtime, &tgtInode, &tgtHash, &t.Status, &t.Reason, &rolledBackAt, &t.CreatedAt, &t.UpdatedAt,
+	)
+	if err != nil {
+		return nil, err
+	}
+	t.WatchDirID = wdID
+	t.ParsedYear = int(year.Int64)
+	t.ParsedSeason = int(season.Int64)
+	t.ParsedEpisode = int(ep.Int64)
+	t.RolledBackAt = rolledBackAt.String
+
+	// Idempotent if already rolled back (FR-06).
+	if t.Status == "rolled_back" {
+		return &t, nil
+	}
+	if t.Status != "completed" {
+		return nil, errors.New("仅支持回滚已完成的整理任务")
+	}
+
+	if Mode(t.ActualMode) == ModeCopy {
+		return nil, errors.New("复制方式（copy）整理不提供回滚，请人工核查清理目标副本（DEC-13）")
+	}
+
+	wd, err := s.getWatchDir(ctx, wdID)
+	if err != nil {
+		return nil, err
+	}
+	if err := ensureInsideRoot(wd.TargetRootPath, t.TargetPath); err != nil {
+		return nil, err
+	}
+
+	info, err := os.Lstat(t.TargetPath)
+	if err != nil {
+		return nil, fmt.Errorf("目标文件不存在，无法回滚: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("目标文件已被替换为符号链接，拒绝强制回滚")
+	}
+	// Verify target has not been externally modified: size, mtime, inode, and hash (V0.1-BLOCK-02).
+	if info.Size() != tgtSize || info.ModTime().Unix() != tgtMtime {
+		return nil, errors.New("目标文件已被外部修改，拒绝强制回滚")
+	}
+	if tgtInode != "" && fileInode(info) != tgtInode {
+		return nil, errors.New("目标文件 inode 已变化，拒绝强制回滚")
+	}
+	if tgtHash != "" {
+		curHash, hErr := fastFileHash(t.TargetPath)
+		if hErr != nil {
+			return nil, fmt.Errorf("校验目标文件哈希失败，拒绝回滚: %w", hErr)
+		}
+		if curHash != tgtHash {
+			return nil, errors.New("目标文件内容哈希变化，拒绝强制回滚")
+		}
+	}
+
+	switch Mode(t.ActualMode) {
+	case ModeHardlink:
+		// Hardlink: remove only the created target link; source file remains untouched (DEC-13).
+		if err := os.Remove(t.TargetPath); err != nil {
+			return nil, fmt.Errorf("删除整理目标失败: %w", err)
+		}
+	case ModeCopy:
+		return nil, errors.New("复制方式（copy）整理不提供回滚，请人工核查清理目标副本（DEC-13）")
+	case ModeMove:
+		// Move: refuse if source_path now has another file (conflict protection).
+		if _, err := os.Stat(t.SourcePath); err == nil {
+			return nil, errors.New("原路径已存在同名文件，拒绝覆盖回滚")
+		}
+		if err := os.MkdirAll(filepath.Dir(t.SourcePath), 0o755); err != nil {
+			return nil, err
+		}
+		if err := os.Rename(t.TargetPath, t.SourcePath); err != nil {
+			if isCrossDeviceErr(err) {
+				if cErr := atomicCopyFile(ctx, t.TargetPath, t.SourcePath); cErr != nil {
+					return nil, cErr
+				}
+				_ = os.Remove(t.TargetPath)
+			} else {
+				return nil, fmt.Errorf("还原移动文件失败: %w", err)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("未知执行方式 %q，无法回滚", t.ActualMode)
+	}
+
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	_, err = s.db.ExecContext(ctx, `UPDATE organize_tasks SET status = 'rolled_back', rolled_back_at = ?, updated_at = ? WHERE id = ?`, now, now, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.events != nil {
+		s.events.RecordEvent(ctx, "organize_executed", map[string]any{
+			"task_id":     taskID,
+			"mode":        t.ActualMode,
+			"result":      "rolled_back",
+			"rolled_back": true,
+		})
+	}
+	if s.libSvc != nil && wd.TargetLibraryID != "" {
+		if sum, sErr := s.libSvc.ScanLibrary(ctx, wd.TargetLibraryID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
+			s.onNewItems(ctx, sum.NewItemIDs)
+		}
+	}
+	return s.GetTask(ctx, taskID)
+}
+
+func (s *Service) ListTasks(ctx context.Context, status string, limit int) ([]OrganizeTask, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := `SELECT id, watch_dir_id, source_path, source_size, source_mtime, parsed_title, COALESCE(parsed_year,0), parsed_type, COALESCE(parsed_season,0), COALESCE(parsed_episode,0), confidence, planned_mode, actual_mode, target_path, status, reason, COALESCE(rolled_back_at,''), created_at, updated_at FROM organize_tasks`
+	var args []any
+	if status != "" {
+		q += ` WHERE status = ?`
+		args = append(args, status)
+	}
+	q += ` ORDER BY created_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OrganizeTask
+	for rows.Next() {
+		var t OrganizeTask
+		if err := rows.Scan(&t.ID, &t.WatchDirID, &t.SourcePath, &t.SourceSize, &t.SourceMtime, &t.ParsedTitle, &t.ParsedYear, &t.ParsedType, &t.ParsedSeason, &t.ParsedEpisode, &t.Confidence, &t.PlannedMode, &t.ActualMode, &t.TargetPath, &t.Status, &t.Reason, &t.RolledBackAt, &t.CreatedAt, &t.UpdatedAt); err == nil {
+			out = append(out, t)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) GetTask(ctx context.Context, id string) (*OrganizeTask, error) {
+	var t OrganizeTask
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, watch_dir_id, source_path, source_size, source_mtime, parsed_title, COALESCE(parsed_year,0), parsed_type, COALESCE(parsed_season,0), COALESCE(parsed_episode,0), confidence, planned_mode, actual_mode, target_path, status, reason, COALESCE(rolled_back_at,''), created_at, updated_at
+		FROM organize_tasks WHERE id = ?
+	`, id).Scan(&t.ID, &t.WatchDirID, &t.SourcePath, &t.SourceSize, &t.SourceMtime, &t.ParsedTitle, &t.ParsedYear, &t.ParsedType, &t.ParsedSeason, &t.ParsedEpisode, &t.Confidence, &t.PlannedMode, &t.ActualMode, &t.TargetPath, &t.Status, &t.Reason, &t.RolledBackAt, &t.CreatedAt, &t.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+func (s *Service) getWatchDir(ctx context.Context, id string) (*WatchDir, error) {
+	var w WatchDir
+	var autoEx, en int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT id, name, source_path, target_library_id, target_root_path, mode, naming_template, min_size_mb, stable_seconds, auto_execute, enabled, status, last_error, created_at, updated_at
+		FROM watch_dirs WHERE id = ?
+	`, id).Scan(&w.ID, &w.Name, &w.SourcePath, &w.TargetLibraryID, &w.TargetRootPath, &w.Mode, &w.NamingTemplate, &w.MinSizeMB, &w.StableSeconds, &autoEx, &en, &w.Status, &w.LastError, &w.CreatedAt, &w.UpdatedAt)
+	if err != nil {
+		return nil, err
+	}
+	w.AutoExecute = autoEx != 0
+	w.Enabled = en != 0
+	return &w, nil
+}
+
+func (s *Service) failTask(ctx context.Context, taskID, reason string) (*OrganizeTask, error) {
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	_, _ = s.db.ExecContext(ctx, `UPDATE organize_tasks SET status = 'failed', reason = ?, updated_at = ? WHERE id = ?`, reason, now, taskID)
+	return nil, errors.New(reason)
+}
+
+var illegalFilenameRe = regexp.MustCompile(`[<>:"/\\|?*\x00-\x1f]`)
+
+// BuildTargetPath formats a safe target path inside targetRoot (FR-04 / EX-17).
+func BuildTargetPath(targetRoot, tmpl, srcPath string, parsed mediautil.ParsedMedia) (string, error) {
+	ext := filepath.Ext(srcPath)
+	if strings.EqualFold(ext, ".strm") {
+		stem := strings.TrimSuffix(filepath.Base(srcPath), ext)
+		if inner := filepath.Ext(stem); inner != "" {
+			ext = inner + ".strm"
+		}
+	}
+	safeTitle := sanitizeFilenamePart(parsed.Title, 120)
+	if safeTitle == "" {
+		safeTitle = "Untitled"
+	}
+
+	var rel string
+	if tmpl == "" {
+		if parsed.Type == "Episode" {
+			season := parsed.Season
+			if season <= 0 {
+				season = 1
+			}
+			dirName := safeTitle
+			if parsed.Year > 0 {
+				dirName = fmt.Sprintf("%s (%d)", safeTitle, parsed.Year)
+			}
+			rel = filepath.Join(dirName, fmt.Sprintf("Season %02d", season), fmt.Sprintf("%s S%02dE%02d%s", safeTitle, season, parsed.Episode, ext))
+		} else {
+			dirName := safeTitle
+			if parsed.Year > 0 {
+				dirName = fmt.Sprintf("%s (%d)", safeTitle, parsed.Year)
+			}
+			rel = filepath.Join(dirName, dirName+ext)
+		}
+	} else {
+		r := strings.NewReplacer(
+			"{title}", safeTitle,
+			"{year}", fmt.Sprintf("%d", parsed.Year),
+			"{season}", fmt.Sprintf("%02d", parsed.Season),
+			"{episode}", fmt.Sprintf("%02d", parsed.Episode),
+			"{ext}", ext,
+		)
+		rel = r.Replace(tmpl)
+		rel = strings.ReplaceAll(rel, " (0)", "")
+	}
+
+	joined := filepath.Clean(filepath.Join(targetRoot, rel))
+	if err := ensureInsideRoot(targetRoot, joined); err != nil {
+		return "", err
+	}
+	return joined, nil
+}
+
+func sanitizeFilenamePart(s string, maxRunes int) string {
+	s = illegalFilenameRe.ReplaceAllString(s, "_")
+	s = strings.TrimSpace(strings.Trim(s, "."))
+	runes := []rune(s)
+	if maxRunes > 0 && len(runes) > maxRunes {
+		s = string(runes[:maxRunes])
+	}
+	return strings.TrimSpace(s)
+}
+
+func ensureInsideRoot(root, target string) error {
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return fmt.Errorf("目标路径越界或存在路径穿越: %s", target)
+	}
+
+	realRoot, err := filepath.EvalSymlinks(cleanRoot)
+	if err != nil {
+		return fmt.Errorf("解析目标根目录失败: %w", err)
+	}
+
+	// Check every existing path component from root to target so a symlink inside targetRoot cannot escape outside realRoot (V0.1-BLOCK-01).
+	cur := cleanRoot
+	for _, seg := range strings.Split(rel, string(filepath.Separator)) {
+		if seg == "" || seg == "." {
+			continue
+		}
+		cur = filepath.Join(cur, seg)
+		info, lErr := os.Lstat(cur)
+		if lErr != nil {
+			if os.IsNotExist(lErr) {
+				break
+			}
+			return fmt.Errorf("检查目标路径失败: %w", lErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			resolved, eErr := filepath.EvalSymlinks(cur)
+			if eErr != nil {
+				return fmt.Errorf("目标路径包含无法解析的符号链接: %w", eErr)
+			}
+			rRel, rErr := filepath.Rel(realRoot, resolved)
+			if rErr != nil || rRel == ".." || strings.HasPrefix(rRel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("检测到目标目录符号链接越界: %s -> %s", cur, resolved)
+			}
+		}
+	}
+	return nil
+}
+
+func atomicCopyFile(ctx context.Context, src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	// Use os.CreateTemp (O_CREATE|O_EXCL) so pre-planted temp symlinks cannot be followed (V0.1-SEC-01).
+	out, err := os.CreateTemp(filepath.Dir(dst), ".yijie-copy-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	cleanup := true
+	defer func() {
+		_ = out.Close()
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+
+	buf := make([]byte, 256*1024)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n, rErr := in.Read(buf)
+		if n > 0 {
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				return wErr
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return rErr
+		}
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	cleanup = false
+	return os.Rename(tmp, dst)
+}
+
+func fastFileHash(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.CopyN(h, f, 4*1024*1024); err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func fileInode(info os.FileInfo) string {
+	if st, ok := info.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d:%d", st.Dev, st.Ino)
+	}
+	return ""
+}
+
+func isCrossDeviceErr(err error) bool {
+	return errors.Is(err, syscall.EXDEV)
+}
+
+func diskFreeBytes(path string) (uint64, error) {
+	return mediautil.DiskFreeBytes(path)
+}
+
+func isOrganizableVideo(path string) bool {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch ext {
+	case ".mp4", ".mkv", ".avi", ".mov", ".ts", ".m2ts", ".webm", ".flv", ".wmv", ".m4v", ".mpg", ".mpeg", ".strm":
+		return true
+	default:
+		return false
+	}
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func nullableInt(v int) any {
+	if v == 0 {
+		return nil
+	}
+	return v
+}

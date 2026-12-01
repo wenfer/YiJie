@@ -1,0 +1,105 @@
+package db
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestOpenMigrateAndConsistentBackup(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "yijie.db")
+
+	d, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	if err := d.IntegrityCheck(context.Background()); err != nil {
+		t.Fatalf("IntegrityCheck failed: %v", err)
+	}
+
+	backupPath := filepath.Join(tmp, "backup.db")
+	if err := d.ConsistentBackup(context.Background(), backupPath); err != nil {
+		t.Fatalf("ConsistentBackup failed: %v", err)
+	}
+
+	b, err := Open(backupPath)
+	if err != nil {
+		t.Fatalf("Open backup failed: %v", err)
+	}
+	defer b.Close()
+	if err := b.IntegrityCheck(context.Background()); err != nil {
+		t.Fatalf("backup IntegrityCheck failed: %v", err)
+	}
+}
+
+func TestUpgradePreBackupBlocksAndAutoRollbackFR55(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "yijie.db")
+	bakDir := filepath.Join(tmp, "backups")
+
+	d, err := OpenWithBackupDir(dbPath, bakDir)
+	if err != nil {
+		t.Fatalf("initial OpenWithBackupDir failed: %v", err)
+	}
+	// Seed user, playback state, and plugin encrypted config before simulated upgrade.
+	if _, err := d.Exec(`INSERT INTO users(id, username, password_hash, role, disabled, created_at, updated_at) VALUES('u1', 'alice', 'hash', 'admin', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO plugins(id, name, version, contract_version, binary_path, encrypted_config, status, enabled, installed_at, updated_at) VALUES('p1', 'demo', '0.1.0', '1.0', '/bin/p1', 'AESGCM:secret-blob', 'stopped', 1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Backup failure MUST block pending migration without altering DB!
+	badBakFile := filepath.Join(tmp, "not_a_dir")
+	_ = os.WriteFile(badBakFile, []byte("blocker"), 0o600)
+	failBackupSpecs := []MigrationSpec{
+		{Version: 99, Name: "099_blocked.sql", SQL: `ALTER TABLE users ADD COLUMN should_not_exist TEXT;`},
+	}
+	if _, err := d.ApplyMigrations(failBackupSpecs, badBakFile); err == nil {
+		t.Fatalf("expected pending migration blocked when backup creation fails")
+	}
+	var applied99 int
+	_ = d.QueryRow(`SELECT COUNT(1) FROM schema_migrations WHERE version = 99`).Scan(&applied99)
+	if applied99 != 0 {
+		t.Fatalf("migration 99 must not run when pre-upgrade backup failed")
+	}
+
+	// Case 2: Valid pre-upgrade backup + failing SQL migration -> auto-rollback restores pre-upgrade DB cleanly.
+	failingUpgradeSpecs := []MigrationSpec{
+		{Version: 99, Name: "099_broken.sql", SQL: `ALTER TABLE users ADD COLUMN partial_col TEXT; INVALID SQL SYNTAX HERE;`},
+	}
+	outcome, err := d.ApplyMigrations(failingUpgradeSpecs, bakDir)
+	if err == nil {
+		t.Fatalf("expected failing migration error")
+	}
+	if !outcome.RolledBack || outcome.PreUpgradeBackupPath == "" || !strings.Contains(filepath.Base(outcome.PreUpgradeBackupPath), "pre-upgrade-") {
+		t.Fatalf("expected automatic rollback from pre-upgrade backup, got outcome=%+v", outcome)
+	}
+
+	// Re-open with existing version (simulating downgrade/old binary restart): user + plugin encrypted secret intact & no migration 99!
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen after auto-rollback failed: %v", err)
+	}
+	defer reopened.Close()
+	if err := reopened.IntegrityCheck(ctx); err != nil {
+		t.Fatalf("integrity check after rollback failed: %v", err)
+	}
+	var uname, encCfg string
+	if err := reopened.QueryRow(`SELECT username FROM users WHERE id = 'u1'`).Scan(&uname); err != nil || uname != "alice" {
+		t.Fatalf("expected user alice preserved after rollback, got %q err=%v", uname, err)
+	}
+	if err := reopened.QueryRow(`SELECT encrypted_config FROM plugins WHERE id = 'p1'`).Scan(&encCfg); err != nil || encCfg != "AESGCM:secret-blob" {
+		t.Fatalf("expected plugin encrypted config preserved, got %q err=%v", encCfg, err)
+	}
+	list, err := ListBackups(ctx, bakDir, true)
+	if err != nil || len(list) == 0 || !list[0].IntegrityOK {
+		t.Fatalf("expected verified backup listed in bakDir, got %+v err=%v", list, err)
+	}
+}

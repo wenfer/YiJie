@@ -1,0 +1,653 @@
+package cfgpkg
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"yijie/internal/config"
+	"yijie/internal/crypto"
+	"yijie/internal/library"
+	"yijie/internal/pluginmgr"
+	"yijie/internal/telemetry"
+)
+
+const (
+	BundleSchemaName    = "yijie.config.bundle"
+	BundleSchemaVersion = "1.0"
+)
+
+type ExportSettings struct {
+	ServerName              string   `json:"server_name"`
+	Language                string   `json:"language"`
+	MetadataLanguages       []string `json:"metadata_languages"`
+	MinFreeSpaceMB          int64    `json:"min_free_space_mb"`
+	WatchStableSeconds      int      `json:"watch_stable_seconds"`
+	WatchMinSizeMB          int64    `json:"watch_min_size_mb"`
+	DirectLinkMaxTTLSec     int      `json:"direct_link_max_ttl_sec"`
+	PluginTimeoutSec        int      `json:"plugin_timeout_sec"`
+	LoginMaxFailures        int      `json:"login_max_failures"`
+	LoginLockMinutes        int      `json:"login_lock_minutes"`
+	AdminSessionDays        int      `json:"admin_session_days"`
+	PlayedThresholdPct      float64  `json:"played_threshold_pct"`
+	ResumeMinPct            float64  `json:"resume_min_pct"`
+	ResumeMinRemMinutes     float64  `json:"resume_min_rem_minutes"`
+	TrustedProxies          []string `json:"trusted_proxies,omitempty"`
+	AllowedLANHosts         []string `json:"allowed_lan_hosts,omitempty"`
+	LogLevel                string   `json:"log_level"`
+	TelemetryRetention      int      `json:"telemetry_retention_days"`
+	EnableTranscoding       bool     `json:"enable_transcoding"`
+	TranscodeBackend        string   `json:"transcode_backend"`
+	TranscodeDevice         string   `json:"transcode_device,omitempty"`
+	TranscodeFormat         string   `json:"transcode_format"`
+	TranscodePreset         string   `json:"transcode_preset"`
+	TranscodeMaxConcurrent  int      `json:"transcode_max_concurrent"`
+	TranscodeThrottleSecs   int      `json:"transcode_throttle_secs"`
+	TranscodeMinFreeMB      int64    `json:"transcode_min_free_mb"`
+	EnablePreviewThumbnails bool     `json:"enable_preview_thumbnails"`
+}
+
+type ExportLibrary struct {
+	Name  string   `json:"name"`
+	Type  string   `json:"type"`
+	Paths []string `json:"paths"`
+}
+
+type ExportWatchDir struct {
+	Name              string `json:"name"`
+	SourcePath        string `json:"source_path"`
+	TargetLibraryName string `json:"target_library_name"`
+	TargetRootPath    string `json:"target_root_path"`
+	Mode              string `json:"mode"`
+	NamingTemplate    string `json:"naming_template,omitempty"`
+	MinSizeMB         int64  `json:"min_size_mb"`
+	StableSeconds     int    `json:"stable_seconds"`
+	AutoExecute       bool   `json:"auto_execute"`
+	Enabled           bool   `json:"enabled"`
+}
+
+type ExportStrmTask struct {
+	Name              string `json:"name"`
+	PluginID          string `json:"plugin_id"`
+	RemotePath        string `json:"remote_path"`
+	TargetLibraryName string `json:"target_library_name"`
+	TargetDir         string `json:"target_dir"`
+	CronExpr          string `json:"cron_expr,omitempty"`
+	Enabled           bool   `json:"enabled"`
+}
+
+type ExportPlugin struct {
+	ID              string            `json:"id"`
+	Name            string            `json:"name"`
+	Version         string            `json:"version"`
+	ContractVersion string            `json:"contract_version"`
+	Enabled         bool              `json:"enabled"`
+	SafeConfig      map[string]string `json:"safe_config,omitempty"`
+}
+
+// CredentialPrompt instructs an administrator which redacted credentials must be re-entered after import (FR-54).
+type CredentialPrompt struct {
+	Key      string `json:"key"`      // e.g. "system:tmdb_api_key" or "plugin:<id>:<field>"
+	Scope    string `json:"scope"`    // "system" or "plugin"
+	TargetID string `json:"target_id"`
+	FieldKey string `json:"field_key"`
+	Label    string `json:"label"`
+	Required bool   `json:"required"`
+	Reason   string `json:"reason"`
+}
+
+// ConfigBundle is the sanitized portable V0.3 configuration migration package (FR-54 / SEC-02).
+type ConfigBundle struct {
+	Schema             string             `json:"schema"`
+	SchemaVersion      string             `json:"schema_version"`
+	AppName            string             `json:"app_name"`
+	AppVersion         string             `json:"app_version"`
+	ExportedAtUTC      string             `json:"exported_at_utc"`
+	ChecksumSHA256     string             `json:"checksum_sha256"`
+	Settings           ExportSettings     `json:"settings"`
+	Libraries          []ExportLibrary    `json:"libraries"`
+	WatchDirs          []ExportWatchDir   `json:"watch_dirs"`
+	StrmTasks          []ExportStrmTask   `json:"strm_tasks"`
+	Plugins            []ExportPlugin     `json:"plugins"`
+	PendingCredentials []CredentialPrompt `json:"pending_credentials"`
+}
+
+type PreflightReport struct {
+	Valid               bool               `json:"valid"`
+	SchemaVersion       string             `json:"schema_version"`
+	Errors              []string           `json:"errors"`
+	Warnings            []string           `json:"warnings"`
+	LibrariesCount      int                `json:"libraries_count"`
+	WatchDirsCount      int                `json:"watch_dirs_count"`
+	StrmTasksCount      int                `json:"strm_tasks_count"`
+	PluginsCount        int                `json:"plugins_count"`
+	RequiredCredentials []CredentialPrompt `json:"required_credentials"`
+}
+
+type ImportOptions struct {
+	ValidateDirs bool              `json:"validate_dirs"`
+	Refills      map[string]string `json:"refills,omitempty"`
+}
+
+type ImportReport struct {
+	Applied            bool               `json:"applied"`
+	Preflight          PreflightReport    `json:"preflight"`
+	LibrariesApplied   int                `json:"libraries_applied"`
+	WatchDirsApplied   int                `json:"watch_dirs_applied"`
+	StrmTasksApplied   int                `json:"strm_tasks_applied"`
+	PluginsConfigured  int                `json:"plugins_configured"`
+	RemainingPrompts   []CredentialPrompt `json:"remaining_prompts"`
+}
+
+type Service struct {
+	db      *sql.DB
+	cfg     *config.Manager
+	plugins *pluginmgr.Manager
+	events  *telemetry.EventStore
+}
+
+func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, events *telemetry.EventStore) *Service {
+	return &Service{db: db, cfg: cfg, plugins: plugins, events: events}
+}
+
+// Export generates a sanitized configuration bundle with checksum and credential refill prompts (FR-54 / SEC-02).
+// It NEVER includes passwords, tokens, Cookies, .master.key, TMDB keys, or signed URLs.
+func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
+	c := s.cfg.Get()
+	b := &ConfigBundle{
+		Schema:        BundleSchemaName,
+		SchemaVersion: BundleSchemaVersion,
+		AppName:       config.AppName,
+		AppVersion:    config.AppVersion,
+		ExportedAtUTC: time.Now().UTC().Format(time.RFC3339),
+		Settings: ExportSettings{
+			ServerName:              c.ServerName,
+			Language:                c.Language,
+			MetadataLanguages:       append([]string(nil), c.MetadataLanguages...),
+			MinFreeSpaceMB:          c.MinFreeSpaceMB,
+			WatchStableSeconds:      c.WatchStableSeconds,
+			WatchMinSizeMB:          c.WatchMinSizeMB,
+			DirectLinkMaxTTLSec:     c.DirectLinkMaxTTLSec,
+			PluginTimeoutSec:        c.PluginTimeoutSec,
+			LoginMaxFailures:        c.LoginMaxFailures,
+			LoginLockMinutes:        c.LoginLockMinutes,
+			AdminSessionDays:        c.AdminSessionDays,
+			PlayedThresholdPct:      c.PlayedThresholdPct,
+			ResumeMinPct:            c.ResumeMinPct,
+			ResumeMinRemMinutes:     c.ResumeMinRemMinutes,
+			TrustedProxies:          append([]string(nil), c.TrustedProxies...),
+			AllowedLANHosts:         append([]string(nil), c.AllowedLANHosts...),
+			LogLevel:                c.LogLevel,
+			TelemetryRetention:      c.TelemetryRetention,
+			EnableTranscoding:       c.EnableTranscoding,
+			TranscodeBackend:        c.TranscodeBackend,
+			TranscodeDevice:         c.TranscodeDevice,
+			TranscodeFormat:         c.TranscodeFormat,
+			TranscodePreset:         c.TranscodePreset,
+			TranscodeMaxConcurrent:  c.TranscodeMaxConcurrent,
+			TranscodeThrottleSecs:   c.TranscodeThrottleSecs,
+			TranscodeMinFreeMB:      c.TranscodeMinFreeMB,
+			EnablePreviewThumbnails: c.EnablePreviewThumbnails,
+		},
+		Libraries:          []ExportLibrary{},
+		WatchDirs:          []ExportWatchDir{},
+		StrmTasks:          []ExportStrmTask{},
+		Plugins:            []ExportPlugin{},
+		PendingCredentials: []CredentialPrompt{},
+	}
+
+	if strings.TrimSpace(c.TMDBAPIKey) != "" {
+		b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+			Key:      "system:tmdb_api_key",
+			Scope:    "system",
+			TargetID: "tmdb",
+			FieldKey: "tmdb_api_key",
+			Label:    "TMDB API Key",
+			Required: false,
+			Reason:   "安全边界禁止在配置包内导出 API 密钥明文，导入后请重新填写",
+		})
+	}
+
+	libNameByID := make(map[string]string)
+	lRows, err := s.db.QueryContext(ctx, `SELECT id, name, type, paths_json FROM libraries ORDER BY created_at ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for lRows.Next() {
+		var id, name, typ, pRaw string
+		if lRows.Scan(&id, &name, &typ, &pRaw) == nil {
+			var paths []string
+			_ = json.Unmarshal([]byte(pRaw), &paths)
+			libNameByID[id] = name
+			b.Libraries = append(b.Libraries, ExportLibrary{Name: name, Type: typ, Paths: paths})
+		}
+	}
+	_ = lRows.Close()
+
+	wRows, err := s.db.QueryContext(ctx, `
+		SELECT name, source_path, target_library_id, target_root_path, mode, naming_template, min_size_mb, stable_seconds, auto_execute, enabled
+		FROM watch_dirs ORDER BY created_at ASC
+	`)
+	if err == nil {
+		for wRows.Next() {
+			var w ExportWatchDir
+			var lid string
+			var autoEx, en int
+			if wRows.Scan(&w.Name, &w.SourcePath, &lid, &w.TargetRootPath, &w.Mode, &w.NamingTemplate, &w.MinSizeMB, &w.StableSeconds, &autoEx, &en) == nil {
+				w.TargetLibraryName = libNameByID[lid]
+				w.AutoExecute = autoEx != 0
+				w.Enabled = en != 0
+				b.WatchDirs = append(b.WatchDirs, w)
+			}
+		}
+		_ = wRows.Close()
+	}
+
+	sRows, err := s.db.QueryContext(ctx, `
+		SELECT name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled
+		FROM strm_tasks ORDER BY created_at ASC
+	`)
+	if err == nil {
+		for sRows.Next() {
+			var st ExportStrmTask
+			var lid string
+			var en int
+			if sRows.Scan(&st.Name, &st.PluginID, &st.RemotePath, &lid, &st.TargetDir, &st.CronExpr, &en) == nil {
+				st.TargetLibraryName = libNameByID[lid]
+				st.Enabled = en != 0
+				b.StrmTasks = append(b.StrmTasks, st)
+			}
+		}
+		_ = sRows.Close()
+	}
+
+	if s.plugins != nil {
+		plist, pErr := s.plugins.ListPlugins(ctx)
+		if pErr == nil {
+			for _, p := range plist {
+				maskedCfg, _ := s.plugins.GetMaskedConfig(ctx, p.ID)
+				safeCfg := make(map[string]string)
+				labelMap := map[string]string{}
+				reqMap := map[string]bool{}
+				for _, f := range p.ConfigSchema {
+					labelMap[f.Key] = f.Label
+					reqMap[f.Key] = f.Required
+				}
+				for k, v := range maskedCfg {
+					if v == "********" {
+						lbl := labelMap[k]
+						if lbl == "" {
+							lbl = k
+						}
+						b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+							Key:      fmt.Sprintf("plugin:%s:%s", p.ID, k),
+							Scope:    "plugin",
+							TargetID: p.ID,
+							FieldKey: k,
+							Label:    fmt.Sprintf("%s / %s", p.Name, lbl),
+							Required: reqMap[k],
+							Reason:   "插件敏感凭据未随配置包明文导出，导入后须重新填写",
+						})
+						continue
+					}
+					safeCfg[k] = telemetry.RedactURLsInText(v)
+				}
+				b.Plugins = append(b.Plugins, ExportPlugin{
+					ID:              p.ID,
+					Name:            p.Name,
+					Version:         p.Version,
+					ContractVersion: p.ContractVersion,
+					Enabled:         p.Enabled,
+					SafeConfig:      safeCfg,
+				})
+			}
+		}
+	}
+
+	sum, err := computeBundleChecksum(*b)
+	if err != nil {
+		return nil, err
+	}
+	b.ChecksumSHA256 = sum
+	return b, nil
+}
+
+// Preflight verifies schema version, SHA-256 checksum, path validity, and target directory accessibility (FR-54).
+func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDirs bool) PreflightReport {
+	rep := PreflightReport{
+		Valid:               true,
+		SchemaVersion:       bundle.SchemaVersion,
+		Errors:              []string{},
+		Warnings:            []string{},
+		LibrariesCount:      len(bundle.Libraries),
+		WatchDirsCount:      len(bundle.WatchDirs),
+		StrmTasksCount:      len(bundle.StrmTasks),
+		PluginsCount:        len(bundle.Plugins),
+		RequiredCredentials: append([]CredentialPrompt(nil), bundle.PendingCredentials...),
+	}
+	if rep.RequiredCredentials == nil {
+		rep.RequiredCredentials = []CredentialPrompt{}
+	}
+
+	if bundle.Schema != BundleSchemaName {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("不支持的配置包 schema: %q", bundle.Schema))
+	}
+	if bundle.SchemaVersion != BundleSchemaVersion {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("不兼容的配置包版本: %q（当前支持 %s）", bundle.SchemaVersion, BundleSchemaVersion))
+	}
+	expectedSum, err := computeBundleChecksum(bundle)
+	if err != nil || bundle.ChecksumSHA256 == "" || !strings.EqualFold(bundle.ChecksumSHA256, expectedSum) {
+		rep.Errors = append(rep.Errors, "配置包完整性校验失败（checksum_sha256 不匹配）")
+	}
+
+	checkDir := func(role, p string) {
+		clean := strings.TrimSpace(p)
+		if clean == "" {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s 路径不能为空", role))
+			return
+		}
+		if !filepath.IsAbs(clean) || strings.Contains(clean, "..") {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("%s 必须为无穿越绝对路径: %s", role, clean))
+			return
+		}
+		if validateDirs {
+			info, stErr := os.Stat(clean)
+			if stErr != nil || !info.IsDir() {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("%s 目录不存在或不可访问: %s", role, clean))
+			}
+		}
+	}
+
+	for _, lib := range bundle.Libraries {
+		if strings.TrimSpace(lib.Name) == "" {
+			rep.Errors = append(rep.Errors, "媒体库名称不能为空")
+		}
+		switch library.LibraryType(lib.Type) {
+		case library.TypeMovie, library.TypeSeries, library.TypeOther:
+		default:
+			rep.Errors = append(rep.Errors, fmt.Sprintf("无效媒体库类型 %q (%s)", lib.Type, lib.Name))
+		}
+		for _, p := range lib.Paths {
+			checkDir("媒体库 "+lib.Name, p)
+		}
+	}
+
+	for _, w := range bundle.WatchDirs {
+		checkDir("监控源目录 "+w.Name, w.SourcePath)
+		checkDir("整理目标目录 "+w.Name, w.TargetRootPath)
+	}
+	for _, st := range bundle.StrmTasks {
+		checkDir("strm 目标目录 "+st.Name, st.TargetDir)
+	}
+
+	if s.plugins != nil {
+		for _, ep := range bundle.Plugins {
+			if _, pErr := s.plugins.GetPlugin(ctx, ep.ID); pErr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("目标实例尚未安装插件 %s (%s)，需另行安装并重填凭据", ep.Name, ep.ID))
+			}
+		}
+	}
+
+	if len(rep.Errors) > 0 {
+		rep.Valid = false
+	}
+	return rep
+}
+
+// Import validates preflight checks strictly BEFORE modifying any config or DB rows (FR-54: failure does not corrupt current config).
+func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOptions) (*ImportReport, error) {
+	pre := s.Preflight(ctx, bundle, opts.ValidateDirs)
+	rep := &ImportReport{
+		Preflight:        pre,
+		RemainingPrompts: []CredentialPrompt{},
+	}
+	if !pre.Valid {
+		return rep, fmt.Errorf("配置包预检未通过: %s", strings.Join(pre.Errors, "; "))
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return rep, err
+	}
+	defer func() {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	libIDByName := make(map[string]string)
+	rows, _ := tx.QueryContext(ctx, `SELECT id, name FROM libraries`)
+	if rows != nil {
+		for rows.Next() {
+			var id, name string
+			if rows.Scan(&id, &name) == nil {
+				libIDByName[name] = id
+			}
+		}
+		_ = rows.Close()
+	}
+
+	for _, l := range bundle.Libraries {
+		lid := libIDByName[l.Name]
+		if lid == "" {
+			lid = crypto.StableGUID("lib", l.Name)
+		}
+		pJSON, _ := json.Marshal(l.Paths)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO libraries(id, name, type, paths_json, scan_status, created_at, updated_at)
+			VALUES(?, ?, ?, ?, 'idle', ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				type = excluded.type,
+				paths_json = excluded.paths_json,
+				updated_at = excluded.updated_at
+		`, lid, l.Name, l.Type, string(pJSON), now, now); err != nil {
+			return rep, fmt.Errorf("导入媒体库 %s 失败: %w", l.Name, err)
+		}
+		libIDByName[l.Name] = lid
+		rep.LibrariesApplied++
+	}
+
+	for _, w := range bundle.WatchDirs {
+		targetLibID := libIDByName[w.TargetLibraryName]
+		if targetLibID == "" {
+			return rep, fmt.Errorf("监控目录 %s 关联的目标媒体库 %q 不存在", w.Name, w.TargetLibraryName)
+		}
+		wid := crypto.StableGUID("watch", w.SourcePath)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO watch_dirs(id, name, source_path, target_library_id, target_root_path, mode, naming_template, min_size_mb, stable_seconds, auto_execute, enabled, status, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+			ON CONFLICT(source_path) DO UPDATE SET
+				name = excluded.name,
+				target_library_id = excluded.target_library_id,
+				target_root_path = excluded.target_root_path,
+				mode = excluded.mode,
+				naming_template = excluded.naming_template,
+				min_size_mb = excluded.min_size_mb,
+				stable_seconds = excluded.stable_seconds,
+				auto_execute = excluded.auto_execute,
+				enabled = excluded.enabled,
+				updated_at = excluded.updated_at
+		`, wid, w.Name, w.SourcePath, targetLibID, w.TargetRootPath, w.Mode, w.NamingTemplate, w.MinSizeMB, w.StableSeconds, boolInt(w.AutoExecute), boolInt(w.Enabled), now, now); err != nil {
+			return rep, fmt.Errorf("导入监控目录 %s 失败: %w", w.Name, err)
+		}
+		rep.WatchDirsApplied++
+	}
+
+	for _, st := range bundle.StrmTasks {
+		targetLibID := libIDByName[st.TargetLibraryName]
+		if targetLibID == "" {
+			return rep, fmt.Errorf("strm 任务 %s 关联的媒体库 %q 不存在", st.Name, st.TargetLibraryName)
+		}
+		tid := crypto.StableGUID("strmtask", st.PluginID+":"+st.RemotePath+":"+st.TargetDir)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO strm_tasks(id, name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				name = excluded.name,
+				remote_path = excluded.remote_path,
+				target_library_id = excluded.target_library_id,
+				target_dir = excluded.target_dir,
+				cron_expr = excluded.cron_expr,
+				enabled = excluded.enabled,
+				updated_at = excluded.updated_at
+		`, tid, st.Name, st.PluginID, st.RemotePath, targetLibID, st.TargetDir, st.CronExpr, boolInt(st.Enabled), now, now); err != nil {
+			return rep, fmt.Errorf("导入 strm 任务 %s 失败: %w", st.Name, err)
+		}
+		rep.StrmTasksApplied++
+	}
+
+	if err := tx.Commit(); err != nil {
+		return rep, err
+	}
+	tx = nil
+
+	// Apply safe runtime settings + optional TMDB API key refill (preserve existing secrets if refill omitted).
+	if err := s.cfg.Update(func(c *config.Config) error {
+		es := bundle.Settings
+		if strings.TrimSpace(es.ServerName) != "" {
+			c.ServerName = strings.TrimSpace(es.ServerName)
+		}
+		if es.Language != "" {
+			c.Language = es.Language
+		}
+		if len(es.MetadataLanguages) > 0 {
+			c.MetadataLanguages = append([]string(nil), es.MetadataLanguages...)
+		}
+		if es.MinFreeSpaceMB > 0 {
+			c.MinFreeSpaceMB = es.MinFreeSpaceMB
+		}
+		if es.WatchStableSeconds > 0 {
+			c.WatchStableSeconds = es.WatchStableSeconds
+		}
+		if es.WatchMinSizeMB >= 0 {
+			c.WatchMinSizeMB = es.WatchMinSizeMB
+		}
+		if es.DirectLinkMaxTTLSec > 0 {
+			c.DirectLinkMaxTTLSec = es.DirectLinkMaxTTLSec
+		}
+		if es.PluginTimeoutSec > 0 {
+			c.PluginTimeoutSec = es.PluginTimeoutSec
+		}
+		if es.LoginMaxFailures > 0 {
+			c.LoginMaxFailures = es.LoginMaxFailures
+		}
+		if es.LoginLockMinutes > 0 {
+			c.LoginLockMinutes = es.LoginLockMinutes
+		}
+		if es.AdminSessionDays > 0 {
+			c.AdminSessionDays = es.AdminSessionDays
+		}
+		if es.PlayedThresholdPct > 0 {
+			c.PlayedThresholdPct = es.PlayedThresholdPct
+		}
+		if es.ResumeMinPct >= 0 {
+			c.ResumeMinPct = es.ResumeMinPct
+		}
+		if es.ResumeMinRemMinutes >= 0 {
+			c.ResumeMinRemMinutes = es.ResumeMinRemMinutes
+		}
+		c.TrustedProxies = append([]string(nil), es.TrustedProxies...)
+		c.AllowedLANHosts = append([]string(nil), es.AllowedLANHosts...)
+		if es.LogLevel != "" {
+			c.LogLevel = es.LogLevel
+		}
+		if es.TelemetryRetention > 0 {
+			c.TelemetryRetention = es.TelemetryRetention
+		}
+		c.EnableTranscoding = es.EnableTranscoding
+		if es.TranscodeBackend != "" {
+			c.TranscodeBackend = es.TranscodeBackend
+		}
+		c.TranscodeDevice = es.TranscodeDevice
+		if es.TranscodeFormat != "" {
+			c.TranscodeFormat = es.TranscodeFormat
+		}
+		if es.TranscodePreset != "" {
+			c.TranscodePreset = es.TranscodePreset
+		}
+		if es.TranscodeMaxConcurrent > 0 {
+			c.TranscodeMaxConcurrent = es.TranscodeMaxConcurrent
+		}
+		if es.TranscodeThrottleSecs > 0 {
+			c.TranscodeThrottleSecs = es.TranscodeThrottleSecs
+		}
+		if es.TranscodeMinFreeMB > 0 {
+			c.TranscodeMinFreeMB = es.TranscodeMinFreeMB
+		}
+		c.EnablePreviewThumbnails = es.EnablePreviewThumbnails
+
+		if v := strings.TrimSpace(opts.Refills["system:tmdb_api_key"]); v != "" {
+			c.TMDBAPIKey = v
+		}
+		return nil
+	}); err != nil {
+		return rep, err
+	}
+
+	if s.plugins != nil {
+		for _, ep := range bundle.Plugins {
+			if _, pErr := s.plugins.GetPlugin(ctx, ep.ID); pErr != nil {
+				continue
+			}
+			merged := make(map[string]string, len(ep.SafeConfig))
+			for k, v := range ep.SafeConfig {
+				merged[k] = v
+			}
+			prefix := "plugin:" + ep.ID + ":"
+			for rk, rv := range opts.Refills {
+				if strings.HasPrefix(rk, prefix) && strings.TrimSpace(rv) != "" {
+					merged[strings.TrimPrefix(rk, prefix)] = strings.TrimSpace(rv)
+				}
+			}
+			if len(merged) > 0 {
+				_ = s.plugins.SetConfig(ctx, ep.ID, merged)
+				rep.PluginsConfigured++
+			}
+		}
+	}
+
+	for _, pr := range bundle.PendingCredentials {
+		if strings.TrimSpace(opts.Refills[pr.Key]) == "" {
+			rep.RemainingPrompts = append(rep.RemainingPrompts, pr)
+		}
+	}
+	rep.Applied = true
+
+	if s.events != nil {
+		s.events.RecordEvent(ctx, "config_imported", map[string]any{
+			"libraries":         rep.LibrariesApplied,
+			"watch_dirs":        rep.WatchDirsApplied,
+			"strm_tasks":        rep.StrmTasksApplied,
+			"remaining_prompts": len(rep.RemainingPrompts),
+		})
+	}
+	return rep, nil
+}
+
+func computeBundleChecksum(b ConfigBundle) (string, error) {
+	b.ChecksumSHA256 = ""
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+var ErrInvalidBundle = errors.New("invalid config bundle")

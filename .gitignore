@@ -1,0 +1,8 @@
+bin/
+dist/
+config/
+data/
+web/node_modules/
+web/dist/
+*.log
+.workbuddy/

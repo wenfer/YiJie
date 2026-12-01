@@ -1,0 +1,24 @@
+services:
+  yijie:
+    image: yijie/yijie:0.3.0-dev
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: yijie
+    restart: unless-stopped
+    # DEC-18: 若需客户端使用 UDP 7359 局域网广播自动发现，请改用 network_mode: host 并注释 ports
+    # network_mode: host
+    ports:
+      - "8096:8096"
+      - "7359:7359/udp"
+    environment:
+      - YIJIE_CONFIG_DIR=/config
+      - YIJIE_DATA_DIR=/data
+      - YIJIE_LISTEN=:8096
+    volumes:
+      - ./config:/config
+      - ./data:/data
+      - /path/to/media:/media
+    # Optional for hardware probing (V0.1) & transcoding (V0.2):
+    # devices:
+    #   - /dev/dri:/dev/dri

@@ -1,0 +1,368 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"embed"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+//go:embed migrations/*.sql
+var migrationsFS embed.FS
+
+// DB wraps *sql.DB with SQLite WAL configuration and migration helpers.
+type DB struct {
+	*sql.DB
+	path          string
+	lastMigration MigrationOutcome
+}
+
+// MigrationSpec defines one SQL migration step.
+type MigrationSpec struct {
+	Version int
+	Name    string
+	SQL     string
+}
+
+// MigrationOutcome records pre-upgrade consistent backup and rollback state (FR-55 / DEC-07).
+type MigrationOutcome struct {
+	FromVersion          int    `json:"from_version"`
+	ToVersion            int    `json:"to_version"`
+	PreUpgradeBackupPath string `json:"pre_upgrade_backup_path,omitempty"`
+	AppliedVersions      []int  `json:"applied_versions,omitempty"`
+	RolledBack           bool   `json:"rolled_back"`
+}
+
+// BackupFileInfo describes a SQLite backup file stored in backupsDir.
+type BackupFileInfo struct {
+	Name        string `json:"name"`
+	Path        string `json:"path"`
+	SizeBytes   int64  `json:"size_bytes"`
+	ModifiedAt  string `json:"modified_at"`
+	IntegrityOK bool   `json:"integrity_ok"`
+	Error       string `json:"error,omitempty"`
+}
+
+// Open opens the SQLite database at dbPath without external pre-upgrade backup dir.
+func Open(dbPath string) (*DB, error) {
+	return OpenWithBackupDir(dbPath, "")
+}
+
+// OpenWithBackupDir opens SQLite with WAL mode and runs pending migrations, creating an online consistent backup beforehand when backupDir is provided (FR-55).
+func OpenWithBackupDir(dbPath, backupDir string) (*DB, error) {
+	d, err := openRaw(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := d.MigrateWithBackup(backupDir); err != nil {
+		_ = d.Close()
+		return nil, fmt.Errorf("migrate sqlite: %w", err)
+	}
+	return d, nil
+}
+
+func openRaw(dbPath string) (*DB, error) {
+	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)", dbPath)
+	sqlDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
+	}
+	sqlDB.SetMaxOpenConns(16)
+	sqlDB.SetMaxIdleConns(8)
+	sqlDB.SetConnMaxLifetime(30 * time.Minute)
+
+	if err := sqlDB.Ping(); err != nil {
+		_ = sqlDB.Close()
+		return nil, fmt.Errorf("ping sqlite: %w", err)
+	}
+	return &DB{DB: sqlDB, path: dbPath}, nil
+}
+
+// Path returns the filesystem path of the SQLite database file.
+func (d *DB) Path() string {
+	return d.path
+}
+
+// LastMigration returns metadata about the most recent migration check/run.
+func (d *DB) LastMigration() MigrationOutcome {
+	return d.lastMigration
+}
+
+// Migrate applies embedded SQL migrations without writing an extra backup directory.
+func (d *DB) Migrate() error {
+	_, err := d.MigrateWithBackup("")
+	return err
+}
+
+// MigrateWithBackup applies embedded migrations, taking an online VACUUM INTO backup before modifying an existing schema (FR-55 / DEC-07).
+func (d *DB) MigrateWithBackup(backupDir string) (MigrationOutcome, error) {
+	specs, err := loadEmbeddedMigrations()
+	if err != nil {
+		return MigrationOutcome{}, err
+	}
+	return d.ApplyMigrations(specs, backupDir)
+}
+
+func loadEmbeddedMigrations() ([]MigrationSpec, error) {
+	entries, err := fs.ReadDir(migrationsFS, "migrations")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded migrations: %w", err)
+	}
+	var list []MigrationSpec
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".sql") {
+			continue
+		}
+		parts := strings.SplitN(e.Name(), "_", 2)
+		v, err := strconv.Atoi(parts[0])
+		if err != nil {
+			return nil, fmt.Errorf("invalid migration filename %s: %w", e.Name(), err)
+		}
+		raw, err := fs.ReadFile(migrationsFS, "migrations/"+e.Name())
+		if err != nil {
+			return nil, fmt.Errorf("read migration %s: %w", e.Name(), err)
+		}
+		list = append(list, MigrationSpec{Version: v, Name: e.Name(), SQL: string(raw)})
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Version < list[j].Version })
+	return list, nil
+}
+
+// ApplyMigrations runs pending migrations atomically; on existing DBs, pre-upgrade consistent backup failure aborts upgrade and SQL failure rolls back to the verified backup (FR-55).
+func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (MigrationOutcome, error) {
+	if _, err := d.Exec(`CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)`); err != nil {
+		return MigrationOutcome{}, fmt.Errorf("ensure schema_migrations: %w", err)
+	}
+	sort.Slice(specs, func(i, j int) bool { return specs[i].Version < specs[j].Version })
+
+	appliedSet := make(map[int]bool)
+	curVer := 0
+	rows, err := d.Query(`SELECT version FROM schema_migrations ORDER BY version ASC`)
+	if err != nil {
+		return MigrationOutcome{}, fmt.Errorf("query schema_migrations: %w", err)
+	}
+	for rows.Next() {
+		var v int
+		if err := rows.Scan(&v); err == nil {
+			appliedSet[v] = true
+			if v > curVer {
+				curVer = v
+			}
+		}
+	}
+	_ = rows.Close()
+
+	var pending []MigrationSpec
+	targetVer := curVer
+	for _, m := range specs {
+		if !appliedSet[m.Version] {
+			pending = append(pending, m)
+			if m.Version > targetVer {
+				targetVer = m.Version
+			}
+		}
+	}
+
+	outcome := MigrationOutcome{
+		FromVersion: curVer,
+		ToVersion:   targetVer,
+	}
+	if len(pending) == 0 {
+		d.lastMigration = outcome
+		return outcome, nil
+	}
+
+	// FR-55: create and verify an online consistent backup BEFORE mutating an existing schema; block upgrade if backup fails.
+	if curVer > 0 && strings.TrimSpace(backupDir) != "" {
+		if err := os.MkdirAll(backupDir, 0o750); err != nil {
+			return outcome, fmt.Errorf("升级前创建备份目录失败（已阻止升级）: %w", err)
+		}
+		bakName := fmt.Sprintf("pre-upgrade-v%d-to-v%d-%s.db", curVer, targetVer, time.Now().UTC().Format("20060102T150405Z"))
+		bakPath := filepath.Join(backupDir, bakName)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		bakErr := d.ConsistentBackup(ctx, bakPath)
+		cancel()
+		if bakErr != nil {
+			return outcome, fmt.Errorf("升级前一致性备份失败（已阻止升级）: %w", bakErr)
+		}
+		if vErr := VerifyBackupIntegrity(context.Background(), bakPath); vErr != nil {
+			return outcome, fmt.Errorf("升级前备份校验失败（已阻止升级）: %w", vErr)
+		}
+		outcome.PreUpgradeBackupPath = bakPath
+	}
+
+	for _, m := range pending {
+		tx, err := d.Begin()
+		if err != nil {
+			d.tryRollbackToPreBackup(&outcome)
+			return outcome, fmt.Errorf("begin migration %d: %w", m.Version, err)
+		}
+		if _, err := tx.Exec(m.SQL); err != nil {
+			_ = tx.Rollback()
+			d.tryRollbackToPreBackup(&outcome)
+			return outcome, fmt.Errorf("exec migration %s: %w", m.Name, err)
+		}
+		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.Version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			_ = tx.Rollback()
+			d.tryRollbackToPreBackup(&outcome)
+			return outcome, fmt.Errorf("record migration %d: %w", m.Version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			d.tryRollbackToPreBackup(&outcome)
+			return outcome, fmt.Errorf("commit migration %d: %w", m.Version, err)
+		}
+		outcome.AppliedVersions = append(outcome.AppliedVersions, m.Version)
+	}
+
+	d.lastMigration = outcome
+	return outcome, nil
+}
+
+func (d *DB) tryRollbackToPreBackup(outcome *MigrationOutcome) {
+	if outcome.PreUpgradeBackupPath == "" {
+		return
+	}
+	_ = d.DB.Close()
+	if err := RestoreFromBackup(context.Background(), outcome.PreUpgradeBackupPath, d.path); err == nil {
+		outcome.RolledBack = true
+	}
+}
+
+// ConsistentBackup writes a consistent online SQLite backup using VACUUM INTO (DEC-07 / FR-55).
+func (d *DB) ConsistentBackup(ctx context.Context, destPath string) error {
+	clean := filepath.Clean(destPath)
+	// SQLite VACUUM INTO takes a string literal; escape single quotes.
+	escaped := strings.ReplaceAll(clean, "'", "''")
+	if _, err := d.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return fmt.Errorf("vacuum into %s: %w", clean, err)
+	}
+	return nil
+}
+
+// IntegrityCheck verifies the SQLite database passes PRAGMA integrity_check.
+func (d *DB) IntegrityCheck(ctx context.Context) error {
+	var res string
+	if err := d.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&res); err != nil {
+		return err
+	}
+	if strings.ToLower(res) != "ok" {
+		return fmt.Errorf("integrity_check failed: %s", res)
+	}
+	return nil
+}
+
+// VerifyBackupIntegrity opens a backup SQLite file read-only without running migrations and checks PRAGMA integrity_check.
+func VerifyBackupIntegrity(ctx context.Context, backupPath string) error {
+	clean := filepath.Clean(backupPath)
+	info, err := os.Stat(clean)
+	if err != nil {
+		return fmt.Errorf("stat backup %s: %w", clean, err)
+	}
+	if info.IsDir() || info.Size() == 0 {
+		return fmt.Errorf("invalid backup file %s", clean)
+	}
+	sqlDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", clean))
+	if err != nil {
+		return fmt.Errorf("open backup %s: %w", clean, err)
+	}
+	defer sqlDB.Close()
+
+	var res string
+	if err := sqlDB.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&res); err != nil {
+		return fmt.Errorf("backup integrity_check failed: %w", err)
+	}
+	if strings.ToLower(res) != "ok" {
+		return fmt.Errorf("backup integrity_check failed: %s", res)
+	}
+	return nil
+}
+
+// RestoreFromBackup verifies backup integrity and atomically replaces targetDBPath cleanly removing stale WAL/SHM sidecars (FR-55 / DEC-07).
+func RestoreFromBackup(ctx context.Context, backupPath, targetDBPath string) error {
+	if err := VerifyBackupIntegrity(ctx, backupPath); err != nil {
+		return err
+	}
+	cleanBak := filepath.Clean(backupPath)
+	cleanTarget := filepath.Clean(targetDBPath)
+	tmpTarget := cleanTarget + ".restore.tmp"
+
+	src, err := os.Open(cleanBak)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(tmpTarget, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpTarget)
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(tmpTarget)
+		return err
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(tmpTarget)
+		return err
+	}
+	_ = os.Remove(cleanTarget + "-wal")
+	_ = os.Remove(cleanTarget + "-shm")
+	if err := os.Rename(tmpTarget, cleanTarget); err != nil {
+		_ = os.Remove(tmpTarget)
+		return err
+	}
+	return nil
+}
+
+// ListBackups enumerates SQLite backups inside backupDir sorted newest first.
+func ListBackups(ctx context.Context, backupDir string, verify bool) ([]BackupFileInfo, error) {
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []BackupFileInfo{}, nil
+		}
+		return nil, err
+	}
+	out := make([]BackupFileInfo, 0, len(entries))
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".db") {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		p := filepath.Join(backupDir, e.Name())
+		item := BackupFileInfo{
+			Name:       e.Name(),
+			Path:       p,
+			SizeBytes:  info.Size(),
+			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+		}
+		if verify {
+			if vErr := VerifyBackupIntegrity(ctx, p); vErr != nil {
+				item.Error = vErr.Error()
+			} else {
+				item.IntegrityOK = true
+			}
+		}
+		out = append(out, item)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModifiedAt > out[j].ModifiedAt })
+	return out, nil
+}
