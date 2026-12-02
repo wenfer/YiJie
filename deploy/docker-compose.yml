@@ -19,6 +19,10 @@ services:
       - ./config:/config
       - ./data:/data
       - /path/to/media:/media
-    # Optional for hardware probing (V0.1) & transcoding (V0.2):
+    # D45 / DEC-12: 在内核 >= 5.13 的 NAS 宿主机（TrueNAS/Unraid/fnOS 等）建议启用自定义 seccomp，
+    # 放行非特权 userns+netns、Landlock LSM 与 seccomp-bpf 以达到 strict 5 层插件沙箱：
+    # security_opt:
+    #   - seccomp:./seccomp-yijie-sandbox.json
+    # Optional for hardware probing & transcoding:
     # devices:
     #   - /dev/dri:/dev/dri

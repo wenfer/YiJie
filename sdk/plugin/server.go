@@ -120,6 +120,30 @@ type TaskStatusResponse struct {
 	Message     string  `json:"message,omitempty"`
 }
 
+// Optional QR Auth extension messages (Auth.QRCode capability).
+
+type QRAuthStartRequest struct {
+	App string `json:"app,omitempty"`
+}
+
+type QRAuthStartResponse struct {
+	SessionID    string `json:"session_id"`
+	QRCodeData   string `json:"qrcode_data"`
+	QRCodeImage  string `json:"qrcode_image,omitempty"`
+	ExpiresInSec int64  `json:"expires_in_sec,omitempty"`
+	Message      string `json:"message,omitempty"`
+}
+
+type QRAuthPollRequest struct {
+	SessionID string `json:"session_id"`
+}
+
+type QRAuthPollResponse struct {
+	State         string            `json:"state"` // waiting, scanned, confirmed, canceled, expired, failed
+	Message       string            `json:"message,omitempty"`
+	ConfigUpdates map[string]string `json:"config_updates,omitempty"`
+}
+
 // StorageAdapter is the interface plugin authors implement for L1 cloud/virtual storage (FR-37).
 type StorageAdapter interface {
 	Configure(ctx context.Context, cfg map[string]string) error
@@ -137,9 +161,16 @@ type ExtendedAdapter interface {
 	TaskStatus(ctx context.Context, req TaskStatusRequest) (*TaskStatusResponse, error)
 }
 
+// QRAuthAdapter is an optional interface for plugins supporting QR-code login (Auth.QRCode).
+type QRAuthAdapter interface {
+	StartQRAuth(ctx context.Context, req QRAuthStartRequest) (*QRAuthStartResponse, error)
+	PollQRAuth(ctx context.Context, req QRAuthPollRequest) (*QRAuthPollResponse, error)
+}
+
 const (
 	ServiceName         = "yijie.plugin.v1.StoragePlugin"
 	ExtendedServiceName = "yijie.plugin.v1.ExtendedPlugin"
+	AuthServiceName     = "yijie.plugin.v1.AuthPlugin"
 )
 
 type storageServerAdapter struct {
@@ -299,6 +330,45 @@ var extendedServiceDesc = grpc.ServiceDesc{
 	},
 }
 
+type authServerAdapter struct {
+	impl QRAuthAdapter
+}
+
+func (a *authServerAdapter) StartQRAuth(ctx context.Context, req *QRAuthStartRequest) (*QRAuthStartResponse, error) {
+	return a.impl.StartQRAuth(ctx, *req)
+}
+
+func (a *authServerAdapter) PollQRAuth(ctx context.Context, req *QRAuthPollRequest) (*QRAuthPollResponse, error) {
+	return a.impl.PollQRAuth(ctx, *req)
+}
+
+var authServiceDesc = grpc.ServiceDesc{
+	ServiceName: AuthServiceName,
+	HandlerType: (*interface{})(nil),
+	Methods: []grpc.MethodDesc{
+		{
+			MethodName: "StartQRAuth",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+				in := new(QRAuthStartRequest)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				return srv.(*authServerAdapter).StartQRAuth(ctx, in)
+			},
+		},
+		{
+			MethodName: "PollQRAuth",
+			Handler: func(srv any, ctx context.Context, dec func(any) error, _ grpc.UnaryServerInterceptor) (any, error) {
+				in := new(QRAuthPollRequest)
+				if err := dec(in); err != nil {
+					return nil, err
+				}
+				return srv.(*authServerAdapter).PollQRAuth(ctx, in)
+			},
+		},
+	},
+}
+
 // Client calls a running L1 StoragePlugin (and optional L2 ExtendedPlugin) over gRPC.
 type Client struct {
 	conn *grpc.ClientConn
@@ -370,6 +440,18 @@ func (c *Client) TaskStatus(ctx context.Context, req TaskStatusRequest) (*TaskSt
 	return out, err
 }
 
+func (c *Client) StartQRAuth(ctx context.Context, req QRAuthStartRequest) (*QRAuthStartResponse, error) {
+	out := new(QRAuthStartResponse)
+	err := c.conn.Invoke(ctx, "/"+AuthServiceName+"/StartQRAuth", &req, out, grpc.CallContentSubtype("json"))
+	return out, err
+}
+
+func (c *Client) PollQRAuth(ctx context.Context, req QRAuthPollRequest) (*QRAuthPollResponse, error) {
+	out := new(QRAuthPollResponse)
+	err := c.conn.Invoke(ctx, "/"+AuthServiceName+"/PollQRAuth", &req, out, grpc.CallContentSubtype("json"))
+	return out, err
+}
+
 // Serve runs a plugin gRPC server on the socket path provided via --socket or YIJIE_PLUGIN_SOCKET.
 func Serve(manifest Manifest, impl StorageAdapter) error {
 	if err := ValidateManifest(manifest); err != nil {
@@ -413,6 +495,9 @@ func Serve(manifest Manifest, impl StorageAdapter) error {
 	srv.RegisterService(&storageServiceDesc, &storageServerAdapter{manifest: manifest, impl: impl})
 	if ext, ok := impl.(ExtendedAdapter); ok {
 		srv.RegisterService(&extendedServiceDesc, &extendedServerAdapter{impl: ext})
+	}
+	if authImpl, ok := impl.(QRAuthAdapter); ok {
+		srv.RegisterService(&authServiceDesc, &authServerAdapter{impl: authImpl})
 	}
 
 	sigCh := make(chan os.Signal, 1)

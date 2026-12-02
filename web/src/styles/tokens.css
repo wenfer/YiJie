@@ -1,6 +1,6 @@
 /* ============================================================
  * yijie Web 管理端 · 设计 Token
- * 依据《设计方案-yijie-web-苹果风格-v0.1.md》第 3 / 4 节
+ * 依据 Apple 风格设计 Token 规范
  * Light 主题（Dark 为二期）
  * ============================================================ */
 
@@ -11,14 +11,16 @@
   --primary-press: #004c99;
   --primary-soft: rgba(0, 122, 255, 0.12);
 
-  /* ---- 3.2 中性色（玻璃层与文字） ---- */
+  /* ---- 3.2 中性色（实色表面与文字） ---- */
   --bg-base: #f2f3f7;
-  --glass-fill: rgba(255, 255, 255, 0.65);
-  --glass-fill-thin: rgba(255, 255, 255, 0.45);
-  --glass-fill-solid: rgba(255, 255, 255, 0.92); /* 降级实色 */
-  --glass-border: rgba(255, 255, 255, 0.55);
+  --surface: #ffffff;
+  --surface-subtle: #f7f8fa;
+  --glass-fill: var(--surface);
+  --glass-fill-thin: var(--surface);
+  --glass-fill-solid: var(--surface);
+  --glass-border: rgba(60, 60, 67, 0.12);
   --glass-hairline: rgba(60, 60, 67, 0.12);
-  --surface-muted: rgba(120, 120, 128, 0.08); /* 卡片内次级信息块（非玻璃） */
+  --surface-muted: rgba(120, 120, 128, 0.08); /* 卡片内次级信息块 */
   --text: #1d1d1f;
   --text-secondary: #6e6e73;
   --text-tertiary: #86868b;
@@ -34,11 +36,11 @@
   --tag-warn-bg: rgba(255, 149, 0, 0.12);
   --tag-err-bg: rgba(255, 59, 48, 0.12);
 
-  /* ---- 3.4 圆角体系（Apple 连续曲率感） ---- */
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --radius-xl: 20px;
+  /* ---- 3.4 圆角体系 ---- */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 14px;
   --radius-pill: 9999px;
 
   /* ---- 4.2 字号刻度（8px 基线，最多 7 档） ---- */
@@ -50,21 +52,15 @@
   --text-stat: 32px;
   --text-hero: 48px;
 
-  /* ---- 玻璃配方参数 ---- */
-  --blur-standard: 20px;
-  --blur-heavy: 40px;
-  --blur-modal: 8px;
-  --saturate: 180%;
-
   /* ---- 阴影 ---- */
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.06), 0 8px 24px rgba(0, 0, 0, 0.06);
-  --shadow-float: 0 2px 8px rgba(0, 0, 0, 0.08), 0 12px 32px rgba(0, 0, 0, 0.10);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
+  --shadow-float: 0 2px 8px rgba(0, 0, 0, 0.08), 0 6px 20px rgba(0, 0, 0, 0.06);
   --focus-ring: 2px solid var(--primary);
 
   /* ---- 布局 ---- */
   --sidebar-w: 240px;
-  --sidebar-w-desktop: 260px;
-  --content-max: 1120px;
+  --sidebar-w-desktop: 256px;
+  --content-max: 1840px;
   --tabbar-h: calc(56px + env(safe-area-inset-bottom, 0px));
 
   /* ---- 动效 ---- */

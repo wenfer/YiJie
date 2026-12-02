@@ -12,7 +12,7 @@ interface SidebarProps {
 export default function Sidebar({ nav, onNavigate, onLogout }: SidebarProps) {
   return (
     <aside className="sidebar glass-sidebar" aria-label="主导航">
-      <div className="brand">yijie</div>
+      <div className="brand">YiJie</div>
       <nav aria-label="主导航">
         {NAV_ITEMS.filter((it) => it.key !== 'more').map((it) => {
           const active =

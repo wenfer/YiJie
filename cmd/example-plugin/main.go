@@ -18,7 +18,7 @@ import (
 
 var exampleManifest = plugin.Manifest{
 	ID:              "example-storage",
-	Name:            "yijie 示例网盘适配器",
+	Name:            "YiJie 示例网盘适配器",
 	Version:         "0.1.0",
 	ContractVersion: plugin.CurrentContractVersion,
 	Entrypoint:      "example-plugin",

@@ -33,7 +33,7 @@ export default function MorePage({ onNavigate, onLogout }: MorePageProps) {
         </button>
       </div>
       <p className="muted" style={{ textAlign: 'center', marginTop: 8 }}>
-        yijie 管理端 · Web 仅做管理与配置，播放请使用客户端
+        YiJie 管理端 · Web 仅做管理与配置，播放请使用客户端
       </p>
     </div>
   )

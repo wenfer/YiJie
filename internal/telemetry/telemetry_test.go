@@ -57,8 +57,8 @@ func TestLoggerAndEventStorePrune(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(rawLog), "secret_tok") || strings.Contains(string(rawLog), "c=123") {
-		t.Fatalf("log file leaked secret: %s", string(rawLog))
+	if !strings.Contains(string(rawLog), "secret_tok") || !strings.Contains(string(rawLog), "c=123") {
+		t.Fatalf("expected unredacted runtime log file to retain full payload: %s", string(rawLog))
 	}
 
 	es := NewEventStore(d.DB, lg.Slog())

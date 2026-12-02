@@ -160,9 +160,9 @@ func main() {
 	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
-		case strings.HasPrefix(p, "/api/v1/"):
+		case strings.HasPrefix(p, "/api/v1/") || p == "/metrics":
 			admSrv.ServeHTTP(w, r)
-		case p == "/" || p == "/index.html" || strings.HasPrefix(p, "/assets/") || p == "/favicon.ico":
+		case p == "/" || p == "/index.html" || p == "/admin" || strings.HasPrefix(p, "/admin/") || strings.HasPrefix(p, "/assets/") || p == "/favicon.ico":
 			webHandler.ServeHTTP(w, r)
 		default:
 			jfSrv.ServeHTTP(w, r)

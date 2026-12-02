@@ -15,6 +15,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
   const [episodeNum, setEpisodeNum] = useState('')
   const [lockEdited, setLockEdited] = useState(true)
   const [searchQ, setSearchQ] = useState('')
+  const [searchProvider, setSearchProvider] = useState('auto')
   const [cands, setCands] = useState<any[]>([])
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
@@ -59,17 +60,17 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     setErr('')
     try {
       const mtype = item?.type === 'Series' || item?.type === 'Episode' ? 'tv' : 'movie'
-      const res = await api(`/api/v1/scrape/search?q=${encodeURIComponent(searchQ)}&type=${mtype}`)
+      const res = await api(`/api/v1/scrape/search?q=${encodeURIComponent(searchQ)}&type=${mtype}&provider=${encodeURIComponent(searchProvider)}`)
       setCands(res || [])
     } catch (e: any) { setErr(e.message) }
   }
 
-  const bindAndScrape = async (externalId: string) => {
+  const bindAndScrape = async (externalId: string, provider = '') => {
     setErr(''); setMsg('')
     try {
       await api(`/api/v1/items/${itemId}/scrape`, {
         method: 'POST',
-        body: JSON.stringify({ external_id: externalId, force_remote: true, overwrite_locked: false })
+        body: JSON.stringify({ external_id: externalId, provider, force_remote: true, overwrite_locked: false })
       })
       setMsg('已重新刮削并更新元数据')
       load()
@@ -122,26 +123,40 @@ export default function MediaDetail({ itemId, onBack }: Props) {
       </div>
 
       <div className="card">
-        <h2 style={{ marginTop: 0 }}>修正识别与重新刮削</h2>
+        <div className="card-header">
+          <h2>修正识别与重新刮削</h2>
+          <div className="tag-group">
+            {item.tmdb_id && <span className="tag">TMDB: <code>{item.tmdb_id}</code></span>}
+            {item.douban_id && <span className="tag ok">豆瓣: <code>{item.douban_id}</code></span>}
+          </div>
+        </div>
         <div className="row" style={{ marginBottom: 10 }}>
           <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} style={{ maxWidth: 320 }} />
-          <button onClick={doSearch}>搜索 TMDB</button>
+          <select value={searchProvider} onChange={(e) => setSearchProvider(e.target.value)} style={{ maxWidth: 180 }}>
+            <option value="auto">全部已启用源</option>
+            <option value="tmdb">仅搜 TMDB</option>
+            <option value="douban">仅搜豆瓣</option>
+          </select>
+          <button onClick={doSearch}>搜索匹配</button>
           <button onClick={() => bindAndScrape('')}>按当前信息重刮</button>
         </div>
         {cands.length > 0 && (
-          <table>
-            <thead><tr><th>标题</th><th>年份</th><th>TMDB ID</th><th>操作</th></tr></thead>
-            <tbody>
-              {cands.map((c) => (
-                <tr key={c.external_id}>
-                  <td data-label="标题">{c.title}</td>
-                  <td data-label="年份">{c.year || '-'}</td>
-                  <td data-label="TMDB ID">{c.external_id}</td>
-                  <td data-label="操作"><button className="primary" onClick={() => bindAndScrape(c.external_id)}>绑定并重刮</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>来源</th><th>标题</th><th>年份</th><th>外部 ID</th><th>操作</th></tr></thead>
+              <tbody>
+                {cands.map((c) => (
+                  <tr key={`${c.provider || 'tmdb'}-${c.external_id}`}>
+                    <td data-label="来源"><span className={`tag ${c.provider === 'douban' ? 'ok' : ''}`}>{c.provider === 'douban' ? '豆瓣' : 'TMDB'}</span></td>
+                    <td data-label="标题">{c.title}{c.original_title ? <span className="muted">（{c.original_title}）</span> : null}</td>
+                    <td data-label="年份">{c.year || '-'}</td>
+                    <td data-label="外部 ID"><code>{c.external_id}</code></td>
+                    <td data-label="操作"><button className="primary" onClick={() => bindAndScrape(c.external_id, c.provider || '')}>绑定并重刮</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 

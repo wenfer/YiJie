@@ -8,7 +8,8 @@ import {
   IconPlay,
   IconUsers,
   IconGear,
-  IconMore
+  IconMore,
+  IconScrape
 } from '../components/icons'
 
 /**
@@ -20,6 +21,7 @@ export type NavKey =
   | 'libraries'
   | 'detail'
   | 'organize'
+  | 'scraper'
   | 'strm'
   | 'plugins'
   | 'playback'
@@ -41,6 +43,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true },
   { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true },
   { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, tab: true },
+  { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape },
   { key: 'strm', label: '网盘与 strm', title: '网盘与 strm', icon: IconCloud },
   { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle },
   { key: 'playback', label: '播放与转码', shortLabel: '播放', title: '播放与转码', icon: IconPlay, tab: true },
@@ -62,3 +65,35 @@ export const TAB_ITEMS = NAV_ITEMS.filter((it) => it.tab)
 
 /** 「更多」页收纳项（设计方案 2.2） */
 export const MORE_ITEMS = NAV_ITEMS.filter((it) => !it.tab && it.key !== 'more')
+
+const ROUTE_KEYS = new Set<NavKey>(NAV_ITEMS.map((it) => it.key))
+
+export function parseLocationPath(pathname: string): { nav: NavKey; itemId: string } {
+  const clean = pathname.replace(/\/+$/, '') || '/'
+  const detailMatch = clean.match(/^\/admin\/libraries\/items\/([^/]+)$/)
+  if (detailMatch?.[1]) {
+    try {
+      return { nav: 'detail', itemId: decodeURIComponent(detailMatch[1]) }
+    } catch {
+      return { nav: 'detail', itemId: detailMatch[1] }
+    }
+  }
+  const adminMatch = clean.match(/^\/admin\/([a-z]+)$/)
+  if (adminMatch?.[1]) {
+    const k = adminMatch[1] as NavKey
+    if (ROUTE_KEYS.has(k)) {
+      return { nav: k, itemId: '' }
+    }
+  }
+  return { nav: 'dashboard', itemId: '' }
+}
+
+export function buildLocationPath(nav: NavKey, itemId = ''): string {
+  if (nav === 'detail' && itemId) {
+    return `/admin/libraries/items/${encodeURIComponent(itemId)}`
+  }
+  if (nav === 'detail') {
+    return '/admin/libraries'
+  }
+  return `/admin/${nav}`
+}

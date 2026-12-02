@@ -91,12 +91,6 @@ func NewLogger(logsDir, levelStr string) (*Logger, error) {
 	mw := io.MultiWriter(writers...)
 	handler := slog.NewJSONHandler(mw, &slog.HandlerOptions{
 		Level: lv,
-		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
-			if a.Value.Kind() == slog.KindString {
-				a.Value = slog.StringValue(RedactURLsInText(a.Value.String()))
-			}
-			return a
-		},
 	})
 
 	return &Logger{

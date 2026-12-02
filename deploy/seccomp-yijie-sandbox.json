@@ -1,7 +1,7 @@
 {
   "defaultAction": "SCMP_ACT_ERRNO",
   "defaultErrnoRet": 1,
-  "comment": "yijie V0.3 RC NAS Docker seccomp profile allowing unprivileged userns+netns, Landlock LSM, and seccomp filter for strict 5-layer plugin sandboxing (DEC-12).",
+  "comment": "yijie NAS Docker seccomp profile allowing unprivileged userns+netns, Landlock LSM, and seccomp filter for strict 5-layer plugin sandboxing (DEC-12).",
   "archMap": [
     { "architecture": "SCMP_ARCH_X86_64", "subArchitectures": ["SCMP_ARCH_X86", "SCMP_ARCH_X32"] },
     { "architecture": "SCMP_ARCH_AARCH64", "subArchitectures": ["SCMP_ARCH_ARM"] }

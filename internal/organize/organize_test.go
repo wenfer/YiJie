@@ -233,3 +233,97 @@ func TestSymlinkEscapeBlockedAndInodeRollbackRefusedAndScrapeHook(t *testing.T) 
 		t.Fatalf("DEC-13: copy target must remain intact after rejected rollback: %v", err)
 	}
 }
+
+func TestAutoRouteByLibraryConfigWithoutTargetLibrary(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	libSvc := library.NewService(d.DB, cfg, events)
+	orgSvc := NewService(d.DB, cfg, libSvc, events)
+	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	orgSvc.WithClock(func() time.Time { return now })
+
+	watchDir := filepath.Join(tmp, "downloads")
+	movieDir := filepath.Join(tmp, "media", "movies")
+	seriesDir := filepath.Join(tmp, "media", "tv")
+	_ = os.MkdirAll(watchDir, 0o755)
+	_ = os.MkdirAll(movieDir, 0o755)
+	_ = os.MkdirAll(seriesDir, 0o755)
+
+	movieLib, err := libSvc.CreateLibrary(ctx, "电影库", library.TypeMovie, []string{movieDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seriesLib, err := libSvc.CreateLibrary(ctx, "剧集库", library.TypeSeries, []string{seriesDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create watch dir WITHOUT target_library_id or target_root_path.
+	wd, err := orgSvc.CreateWatchDir(ctx, WatchDir{
+		Name:          "统一下载目录",
+		SourcePath:    watchDir,
+		Mode:          ModeHardlink,
+		MinSizeMB:     1,
+		StableSeconds: 10,
+	})
+	if err != nil {
+		t.Fatalf("CreateWatchDir without library failed: %v", err)
+	}
+
+	data := make([]byte, 1200*1024)
+	_ = os.WriteFile(filepath.Join(watchDir, "Dune.2021.1080p.mkv"), data, 0o644)
+	_ = os.WriteFile(filepath.Join(watchDir, "Breaking.Bad.S01E01.mkv"), data, 0o644)
+
+	_, _ = orgSvc.PollOnce(ctx)
+	now = now.Add(15 * time.Second)
+	n, err := orgSvc.PollOnce(ctx)
+	if err != nil || n != 2 {
+		t.Fatalf("expected 2 auto-routed tasks, got n=%d err=%v", n, err)
+	}
+
+	previews, err := orgSvc.PreviewWatchDir(ctx, wd.ID)
+	if err != nil || len(previews) != 2 {
+		t.Fatalf("expected 2 previews, got %+v err=%v", previews, err)
+	}
+
+	tasks, err := orgSvc.ListTasks(ctx, "pending", 10)
+	if err != nil || len(tasks) != 2 {
+		t.Fatalf("expected 2 pending tasks, got %+v err=%v", tasks, err)
+	}
+	for _, tk := range tasks {
+		res, eErr := orgSvc.ExecuteTask(ctx, tk.ID)
+		if eErr != nil || res.Status != "completed" {
+			t.Fatalf("execute auto-routed task failed: %+v err=%v", res, eErr)
+		}
+		if tk.ParsedType == "Episode" {
+			if !filepath.HasPrefix(res.TargetPath, seriesDir) || res.TargetLibraryName != seriesLib.Name {
+				t.Fatalf("expected episode routed to %s (%s), got path=%s lib=%s", seriesDir, seriesLib.Name, res.TargetPath, res.TargetLibraryName)
+			}
+		} else {
+			if !filepath.HasPrefix(res.TargetPath, movieDir) || res.TargetLibraryName != movieLib.Name {
+				t.Fatalf("expected movie routed to %s (%s), got path=%s lib=%s", movieDir, movieLib.Name, res.TargetPath, res.TargetLibraryName)
+			}
+		}
+	}
+
+	// Verify both libraries received their respective organized items automatically.
+	mLibs, _ := libSvc.ListLibraries(ctx)
+	counts := map[string]int{}
+	for _, l := range mLibs {
+		counts[l.ID] = l.ItemCount
+	}
+	if counts[movieLib.ID] < 1 || counts[seriesLib.ID] < 1 {
+		t.Fatalf("expected both libraries scanned and populated, got counts=%+v", counts)
+	}
+}

@@ -19,6 +19,7 @@ type NFOData struct {
 	Rating        float64  `xml:"rating,omitempty"`
 	MPAA          string   `xml:"mpaa,omitempty"`
 	TMDBID        string   `xml:"tmdbid,omitempty"`
+	DoubanID      string   `xml:"doubanid,omitempty"`
 	IMDBID        string   `xml:"imdbid,omitempty"`
 	Genres        []string `xml:"genre,omitempty"`
 	Studios       []string `xml:"studio,omitempty"`

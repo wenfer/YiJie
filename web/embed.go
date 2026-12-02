@@ -35,8 +35,16 @@ func Handler() http.Handler {
 			p = "index.html"
 		}
 		if _, statErr := fs.Stat(sub, p); statErr != nil {
+			// Missing static assets (e.g. stale hashed JS chunks after upgrade) must return 404, not index.html.
+			if strings.HasPrefix(p, "assets/") || path.Ext(p) != "" {
+				http.NotFound(w, r)
+				return
+			}
 			// Fallback to index.html for SPA routes.
 			p = "index.html"
+		}
+		if p == "index.html" {
+			w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 		}
 		serveDistFile(w, r, sub, p, fileServer)
 	})

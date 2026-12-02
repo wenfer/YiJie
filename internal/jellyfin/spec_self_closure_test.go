@@ -124,7 +124,7 @@ func TestJellyfinStandardSpecSelfClosureD07D08D19D20(t *testing.T) {
 	if err := json.Unmarshal(buf[:n], &disc); err != nil {
 		t.Fatalf("invalid discovery JSON %q: %v", string(buf[:n]), err)
 	}
-	if disc.Id != cfg.Get().ServerID || disc.Name != "yijie" || !strings.Contains(disc.Address, ":8096") {
+	if disc.Id != cfg.Get().ServerID || disc.Name != "YiJie" || !strings.Contains(disc.Address, ":8096") {
 		t.Fatalf("unexpected UDP discovery payload: %+v", disc)
 	}
 

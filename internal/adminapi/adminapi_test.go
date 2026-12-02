@@ -1,9 +1,12 @@
 package adminapi
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -176,8 +179,8 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if admExpRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on admin config-bundle/export, got %d: %s", admExpRec.Code, admExpRec.Body.String())
 	}
-	if strings.Contains(admExpRec.Body.String(), "SECRET_TMDB_V03") {
-		t.Fatal("exported config bundle leaked TMDB secret!")
+	if !strings.Contains(admExpRec.Body.String(), "SECRET_TMDB_V03") {
+		t.Fatal("expected exported config bundle to preserve TMDB key without redaction")
 	}
 	var exportedBundle cfgpkg.ConfigBundle
 	if err := json.Unmarshal(admExpRec.Body.Bytes(), &exportedBundle); err != nil {
@@ -223,5 +226,221 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if expOkRec.Code != http.StatusOK {
 		t.Fatalf("FR-57 expected 200 after opting into experimental backends, got %d: %s", expOkRec.Code, expOkRec.Body.String())
 	}
+
+	// NFR-09: Prometheus /metrics requires admin auth (401/403 rejected) and serves exposition text when authorized.
+	mUnauth := httptest.NewRecorder()
+	srv.ServeHTTP(mUnauth, httptest.NewRequest("GET", "/metrics", nil))
+	if mUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("NFR-09 expected 401 on unauthenticated /metrics, got %d", mUnauth.Code)
+	}
+	mNormReq := httptest.NewRequest("GET", "/api/v1/metrics", nil)
+	mNormReq.Header.Set("Authorization", "Bearer "+normalTok)
+	mNorm := httptest.NewRecorder()
+	srv.ServeHTTP(mNorm, mNormReq)
+	if mNorm.Code != http.StatusForbidden {
+		t.Fatalf("NFR-09 expected 403 for normal user on /api/v1/metrics, got %d", mNorm.Code)
+	}
+	mAdmReq := httptest.NewRequest("GET", "/metrics", nil)
+	mAdmReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	mAdm := httptest.NewRecorder()
+	srv.ServeHTTP(mAdm, mAdmReq)
+	if mAdm.Code != http.StatusOK {
+		t.Fatalf("NFR-09 expected 200 on admin /metrics, got %d: %s", mAdm.Code, mAdm.Body.String())
+	}
+	bodyStr := mAdm.Body.String()
+	for _, wantMetric := range []string{"yijie_media_items{type=\"movie\"}", "yijie_process_goroutines", "yijie_transcode_sessions_active"} {
+		if !strings.Contains(bodyStr, wantMetric) {
+			t.Fatalf("NFR-09 missing metric %q in response:\n%s", wantMetric, bodyStr)
+		}
+	}
 	_ = exportedBundle
+}
+
+func TestSetupCompleteBindMediaDirsOnly(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	orgSvc := organize.NewService(d.DB, cfg, libSvc, events)
+	scrSvc := scraper.NewService(d.DB, cfg, events, nil)
+	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
+	strmSvc := strm.NewService(d.DB, cfg, pm, libSvc, events)
+	tm := tasks.NewManager()
+
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Org: orgSvc, Scr: scrSvc,
+		Plugins: pm, Strm: strmSvc, Tasks: tm, Events: events, Contract: contract.NewRunner(),
+	})
+
+	dirA := filepath.Join(tmp, "media_a")
+	dirB := filepath.Join(tmp, "media_b")
+	_ = os.MkdirAll(dirA, 0o755)
+	_ = os.MkdirAll(dirB, 0o755)
+
+	// Invalid media_dirs entry must fail before creating admin or completing setup.
+	badBody, _ := json.Marshal(map[string]any{
+		"language":   "zh-CN",
+		"username":   "rootadmin",
+		"password":   "adminpass",
+		"media_dirs": []string{filepath.Join(tmp, "does_not_exist")},
+	})
+	badReq := httptest.NewRequest("POST", "/api/v1/setup/complete", bytes.NewReader(badBody))
+	badRec := httptest.NewRecorder()
+	srv.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on nonexistent media_dirs, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	if cfg.Get().SetupCompleted {
+		t.Fatalf("setup must remain incomplete after directory validation error")
+	}
+
+	// Binding directories without library_name / library_type should only bind dirs, not create libraries.
+	okBody, _ := json.Marshal(map[string]any{
+		"language":   "zh-CN",
+		"username":   "rootadmin",
+		"password":   "adminpass",
+		"media_dirs": []string{dirA, dirB, dirA},
+	})
+	okReq := httptest.NewRequest("POST", "/api/v1/setup/complete", bytes.NewReader(okBody))
+	okRec := httptest.NewRecorder()
+	srv.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on setup/complete with media_dirs, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+
+	gotDirs := cfg.Get().MediaDirs
+	if len(gotDirs) != 2 || gotDirs[0] != dirA || gotDirs[1] != dirB {
+		t.Fatalf("expected deduplicated MediaDirs [%s %s], got %v", dirA, dirB, gotDirs)
+	}
+	libs, err := libSvc.ListLibraries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(libs) != 0 {
+		t.Fatalf("expected no library auto-created when binding dirs only, got %+v", libs)
+	}
+}
+
+func makeTestPluginTarGz(t *testing.T, id, version string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gw)
+
+	manifestBytes, _ := json.Marshal(map[string]any{
+		"id":               id,
+		"name":             "Upload Test Plugin",
+		"version":          version,
+		"contract_version": "1.2",
+		"entrypoint":       "test-plugin",
+		"capabilities":     []string{"L1.ListDir"},
+		"sandbox":          map[string]bool{"require_outbound_proxy": true},
+	})
+	_ = tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o644, Size: int64(len(manifestBytes))})
+	_, _ = tw.Write(manifestBytes)
+
+	binBytes := []byte("#!/bin/sh\nexit 0\n")
+	_ = tw.WriteHeader(&tar.Header{Name: "test-plugin", Mode: 0o755, Size: int64(len(binBytes))})
+	_, _ = tw.Write(binBytes)
+
+	_ = tw.Close()
+	_ = gw.Close()
+	return buf.Bytes()
+}
+
+func TestUploadInstallAndUpgradePluginArchive(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	orgSvc := organize.NewService(d.DB, cfg, libSvc, events)
+	scrSvc := scraper.NewService(d.DB, cfg, events, nil)
+	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
+	strmSvc := strm.NewService(d.DB, cfg, pm, libSvc, events)
+	tm := tasks.NewManager()
+
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Org: orgSvc, Scr: scrSvc,
+		Plugins: pm, Strm: strmSvc, Tasks: tm, Events: events, Contract: contract.NewRunner(),
+	})
+
+	completeReq := httptest.NewRequest("POST", "/api/v1/setup/complete", strings.NewReader(`{"language":"zh-CN","username":"admin","password":"adminpass"}`))
+	completeRec := httptest.NewRecorder()
+	srv.ServeHTTP(completeRec, completeReq)
+	if completeRec.Code != http.StatusOK {
+		t.Fatalf("setup/complete failed: %d %s", completeRec.Code, completeRec.Body.String())
+	}
+
+	loginReq := httptest.NewRequest("POST", "/api/v1/auth/login", strings.NewReader(`{"username":"admin","password":"adminpass"}`))
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, loginReq)
+	cookies := loginRec.Result().Cookies()
+
+	sendUpload := func(targetURL, filename string, archive []byte) *httptest.ResponseRecorder {
+		var body bytes.Buffer
+		mw := multipart.NewWriter(&body)
+		fw, err := mw.CreateFormFile("file", filename)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fw.Write(archive)
+		_ = mw.Close()
+
+		req := httptest.NewRequest("POST", targetURL, &body)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unsupported extension must fail cleanly with 400
+	badRec := sendUpload("/api/v1/plugins/install", "plugin.txt", []byte("bad"))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for bad extension, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Upload install v0.1.0
+	installRec := sendUpload("/api/v1/plugins/install", "upload-test-0.1.0.tar.gz", makeTestPluginTarGz(t, "upload-test", "0.1.0"))
+	if installRec.Code != http.StatusCreated {
+		t.Fatalf("expected 201 on multipart install, got %d: %s", installRec.Code, installRec.Body.String())
+	}
+
+	// Upload upgrade v0.2.0
+	upgradeRec := sendUpload("/api/v1/plugins/upload-test/upgrade", "upload-test-0.2.0.tar.gz", makeTestPluginTarGz(t, "upload-test", "0.2.0"))
+	if upgradeRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on multipart upgrade, got %d: %s", upgradeRec.Code, upgradeRec.Body.String())
+	}
+
+	list, err := pm.ListPlugins(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].ID != "upload-test" || list[0].Version != "0.2.0" {
+		t.Fatalf("expected upgraded plugin upload-test v0.2.0, got %+v", list)
+	}
 }

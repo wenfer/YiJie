@@ -387,7 +387,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 				st.Reason = "通过软件解码 + VAAPI 硬编码（全硬解 10-bit VAAPI 滤镜失败已记录，运行时将分级回退）"
 			} else {
 				st.TestOutputExcerpt = clipExcerpt(uErr.Error())
-				st.Reason = "VAAPI 硬解/硬编实测失败，将使用软解回退: " + clipExcerpt(uErr.Error())
+				st.Reason = "VAAPI 硬解/硬编实测失败，运行时将使用软解回退"
 			}
 		}
 		// Check hevc_vaapi / av1_vaapi encode readiness and tonemap_vaapi readiness quickly.
@@ -411,7 +411,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 			st.Reason = "已通过 1080p HEVC 10-bit QSV 实测"
 		} else {
 			st.TestOutputExcerpt = clipExcerpt(err.Error())
-			st.Reason = "QSV 初始化/转码实测失败: " + clipExcerpt(err.Error())
+			st.Reason = formatQSVFailureReason(err.Error())
 		}
 
 	case "NVENC":
@@ -432,7 +432,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 				st.Reason = "通过软件解码 + NVENC 编码实测"
 			} else {
 				st.TestOutputExcerpt = clipExcerpt(uErr.Error())
-				st.Reason = "NVENC 实测失败: " + clipExcerpt(uErr.Error())
+				st.Reason = "NVENC 实测失败，运行时将使用软解回退"
 			}
 		}
 
@@ -446,7 +446,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 			st.Reason = "已通过 1080p HEVC 10-bit RKMPP 实测"
 		} else {
 			st.TestOutputExcerpt = clipExcerpt(err.Error())
-			st.Reason = "RKMPP 实测失败: " + clipExcerpt(err.Error())
+			st.Reason = "RKMPP 实测失败，运行时将使用软解回退"
 		}
 
 	case "V4L2":
@@ -457,7 +457,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 			st.Reason = "已通过 V4L2 M2M 编码实测（部分加速、官方已弃用，默认关闭）"
 		} else {
 			st.TestOutputExcerpt = clipExcerpt(err.Error())
-			st.Reason = "V4L2 M2M 实测失败（部分加速、官方已弃用）: " + clipExcerpt(err.Error())
+			st.Reason = "V4L2 M2M 实测失败（部分加速、官方已弃用）"
 		}
 	}
 
@@ -581,7 +581,7 @@ func RunHardwareBenchmark(ctx context.Context, ffmpegBin, backend, devicePath, p
 			res.Success = true
 			res.EffectiveMode = "sw_fallback"
 			res.Error = clipExcerpt(err.Error())
-			res.Detail = "QSV 初始化失败，已验证软解回退可用"
+			res.Detail = formatQSVBenchmarkDetail(err.Error())
 		}
 	case "NVENC":
 		if w, c, err := runFFmpegTimed(ctx, ffPath, 20*time.Second,
@@ -656,6 +656,26 @@ func clipExcerpt(s string) string {
 		return s[:220] + "..."
 	}
 	return s
+}
+
+func isQSVMFXDeviceError17(errMsg string) bool {
+	low := strings.ToLower(errMsg)
+	return strings.Contains(low, "error setting child device handle: -17") ||
+		(strings.Contains(low, "mfx") && strings.Contains(low, "-17"))
+}
+
+func formatQSVFailureReason(errMsg string) string {
+	if isQSVMFXDeviceError17(errMsg) {
+		return "QSV 不可用（MFX_ERR_DEVICE_FAILED / -17）：缺少 libmfx-gen / onevpl-intel-gpu 运行时导致回退旧版 MediaSDK 1.35，建议安装 Intel VPL GPU 运行时或改用已验证的 VAAPI"
+	}
+	return "QSV 初始化/转码实测失败: " + clipExcerpt(errMsg)
+}
+
+func formatQSVBenchmarkDetail(errMsg string) string {
+	if isQSVMFXDeviceError17(errMsg) {
+		return "QSV 初始化失败 (-17：缺少 libmfx-gen/onevpl-intel-gpu 运行时，已验证软解回退可用；Intel 核显建议优先使用 VAAPI)"
+	}
+	return "QSV 初始化失败，已验证软解回退可用"
 }
 
 func findAccessibleDRI() (string, error) {

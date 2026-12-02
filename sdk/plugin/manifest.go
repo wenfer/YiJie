@@ -33,12 +33,14 @@ func HasCapability(capabilities []string, target string) bool {
 }
 
 type ConfigField struct {
-	Key         string `json:"key"`
-	Label       string `json:"label"`
-	Type        string `json:"type"` // "string", "secret", "bool", "number"
-	Required    bool   `json:"required"`
-	Default     string `json:"default,omitempty"`
-	Description string `json:"description,omitempty"`
+	Key         string   `json:"key"`
+	Label       string   `json:"label"`
+	Type        string   `json:"type"` // "string", "secret", "bool", "number", "dir", "remote_dir", "select"
+	Required    bool     `json:"required"`
+	Default     string   `json:"default,omitempty"`
+	Description string   `json:"description,omitempty"`
+	Options     []string `json:"options,omitempty"`     // optional choices for "select" fields
+	AuthMethod  string   `json:"auth_method,omitempty"` // optional helper such as "qrcode"
 }
 
 type Permissions struct {

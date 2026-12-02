@@ -199,7 +199,7 @@ func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byt
 	dbRaw, hasDB := files[rep.Manifest.DBFilename]
 	cfgRaw, hasCfg := files[rep.Manifest.ConfigFilename]
 	if !hasDB || !hasCfg {
-		rep.Errors = append(rep.Errors, "统一备份包内容不完整（缺少数据库快照或脱敏配置包）")
+		rep.Errors = append(rep.Errors, "统一备份包内容不完整（缺少数据库快照或配置包）")
 		return rep, nil
 	}
 	if sum := sha256HexBytes(dbRaw); sum != rep.Manifest.DBSHA256 {
@@ -292,7 +292,7 @@ func (s *Service) RestoreUnifiedBackup(ctx context.Context, archiveBytes []byte,
 		TargetDBPath:         s.cfg.DBPath(),
 		ConfigImport:         *cfgRep,
 		RemainingPrompts:     cfgRep.RemainingPrompts,
-		Message:              "统一备份包校验通过：脱敏配置与重填凭据已实时生效；历史 SQLite 快照已校验并暂存，如需连同历史库替换请在停服后覆盖 " + s.cfg.DBPath() + "。",
+		Message:              "统一备份包校验通过：完整配置与凭据已实时生效；历史 SQLite 快照已校验并暂存，如需连同历史库替换请在停服后覆盖 " + s.cfg.DBPath() + "。",
 	}, nil
 }
 

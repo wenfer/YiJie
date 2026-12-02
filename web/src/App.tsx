@@ -5,28 +5,82 @@ import { useScrolled } from './hooks/useScrolled'
 import Sidebar from './layout/Sidebar'
 import BottomTabs from './layout/BottomTabs'
 import MorePage from './layout/MorePage'
-import { navMeta, type NavKey } from './layout/nav'
+import { buildLocationPath, navMeta, parseLocationPath, type NavKey } from './layout/nav'
 import { SkeletonCard } from './components/Skeleton'
 
-/* ---- 页面全部懒加载（React.lazy + 代码分割，按需拉取） ---- */
-const SetupWizard = lazy(() => import('./pages/SetupWizard'))
-const Dashboard = lazy(() => import('./pages/Dashboard'))
-const Libraries = lazy(() => import('./pages/Libraries'))
-const MediaDetail = lazy(() => import('./pages/MediaDetail'))
-const WatchOrganize = lazy(() => import('./pages/WatchOrganize'))
-const StrmPage = lazy(() =>
+/* ---- 页面全部懒加载（React.lazy + 代码分割，chunk 失效自动刷新恢复） ---- */
+function lazyWithRetry<T extends React.ComponentType<any>>(
+  factory: () => Promise<{ default: T }>
+) {
+  return lazy(async () => {
+    const key = 'yijie_chunk_reloaded'
+    try {
+      const mod = await factory()
+      sessionStorage.removeItem(key)
+      return mod
+    } catch (err) {
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1')
+        window.location.reload()
+        return new Promise<never>(() => {})
+      }
+      sessionStorage.removeItem(key)
+      throw err
+    }
+  })
+}
+
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="auth-wrap">
+          <div className="card">
+            <h2 style={{ marginTop: 0 }}>页面加载异常</h2>
+            <div className="alert err">{this.state.error.message || '前端渲染发生未知错误'}</div>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => window.location.reload()}
+            >
+              刷新页面
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
+const SetupWizard = lazyWithRetry(() => import('./pages/SetupWizard'))
+const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'))
+const Libraries = lazyWithRetry(() => import('./pages/Libraries'))
+const MediaDetail = lazyWithRetry(() => import('./pages/MediaDetail'))
+const WatchOrganize = lazyWithRetry(() => import('./pages/WatchOrganize'))
+const ScraperConfig = lazyWithRetry(() => import('./pages/ScraperConfig'))
+const StrmPage = lazyWithRetry(() =>
   import('./pages/StrmPlugins').then((m) => ({ default: m.StrmPage }))
 )
-const PluginsPage = lazy(() =>
+const PluginsPage = lazyWithRetry(() =>
   import('./pages/StrmPlugins').then((m) => ({ default: m.PluginsPage }))
 )
-const PlaybackProbe = lazy(() =>
+const PlaybackProbe = lazyWithRetry(() =>
   import('./pages/PlaybackProbe').then((m) => ({ default: m.PlaybackProbe }))
 )
-const UsersDevices = lazy(() =>
+const UsersDevices = lazyWithRetry(() =>
   import('./pages/PlaybackProbe').then((m) => ({ default: m.UsersDevices }))
 )
-const SettingsPage = lazy(() =>
+const SettingsPage = lazyWithRetry(() =>
   import('./pages/PlaybackProbe').then((m) => ({ default: m.SettingsPage }))
 )
 
@@ -58,7 +112,7 @@ function LoginScreen({ onAuthed }: { onAuthed: () => void }) {
 
   return (
     <div className="auth-wrap page-enter">
-      <h1 className="auth-brand">yijie</h1>
+      <h1 className="auth-brand">YiJie</h1>
       <p className="auth-sub">媒体管理 · 登录管理端</p>
       <div className="card">
         {err && <div className="alert err" role="alert">{err}</div>}
@@ -96,11 +150,12 @@ function LoginScreen({ onAuthed }: { onAuthed: () => void }) {
 }
 
 function Shell() {
+  const initialRoute = parseLocationPath(window.location.pathname)
   const [loading, setLoading] = useState(true)
   const [setupDone, setSetupDone] = useState(false)
   const [authed, setAuthed] = useState(false)
-  const [nav, setNav] = useState<NavKey>('dashboard')
-  const [detailItemId, setDetailItemId] = useState('')
+  const [nav, setNav] = useState<NavKey>(initialRoute.nav)
+  const [detailItemId, setDetailItemId] = useState(initialRoute.itemId)
   const scrolled = useScrolled()
   const toast = useToast()
 
@@ -126,6 +181,37 @@ function Shell() {
     checkState()
   }, [checkState])
 
+  useEffect(() => {
+    const onPopState = () => {
+      const next = parseLocationPath(window.location.pathname)
+      setNav(next.nav)
+      setDetailItemId(next.itemId)
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
+
+  useEffect(() => {
+    if (!authed) return
+    const targetPath = buildLocationPath(nav, detailItemId)
+    if (window.location.pathname !== targetPath) {
+      window.history.replaceState(null, '', targetPath)
+    }
+    document.title = `${navMeta(nav).title} · YiJie`
+  }, [authed, nav, detailItemId])
+
+  const navigate = useCallback((key: NavKey, nextItemId = '') => {
+    const targetItemId = key === 'detail' ? nextItemId : ''
+    setNav(key)
+    setDetailItemId(targetItemId)
+    const targetPath = buildLocationPath(key, targetItemId)
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath)
+    }
+    // 切换页面回到顶部，符合移动端页面切换直觉
+    window.scrollTo({ top: 0 })
+  }, [])
+
   const doLogout = async () => {
     try {
       await api('/api/v1/auth/logout', { method: 'POST' })
@@ -135,18 +221,14 @@ function Shell() {
     }
     setAuthed(false)
     setNav('dashboard')
+    setDetailItemId('')
+    window.history.replaceState(null, '', '/admin/dashboard')
   }
-
-  const navigate = useCallback((key: NavKey) => {
-    setNav(key)
-    // 切换页面回到顶部，符合移动端页面切换直觉
-    window.scrollTo({ top: 0 })
-  }, [])
 
   if (loading) {
     return (
       <div className="auth-wrap">
-        <h1 className="auth-brand">yijie</h1>
+        <h1 className="auth-brand">YiJie</h1>
         <div className="card">
           <SkeletonCard />
         </div>
@@ -186,8 +268,7 @@ function Shell() {
               {nav === 'libraries' && (
                 <Libraries
                   onSelectItem={(id: string) => {
-                    setDetailItemId(id)
-                    navigate('detail')
+                    navigate('detail', id)
                   }}
                 />
               )}
@@ -195,6 +276,7 @@ function Shell() {
                 <MediaDetail itemId={detailItemId} onBack={() => navigate('libraries')} />
               )}
               {nav === 'organize' && <WatchOrganize />}
+              {nav === 'scraper' && <ScraperConfig />}
               {nav === 'strm' && <StrmPage />}
               {nav === 'plugins' && <PluginsPage />}
               {nav === 'playback' && <PlaybackProbe />}
@@ -212,8 +294,10 @@ function Shell() {
 
 export default function App() {
   return (
-    <ToastProvider>
-      <Shell />
-    </ToastProvider>
+    <AppErrorBoundary>
+      <ToastProvider>
+        <Shell />
+      </ToastProvider>
+    </AppErrorBoundary>
   )
 }

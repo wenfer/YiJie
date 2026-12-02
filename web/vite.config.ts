@@ -15,14 +15,19 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2020',
     sourcemap: false,
-    minify: 'esbuild',
+    minify: 'oxc',
     cssCodeSplit: true,
     chunkSizeWarningLimit: 300,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
         // 框架代码独立分包：业务页面更新时不影响 vendor 缓存
-        manualChunks: {
-          'vendor-react': ['react', 'react-dom']
+        codeSplitting: {
+          groups: [
+            {
+              name: 'vendor-react',
+              test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/
+            }
+          ]
         }
       }
     }

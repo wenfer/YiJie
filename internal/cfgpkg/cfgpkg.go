@@ -28,6 +28,16 @@ const (
 type ExportSettings struct {
 	ServerName              string   `json:"server_name"`
 	Language                string   `json:"language"`
+	MediaDirs               []string `json:"media_dirs,omitempty"`
+	ScrapePrimaryProvider   string   `json:"scrape_primary_provider,omitempty"`
+	ScrapeFallbackEnabled   bool     `json:"scrape_fallback_enabled"`
+	EnableTMDB              bool     `json:"enable_tmdb"`
+	TMDBAPIKey              string   `json:"tmdb_api_key,omitempty"`
+	TMDBBaseURL             string   `json:"tmdb_base_url,omitempty"`
+	TMDBImageBaseURL        string   `json:"tmdb_image_base_url,omitempty"`
+	EnableDouban            bool     `json:"enable_douban"`
+	DoubanCookie            string   `json:"douban_cookie,omitempty"`
+	DoubanBaseURL           string   `json:"douban_base_url,omitempty"`
 	MetadataLanguages       []string `json:"metadata_languages"`
 	MinFreeSpaceMB          int64    `json:"min_free_space_mb"`
 	WatchStableSeconds      int      `json:"watch_stable_seconds"`
@@ -171,6 +181,16 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		Settings: ExportSettings{
 			ServerName:              c.ServerName,
 			Language:                c.Language,
+			MediaDirs:               append([]string(nil), c.MediaDirs...),
+			ScrapePrimaryProvider:   c.ScrapePrimaryProvider,
+			ScrapeFallbackEnabled:   c.ScrapeFallbackEnabled,
+			EnableTMDB:              c.EnableTMDB,
+			TMDBAPIKey:              c.TMDBAPIKey,
+			TMDBBaseURL:             c.TMDBBaseURL,
+			TMDBImageBaseURL:        c.TMDBImageBaseURL,
+			EnableDouban:            c.EnableDouban,
+			DoubanCookie:            c.DoubanCookie,
+			DoubanBaseURL:           c.DoubanBaseURL,
 			MetadataLanguages:       append([]string(nil), c.MetadataLanguages...),
 			MinFreeSpaceMB:          c.MinFreeSpaceMB,
 			WatchStableSeconds:      c.WatchStableSeconds,
@@ -202,18 +222,6 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		StrmTasks:          []ExportStrmTask{},
 		Plugins:            []ExportPlugin{},
 		PendingCredentials: []CredentialPrompt{},
-	}
-
-	if strings.TrimSpace(c.TMDBAPIKey) != "" {
-		b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
-			Key:      "system:tmdb_api_key",
-			Scope:    "system",
-			TargetID: "tmdb",
-			FieldKey: "tmdb_api_key",
-			Label:    "TMDB API Key",
-			Required: false,
-			Reason:   "安全边界禁止在配置包内导出 API 密钥明文，导入后请重新填写",
-		})
 	}
 
 	libNameByID := make(map[string]string)
@@ -273,32 +281,10 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		plist, pErr := s.plugins.ListPlugins(ctx)
 		if pErr == nil {
 			for _, p := range plist {
-				maskedCfg, _ := s.plugins.GetMaskedConfig(ctx, p.ID)
-				safeCfg := make(map[string]string)
-				labelMap := map[string]string{}
-				reqMap := map[string]bool{}
-				for _, f := range p.ConfigSchema {
-					labelMap[f.Key] = f.Label
-					reqMap[f.Key] = f.Required
-				}
-				for k, v := range maskedCfg {
-					if v == "********" {
-						lbl := labelMap[k]
-						if lbl == "" {
-							lbl = k
-						}
-						b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
-							Key:      fmt.Sprintf("plugin:%s:%s", p.ID, k),
-							Scope:    "plugin",
-							TargetID: p.ID,
-							FieldKey: k,
-							Label:    fmt.Sprintf("%s / %s", p.Name, lbl),
-							Required: reqMap[k],
-							Reason:   "插件敏感凭据未随配置包明文导出，导入后须重新填写",
-						})
-						continue
-					}
-					safeCfg[k] = telemetry.RedactURLsInText(v)
+				fullCfg, _ := s.plugins.GetDecryptedConfig(ctx, p.ID)
+				exportCfg := make(map[string]string, len(fullCfg))
+				for k, v := range fullCfg {
+					exportCfg[k] = v
 				}
 				b.Plugins = append(b.Plugins, ExportPlugin{
 					ID:              p.ID,
@@ -306,7 +292,7 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 					Version:         p.Version,
 					ContractVersion: p.ContractVersion,
 					Enabled:         p.Enabled,
-					SafeConfig:      safeCfg,
+					SafeConfig:      exportCfg,
 				})
 			}
 		}
@@ -366,6 +352,9 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 		}
 	}
 
+	for _, d := range bundle.Settings.MediaDirs {
+		checkDir("绑定媒体目录", d)
+	}
 	for _, lib := range bundle.Libraries {
 		if strings.TrimSpace(lib.Name) == "" {
 			rep.Errors = append(rep.Errors, "媒体库名称不能为空")
@@ -457,9 +446,12 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 	}
 
 	for _, w := range bundle.WatchDirs {
-		targetLibID := libIDByName[w.TargetLibraryName]
-		if targetLibID == "" {
-			return rep, fmt.Errorf("监控目录 %s 关联的目标媒体库 %q 不存在", w.Name, w.TargetLibraryName)
+		targetLibID := ""
+		if strings.TrimSpace(w.TargetLibraryName) != "" {
+			targetLibID = libIDByName[w.TargetLibraryName]
+			if targetLibID == "" {
+				return rep, fmt.Errorf("监控目录 %s 关联的目标媒体库 %q 不存在", w.Name, w.TargetLibraryName)
+			}
 		}
 		wid := crypto.StableGUID("watch", w.SourcePath)
 		if _, err := tx.ExecContext(ctx, `
@@ -519,8 +511,26 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		if es.Language != "" {
 			c.Language = es.Language
 		}
+		if len(es.MediaDirs) > 0 {
+			c.MediaDirs = append([]string(nil), es.MediaDirs...)
+		}
 		if len(es.MetadataLanguages) > 0 {
 			c.MetadataLanguages = append([]string(nil), es.MetadataLanguages...)
+		}
+		if es.ScrapePrimaryProvider != "" {
+			c.ScrapePrimaryProvider = es.ScrapePrimaryProvider
+			c.ScrapeFallbackEnabled = es.ScrapeFallbackEnabled
+			c.EnableTMDB = es.EnableTMDB
+			c.TMDBBaseURL = es.TMDBBaseURL
+			c.TMDBImageBaseURL = es.TMDBImageBaseURL
+			c.EnableDouban = es.EnableDouban
+			c.DoubanBaseURL = es.DoubanBaseURL
+		}
+		if strings.TrimSpace(es.TMDBAPIKey) != "" {
+			c.TMDBAPIKey = strings.TrimSpace(es.TMDBAPIKey)
+		}
+		if strings.TrimSpace(es.DoubanCookie) != "" {
+			c.DoubanCookie = strings.TrimSpace(es.DoubanCookie)
 		}
 		if es.MinFreeSpaceMB > 0 {
 			c.MinFreeSpaceMB = es.MinFreeSpaceMB
@@ -587,6 +597,9 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 
 		if v := strings.TrimSpace(opts.Refills["system:tmdb_api_key"]); v != "" {
 			c.TMDBAPIKey = v
+		}
+		if v := strings.TrimSpace(opts.Refills["system:douban_cookie"]); v != "" {
+			c.DoubanCookie = v
 		}
 		return nil
 	}); err != nil {

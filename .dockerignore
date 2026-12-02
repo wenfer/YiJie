@@ -1,0 +1,11 @@
+.git
+.github
+.gitignore
+.workbuddy
+bin
+dist
+config
+data
+*.log
+web/node_modules
+web/dist

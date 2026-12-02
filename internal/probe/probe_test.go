@@ -3,6 +3,7 @@ package probe
 import (
 	"context"
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -66,5 +67,21 @@ func TestDetectSystemAndProbeMedia(t *testing.T) {
 				t.Logf("skipping synthetic mp4 probe (ffmpeg encode failed: %s)", string(out))
 			}
 		}
+	}
+}
+
+func TestFormatQSVFailureReason(t *testing.T) {
+	msg17 := "[AVHWDeviceContext @ 0x55] Error setting child device handle: -17\nDevice creation failed: -1313558101."
+	reason := formatQSVFailureReason(msg17)
+	if !strings.Contains(reason, "MFX_ERR_DEVICE_FAILED") || !strings.Contains(reason, "libmfx-gen") {
+		t.Fatalf("expected -17 diagnostic hint, got: %s", reason)
+	}
+	detail := formatQSVBenchmarkDetail(msg17)
+	if !strings.Contains(detail, "libmfx-gen") || !strings.Contains(detail, "VAAPI") {
+		t.Fatalf("expected -17 benchmark detail hint, got: %s", detail)
+	}
+	other := formatQSVFailureReason("permission denied")
+	if strings.Contains(other, "MFX_ERR_DEVICE_FAILED") || !strings.Contains(other, "permission denied") {
+		t.Fatalf("unexpected generic QSV reason: %s", other)
 	}
 }

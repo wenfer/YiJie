@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -143,6 +144,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (s *Server) registerRoutes() {
 	// Setup Wizard (FR-39 / FR-54)
 	s.mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
+	s.mux.HandleFunc("GET /api/v1/setup/browse-dirs", s.handleSetupBrowseDirs)
 	s.mux.HandleFunc("POST /api/v1/setup/validate-dir", s.handleSetupValidateDir)
 	s.mux.HandleFunc("GET /api/v1/setup/probe", s.handleSetupProbe)
 	s.mux.HandleFunc("POST /api/v1/setup/config-preflight", s.handleSetupConfigPreflight)
@@ -154,8 +156,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireAdmin(s.handleLogout))
 	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireAdmin(s.handleMe))
 
-	// Dashboard (FR-40)
+	// Dashboard & Metrics (FR-40 / NFR-09)
 	s.mux.HandleFunc("GET /api/v1/dashboard", s.requireAdmin(s.handleDashboard))
+	s.mux.HandleFunc("GET /api/v1/metrics", s.requireAdmin(s.handlePrometheusMetrics))
+	s.mux.HandleFunc("GET /metrics", s.requireAdmin(s.handlePrometheusMetrics))
 	s.mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requireAdmin(s.handleAckAlert))
 
 	// Libraries & Media Items (D04/D06/D14)
@@ -172,6 +176,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/items/{id}/thumbnails", s.requireAdmin(s.handleListItemThumbnails))
 	s.mux.HandleFunc("POST /api/v1/items/{id}/thumbnails", s.requireAdmin(s.handleGenerateItemThumbnails))
 	s.mux.HandleFunc("GET /api/v1/scrape/search", s.requireAdmin(s.handleScrapeSearch))
+	s.mux.HandleFunc("POST /api/v1/scrape/test", s.requireAdmin(s.handleScrapeTest))
 
 	// Watch & Organize (D05/D14)
 	s.mux.HandleFunc("GET /api/v1/watch-dirs", s.requireAdmin(s.handleListWatchDirs))
@@ -202,6 +207,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/plugins/{id}", s.requireAdmin(s.handleUninstallPlugin))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/config", s.requireAdmin(s.handleGetPluginConfig))
 	s.mux.HandleFunc("PUT /api/v1/plugins/{id}/config", s.requireAdmin(s.handleSetPluginConfig))
+	s.mux.HandleFunc("GET /api/v1/plugins/{id}/browse-dirs", s.requireAdmin(s.handleBrowsePluginDirs))
+	s.mux.HandleFunc("POST /api/v1/plugins/{id}/auth/qr/start", s.requireAdmin(s.handleStartPluginQRAuth))
+	s.mux.HandleFunc("GET /api/v1/plugins/{id}/auth/qr/status", s.requireAdmin(s.handlePollPluginQRAuth))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/logs", s.requireAdmin(s.handleGetPluginLogs))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/l2/search", s.requireAdmin(s.handlePluginL2Search))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/l2/offline", s.requireAdmin(s.handlePluginL2AddOffline))
@@ -224,6 +232,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/transcode/sessions/{id}/stop", s.requireAdmin(s.handleStopTranscodeSession))
 	s.mux.HandleFunc("GET /api/v1/system/settings", s.requireAdmin(s.handleGetSettings))
 	s.mux.HandleFunc("PUT /api/v1/system/settings", s.requireAdmin(s.handleUpdateSettings))
+	s.mux.HandleFunc("GET /api/v1/system/browse-dirs", s.requireAdmin(s.handleSystemBrowseDirs))
 	s.mux.HandleFunc("GET /api/v1/system/tasks", s.requireAdmin(s.handleListBackgroundTasks))
 	s.mux.HandleFunc("GET /api/v1/system/logs", s.requireAdmin(s.handleGetSystemLogs))
 	s.mux.HandleFunc("GET /api/v1/system/backups", s.requireAdmin(s.handleListBackups))
@@ -282,6 +291,36 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": telemetry.RedactSensitive(msg)})
 }
 
+func normalizeMediaDirs(dirs []string, extra string) []string {
+	out := make([]string, 0, len(dirs)+1)
+	seen := make(map[string]bool)
+	add := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		clean := filepath.Clean(trimmed)
+		if !seen[clean] {
+			seen[clean] = true
+			out = append(out, clean)
+		}
+	}
+	for _, d := range dirs {
+		add(d)
+	}
+	add(extra)
+	return out
+}
+
+func nonNilStrings(in []string) []string {
+	if len(in) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
+}
+
 // --- Setup Wizard (FR-39) ---
 
 func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
@@ -319,6 +358,117 @@ func (s *Server) handleSetupValidateDir(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleSetupBrowseDirs(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Get().SetupCompleted {
+		writeErr(w, http.StatusForbidden, "初始化已完成，请登录后在系统页面操作")
+		return
+	}
+	s.serveBrowseDirs(w, r)
+}
+
+func (s *Server) handleSystemBrowseDirs(w http.ResponseWriter, r *http.Request) {
+	s.serveBrowseDirs(w, r)
+}
+
+type dirEntryInfo struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+func (s *Server) serveBrowseDirs(w http.ResponseWriter, r *http.Request) {
+	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	showHidden := r.URL.Query().Get("show_hidden") == "1"
+
+	if rawPath == "" {
+		rawPath = "/"
+	}
+	if strings.Contains(rawPath, "..") {
+		writeErr(w, http.StatusBadRequest, "目录路径不允许包含 ..")
+		return
+	}
+	clean := filepath.Clean(rawPath)
+	if !filepath.IsAbs(clean) {
+		writeErr(w, http.StatusBadRequest, "目录路径必须为绝对路径: "+rawPath)
+		return
+	}
+
+	info, err := os.Stat(clean)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, http.StatusBadRequest, "目录不存在: "+clean)
+			return
+		}
+		writeErr(w, http.StatusBadRequest, "无法访问目录: "+err.Error())
+		return
+	}
+	if !info.IsDir() {
+		writeErr(w, http.StatusBadRequest, "目标不是目录: "+clean)
+		return
+	}
+
+	rawEntries, err := os.ReadDir(clean)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "目录不可读: "+err.Error())
+		return
+	}
+
+	entries := make([]dirEntryInfo, 0, len(rawEntries))
+	for _, de := range rawEntries {
+		name := de.Name()
+		if !showHidden && strings.HasPrefix(name, ".") {
+			continue
+		}
+		full := filepath.Join(clean, name)
+		isDir := de.IsDir()
+		if !isDir && de.Type()&os.ModeSymlink != 0 {
+			if targetInfo, sErr := os.Stat(full); sErr == nil && targetInfo.IsDir() {
+				isDir = true
+			}
+		}
+		if isDir {
+			entries = append(entries, dirEntryInfo{Name: name, Path: full})
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	})
+	if len(entries) > 500 {
+		entries = entries[:500]
+	}
+
+	parent := ""
+	if clean != "/" {
+		parent = filepath.Dir(clean)
+	}
+
+	roots := make([]string, 0, 8)
+	seenRoot := make(map[string]bool)
+	addRoot := func(p string) {
+		cp := filepath.Clean(strings.TrimSpace(p))
+		if cp == "" || seenRoot[cp] {
+			return
+		}
+		if st, sErr := os.Stat(cp); sErr == nil && st.IsDir() {
+			seenRoot[cp] = true
+			roots = append(roots, cp)
+		}
+	}
+	addRoot("/")
+	for _, d := range s.cfg.Get().MediaDirs {
+		addRoot(d)
+	}
+	for _, std := range []string{"/media", "/mnt", "/data", "/home"} {
+		addRoot(std)
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    clean,
+		"parent":  parent,
+		"roots":   roots,
+		"entries": entries,
+	})
+}
+
 func (s *Server) handleSetupProbe(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Get().SetupCompleted {
 		writeErr(w, http.StatusForbidden, "初始化已完成")
@@ -350,19 +500,21 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Language    string `json:"language"`
-		Username    string `json:"username"`
-		Password    string `json:"password"`
-		LibraryName string `json:"library_name"`
-		LibraryType string `json:"library_type"`
-		MediaPath   string `json:"media_path"`
+		Language    string   `json:"language"`
+		Username    string   `json:"username"`
+		Password    string   `json:"password"`
+		MediaDirs   []string `json:"media_dirs"`
+		LibraryName string   `json:"library_name"`
+		LibraryType string   `json:"library_type"`
+		MediaPath   string   `json:"media_path"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if req.MediaPath != "" {
-		if err := library.ValidateDirAccessible(req.MediaPath, false); err != nil {
+	boundDirs := normalizeMediaDirs(req.MediaDirs, req.MediaPath)
+	for _, dir := range boundDirs {
+		if err := library.ValidateDirAccessible(dir, false); err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -374,16 +526,12 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.MediaPath != "" {
-		libName := strings.TrimSpace(req.LibraryName)
-		if libName == "" {
-			libName = "默认媒体库"
-		}
+	if libName := strings.TrimSpace(req.LibraryName); libName != "" && len(boundDirs) > 0 {
 		libType := library.LibraryType(req.LibraryType)
 		if libType != library.TypeMovie && libType != library.TypeSeries && libType != library.TypeOther {
 			libType = library.TypeMovie
 		}
-		if lib, lErr := s.lib.CreateLibrary(r.Context(), libName, libType, []string{req.MediaPath}); lErr == nil {
+		if lib, lErr := s.lib.CreateLibrary(r.Context(), libName, libType, boundDirs); lErr == nil {
 			_, _ = s.tasks.Start(context.Background(), "scan:"+lib.ID, "library_scan", func(ctx context.Context, _ func(string)) error {
 				sum, err := s.lib.ScanLibrary(ctx, lib.ID, false)
 				if err == nil && s.onLibraryChanged != nil && sum != nil {
@@ -400,6 +548,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.cfg.Update(func(c *config.Config) error {
 		c.Language = lang
+		c.MediaDirs = boundDirs
 		c.SetupCompleted = true
 		return nil
 	})
@@ -494,43 +643,88 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 
 // --- Dashboard (FR-40) ---
 
-func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	var movieCnt, seriesCnt, epCnt, missingCnt, needsConfirmCnt int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE type='Movie' AND missing=0`).Scan(&movieCnt)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE type='Series' AND missing=0`).Scan(&seriesCnt)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE type='Episode' AND missing=0`).Scan(&epCnt)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE missing=1`).Scan(&missingCnt)
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM organize_tasks WHERE status='needs_confirm'`).Scan(&needsConfirmCnt)
+type dashboardMetrics struct {
+	MovieCount           int
+	SeriesCount          int
+	EpisodeCount         int
+	MissingCount         int
+	NeedsConfirmCount    int
+	ScrapeCompleteRate   float64
+	OrganizeSuccessRate  float64
+	FirstByteP50Ms       int64
+	ActivePlaybackCount  int
+	UnackAlertsCount     int
+	PluginAlerts         int
+	TranscodeStatus      string
+	ActiveTranscodes     int
+	TranscodeFallbacks   int
+	PluginStats          telemetry.PluginStatsSummary
+	StaleCutoff          string
+}
+
+func (s *Server) collectDashboardMetrics(ctx context.Context) dashboardMetrics {
+	var m dashboardMetrics
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE type='Movie' AND missing=0`).Scan(&m.MovieCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE type='Series' AND missing=0`).Scan(&m.SeriesCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE type='Episode' AND missing=0`).Scan(&m.EpisodeCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE missing=1`).Scan(&m.MissingCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM organize_tasks WHERE status='needs_confirm'`).Scan(&m.NeedsConfirmCount)
 
 	// Scrape completeness rate (PRD 10.4)
 	var totalPlayable, scrapedComplete int
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE missing=0 AND type IN ('Movie','Series')`).Scan(&totalPlayable)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE missing=0 AND type IN ('Movie','Series') AND overview != '' AND poster_path != ''`).Scan(&scrapedComplete)
-	scrapeRate := 0.0
 	if totalPlayable > 0 {
-		scrapeRate = float64(scrapedComplete) / float64(totalPlayable) * 100
+		m.ScrapeCompleteRate = float64(scrapedComplete) / float64(totalPlayable) * 100
 	}
 
 	// Organize success rate
 	var orgTotal, orgOK int
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM organize_tasks WHERE status IN ('completed','failed')`).Scan(&orgTotal)
 	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM organize_tasks WHERE status = 'completed'`).Scan(&orgOK)
-	orgRate := 0.0
 	if orgTotal > 0 {
-		orgRate = float64(orgOK) / float64(orgTotal) * 100
+		m.OrganizeSuccessRate = float64(orgOK) / float64(orgTotal) * 100
 	}
 
-	// Stream first-byte P50 from local telemetry_events
-	firstByteP50 := s.computeFirstByteP50(ctx)
+	m.FirstByteP50Ms = s.computeFirstByteP50(ctx)
 
-	// Active playback sessions (self-reap stale abandoned sessions older than 3 minutes)
+	// Self-reap stale abandoned playback sessions older than 3 minutes.
 	nowUTC := time.Now().UTC()
-	staleCutoff := nowUTC.Add(-3 * time.Minute).Format(time.RFC3339Nano)
+	m.StaleCutoff = nowUTC.Add(-3 * time.Minute).Format(time.RFC3339Nano)
 	_, _ = s.db.ExecContext(ctx, `
 		UPDATE playback_sessions SET state = 'stopped', stopped_at = ?
 		WHERE state = 'playing' AND julianday(last_activity_at) < julianday(?)
-	`, nowUTC.Format(time.RFC3339Nano), staleCutoff)
+	`, nowUTC.Format(time.RFC3339Nano), m.StaleCutoff)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM playback_sessions WHERE state = 'playing' AND julianday(last_activity_at) >= julianday(?)`, m.StaleCutoff).Scan(&m.ActivePlaybackCount)
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_alerts WHERE acknowledged = 0`).Scan(&m.UnackAlertsCount)
+
+	if s.plugins != nil {
+		plugins, _ := s.plugins.ListPlugins(ctx)
+		for _, p := range plugins {
+			if p.Status == "error" || p.Status == "disabled" {
+				m.PluginAlerts++
+			}
+		}
+	}
+
+	m.TranscodeStatus = "disabled"
+	if s.transcode != nil && s.cfg.Get().EnableTranscoding {
+		m.TranscodeStatus = "enabled_v02"
+	}
+	if s.transcode != nil {
+		m.ActiveTranscodes = s.transcode.ActiveCount()
+	}
+	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM transcode_sessions WHERE fallback_reason != ''`).Scan(&m.TranscodeFallbacks)
+
+	if s.events != nil {
+		m.PluginStats, _ = s.events.GetPluginStats(ctx)
+	}
+	return m
+}
+
+func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	m := s.collectDashboardMetrics(ctx)
 
 	activeSessions := []map[string]any{}
 	sRows, err := s.db.QueryContext(ctx, `
@@ -540,7 +734,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		JOIN media_items m ON m.id = p.item_id
 		WHERE p.state = 'playing' AND julianday(p.last_activity_at) >= julianday(?)
 		ORDER BY p.last_activity_at DESC LIMIT 20
-	`, staleCutoff)
+	`, m.StaleCutoff)
 	if err == nil {
 		for sRows.Next() {
 			var id, uname, title, cli, dev, ip, pm, act string
@@ -572,53 +766,86 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	}
 
 	recentOrg, _ := s.org.ListTasks(ctx, "", 10)
-	plugins, _ := s.plugins.ListPlugins(ctx)
-	pluginErrors := 0
-	for _, p := range plugins {
-		if p.Status == "error" || p.Status == "disabled" {
-			pluginErrors++
-		}
-	}
-
-	transcodeStatus := "disabled"
-	if s.transcode != nil && s.cfg.Get().EnableTranscoding {
-		transcodeStatus = "enabled_v02"
-	}
-	activeTranscodes := 0
-	if s.transcode != nil {
-		activeTranscodes = s.transcode.ActiveCount()
-	}
-	var transcodeFallbacks int
-	_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM transcode_sessions WHERE fallback_reason != ''`).Scan(&transcodeFallbacks)
-
-	var pluginStats telemetry.PluginStatsSummary
-	if s.events != nil {
-		pluginStats, _ = s.events.GetPluginStats(ctx)
-	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stats": map[string]any{
-			"movies":        movieCnt,
-			"series":        seriesCnt,
-			"episodes":      epCnt,
-			"missing":       missingCnt,
-			"needs_confirm": needsConfirmCnt,
-			"plugin_alerts": pluginErrors,
+			"movies":        m.MovieCount,
+			"series":        m.SeriesCount,
+			"episodes":      m.EpisodeCount,
+			"missing":       m.MissingCount,
+			"needs_confirm": m.NeedsConfirmCount,
+			"plugin_alerts": m.PluginAlerts,
 		},
 		"metrics": map[string]any{
-			"first_byte_p50_ms":     firstByteP50,
-			"organize_success_rate": orgRate,
-			"scrape_complete_rate":  scrapeRate,
-			"transcode_status":      transcodeStatus,
-			"active_transcodes":     activeTranscodes,
-			"transcode_fallbacks":   transcodeFallbacks,
+			"first_byte_p50_ms":     m.FirstByteP50Ms,
+			"organize_success_rate": m.OrganizeSuccessRate,
+			"scrape_complete_rate":  m.ScrapeCompleteRate,
+			"transcode_status":      m.TranscodeStatus,
+			"active_transcodes":     m.ActiveTranscodes,
+			"transcode_fallbacks":   m.TranscodeFallbacks,
 		},
-		"plugin_stats":     pluginStats,
+		"plugin_stats":     m.PluginStats,
 		"active_sessions":  activeSessions,
 		"recent_organizes": recentOrg,
 		"alerts":           alerts,
 		"running_tasks":    s.tasks.List(),
 	})
+}
+
+// handlePrometheusMetrics exposes local operational metrics in Prometheus text exposition 0.0.4 format (NFR-09).
+func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
+	m := s.collectDashboardMetrics(r.Context())
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	var b strings.Builder
+	b.WriteString("# HELP yijie_media_items Count of media items by type/state.\n")
+	b.WriteString("# TYPE yijie_media_items gauge\n")
+	fmt.Fprintf(&b, "yijie_media_items{type=\"movie\"} %d\n", m.MovieCount)
+	fmt.Fprintf(&b, "yijie_media_items{type=\"series\"} %d\n", m.SeriesCount)
+	fmt.Fprintf(&b, "yijie_media_items{type=\"episode\"} %d\n", m.EpisodeCount)
+	fmt.Fprintf(&b, "yijie_media_items{type=\"missing\"} %d\n", m.MissingCount)
+	b.WriteString("# HELP yijie_organize_needs_confirm Organize tasks awaiting manual confirmation.\n")
+	b.WriteString("# TYPE yijie_organize_needs_confirm gauge\n")
+	fmt.Fprintf(&b, "yijie_organize_needs_confirm %d\n", m.NeedsConfirmCount)
+	b.WriteString("# HELP yijie_organize_success_rate_percent Percentage of completed organize tasks.\n")
+	b.WriteString("# TYPE yijie_organize_success_rate_percent gauge\n")
+	fmt.Fprintf(&b, "yijie_organize_success_rate_percent %.2f\n", m.OrganizeSuccessRate)
+	b.WriteString("# HELP yijie_scrape_complete_rate_percent Percentage of playable items with overview and poster.\n")
+	b.WriteString("# TYPE yijie_scrape_complete_rate_percent gauge\n")
+	fmt.Fprintf(&b, "yijie_scrape_complete_rate_percent %.2f\n", m.ScrapeCompleteRate)
+	b.WriteString("# HELP yijie_stream_first_byte_p50_ms Median stream first-byte latency in milliseconds.\n")
+	b.WriteString("# TYPE yijie_stream_first_byte_p50_ms gauge\n")
+	fmt.Fprintf(&b, "yijie_stream_first_byte_p50_ms %d\n", m.FirstByteP50Ms)
+	b.WriteString("# HELP yijie_playback_sessions_active Currently active playback sessions.\n")
+	b.WriteString("# TYPE yijie_playback_sessions_active gauge\n")
+	fmt.Fprintf(&b, "yijie_playback_sessions_active %d\n", m.ActivePlaybackCount)
+	b.WriteString("# HELP yijie_transcode_sessions_active Currently active ffmpeg transcode sessions.\n")
+	b.WriteString("# TYPE yijie_transcode_sessions_active gauge\n")
+	fmt.Fprintf(&b, "yijie_transcode_sessions_active %d\n", m.ActiveTranscodes)
+	b.WriteString("# HELP yijie_transcode_fallbacks_total Recorded hardware-to-software transcode fallbacks.\n")
+	b.WriteString("# TYPE yijie_transcode_fallbacks_total counter\n")
+	fmt.Fprintf(&b, "yijie_transcode_fallbacks_total %d\n", m.TranscodeFallbacks)
+	b.WriteString("# HELP yijie_plugins_installed Installed plugins count.\n")
+	b.WriteString("# TYPE yijie_plugins_installed gauge\n")
+	fmt.Fprintf(&b, "yijie_plugins_installed %d\n", m.PluginStats.InstalledCount)
+	b.WriteString("# HELP yijie_plugins_running Running plugins count.\n")
+	b.WriteString("# TYPE yijie_plugins_running gauge\n")
+	fmt.Fprintf(&b, "yijie_plugins_running %d\n", m.PluginStats.RunningCount)
+	b.WriteString("# HELP yijie_plugins_calls_total Total local plugin RPC calls recorded.\n")
+	b.WriteString("# TYPE yijie_plugins_calls_total counter\n")
+	fmt.Fprintf(&b, "yijie_plugins_calls_total %d\n", m.PluginStats.TotalCalls)
+	b.WriteString("# HELP yijie_alerts_unacknowledged Unacknowledged system alerts count.\n")
+	b.WriteString("# TYPE yijie_alerts_unacknowledged gauge\n")
+	fmt.Fprintf(&b, "yijie_alerts_unacknowledged %d\n", m.UnackAlertsCount)
+	b.WriteString("# HELP yijie_process_goroutines Current number of Go goroutines.\n")
+	b.WriteString("# TYPE yijie_process_goroutines gauge\n")
+	fmt.Fprintf(&b, "yijie_process_goroutines %d\n", runtime.NumGoroutine())
+	b.WriteString("# HELP yijie_process_heap_alloc_bytes Current Go heap allocated bytes.\n")
+	b.WriteString("# TYPE yijie_process_heap_alloc_bytes gauge\n")
+	fmt.Fprintf(&b, "yijie_process_heap_alloc_bytes %d\n", ms.HeapAlloc)
+	_, _ = io.WriteString(w, b.String())
 }
 
 func (s *Server) computeFirstByteP50(ctx context.Context) int64 {
@@ -782,15 +1009,15 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var (
-		lid, ityp, title, orig, overview, tmdbID, imdbID, genresJSON, lockedJSON, nfoPath, poster, scStat, scErr, cat, uat string
-		year, sea, ep, miss                                                                                               int
-		ticks                                                                                                             int64
+		lid, ityp, title, orig, overview, tmdbID, doubanID, imdbID, genresJSON, lockedJSON, nfoPath, poster, scStat, scErr, cat, uat string
+		year, sea, ep, miss                                                                                                         int
+		ticks                                                                                                                       int64
 	)
 	err := s.db.QueryRowContext(r.Context(), `
 		SELECT library_id, type, title, original_title, overview, COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
-		       runtime_ticks, tmdb_id, imdb_id, genres_json, locked_fields_json, nfo_path, poster_path, scrape_status, scrape_error, missing, created_at, updated_at
+		       runtime_ticks, tmdb_id, COALESCE(douban_id,''), imdb_id, genres_json, locked_fields_json, nfo_path, poster_path, scrape_status, scrape_error, missing, created_at, updated_at
 		FROM media_items WHERE id = ?
-	`, id).Scan(&lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &imdbID, &genresJSON, &lockedJSON, &nfoPath, &poster, &scStat, &scErr, &miss, &cat, &uat)
+	`, id).Scan(&lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &doubanID, &imdbID, &genresJSON, &lockedJSON, &nfoPath, &poster, &scStat, &scErr, &miss, &cat, &uat)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "条目不存在")
 		return
@@ -845,7 +1072,7 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig,
 		"overview": overview, "year": year, "season_number": sea, "episode_number": ep,
-		"runtime_ticks": ticks, "tmdb_id": tmdbID, "imdb_id": imdbID, "genres": genres,
+		"runtime_ticks": ticks, "tmdb_id": tmdbID, "douban_id": doubanID, "imdb_id": imdbID, "genres": genres,
 		"locked_fields": locked, "nfo_path": nfoPath, "has_poster": poster != "",
 		"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
 		"sources": sources, "subtitles": subtitles, "thumbnails": thumbsList, "created_at": cat, "updated_at": uat,
@@ -903,11 +1130,12 @@ func (s *Server) handleEditItemMetadata(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleScrapeItem(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		ExternalID      string `json:"external_id"`
+		Provider        string `json:"provider"`
 		ForceRemote     bool   `json:"force_remote"`
 		OverwriteLocked bool   `json:"overwrite_locked"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if err := s.scr.ScrapeItem(r.Context(), r.PathValue("id"), req.ExternalID, req.ForceRemote || req.ExternalID != "", req.OverwriteLocked); err != nil {
+	if err := s.scr.ScrapeItemWithProvider(r.Context(), r.PathValue("id"), req.ExternalID, req.Provider, req.ForceRemote || req.ExternalID != "", req.OverwriteLocked); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
@@ -917,12 +1145,61 @@ func (s *Server) handleScrapeItem(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleScrapeSearch(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query().Get("q")
 	mediaType := r.URL.Query().Get("type")
-	cands, err := s.scr.Search(r.Context(), q, 0, mediaType)
+	provider := r.URL.Query().Get("provider")
+	cands, err := s.scr.SearchWithProvider(r.Context(), q, 0, mediaType, provider)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, cands)
+}
+
+func (s *Server) handleScrapeTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider      string `json:"provider"`
+		Query         string `json:"query"`
+		TMDBAPIKey    string `json:"tmdb_api_key"`
+		TMDBBaseURL   string `json:"tmdb_base_url"`
+		DoubanCookie  string `json:"douban_cookie"`
+		DoubanBaseURL string `json:"douban_base_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	cfgSnap := s.cfg.Get()
+	if strings.TrimSpace(req.TMDBAPIKey) != "" && req.TMDBAPIKey != "********" {
+		cfgSnap.TMDBAPIKey = strings.TrimSpace(req.TMDBAPIKey)
+	}
+	if strings.TrimSpace(req.TMDBBaseURL) != "" {
+		cfgSnap.TMDBBaseURL = strings.TrimSpace(req.TMDBBaseURL)
+	}
+	if strings.TrimSpace(req.DoubanCookie) != "" && req.DoubanCookie != "********" {
+		cfgSnap.DoubanCookie = strings.TrimSpace(req.DoubanCookie)
+	}
+	if strings.TrimSpace(req.DoubanBaseURL) != "" {
+		cfgSnap.DoubanBaseURL = strings.TrimSpace(req.DoubanBaseURL)
+	}
+	start := time.Now()
+	cands, err := scraper.TestProvider(r.Context(), cfgSnap, req.Provider, req.Query)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sampleTitle, sampleID := "", ""
+	if len(cands) > 0 {
+		sampleTitle = cands[0].Title
+		sampleID = cands[0].ExternalID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"provider":     strings.ToLower(strings.TrimSpace(req.Provider)),
+		"count":        len(cands),
+		"sample_title": sampleTitle,
+		"sample_id":    sampleID,
+		"latency_ms":   latency,
+	})
 }
 
 // --- Watch & Organize ---
@@ -1084,7 +1361,86 @@ func (s *Server) handleListPlugins(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, list)
 }
 
+const maxPluginUploadBytes int64 = 256 << 20
+
+func pluginArchiveExt(filename string) string {
+	lower := strings.ToLower(strings.TrimSpace(filename))
+	switch {
+	case strings.HasSuffix(lower, ".tar.gz"):
+		return ".tar.gz"
+	case strings.HasSuffix(lower, ".tgz"):
+		return ".tgz"
+	case strings.HasSuffix(lower, ".zip"):
+		return ".zip"
+	default:
+		return ""
+	}
+}
+
+func saveUploadedPluginArchive(w http.ResponseWriter, r *http.Request) (string, func(), error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxPluginUploadBytes)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		return "", nil, fmt.Errorf("解析上传表单失败（单文件上限 256MB）: %w", err)
+	}
+	file, hdr, err := r.FormFile("file")
+	if err != nil {
+		file, hdr, err = r.FormFile("archive")
+		if err != nil {
+			return "", nil, fmt.Errorf("请上传插件安装包文件（表单字段 file）")
+		}
+	}
+	defer file.Close()
+
+	ext := pluginArchiveExt(hdr.Filename)
+	if ext == "" {
+		return "", nil, fmt.Errorf("不支持的插件包格式 %q，仅支持 .tar.gz / .tgz / .zip", hdr.Filename)
+	}
+
+	tmp, err := os.CreateTemp("", "yijie-plugin-upload-*"+ext)
+	if err != nil {
+		return "", nil, fmt.Errorf("创建临时上传文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+
+	written, copyErr := io.Copy(tmp, io.LimitReader(file, maxPluginUploadBytes+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("写入插件安装包失败: %w", copyErr)
+	}
+	if closeErr != nil {
+		cleanup()
+		return "", nil, fmt.Errorf("关闭临时文件失败: %w", closeErr)
+	}
+	if written == 0 {
+		cleanup()
+		return "", nil, fmt.Errorf("上传的插件安装包为空")
+	}
+	if written > maxPluginUploadBytes {
+		cleanup()
+		return "", nil, fmt.Errorf("插件安装包超过 256MB 大小限制")
+	}
+	return tmpPath, cleanup, nil
+}
+
 func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		tmpPath, cleanup, err := saveUploadedPluginArchive(w, r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		defer cleanup()
+		rec, err := s.plugins.InstallFromArchive(r.Context(), tmpPath)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusCreated, rec)
+		return
+	}
+
 	var req struct {
 		ArchivePath string          `json:"archive_path"`
 		BinaryPath  string          `json:"binary_path"`
@@ -1112,6 +1468,21 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpgradePlugin(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
+		tmpPath, cleanup, err := saveUploadedPluginArchive(w, r)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		defer cleanup()
+		if err := s.plugins.UpgradeFromArchive(r.Context(), id, tmpPath); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+
 	var req struct {
 		ArchivePath string          `json:"archive_path"`
 		BinaryPath  string          `json:"binary_path"`
@@ -1188,6 +1559,121 @@ func (s *Server) handleSetPluginConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func cleanVirtualDirPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "/" {
+		return "/"
+	}
+	parts := strings.Split(trimmed, "/")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if p == ".." {
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(out) == 0 {
+		return "/"
+	}
+	return "/" + strings.Join(out, "/")
+}
+
+func parentVirtualDirPath(clean string) string {
+	if clean == "/" {
+		return ""
+	}
+	idx := strings.LastIndexByte(clean, '/')
+	if idx <= 0 {
+		return "/"
+	}
+	return clean[:idx]
+}
+
+func (s *Server) handleBrowsePluginDirs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	cli, err := s.plugins.GetClient(id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "插件未运行，请先启用插件并确保配置有效")
+		return
+	}
+	target := cleanVirtualDirPath(r.URL.Query().Get("path"))
+	resp, err := cli.ListDir(r.Context(), plugin.ListDirRequest{
+		Path:     target,
+		PageSize: 500,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	type dirItem struct {
+		Name   string `json:"name"`
+		Path   string `json:"path"`
+		FileID string `json:"file_id,omitempty"`
+	}
+	entries := make([]dirItem, 0)
+	for _, e := range resp.Entries {
+		if !e.IsDir || strings.TrimSpace(e.Name) == "" {
+			continue
+		}
+		childPath := "/" + strings.TrimPrefix(e.Name, "/")
+		if target != "/" {
+			childPath = target + "/" + strings.TrimPrefix(e.Name, "/")
+		}
+		entries = append(entries, dirItem{
+			Name:   e.Name,
+			Path:   cleanVirtualDirPath(childPath),
+			FileID: e.FileID,
+		})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":    target,
+		"parent":  parentVirtualDirPath(target),
+		"entries": entries,
+	})
+}
+
+func (s *Server) handleStartPluginQRAuth(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var req struct {
+		App string `json:"app"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	resp, err := s.plugins.StartQRAuth(r.Context(), id, req.App)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handlePollPluginQRAuth(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	if sessionID == "" {
+		writeErr(w, http.StatusBadRequest, "缺少 session_id")
+		return
+	}
+	resp, err := s.plugins.PollQRAuth(r.Context(), id, sessionID)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleGetPluginLogs(w http.ResponseWriter, r *http.Request) {
@@ -1406,18 +1892,36 @@ func (s *Server) handleStopTranscodeSession(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	c := s.cfg.Get()
-	// SEC-02: mask TMDB API key in GET response.
+	// SEC-02: mask TMDB API key & Douban cookie in GET response.
 	maskedKey := ""
 	if c.TMDBAPIKey != "" {
 		maskedKey = "********"
 	}
+	maskedDoubanCookie := ""
+	if c.DoubanCookie != "" {
+		maskedDoubanCookie = "********"
+	}
+	primaryProv := c.ScrapePrimaryProvider
+	if primaryProv == "" {
+		primaryProv = "tmdb"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server_id":                c.ServerID,
-		"server_name":              c.ServerName,
-		"language":                 c.Language,
-		"has_tmdb_api_key":         c.TMDBAPIKey != "",
-		"tmdb_api_key_masked":      maskedKey,
-		"metadata_languages":       c.MetadataLanguages,
+		"server_id":                      c.ServerID,
+		"server_name":                    c.ServerName,
+		"language":                       c.Language,
+		"media_dirs":                     nonNilStrings(c.MediaDirs),
+		"scrape_primary_provider":        primaryProv,
+		"scrape_fallback_enabled":        c.ScrapeFallbackEnabled,
+		"enable_tmdb":                    c.EnableTMDB,
+		"has_tmdb_api_key":               c.TMDBAPIKey != "",
+		"tmdb_api_key_masked":            maskedKey,
+		"tmdb_base_url":                  c.TMDBBaseURL,
+		"tmdb_image_base_url":            c.TMDBImageBaseURL,
+		"enable_douban":                  c.EnableDouban,
+		"has_douban_cookie":              c.DoubanCookie != "",
+		"douban_cookie_masked":           maskedDoubanCookie,
+		"douban_base_url":                c.DoubanBaseURL,
+		"metadata_languages":             c.MetadataLanguages,
 		"min_free_space_mb":        c.MinFreeSpaceMB,
 		"watch_stable_seconds":     c.WatchStableSeconds,
 		"watch_min_size_mb":        c.WatchMinSizeMB,
@@ -1458,9 +1962,18 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		ServerName              *string  `json:"server_name"`
-		Language                *string  `json:"language"`
-		TMDBAPIKey              *string  `json:"tmdb_api_key"`
+		ServerName              *string   `json:"server_name"`
+		Language                *string   `json:"language"`
+		MediaDirs               *[]string `json:"media_dirs"`
+		ScrapePrimaryProvider   *string   `json:"scrape_primary_provider"`
+		ScrapeFallbackEnabled   *bool     `json:"scrape_fallback_enabled"`
+		EnableTMDB              *bool     `json:"enable_tmdb"`
+		TMDBAPIKey              *string   `json:"tmdb_api_key"`
+		TMDBBaseURL             *string   `json:"tmdb_base_url"`
+		TMDBImageBaseURL        *string   `json:"tmdb_image_base_url"`
+		EnableDouban            *bool     `json:"enable_douban"`
+		DoubanCookie            *string   `json:"douban_cookie"`
+		DoubanBaseURL           *string   `json:"douban_base_url"`
 		MetadataLanguages       []string `json:"metadata_languages"`
 		MinFreeSpaceMB          *int64   `json:"min_free_space_mb"`
 		WatchStableSeconds      *int     `json:"watch_stable_seconds"`
@@ -1492,9 +2005,47 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if req.Language != nil && *req.Language != "" {
 			c.Language = *req.Language
 		}
+		if req.MediaDirs != nil {
+			dirs := normalizeMediaDirs(*req.MediaDirs, "")
+			for _, d := range dirs {
+				if err := library.ValidateDirAccessible(d, false); err != nil {
+					return err
+				}
+			}
+			c.MediaDirs = dirs
+		}
+		if req.ScrapePrimaryProvider != nil && strings.TrimSpace(*req.ScrapePrimaryProvider) != "" {
+			sp := strings.ToLower(strings.TrimSpace(*req.ScrapePrimaryProvider))
+			if sp != "tmdb" && sp != "douban" {
+				return fmt.Errorf("不支持的主刮削源: %s", sp)
+			}
+			c.ScrapePrimaryProvider = sp
+		}
+		if req.ScrapeFallbackEnabled != nil {
+			c.ScrapeFallbackEnabled = *req.ScrapeFallbackEnabled
+		}
+		if req.EnableTMDB != nil {
+			c.EnableTMDB = *req.EnableTMDB
+		}
 		if req.TMDBAPIKey != nil && *req.TMDBAPIKey != "********" {
 			c.TMDBAPIKey = strings.TrimSpace(*req.TMDBAPIKey)
 			s.scr.ResumeAutoScrape()
+		}
+		if req.TMDBBaseURL != nil {
+			c.TMDBBaseURL = strings.TrimSpace(*req.TMDBBaseURL)
+		}
+		if req.TMDBImageBaseURL != nil {
+			c.TMDBImageBaseURL = strings.TrimSpace(*req.TMDBImageBaseURL)
+		}
+		if req.EnableDouban != nil {
+			c.EnableDouban = *req.EnableDouban
+		}
+		if req.DoubanCookie != nil && *req.DoubanCookie != "********" {
+			c.DoubanCookie = strings.TrimSpace(*req.DoubanCookie)
+			s.scr.ResumeAutoScrape()
+		}
+		if req.DoubanBaseURL != nil {
+			c.DoubanBaseURL = strings.TrimSpace(*req.DoubanBaseURL)
 		}
 		if len(req.MetadataLanguages) > 0 {
 			c.MetadataLanguages = req.MetadataLanguages
@@ -1586,9 +2137,6 @@ func (s *Server) handleGetSystemLogs(w http.ResponseWriter, _ *http.Request) {
 	if len(allLines) > 150 {
 		allLines = allLines[len(allLines)-150:]
 	}
-	for i := range allLines {
-		allLines[i] = telemetry.RedactURLsInText(allLines[i])
-	}
 	writeJSON(w, http.StatusOK, map[string]any{"lines": allLines})
 }
 
@@ -1634,7 +2182,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		"verified":    true,
 		"backup_path": bakPath,
 		"target_db":   s.cfg.DBPath(),
-		"message":     "备份完整性检查通过。出于安全考虑，请先停止 yijie 服务进程，再恢复该备份副本并配合原配置/密钥启动目标版本。",
+		"message":     "备份完整性检查通过。出于安全考虑，请先停止 YiJie 服务进程，再恢复该备份副本并配合原配置/密钥启动目标版本。",
 	})
 }
 

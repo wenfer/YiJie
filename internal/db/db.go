@@ -222,26 +222,60 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 		outcome.PreUpgradeBackupPath = bakPath
 	}
 
+	ctx := context.Background()
 	for _, m := range pending {
-		tx, err := d.Begin()
+		conn, err := d.Conn(ctx)
 		if err != nil {
+			d.tryRollbackToPreBackup(&outcome)
+			return outcome, fmt.Errorf("acquire conn for migration %d: %w", m.Version, err)
+		}
+		disableFK := strings.Contains(strings.ToUpper(m.SQL), "PRAGMA FOREIGN_KEYS = OFF") || strings.Contains(strings.ToUpper(m.SQL), "PRAGMA FOREIGN_KEYS=OFF")
+		if disableFK {
+			if _, fkErr := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); fkErr != nil {
+				_ = conn.Close()
+				d.tryRollbackToPreBackup(&outcome)
+				return outcome, fmt.Errorf("disable foreign_keys for migration %d: %w", m.Version, fkErr)
+			}
+		}
+		tx, err := conn.BeginTx(ctx, nil)
+		if err != nil {
+			if disableFK {
+				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+			}
+			_ = conn.Close()
 			d.tryRollbackToPreBackup(&outcome)
 			return outcome, fmt.Errorf("begin migration %d: %w", m.Version, err)
 		}
-		if _, err := tx.Exec(m.SQL); err != nil {
+		if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
 			_ = tx.Rollback()
+			if disableFK {
+				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+			}
+			_ = conn.Close()
 			d.tryRollbackToPreBackup(&outcome)
 			return outcome, fmt.Errorf("exec migration %s: %w", m.Name, err)
 		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.Version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.Version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			_ = tx.Rollback()
+			if disableFK {
+				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+			}
+			_ = conn.Close()
 			d.tryRollbackToPreBackup(&outcome)
 			return outcome, fmt.Errorf("record migration %d: %w", m.Version, err)
 		}
 		if err := tx.Commit(); err != nil {
+			if disableFK {
+				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+			}
+			_ = conn.Close()
 			d.tryRollbackToPreBackup(&outcome)
 			return outcome, fmt.Errorf("commit migration %d: %w", m.Version, err)
 		}
+		if disableFK {
+			_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
+		}
+		_ = conn.Close()
 		outcome.AppliedVersions = append(outcome.AppliedVersions, m.Version)
 	}
 

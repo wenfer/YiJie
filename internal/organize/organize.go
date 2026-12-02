@@ -53,40 +53,42 @@ type WatchDir struct {
 }
 
 type OrganizeTask struct {
-	ID            string  `json:"id"`
-	WatchDirID    string  `json:"watch_dir_id"`
-	SourcePath    string  `json:"source_path"`
-	SourceSize    int64   `json:"source_size"`
-	SourceMtime   int64   `json:"source_mtime"`
-	ParsedTitle   string  `json:"parsed_title"`
-	ParsedYear    int     `json:"parsed_year,omitempty"`
-	ParsedType    string  `json:"parsed_type"`
-	ParsedSeason  int     `json:"parsed_season,omitempty"`
-	ParsedEpisode int     `json:"parsed_episode,omitempty"`
-	Confidence    float64 `json:"confidence"`
-	PlannedMode   string  `json:"planned_mode"`
-	ActualMode    string  `json:"actual_mode,omitempty"`
-	TargetPath    string  `json:"target_path"`
-	Status        string  `json:"status"`
-	Reason        string  `json:"reason,omitempty"`
-	RolledBackAt  string  `json:"rolled_back_at,omitempty"`
-	CreatedAt     string  `json:"created_at"`
-	UpdatedAt     string  `json:"updated_at"`
+	ID                string  `json:"id"`
+	WatchDirID        string  `json:"watch_dir_id"`
+	SourcePath        string  `json:"source_path"`
+	SourceSize        int64   `json:"source_size"`
+	SourceMtime       int64   `json:"source_mtime"`
+	ParsedTitle       string  `json:"parsed_title"`
+	ParsedYear        int     `json:"parsed_year,omitempty"`
+	ParsedType        string  `json:"parsed_type"`
+	ParsedSeason      int     `json:"parsed_season,omitempty"`
+	ParsedEpisode     int     `json:"parsed_episode,omitempty"`
+	Confidence        float64 `json:"confidence"`
+	PlannedMode       string  `json:"planned_mode"`
+	ActualMode        string  `json:"actual_mode,omitempty"`
+	TargetPath        string  `json:"target_path"`
+	TargetLibraryName string  `json:"target_library_name,omitempty"`
+	Status            string  `json:"status"`
+	Reason            string  `json:"reason,omitempty"`
+	RolledBackAt      string  `json:"rolled_back_at,omitempty"`
+	CreatedAt         string  `json:"created_at"`
+	UpdatedAt         string  `json:"updated_at"`
 }
 
 type PreviewItem struct {
-	SourcePath    string  `json:"source_path"`
-	TargetPath    string  `json:"target_path"`
-	PlannedMode   string  `json:"planned_mode"`
-	ParsedTitle   string  `json:"parsed_title"`
-	ParsedYear    int     `json:"parsed_year,omitempty"`
-	ParsedType    string  `json:"parsed_type"`
-	ParsedSeason  int     `json:"parsed_season,omitempty"`
-	ParsedEpisode int     `json:"parsed_episode,omitempty"`
-	Confidence    float64 `json:"confidence"`
-	NeedsConfirm  bool    `json:"needs_confirm"`
-	Conflict      bool    `json:"conflict"`
-	Reason        string  `json:"reason,omitempty"`
+	SourcePath        string  `json:"source_path"`
+	TargetPath        string  `json:"target_path"`
+	TargetLibraryName string  `json:"target_library_name,omitempty"`
+	PlannedMode       string  `json:"planned_mode"`
+	ParsedTitle       string  `json:"parsed_title"`
+	ParsedYear        int     `json:"parsed_year,omitempty"`
+	ParsedType        string  `json:"parsed_type"`
+	ParsedSeason      int     `json:"parsed_season,omitempty"`
+	ParsedEpisode     int     `json:"parsed_episode,omitempty"`
+	Confidence        float64 `json:"confidence"`
+	NeedsConfirm      bool    `json:"needs_confirm"`
+	Conflict          bool    `json:"conflict"`
+	Reason            string  `json:"reason,omitempty"`
 }
 
 type stabilityEntry struct {
@@ -129,7 +131,11 @@ func (s *Service) SetOnNewItems(fn func(ctx context.Context, itemIDs []string)) 
 func (s *Service) CreateWatchDir(ctx context.Context, wd WatchDir) (*WatchDir, error) {
 	wd.Name = strings.TrimSpace(wd.Name)
 	wd.SourcePath = filepath.Clean(strings.TrimSpace(wd.SourcePath))
-	wd.TargetRootPath = filepath.Clean(strings.TrimSpace(wd.TargetRootPath))
+	wd.TargetRootPath = strings.TrimSpace(wd.TargetRootPath)
+	wd.TargetLibraryID = strings.TrimSpace(wd.TargetLibraryID)
+	if wd.TargetRootPath != "" {
+		wd.TargetRootPath = filepath.Clean(wd.TargetRootPath)
+	}
 	if wd.Name == "" {
 		return nil, errors.New("watch directory name required")
 	}
@@ -139,8 +145,15 @@ func (s *Service) CreateWatchDir(ctx context.Context, wd WatchDir) (*WatchDir, e
 	if err := library.ValidateDirAccessible(wd.SourcePath, wd.Mode == ModeMove); err != nil {
 		return nil, fmt.Errorf("监控目录校验失败: %w", err)
 	}
-	if err := library.ValidateDirAccessible(wd.TargetRootPath, true); err != nil {
-		return nil, fmt.Errorf("目标媒体库目录校验失败: %w", err)
+	if wd.TargetRootPath != "" {
+		if err := library.ValidateDirAccessible(wd.TargetRootPath, true); err != nil {
+			return nil, fmt.Errorf("目标媒体库目录校验失败: %w", err)
+		}
+		if wd.TargetLibraryID == "" {
+			if matched, _, ok := s.resolveLibraryForPath(ctx, wd.TargetRootPath); ok {
+				wd.TargetLibraryID = matched.ID
+			}
+		}
 	}
 	if wd.MinSizeMB <= 0 {
 		wd.MinSizeMB = s.cfg.Get().WatchMinSizeMB
@@ -281,7 +294,14 @@ func (s *Service) hasProcessedTask(ctx context.Context, path string, size, mtime
 
 func (s *Service) createOrganizeTask(ctx context.Context, wd WatchDir, srcPath string, size, mtime int64) (*OrganizeTask, error) {
 	parsed := mediautil.ParseFilename(srcPath)
-	targetPath, err := BuildTargetPath(wd.TargetRootPath, wd.NamingTemplate, srcPath, parsed)
+	targetRoot, matchedLib, rErr := s.resolveTargetRootAndLib(ctx, wd, parsed)
+	var targetPath string
+	var err error
+	if rErr == nil {
+		targetPath, err = BuildTargetPath(targetRoot, wd.NamingTemplate, srcPath, parsed)
+	} else {
+		err = rErr
+	}
 	status := "pending"
 	reason := ""
 	if err != nil {
@@ -307,31 +327,36 @@ func (s *Service) createOrganizeTask(ctx context.Context, wd WatchDir, srcPath s
 		epArg = parsed.Episode
 	}
 
-	_, err = s.db.ExecContext(ctx, `
+	_, dbErr := s.db.ExecContext(ctx, `
 		INSERT INTO organize_tasks(id, watch_dir_id, source_path, source_size, source_mtime, parsed_title, parsed_year, parsed_type, parsed_season, parsed_episode, confidence, planned_mode, target_path, status, reason, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, id, wd.ID, srcPath, size, mtime, parsed.Title, yearArg, parsed.Type, seaArg, epArg, parsed.Confidence, string(wd.Mode), targetPath, status, reason, now, now)
-	if err != nil {
-		return nil, err
+	if dbErr != nil {
+		return nil, dbErr
+	}
+	libName := ""
+	if matchedLib != nil {
+		libName = matchedLib.Name
 	}
 	return &OrganizeTask{
-		ID:            id,
-		WatchDirID:    wd.ID,
-		SourcePath:    srcPath,
-		SourceSize:    size,
-		SourceMtime:   mtime,
-		ParsedTitle:   parsed.Title,
-		ParsedYear:    parsed.Year,
-		ParsedType:    parsed.Type,
-		ParsedSeason:  parsed.Season,
-		ParsedEpisode: parsed.Episode,
-		Confidence:    parsed.Confidence,
-		PlannedMode:   string(wd.Mode),
-		TargetPath:    targetPath,
-		Status:        status,
-		Reason:        reason,
-		CreatedAt:     now,
-		UpdatedAt:     now,
+		ID:                id,
+		WatchDirID:        wd.ID,
+		SourcePath:        srcPath,
+		SourceSize:        size,
+		SourceMtime:       mtime,
+		ParsedTitle:       parsed.Title,
+		ParsedYear:        parsed.Year,
+		ParsedType:        parsed.Type,
+		ParsedSeason:      parsed.Season,
+		ParsedEpisode:     parsed.Episode,
+		Confidence:        parsed.Confidence,
+		PlannedMode:       string(wd.Mode),
+		TargetPath:        targetPath,
+		TargetLibraryName: libName,
+		Status:            status,
+		Reason:            reason,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}, nil
 }
 
@@ -355,7 +380,14 @@ func (s *Service) PreviewWatchDir(ctx context.Context, watchDirID string) ([]Pre
 			return nil
 		}
 		parsed := mediautil.ParseFilename(path)
-		target, bErr := BuildTargetPath(wd.TargetRootPath, wd.NamingTemplate, path, parsed)
+		targetRoot, matchedLib, rErr := s.resolveTargetRootAndLib(ctx, *wd, parsed)
+		var target string
+		var bErr error
+		if rErr != nil {
+			bErr = rErr
+		} else {
+			target, bErr = BuildTargetPath(targetRoot, wd.NamingTemplate, path, parsed)
+		}
 		conflict := false
 		reason := parsed.Reason
 		if bErr != nil {
@@ -364,19 +396,24 @@ func (s *Service) PreviewWatchDir(ctx context.Context, watchDirID string) ([]Pre
 			conflict = true
 			reason = "目标已存在"
 		}
+		libName := ""
+		if matchedLib != nil {
+			libName = matchedLib.Name
+		}
 		out = append(out, PreviewItem{
-			SourcePath:    path,
-			TargetPath:    target,
-			PlannedMode:   string(wd.Mode),
-			ParsedTitle:   parsed.Title,
-			ParsedYear:    parsed.Year,
-			ParsedType:    parsed.Type,
-			ParsedSeason:  parsed.Season,
-			ParsedEpisode: parsed.Episode,
-			Confidence:    parsed.Confidence,
-			NeedsConfirm:  parsed.Ambiguous || parsed.Confidence < 0.6,
-			Conflict:      conflict,
-			Reason:        reason,
+			SourcePath:        path,
+			TargetPath:        target,
+			TargetLibraryName: libName,
+			PlannedMode:       string(wd.Mode),
+			ParsedTitle:       parsed.Title,
+			ParsedYear:        parsed.Year,
+			ParsedType:        parsed.Type,
+			ParsedSeason:      parsed.Season,
+			ParsedEpisode:     parsed.Episode,
+			Confidence:        parsed.Confidence,
+			NeedsConfirm:      parsed.Ambiguous || parsed.Confidence < 0.6,
+			Conflict:          conflict,
+			Reason:            reason,
 		})
 		return nil
 	})
@@ -403,7 +440,11 @@ func (s *Service) ConfirmTask(ctx context.Context, taskID, title string, year, s
 		Season:  season,
 		Episode: episode,
 	}
-	target, err := BuildTargetPath(wd.TargetRootPath, wd.NamingTemplate, t.SourcePath, parsed)
+	targetRoot, _, rErr := s.resolveTargetRootAndLib(ctx, *wd, parsed)
+	if rErr != nil {
+		return nil, rErr
+	}
+	target, err := BuildTargetPath(targetRoot, wd.NamingTemplate, t.SourcePath, parsed)
 	if err != nil {
 		return nil, err
 	}
@@ -441,8 +482,13 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 		return s.failTask(ctx, taskID, fmt.Sprintf("源文件不可访问: %v", err))
 	}
 
+	targetRoot, targetLibID := s.resolveRootAndLibraryForTarget(ctx, *wd, t.TargetPath)
+	if targetRoot == "" {
+		return s.failTask(ctx, taskID, "未找到匹配的媒体库目标根目录，请先在「媒体库」中配置对应目录")
+	}
+
 	// Strict path containment check (D17 / FR-04).
-	if err := ensureInsideRoot(wd.TargetRootPath, t.TargetPath); err != nil {
+	if err := ensureInsideRoot(targetRoot, t.TargetPath); err != nil {
 		return s.failTask(ctx, taskID, err.Error())
 	}
 
@@ -455,14 +501,14 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 
 	// Check free disk space >= MinFreeSpaceMB (+ source size for copy) (EX-14).
 	minFreeBytes := uint64(s.cfg.Get().MinFreeSpaceMB) * 1024 * 1024
-	if freeBytes, err := s.freeFn(wd.TargetRootPath); err == nil {
+	if freeBytes, err := s.freeFn(targetRoot); err == nil {
 		needed := minFreeBytes
 		if Mode(t.PlannedMode) != ModeHardlink {
 			needed += uint64(srcInfo.Size())
 		}
 		if freeBytes < needed {
 			if s.events != nil {
-				s.events.RecordAlert(ctx, "error", "organize", "DISK_LOW", fmt.Sprintf("目标目录 %s 可用空间不足，暂停整理", wd.TargetRootPath))
+				s.events.RecordAlert(ctx, "error", "organize", "DISK_LOW", fmt.Sprintf("目标目录 %s 可用空间不足，暂停整理", targetRoot))
 			}
 			return s.failTask(ctx, taskID, "磁盘可用空间不足（EX-14）")
 		}
@@ -472,7 +518,7 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 		return s.failTask(ctx, taskID, fmt.Sprintf("创建目标目录失败: %v", err))
 	}
 	// Re-verify symlink containment after MkdirAll before writing (V0.1-BLOCK-01).
-	if err := ensureInsideRoot(wd.TargetRootPath, t.TargetPath); err != nil {
+	if err := ensureInsideRoot(targetRoot, t.TargetPath); err != nil {
 		return s.failTask(ctx, taskID, err.Error())
 	}
 
@@ -543,8 +589,8 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 			"rolled_back": false,
 		})
 	}
-	if s.libSvc != nil && wd.TargetLibraryID != "" {
-		if sum, sErr := s.libSvc.ScanLibrary(ctx, wd.TargetLibraryID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
+	if s.libSvc != nil && targetLibID != "" {
+		if sum, sErr := s.libSvc.ScanLibrary(ctx, targetLibID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
 			s.onNewItems(ctx, sum.NewItemIDs)
 		}
 	}
@@ -593,7 +639,11 @@ func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTas
 	if err != nil {
 		return nil, err
 	}
-	if err := ensureInsideRoot(wd.TargetRootPath, t.TargetPath); err != nil {
+	targetRoot, targetLibID := s.resolveRootAndLibraryForTarget(ctx, *wd, t.TargetPath)
+	if targetRoot == "" {
+		return nil, errors.New("未找到匹配的媒体库目标根目录，无法校验回滚路径")
+	}
+	if err := ensureInsideRoot(targetRoot, t.TargetPath); err != nil {
 		return nil, err
 	}
 
@@ -665,12 +715,102 @@ func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTas
 			"rolled_back": true,
 		})
 	}
-	if s.libSvc != nil && wd.TargetLibraryID != "" {
-		if sum, sErr := s.libSvc.ScanLibrary(ctx, wd.TargetLibraryID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
+	if s.libSvc != nil && targetLibID != "" {
+		if sum, sErr := s.libSvc.ScanLibrary(ctx, targetLibID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
 			s.onNewItems(ctx, sum.NewItemIDs)
 		}
 	}
 	return s.GetTask(ctx, taskID)
+}
+
+func (s *Service) resolveLibraryForPath(ctx context.Context, targetPath string) (library.Library, string, bool) {
+	if s.libSvc == nil || strings.TrimSpace(targetPath) == "" {
+		return library.Library{}, "", false
+	}
+	libs, err := s.libSvc.ListLibraries(ctx)
+	if err != nil {
+		return library.Library{}, "", false
+	}
+	cleanTarget := filepath.Clean(targetPath)
+	var bestLib library.Library
+	bestRoot := ""
+	for _, l := range libs {
+		for _, p := range l.Paths {
+			cleanRoot := filepath.Clean(p)
+			if cleanRoot == "" {
+				continue
+			}
+			rel, rErr := filepath.Rel(cleanRoot, cleanTarget)
+			if rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if len(cleanRoot) > len(bestRoot) {
+					bestLib = l
+					bestRoot = cleanRoot
+				}
+			}
+		}
+	}
+	return bestLib, bestRoot, bestRoot != ""
+}
+
+func (s *Service) resolveTargetRootAndLib(ctx context.Context, wd WatchDir, parsed mediautil.ParsedMedia) (string, *library.Library, error) {
+	wantType := library.TypeMovie
+	typeLabel := "电影"
+	if parsed.Type == "Episode" {
+		wantType = library.TypeSeries
+		typeLabel = "剧集"
+	}
+
+	if wd.TargetRootPath != "" {
+		cleanRoot := filepath.Clean(wd.TargetRootPath)
+		if matched, _, ok := s.resolveLibraryForPath(ctx, cleanRoot); ok {
+			return cleanRoot, &matched, nil
+		}
+		if s.libSvc != nil {
+			if libs, err := s.libSvc.ListLibraries(ctx); err == nil {
+				for _, l := range libs {
+					if l.Type != wantType {
+						continue
+					}
+					for _, p := range l.Paths {
+						cleanP := filepath.Clean(p)
+						rel, rErr := filepath.Rel(cleanRoot, cleanP)
+						if rErr == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+							libCopy := l
+							return cleanP, &libCopy, nil
+						}
+					}
+				}
+			}
+		}
+		return cleanRoot, nil, nil
+	}
+
+	if s.libSvc == nil {
+		return "", nil, errors.New("未配置媒体库服务，无法自动归类")
+	}
+	libs, err := s.libSvc.ListLibraries(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	for _, candidateType := range []library.LibraryType{wantType, library.TypeOther} {
+		for _, l := range libs {
+			if l.Type == candidateType && len(l.Paths) > 0 && strings.TrimSpace(l.Paths[0]) != "" {
+				libCopy := l
+				return filepath.Clean(l.Paths[0]), &libCopy, nil
+			}
+		}
+	}
+	return "", nil, fmt.Errorf("未在「媒体库」中配置%s目录，请先在媒体库添加对应路径", typeLabel)
+}
+
+func (s *Service) resolveRootAndLibraryForTarget(ctx context.Context, wd WatchDir, targetPath string) (string, string) {
+	if matched, matchedRoot, ok := s.resolveLibraryForPath(ctx, targetPath); ok {
+		return matchedRoot, matched.ID
+	}
+	if wd.TargetRootPath != "" {
+		return filepath.Clean(wd.TargetRootPath), wd.TargetLibraryID
+	}
+	return "", wd.TargetLibraryID
 }
 
 func (s *Service) ListTasks(ctx context.Context, status string, limit int) ([]OrganizeTask, error) {
@@ -695,6 +835,9 @@ func (s *Service) ListTasks(ctx context.Context, status string, limit int) ([]Or
 	for rows.Next() {
 		var t OrganizeTask
 		if err := rows.Scan(&t.ID, &t.WatchDirID, &t.SourcePath, &t.SourceSize, &t.SourceMtime, &t.ParsedTitle, &t.ParsedYear, &t.ParsedType, &t.ParsedSeason, &t.ParsedEpisode, &t.Confidence, &t.PlannedMode, &t.ActualMode, &t.TargetPath, &t.Status, &t.Reason, &t.RolledBackAt, &t.CreatedAt, &t.UpdatedAt); err == nil {
+			if lib, _, ok := s.resolveLibraryForPath(ctx, t.TargetPath); ok {
+				t.TargetLibraryName = lib.Name
+			}
 			out = append(out, t)
 		}
 	}
@@ -709,6 +852,9 @@ func (s *Service) GetTask(ctx context.Context, id string) (*OrganizeTask, error)
 	`, id).Scan(&t.ID, &t.WatchDirID, &t.SourcePath, &t.SourceSize, &t.SourceMtime, &t.ParsedTitle, &t.ParsedYear, &t.ParsedType, &t.ParsedSeason, &t.ParsedEpisode, &t.Confidence, &t.PlannedMode, &t.ActualMode, &t.TargetPath, &t.Status, &t.Reason, &t.RolledBackAt, &t.CreatedAt, &t.UpdatedAt)
 	if err != nil {
 		return nil, err
+	}
+	if lib, _, ok := s.resolveLibraryForPath(ctx, t.TargetPath); ok {
+		t.TargetLibraryName = lib.Name
 	}
 	return &t, nil
 }

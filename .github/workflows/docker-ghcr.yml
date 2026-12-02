@@ -1,0 +1,213 @@
+name: Build and Push Docker Images to GHCR
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_number:
+        description: '可选：覆盖本周构建版本号（默认自动按 YY.WW.N 递增）'
+        required: false
+        type: string
+
+concurrency:
+  group: docker-ghcr-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  version:
+    name: Compute YY.WW.N Version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.calc.outputs.version }}
+      image: ${{ steps.calc.outputs.image }}
+      git_commit: ${{ steps.calc.outputs.git_commit }}
+      build_time: ${{ steps.calc.outputs.build_time }}
+    steps:
+      - name: Calculate YY.WW.build version and image name
+        id: calc
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_BUILD_NUM: ${{ inputs.build_number }}
+        run: |
+          set -euo pipefail
+          # YY（ISO 两位年份）.WW（两位周数，按 Asia/Shanghai 时区）
+          YY_WW="$(TZ=Asia/Shanghai date +%g.%V)"
+
+          # GHCR 镜像名全小写：ghcr.io/<owner>/<repo>
+          IMAGE="ghcr.io/$(printf '%s' "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          OWNER="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          PKG="$(printf '%s' "${GITHUB_REPOSITORY#*/}" | tr '[:upper:]' '[:lower:]')"
+          PKG_ENC="$(jq -rn --arg v "${PKG}" '$v|@uri')"
+
+          if [ -n "${INPUT_BUILD_NUM}" ]; then
+            if ! printf '%s' "${INPUT_BUILD_NUM}" | grep -Eq '^[0-9]+$'; then
+              echo "::error::build_number 必须为非负整数，当前值: ${INPUT_BUILD_NUM}"
+              exit 1
+            fi
+            NEXT_NUM="${INPUT_BUILD_NUM}"
+          else
+            MAX_NUM=""
+            # 查询 GHCR 已有版本标签，计算本周下一个自增版本号（兼容组织与个人账户；首次发布 404 时从 1 开始）
+            API_OK=0
+            RESP_FILE="$(mktemp)"
+            for endpoint in \
+              "orgs/${OWNER}/packages/container/${PKG_ENC}/versions?per_page=100" \
+              "users/${OWNER}/packages/container/${PKG_ENC}/versions?per_page=100"; do
+              HTTP_CODE=0
+              if gh api "${endpoint}" > "${RESP_FILE}" 2>/dev/null; then
+                API_OK=1
+                MAX_NUM="$(jq -r --arg prefix "${YY_WW}." '
+                  [.[].metadata.container.tags[]?
+                   | select(startswith($prefix))
+                   | ltrimstr($prefix)
+                   | select(test("^[0-9]+$"))
+                   | tonumber]
+                  | max // 0
+                ' "${RESP_FILE}")"
+                break
+              else
+                # 若包尚未创建（404），从 1 开始
+                if gh api -i "${endpoint}" 2>&1 | grep -qE 'HTTP/[0-9.]+ 404'; then
+                  API_OK=1
+                  MAX_NUM=0
+                fi
+              fi
+            done
+            rm -f "${RESP_FILE}"
+
+            if [ "${API_OK}" -eq 1 ] && [ -n "${MAX_NUM}" ]; then
+              NEXT_NUM=$((MAX_NUM + 1))
+            else
+              echo "::warning::未能查询 GHCR 历史版本，回退使用 github.run_number=${GITHUB_RUN_NUMBER}"
+              NEXT_NUM="${GITHUB_RUN_NUMBER}"
+            fi
+          fi
+
+          VERSION="${YY_WW}.${NEXT_NUM}"
+          GIT_COMMIT="${GITHUB_SHA:0:12}"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "image=${IMAGE}" >> "${GITHUB_OUTPUT}"
+          echo "git_commit=${GIT_COMMIT}" >> "${GITHUB_OUTPUT}"
+          echo "build_time=${BUILD_TIME}" >> "${GITHUB_OUTPUT}"
+
+          echo "Computed image=${IMAGE} version=${VERSION}"
+
+  build:
+    name: Build Native (${{ matrix.arch }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+            platform: linux/amd64
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx (native, no QEMU)
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push native ${{ matrix.platform }} image
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: deploy/Dockerfile
+          platforms: ${{ matrix.platform }}
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ needs.version.outputs.image }}:${{ needs.version.outputs.version }}-${{ matrix.arch }}
+            ${{ github.ref == 'refs/heads/main' && format('{0}:latest-{1}', needs.version.outputs.image, matrix.arch) || '' }}
+          build-args: |
+            APP_VERSION=${{ needs.version.outputs.version }}
+            GIT_COMMIT=${{ needs.version.outputs.git_commit }}
+            BUILD_TIME=${{ needs.version.outputs.build_time }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.version.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.created=${{ needs.version.outputs.build_time }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-${{ matrix.arch }}
+
+      - name: Export image digest (${{ matrix.arch }})
+        run: |
+          mkdir -p /tmp/digests
+          printf '%s' "${{ steps.push.outputs.digest }}" > "/tmp/digests/${{ matrix.arch }}.txt"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.arch }}
+          path: /tmp/digests/${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  manifest:
+    name: Create Multi-Arch Manifest
+    needs: [ version, build ]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@v8
+        with:
+          pattern: digest-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest list
+        env:
+          IMAGE: ${{ needs.version.outputs.image }}
+          VERSION: ${{ needs.version.outputs.version }}
+          IS_MAIN: ${{ github.ref == 'refs/heads/main' }}
+        run: |
+          set -euo pipefail
+          AMD64_DIGEST="$(cat /tmp/digests/amd64.txt)"
+          ARM64_DIGEST="$(cat /tmp/digests/arm64.txt)"
+
+          TAGS=(-t "${IMAGE}:${VERSION}")
+          if [ "${IS_MAIN}" = "true" ]; then
+            TAGS+=(-t "${IMAGE}:latest")
+          fi
+
+          docker buildx imagetools create \
+            "${TAGS[@]}" \
+            "${IMAGE}@${AMD64_DIGEST}" \
+            "${IMAGE}@${ARM64_DIGEST}"
+
+          {
+            echo "### GHCR 镜像已推送"
+            echo "- 版本号：\`${VERSION}\`"
+            echo "- 多架构索引：\`${IMAGE}:${VERSION}\`$([ "${IS_MAIN}" = "true" ] && echo "、\`${IMAGE}:latest\`")"
+            echo "- amd64 原生镜像：\`${IMAGE}:${VERSION}-amd64\` (\`${AMD64_DIGEST}\`)"
+            echo "- arm64 原生镜像：\`${IMAGE}:${VERSION}-arm64\` (\`${ARM64_DIGEST}\`)"
+          } >> "${GITHUB_STEP_SUMMARY}"

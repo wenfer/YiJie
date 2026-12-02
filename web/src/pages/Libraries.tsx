@@ -1,9 +1,17 @@
 import React, { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { api } from '../lib/api'
 import { Skeleton } from '../components/Skeleton'
+import DirPickerModal from '../components/DirPickerModal'
 
 interface Props {
   onSelectItem: (id: string) => void
+}
+
+const LIB_TYPE_LABELS: Record<string, string> = {
+  movie: '电影',
+  series: '剧集',
+  other: '其他',
 }
 
 export default function Libraries({ onSelectItem }: Props) {
@@ -14,9 +22,17 @@ export default function Libraries({ onSelectItem }: Props) {
   const [onlyMissing, setOnlyMissing] = useState(false)
   const [onlyNeedsConfirm, setOnlyNeedsConfirm] = useState(false)
   const [libFilter, setLibFilter] = useState('')
+
+  const [createOpen, setCreateOpen] = useState(false)
   const [newName, setNewName] = useState('')
   const [newType, setNewType] = useState('movie')
-  const [newPaths, setNewPaths] = useState('')
+  const [newPaths, setNewPaths] = useState<string[]>([])
+  const [pathDraft, setPathDraft] = useState('')
+  const [creating, setCreating] = useState(false)
+  const [modalErr, setModalErr] = useState('')
+
+  const [boundDirs, setBoundDirs] = useState<string[]>([])
+  const [pickerOpen, setPickerOpen] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(true)
@@ -24,14 +40,16 @@ export default function Libraries({ onSelectItem }: Props) {
   const load = async () => {
     setLoading(true)
     try {
-      const [l, it, nc] = await Promise.all([
+      const [l, it, nc, sys] = await Promise.all([
         api('/api/v1/libraries'),
         api(`/api/v1/items?library_id=${encodeURIComponent(libFilter)}&missing=${onlyMissing ? '1' : ''}&q=${encodeURIComponent(search)}`),
-        api('/api/v1/organize/tasks?status=needs_confirm')
+        api('/api/v1/organize/tasks?status=needs_confirm'),
+        api('/api/v1/system/settings').catch(() => null)
       ])
       setLibs(l || [])
       setItems(it || [])
       setNeedsConfirmTasks(nc || [])
+      setBoundDirs(Array.isArray(sys?.media_dirs) ? sys.media_dirs : [])
       setErr('')
     } catch (e: any) {
       setErr(e.message)
@@ -48,19 +66,54 @@ export default function Libraries({ onSelectItem }: Props) {
     return () => clearTimeout(timer)
   }, [libs])
 
+  useEffect(() => {
+    if (!createOpen || pickerOpen) return
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCreateOpen(false)
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [createOpen, pickerOpen])
+
+  const addPath = (raw: string) => {
+    const clean = raw.trim()
+    if (!clean) return
+    setNewPaths((prev) => (prev.includes(clean) ? prev : [...prev, clean]))
+  }
+
+  const removePath = (target: string) => {
+    setNewPaths((prev) => prev.filter((p) => p !== target))
+  }
+
+  const openCreateModal = () => {
+    setModalErr('')
+    setCreateOpen(true)
+  }
+
   const createLib = async (e: React.FormEvent) => {
     e.preventDefault()
-    setErr(''); setMsg('')
+    const pendingDraft = pathDraft.trim()
+    const paths = pendingDraft && !newPaths.includes(pendingDraft)
+      ? [...newPaths, pendingDraft]
+      : newPaths
+    if (paths.length === 0) {
+      setModalErr('请至少添加一个媒体库目录路径')
+      return
+    }
+    setCreating(true); setModalErr(''); setErr(''); setMsg('')
     try {
-      const paths = newPaths.split('\n').map(s => s.trim()).filter(Boolean)
       await api('/api/v1/libraries', {
         method: 'POST',
-        body: JSON.stringify({ name: newName, type: newType, paths })
+        body: JSON.stringify({ name: newName.trim(), type: newType, paths })
       })
-      setNewName(''); setNewPaths('')
+      setNewName(''); setNewPaths([]); setPathDraft(''); setCreateOpen(false)
       setMsg('媒体库创建成功')
       load()
-    } catch (e: any) { setErr(e.message) }
+    } catch (e: any) {
+      setModalErr(e.message)
+    } finally {
+      setCreating(false)
+    }
   }
 
   const scanLib = async (id: string) => {
@@ -88,54 +141,57 @@ export default function Libraries({ onSelectItem }: Props) {
 
   return (
     <div>
-      <h1 style={{ marginTop: 0 }}>媒体库</h1>
+      <div className="page-header">
+        <div>
+          <h1 style={{ margin: 0 }}>媒体库</h1>
+          <p className="page-subtitle">配置电影、剧集等媒体库目录与浏览条目，目录归属将同时用于「监控与整理」自动归类。</p>
+        </div>
+        <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
+      </div>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h2 style={{ marginTop: 0 }}>新建媒体库</h2>
-        <form onSubmit={createLib} className="form-grid">
-          <label>名称<input value={newName} onChange={(e) => setNewName(e.target.value)} required /></label>
-          <label>类型
-            <select value={newType} onChange={(e) => setNewType(e.target.value)}>
-              <option value="movie">电影</option>
-              <option value="series">剧集</option>
-              <option value="other">其他</option>
-            </select>
-          </label>
-          <label>目录路径（每行一个绝对路径）
-            <textarea rows={2} value={newPaths} onChange={(e) => setNewPaths(e.target.value)} placeholder="/media/movies" required />
-          </label>
-          <div style={{ display: 'flex', alignItems: 'flex-end' }}>
-            <button type="submit" className="primary">创建媒体库</button>
-          </div>
-        </form>
-      </div>
-
-      <div className="card">
-        <h2 style={{ marginTop: 0 }}>已配置媒体库</h2>
+        <div className="card-header">
+          <h2>已配置媒体库</h2>
+          <span className="tag">{libs.length} 个媒体库</span>
+        </div>
         {libs.length === 0 ? (
-          <div className="empty-state">暂无媒体库，请先创建一个媒体库。</div>
+          <div className="empty-state">
+            <div>暂无媒体库，点击右上角「+ 新建媒体库」开始添加。</div>
+          </div>
         ) : (
-          <table>
-            <thead><tr><th>名称</th><th>类型</th><th>路径</th><th>条目数</th><th>扫描状态</th><th>操作</th></tr></thead>
-            <tbody>
-              {libs.map((l) => (
-                <tr key={l.id}>
-                  <td data-label="名称"><strong>{l.name}</strong></td>
-                  <td data-label="类型">{l.type}</td>
-                  <td data-label="路径">{(l.paths || []).join(', ')}</td>
-                  <td data-label="条目数">{l.item_count}</td>
-                  <td data-label="扫描状态"><span className="tag">{l.scan_status}</span></td>
-                  <td data-label="操作" className="row">
-                    <button onClick={() => scanLib(l.id)}>扫描</button>
-                    <button onClick={() => cleanupMissing(l.id)}>清理缺失</button>
-                    <button className="danger" onClick={() => deleteLib(l.id)}>删除</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>名称</th><th>类型</th><th>目录路径</th><th>条目数</th><th>扫描状态</th><th>操作</th></tr></thead>
+              <tbody>
+                {libs.map((l) => (
+                  <tr key={l.id}>
+                    <td data-label="名称"><strong>{l.name}</strong></td>
+                    <td data-label="类型"><span className="tag">{LIB_TYPE_LABELS[l.type] || l.type}</span></td>
+                    <td data-label="目录路径">
+                      {(l.paths || []).length > 0 ? (
+                        <ul className="path-list-compact">
+                          {(l.paths || []).map((p: string) => (
+                            <li key={p}><code>{p}</code></li>
+                          ))}
+                        </ul>
+                      ) : (
+                        <span className="muted">-</span>
+                      )}
+                    </td>
+                    <td data-label="条目数">{l.item_count}</td>
+                    <td data-label="扫描状态"><span className={`tag ${l.scan_status === 'scanning' ? 'warn' : 'ok'}`}>{l.scan_status}</span></td>
+                    <td data-label="操作" className="row">
+                      <button onClick={() => scanLib(l.id)}>扫描</button>
+                      <button onClick={() => cleanupMissing(l.id)}>清理缺失</button>
+                      <button className="danger" onClick={() => deleteLib(l.id)}>删除</button>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
 
@@ -164,19 +220,21 @@ export default function Libraries({ onSelectItem }: Props) {
           needsConfirmTasks.length === 0 ? (
             <div className="empty-state">暂无待确认识别的整理条目</div>
           ) : (
-            <table>
-              <thead><tr><th>源文件</th><th>暂定标题</th><th>原因</th><th>状态</th></tr></thead>
-              <tbody>
-                {needsConfirmTasks.map((t) => (
-                  <tr key={t.id}>
-                    <td data-label="源文件"><code>{t.source_path}</code></td>
-                    <td data-label="暂定标题">{t.parsed_title || '-'}</td>
-                    <td data-label="原因">{t.reason}</td>
-                    <td data-label="状态"><span className="tag warn">待确认（请前往“监控与整理”指定条目）</span></td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <div className="table-scroll">
+              <table>
+                <thead><tr><th>源文件</th><th>暂定标题</th><th>原因</th><th>状态</th></tr></thead>
+                <tbody>
+                  {needsConfirmTasks.map((t) => (
+                    <tr key={t.id}>
+                      <td data-label="源文件"><code>{t.source_path}</code></td>
+                      <td data-label="暂定标题">{t.parsed_title || '-'}</td>
+                      <td data-label="原因">{t.reason}</td>
+                      <td data-label="状态"><span className="tag warn">待确认（请前往“监控与整理”指定条目）</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
           )
         ) : loading ? (
           <div role="status" aria-label="加载中">
@@ -187,23 +245,202 @@ export default function Libraries({ onSelectItem }: Props) {
         ) : items.length === 0 ? (
           <div className="empty-state">没有匹配的媒体条目</div>
         ) : (
-          <table>
-            <thead><tr><th>标题</th><th>类型</th><th>年份</th><th>刮削状态</th><th>状态</th><th>操作</th></tr></thead>
-            <tbody>
-              {items.map((it) => (
-                <tr key={it.id}>
-                  <td data-label="标题"><strong>{it.title}</strong></td>
-                  <td data-label="类型">{it.type}</td>
-                  <td data-label="年份">{it.year || '-'}</td>
-                  <td data-label="刮削状态"><span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>{it.scrape_status}</span></td>
-                  <td data-label="状态">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
-                  <td data-label="操作"><button onClick={() => onSelectItem(it.id)}>详情与编辑</button></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <div className="table-scroll">
+            <table>
+              <thead><tr><th>标题</th><th>类型</th><th>年份</th><th>刮削状态</th><th>状态</th><th>操作</th></tr></thead>
+              <tbody>
+                {items.map((it) => (
+                  <tr key={it.id}>
+                    <td data-label="标题"><strong>{it.title}</strong></td>
+                    <td data-label="类型">{it.type}</td>
+                    <td data-label="年份">{it.year || '-'}</td>
+                    <td data-label="刮削状态"><span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>{it.scrape_status}</span></td>
+                    <td data-label="状态">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
+                    <td data-label="操作"><button onClick={() => onSelectItem(it.id)}>详情与编辑</button></td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </div>
+
+      {createOpen && createPortal(
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="新建媒体库"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setCreateOpen(false)
+          }}
+        >
+          <div className="modal-dialog" style={{ width: 'min(600px, 100%)' }}>
+            <div className="modal-header">
+              <div>
+                <h2 className="modal-title">新建媒体库</h2>
+                <p className="modal-subtitle">设置名称、媒体分类并添加包含影音文件的目录</p>
+              </div>
+              <button type="button" className="modal-close" aria-label="关闭" onClick={() => setCreateOpen(false)}>
+                ×
+              </button>
+            </div>
+
+            {modalErr && <div className="alert err" style={{ marginBottom: 0 }}>{modalErr}</div>}
+
+            <form onSubmit={createLib} className="config-fields" style={{ gap: 16 }}>
+              <div className="settings-fields-2col">
+                <label>
+                  媒体库名称
+                  <input
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    placeholder="如：电影库 / 剧集库"
+                    required
+                  />
+                </label>
+                <div>
+                  <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
+                    媒体类型
+                  </span>
+                  <div className="segmented-full" role="radiogroup" aria-label="媒体类型">
+                    {[
+                      { value: 'movie', label: '电影' },
+                      { value: 'series', label: '剧集' },
+                      { value: 'other', label: '其他' },
+                    ].map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={newType === opt.value}
+                        className={newType === opt.value ? 'active' : ''}
+                        onClick={() => setNewType(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+
+              <div>
+                <label>
+                  添加目录路径
+                  <div className="input-action-row">
+                    <input
+                      value={pathDraft}
+                      onChange={(e) => setPathDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault()
+                          addPath(pathDraft)
+                          setPathDraft('')
+                        }
+                      }}
+                      placeholder="输入绝对路径如 /media/movies"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        addPath(pathDraft)
+                        setPathDraft('')
+                      }}
+                    >
+                      添加
+                    </button>
+                    <button type="button" onClick={() => setPickerOpen(true)}>
+                      浏览目录
+                    </button>
+                  </div>
+                </label>
+              </div>
+
+              {boundDirs.length > 0 && (
+                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <span className="muted" style={{ fontSize: 12 }}>快捷选择：</span>
+                  {boundDirs.map((dir) => {
+                    const added = newPaths.includes(dir)
+                    return (
+                      <button
+                        key={dir}
+                        type="button"
+                        onClick={() => (added ? removePath(dir) : addPath(dir))}
+                        style={{
+                          minHeight: 30,
+                          padding: '4px 10px',
+                          fontSize: 12,
+                          borderColor: added ? 'var(--primary)' : undefined,
+                          color: added ? 'var(--primary)' : undefined,
+                          background: added ? 'var(--primary-soft)' : undefined,
+                        }}
+                      >
+                        {added ? `✓ ${dir}` : `+ ${dir}`}
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+
+              <div>
+                <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                  <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                    已选目录列表
+                  </span>
+                  <span className="muted" style={{ fontSize: 12 }}>
+                    {newPaths.length} 个路径
+                  </span>
+                </div>
+                {newPaths.length === 0 ? (
+                  <div className="path-list-empty">
+                    尚未添加目录，请在上方输入路径或点击「浏览目录」添加
+                  </div>
+                ) : (
+                  <ul className="path-list" style={{ maxHeight: 200, overflowY: 'auto' }}>
+                    {newPaths.map((p) => (
+                      <li key={p} className="path-list-item">
+                        <div className="path-list-main">
+                          <span aria-hidden="true">📁</span>
+                          <code>{p}</code>
+                        </div>
+                        <button
+                          type="button"
+                          className="path-remove-btn"
+                          onClick={() => removePath(p)}
+                        >
+                          移除
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+
+              <div className="modal-footer">
+                <span className="muted" style={{ fontSize: 12 }}>
+                  创建后可随时在媒体库列表触发扫描
+                </span>
+                <div className="row" style={{ gap: 8 }}>
+                  <button type="button" onClick={() => setCreateOpen(false)}>取消</button>
+                  <button type="submit" className="primary" disabled={creating}>
+                    {creating ? '创建中...' : '创建媒体库'}
+                  </button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      <DirPickerModal
+        open={pickerOpen}
+        initialPath={newPaths[newPaths.length - 1] || boundDirs[0] || ''}
+        mode="system"
+        title="选择媒体库目录"
+        onSelect={(dir) => addPath(dir)}
+        onClose={() => setPickerOpen(false)}
+      />
     </div>
   )
 }

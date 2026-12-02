@@ -24,16 +24,19 @@ export async function api<T = any>(
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), timeoutMs)
 
+  const isFormData = typeof FormData !== 'undefined' && rest.body instanceof FormData
+  const headers: Record<string, string> = {
+    ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
+    ...((rest.headers as Record<string, string>) || {})
+  }
+
   let res: Response
   try {
     res = await fetch(path, {
       credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(rest.headers || {})
-      },
-      signal: controller.signal,
-      ...rest
+      ...rest,
+      headers,
+      signal: controller.signal
     })
   } catch (e: any) {
     if (e?.name === 'AbortError') {

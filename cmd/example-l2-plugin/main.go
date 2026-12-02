@@ -19,7 +19,7 @@ import (
 
 var l2Manifest = plugin.Manifest{
 	ID:              "example-l2-storage",
-	Name:            "yijie L2 扩展网盘示例插件",
+	Name:            "YiJie L2 扩展网盘示例插件",
 	Version:         "0.3.0",
 	ContractVersion: "1.2",
 	Entrypoint:      "example-l2-plugin",

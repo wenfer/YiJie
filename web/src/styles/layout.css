@@ -25,9 +25,11 @@
   }
 }
 
-@media (min-width: 1200px) {
+@media (min-width: 1440px) {
   .main {
-    max-width: calc(var(--content-max) + 64px);
+    padding: 28px 40px 56px;
+    max-width: var(--content-max);
+    margin: 0 auto;
   }
 }
 
@@ -135,9 +137,7 @@
   align-items: center;
   justify-content: center;
   padding: 0 16px;
-  background: var(--glass-fill-thin);
-  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
-  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  background: var(--surface);
   border-bottom: 1px solid var(--glass-hairline);
   opacity: 0;
   transform: translateY(-8px);
@@ -180,9 +180,7 @@
   z-index: var(--z-tabbar);
   display: flex;
   padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
-  background: var(--glass-fill-thin);
-  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
-  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  background: var(--surface);
   border-top: 1px solid var(--glass-hairline);
 }
 
@@ -305,6 +303,10 @@
   padding: 0 16px;
 }
 
+.auth-wrap.wizard-wrap {
+  max-width: 980px;
+}
+
 .auth-brand {
   text-align: center;
   font-size: var(--text-hero);
@@ -326,7 +328,7 @@
  * ============================================================ */
 
 .page-enter {
-  animation: page-in var(--dur-slow) var(--ease-apple) both;
+  animation: page-in var(--dur-slow) var(--ease-apple) backwards;
 }
 
 @keyframes page-in {
@@ -336,6 +338,6 @@
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+    transform: none;
   }
 }

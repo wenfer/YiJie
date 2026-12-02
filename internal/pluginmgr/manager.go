@@ -189,7 +189,19 @@ func (m *Manager) savePluginRow(ctx context.Context, manifest plugin.Manifest, b
 
 // SetConfig encrypts and stores plugin configuration using AES-256-GCM (FR-35 / SEC-01).
 func (m *Manager) SetConfig(ctx context.Context, pluginID string, cfgMap map[string]string) error {
-	raw, err := json.Marshal(cfgMap)
+	existing, _ := m.decryptConfig(ctx, pluginID)
+	merged := make(map[string]string, len(cfgMap))
+	for k, v := range cfgMap {
+		if v == "********" {
+			if prev, ok := existing[k]; ok && prev != "" {
+				merged[k] = prev
+				continue
+			}
+		}
+		merged[k] = v
+	}
+
+	raw, err := json.Marshal(merged)
 	if err != nil {
 		return err
 	}
@@ -211,7 +223,7 @@ func (m *Manager) SetConfig(ctx context.Context, pluginID string, cfgMap map[str
 		_, _ = c.Handshake(ctx, plugin.HandshakeRequest{
 			CoreVersion:     config.AppVersion,
 			ContractVersion: cv,
-			Config:          cfgMap,
+			Config:          merged,
 		})
 	}
 	return nil
@@ -244,6 +256,13 @@ func (m *Manager) GetMaskedConfig(ctx context.Context, pluginID string) (map[str
 		}
 	}
 	return out, nil
+}
+
+func (m *Manager) GetDecryptedConfig(ctx context.Context, pluginID string) (map[string]string, error) {
+	if _, err := m.GetPlugin(ctx, pluginID); err != nil {
+		return nil, err
+	}
+	return m.decryptConfig(ctx, pluginID)
 }
 
 func (m *Manager) decryptConfig(ctx context.Context, pluginID string) (map[string]string, error) {
@@ -602,8 +621,8 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		sockDir:   sockDir,
 		cancelMon: cancelMon,
 	}
-	go captureRedactedLogs(rp, stdout)
-	go captureRedactedLogs(rp, stderr)
+	go captureLogs(rp, stdout)
+	go captureLogs(rp, stderr)
 
 	// Wait briefly for unix socket to appear cleanly even under busy container/host startup.
 	var client *plugin.Client
@@ -849,13 +868,13 @@ func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 	return out, rows.Err()
 }
 
-func captureRedactedLogs(rp *runningProc, r io.Reader) {
+func captureLogs(rp *runningProc, r io.Reader) {
 	if r == nil {
 		return
 	}
 	sc := bufio.NewScanner(io.LimitReader(r, 4*1024*1024))
 	for sc.Scan() {
-		line := telemetry.RedactURLsInText(sc.Text())
+		line := sc.Text()
 		rp.logMu.Lock()
 		rp.logs = append(rp.logs, line)
 		if len(rp.logs) > maxLogLines {
@@ -1070,4 +1089,56 @@ func (m *Manager) L2TaskStatus(ctx context.Context, pluginID, taskID string) (*p
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
 	return resp, nil
+}
+
+func (m *Manager) StartQRAuth(ctx context.Context, pluginID, app string) (*plugin.QRAuthStartResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, "Auth.QRCode")
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.StartQRAuth(ctx, plugin.QRAuthStartRequest{App: app})
+	m.RecordPluginCall(ctx, pluginID, "Auth", "StartQRAuth", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+type QRAuthPollResult struct {
+	State       string   `json:"state"`
+	Message     string   `json:"message,omitempty"`
+	UpdatedKeys []string `json:"updated_keys,omitempty"`
+}
+
+func (m *Manager) PollQRAuth(ctx context.Context, pluginID, sessionID string) (*QRAuthPollResult, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, "Auth.QRCode")
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.PollQRAuth(ctx, plugin.QRAuthPollRequest{SessionID: sessionID})
+	m.RecordPluginCall(ctx, pluginID, "Auth", "PollQRAuth", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+
+	out := &QRAuthPollResult{
+		State:   resp.State,
+		Message: resp.Message,
+	}
+	if resp.State == "confirmed" && len(resp.ConfigUpdates) > 0 {
+		existing, decErr := m.decryptConfig(ctx, pluginID)
+		if decErr != nil {
+			existing = map[string]string{}
+		}
+		for k, v := range resp.ConfigUpdates {
+			existing[k] = v
+			out.UpdatedKeys = append(out.UpdatedKeys, k)
+		}
+		if err := m.SetConfig(ctx, pluginID, existing); err != nil {
+			return nil, fmt.Errorf("扫码成功但保存插件配置失败: %w", err)
+		}
+	}
+	return out, nil
 }

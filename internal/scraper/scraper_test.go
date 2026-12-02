@@ -3,6 +3,8 @@ package scraper
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +14,7 @@ import (
 	"yijie/internal/config"
 	"yijie/internal/db"
 	"yijie/internal/library"
+	"yijie/internal/mediautil"
 	"yijie/internal/telemetry"
 )
 
@@ -318,4 +321,106 @@ func TestLiveTMDBFrozenBenchmarkD06(t *testing.T) {
 		t.Fatalf("expected rematched title persisted")
 	}
 	t.Logf("Live TMDB Search+Rematch OK: query='千与千寻' -> tmdb=%s title=%q (cands=%d)", cands[0].ExternalID, gotTitle, len(cands))
+}
+
+func TestDoubanProviderAndMultiSourceFallback(t *testing.T) {
+	ctx := context.Background()
+	var imgServerURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/rexxar/search":
+			// Simulate Rexxar search returning empty so subject_suggest fallback is exercised too.
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"subjects":[]}`))
+		case r.URL.Path == "/suggest":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"id":"1292052","title":"盗梦空间","sub_title":"Inception","type":"movie","year":"2010","img":"` + imgServerURL + `/poster.jpg"}]`))
+		case r.URL.Path == "/rexxar/movie/1292052":
+			if got := r.Header.Get("Cookie"); got != "bid=test_cookie" {
+				t.Errorf("expected Douban Cookie header, got %q", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{
+				"id":"1292052",
+				"title":"盗梦空间",
+				"original_title":"Inception",
+				"year":"2010",
+				"pubdates":["2010-09-01(中国大陆)"],
+				"intro":"道姆·柯布是一名经验老道的窃贼。",
+				"genres":["剧情","科幻","悬疑"],
+				"countries":["美国","英国"],
+				"rating":{"value":9.4},
+				"pic":{"large":"` + imgServerURL + `/poster.jpg"},
+				"actors":[{"name":"莱昂纳多·迪卡普里奥","character":"柯布"}]
+			}`))
+		case r.URL.Path == "/poster.jpg":
+			_, _ = w.Write([]byte("DOUBAN_POSTER_JPEG"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	imgServerURL = srv.URL
+
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.ScrapePrimaryProvider = "tmdb"
+		c.ScrapeFallbackEnabled = true
+		c.EnableTMDB = true
+		c.TMDBAPIKey = "" // Missing TMDB key triggers fallback to Douban
+		c.EnableDouban = true
+		c.DoubanCookie = "bid=test_cookie"
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	libSvc := library.NewService(d.DB, cfg, events)
+
+	mediaDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(mediaDir, 0o755)
+	_ = os.WriteFile(filepath.Join(mediaDir, "盗梦空间.2010.mkv"), []byte("video"), 0o644)
+
+	lib, _ := libSvc.CreateLibrary(ctx, "Movies", library.TypeMovie, []string{mediaDir})
+	sum, _ := libSvc.ScanLibrary(ctx, lib.ID, false)
+	itemID := sum.NewItemIDs[0]
+
+	scr := NewService(d.DB, cfg, events, nil)
+	scr.RegisterProvider(NewDoubanProviderWithEndpoints(cfg, srv.Client(), srv.URL+"/rexxar", srv.URL+"/suggest"))
+	scr.WithSleep(func(context.Context, time.Duration) error { return nil })
+
+	// 1. Search with douban provider (exercises suggest fallback + ranking)
+	cands, err := scr.SearchWithProvider(ctx, "盗梦空间", 2010, "movie", "douban")
+	if err != nil || len(cands) != 1 || cands[0].Provider != "douban" || cands[0].ExternalID != "1292052" {
+		t.Fatalf("douban search unexpected: cands=%+v err=%v", cands, err)
+	}
+
+	// 2. Auto scrape falls back from unconfigured TMDB to Douban and writes douban_id + NFO + poster
+	if err := scr.ScrapeItem(ctx, itemID, "", true, false); err != nil {
+		t.Fatalf("auto scrape fallback to douban failed: %v", err)
+	}
+
+	var gotTMDB, gotDouban, gotTitle, nfoPath string
+	if err := d.QueryRow(`SELECT COALESCE(tmdb_id,''), COALESCE(douban_id,''), title, COALESCE(nfo_path,'') FROM media_items WHERE id = ?`, itemID).
+		Scan(&gotTMDB, &gotDouban, &gotTitle, &nfoPath); err != nil {
+		t.Fatal(err)
+	}
+	if gotDouban != "1292052" || gotTMDB != "" || gotTitle != "盗梦空间" {
+		t.Fatalf("unexpected DB fields: tmdb=%q douban=%q title=%q", gotTMDB, gotDouban, gotTitle)
+	}
+	nfo, err := mediautil.ReadNFO(nfoPath)
+	if err != nil || nfo.DoubanID != "1292052" || nfo.TMDBID != "" {
+		t.Fatalf("unexpected NFO: %+v err=%v", nfo, err)
+	}
 }

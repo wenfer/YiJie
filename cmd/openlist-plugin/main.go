@@ -22,7 +22,7 @@ import (
 
 var openlistManifest = plugin.Manifest{
 	ID:              "openlist-bridge",
-	Name:            "yijie OpenList 桥接参考插件",
+	Name:            "YiJie OpenList 桥接参考插件",
 	Version:         "0.4.0",
 	ContractVersion: "1.2",
 	Entrypoint:      "openlist-plugin",

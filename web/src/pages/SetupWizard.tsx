@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../lib/api'
+import DirPickerModal from '../components/DirPickerModal'
 
 interface Props {
   onDone: () => void
@@ -10,12 +11,12 @@ export default function SetupWizard({ onDone }: Props) {
   const [language, setLanguage] = useState('zh-CN')
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
-  const [libraryName, setLibraryName] = useState('电影')
-  const [libraryType, setLibraryType] = useState('movie')
-  const [mediaPath, setMediaPath] = useState('')
+  const [mediaDirs, setMediaDirs] = useState<string[]>([''])
+  const [pickerIdx, setPickerIdx] = useState<number | null>(null)
   const [dirChecked, setDirChecked] = useState(false)
   const [probe, setProbe] = useState<any>(null)
   const [probing, setProbing] = useState(false)
+  const [probeDone, setProbeDone] = useState(false)
   const [bundleText, setBundleText] = useState('')
   const [bundlePreflight, setBundlePreflight] = useState<any>(null)
   const [bundleRefills, setBundleRefills] = useState<Record<string, string>>({})
@@ -23,28 +24,53 @@ export default function SetupWizard({ onDone }: Props) {
   const [err, setErr] = useState('')
   const [submitting, setSubmitting] = useState(false)
 
+  const runProbe = () => {
+    setProbing(true)
+    setProbeDone(false)
+    setErr('')
+    api('/api/v1/setup/probe')
+      .then(setProbe)
+      .catch((e) => setErr(e.message))
+      .finally(() => {
+        setProbing(false)
+        setProbeDone(true)
+      })
+  }
+
   useEffect(() => {
-    if (step === 4 && !probe) {
-      setProbing(true)
-      api('/api/v1/setup/probe')
-        .then(setProbe)
-        .catch((e) => setErr(e.message))
-        .finally(() => setProbing(false))
+    if (step === 4 && !probe && !probeDone && !probing) {
+      runProbe()
     }
-  }, [step, probe])
+  }, [step, probe, probeDone, probing])
+
+  const getBoundDirs = () => {
+    const seen = new Set<string>()
+    const out: string[] = []
+    for (const d of mediaDirs) {
+      const trimmed = d.trim()
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed)
+        out.push(trimmed)
+      }
+    }
+    return out
+  }
 
   const validateDir = async () => {
     setErr('')
-    if (!mediaPath.trim()) {
+    const dirs = getBoundDirs()
+    if (dirs.length === 0) {
       setDirChecked(true)
       setStep(4)
       return
     }
     try {
-      await api('/api/v1/setup/validate-dir', {
-        method: 'POST',
-        body: JSON.stringify({ path: mediaPath.trim(), require_write: false })
-      })
+      for (const dir of dirs) {
+        await api('/api/v1/setup/validate-dir', {
+          method: 'POST',
+          body: JSON.stringify({ path: dir, require_write: false })
+        })
+      }
       setDirChecked(true)
       setStep(4)
     } catch (e: any) {
@@ -63,9 +89,7 @@ export default function SetupWizard({ onDone }: Props) {
           language,
           username: username.trim(),
           password,
-          library_name: libraryName.trim(),
-          library_type: libraryType,
-          media_path: mediaPath.trim()
+          media_dirs: getBoundDirs()
         })
       })
       onDone()
@@ -108,9 +132,9 @@ export default function SetupWizard({ onDone }: Props) {
   const labels = ['1. 语言', '2. 管理员', '3. 媒体目录', '4. 硬件探测', '5. 完成']
 
   return (
-    <div className="auth-wrap">
+    <div className="auth-wrap wizard-wrap">
       <div className="card">
-        <h1 style={{ marginTop: 0 }}>yijie 初始化向导</h1>
+        <h1 style={{ marginTop: 0 }}>YiJie 初始化向导</h1>
         <div className="steps" aria-label="初始化步骤">
           {labels.map((l, idx) => (
             <div key={l} className={`step-pill ${step === idx + 1 ? 'active' : ''}`}>{l}</div>
@@ -124,11 +148,10 @@ export default function SetupWizard({ onDone }: Props) {
             <label>界面语言
               <select value={language} onChange={(e) => setLanguage(e.target.value)} style={{ marginTop: 6 }}>
                 <option value="zh-CN">简体中文</option>
-                <option value="en-US">English</option>
               </select>
             </label>
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--glass-hairline)' }}>
-              <strong>从已有脱敏配置包迁移导入（可选）</strong>
+              <strong>从已有配置包迁移导入（可选）</strong>
               <textarea
                 rows={4}
                 value={bundleText}
@@ -185,23 +208,55 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 3 && (
           <div>
-            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>可选：立即指定一个已有媒体目录（留空则稍后在“媒体库”中添加）。</p>
-            <div className="form-grid">
-              <label>媒体库名称
-                <input value={libraryName} onChange={(e) => setLibraryName(e.target.value)} style={{ marginTop: 4 }} />
-              </label>
-              <label>媒体库类型
-                <select value={libraryType} onChange={(e) => setLibraryType(e.target.value)} style={{ marginTop: 4 }}>
-                  <option value="movie">电影</option>
-                  <option value="series">剧集</option>
-                  <option value="other">其他</option>
-                </select>
-              </label>
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>可选：绑定一个或多个媒体目录（留空则跳过，稍后可在“媒体库”或“系统设置”中配置）。</p>
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              {mediaDirs.map((dir, idx) => (
+                <div key={idx} className="row" style={{ alignItems: 'flex-end', gap: 8 }}>
+                  <label style={{ flex: 1 }}>
+                    {idx === 0 ? '媒体目录绝对路径（如 /media）' : `附加媒体目录 #${idx + 1}`}
+                    <div className="row" style={{ marginTop: 4, gap: 8, flexWrap: 'nowrap' }}>
+                      <input
+                        value={dir}
+                        onChange={(e) => {
+                          const next = [...mediaDirs]
+                          next[idx] = e.target.value
+                          setMediaDirs(next)
+                          setDirChecked(false)
+                          setErr('')
+                        }}
+                        placeholder="留空跳过"
+                        style={{ flex: 1, marginTop: 0 }}
+                      />
+                      <button type="button" onClick={() => setPickerIdx(idx)} style={{ flexShrink: 0 }}>
+                        浏览目录
+                      </button>
+                    </div>
+                  </label>
+                  {mediaDirs.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMediaDirs(mediaDirs.filter((_, i) => i !== idx))
+                        setDirChecked(false)
+                        setErr('')
+                      }}
+                    >
+                      移除
+                    </button>
+                  )}
+                </div>
+              ))}
             </div>
-            <div style={{ marginTop: 12 }}>
-              <label>媒体目录绝对路径（如 /media/movies）
-                <input value={mediaPath} onChange={(e) => { setMediaPath(e.target.value); setDirChecked(false) }} placeholder="留空跳过" style={{ marginTop: 4 }} />
-              </label>
+            <div className="row" style={{ marginTop: 10 }}>
+              <button
+                type="button"
+                onClick={() => {
+                  setMediaDirs([...mediaDirs, ''])
+                  setDirChecked(false)
+                }}
+              >
+                + 添加目录
+              </button>
             </div>
             {dirChecked && <div className="tag ok" style={{ marginTop: 8 }}>目录校验通过</div>}
             <div className="row" style={{ marginTop: 16, justifyContent: 'space-between' }}>
@@ -224,26 +279,59 @@ export default function SetupWizard({ onDone }: Props) {
                   </span>
                   <span className="tag">{probe.os}/{probe.arch}</span>
                 </div>
-                <table>
-                  <thead>
-                    <tr><th>后端</th><th>设备节点</th><th>状态</th><th>说明</th></tr>
-                  </thead>
-                  <tbody>
-                    {(probe.hardware_results || []).map((h: any) => (
-                      <tr key={h.backend}>
-                        <td data-label="后端">{h.backend}</td>
-                        <td data-label="设备节点">{h.device_path || '-'}</td>
-                        <td data-label="状态"><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
-                        <td data-label="说明">{h.reason}</td>
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th className="nowrap-col">后端</th>
+                        <th className="nowrap-col">设备节点</th>
+                        <th className="nowrap-col">状态</th>
+                        <th>说明</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
+                    </thead>
+                    <tbody>
+                      {(probe.hardware_results || []).map((h: any) => (
+                        <tr key={h.backend}>
+                          <td data-label="后端" className="nowrap-col"><strong>{h.backend}</strong></td>
+                          <td data-label="设备节点" className="nowrap-col"><code>{h.device_path || '-'}</code></td>
+                          <td data-label="状态" className="nowrap-col">
+                            <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`} style={{ whiteSpace: 'nowrap' }}>
+                              {h.usable_v02 ? '实测可用' : h.detected ? '检测到节点（未就绪）' : '未可用'}
+                            </span>
+                          </td>
+                          <td data-label="说明" style={{ minWidth: 280 }}>
+                            <div>{h.reason}</div>
+                            {h.test_output_excerpt && (
+                              <details style={{ marginTop: 4 }}>
+                                <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>查看原始诊断日志</summary>
+                                <pre className="log-box" style={{ marginTop: 6, maxHeight: 120, padding: '8px 10px' }}>{h.test_output_excerpt}</pre>
+                              </details>
+                            )}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
               </div>
             ) : null}
             <div className="row" style={{ marginTop: 16, justifyContent: 'space-between' }}>
               <button onClick={() => setStep(3)}>上一步</button>
-              <button className="primary" onClick={() => setStep(5)}>下一步</button>
+              <div className="row">
+                {probeDone && (
+                  <button type="button" onClick={runProbe} disabled={probing}>
+                    重新探测
+                  </button>
+                )}
+                <button
+                  className="primary"
+                  disabled={probing || !probeDone}
+                  aria-busy={probing || !probeDone}
+                  onClick={() => setStep(5)}
+                >
+                  {probing || !probeDone ? '探测中...' : '下一步'}
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -254,7 +342,7 @@ export default function SetupWizard({ onDone }: Props) {
             <div className="inset-panel">
               <div>服务器地址：<code>{window.location.origin}</code></div>
               <div>管理员账号：<code>{username}</code></div>
-              <div>默认媒体目录：<code>{mediaPath || '（稍后配置）'}</code></div>
+              <div>绑定媒体目录：<code>{getBoundDirs().length > 0 ? getBoundDirs().join('、') : '（稍后配置）'}</code></div>
             </div>
             <div className="row" style={{ marginTop: 16, justifyContent: 'space-between' }}>
               <button onClick={() => setStep(4)}>上一步</button>
@@ -265,6 +353,21 @@ export default function SetupWizard({ onDone }: Props) {
           </div>
         )}
       </div>
+      <DirPickerModal
+        open={pickerIdx !== null}
+        initialPath={pickerIdx !== null ? mediaDirs[pickerIdx] || '' : ''}
+        mode="setup"
+        title="选择媒体目录"
+        onSelect={(selected) => {
+          if (pickerIdx === null) return
+          const next = [...mediaDirs]
+          next[pickerIdx] = selected
+          setMediaDirs(next)
+          setDirChecked(false)
+          setErr('')
+        }}
+        onClose={() => setPickerIdx(null)}
+      />
     </div>
   )
 }
