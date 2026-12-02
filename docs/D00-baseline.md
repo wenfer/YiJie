@@ -15,6 +15,7 @@
 | DEC-07 | 数据库备份与恢复 | V0.1 提供 `SQLite` 一致性备份 API（`VACUUM INTO`）与停服备份/恢复手册（`docs/recovery-guide.md`）；不映射宿主 Docker socket。 | OPS/PO 确认 |
 | DEC-08 | 裸机单二进制与指标 | 主服务为单个 Go 零 CGO 二进制 `yijie`（内嵌 Web UI），支持 `--config-dir` / `--data-dir`；外部 `ffprobe` 作为受管探测依赖。 | PO/QA 确认 |
 | DEC-09 | 媒体目录受信边界 | 明确“媒体目录写权限等同服务器受信边界”，禁止挂载系统敏感路径，纯播放目录建议只读挂载（见 `docs/recovery-guide.md`）。 | OPS/SEC 确认 |
+| DEC-21 | 标准 Jellyfin 规范与自适配边界 | 严格遵守 **Jellyfin `10.10.6` 标准规范**（[D01-jellyfin-protocol.md](file:///home/qiuyuan/vscode/新建文件夹/docs/D01-jellyfin-protocol.md) + `internal/contract` + WebSocket `/socket`），不采购、不抓包、不针对 VidHub / SenPlayer / Infuse / Fileball 做客户端特化适配，由客户端自行向标准服务端适配。 | PO/TL 确认 |
 
 ## 2. 技术栈选型（D02）
 
