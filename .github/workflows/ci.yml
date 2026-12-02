@@ -7,7 +7,7 @@ on:
     branches: [ main ]
 
 jobs:
-  test-and-build:
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -19,10 +19,7 @@ jobs:
           go-version-file: 'go.mod'
       - name: Build Web Admin UI
         run: npm ci --prefix web && npm run build --prefix web
-      - name: Run Go Unit & Integration Tests (Linux-only)
-        run: go test -race -skip TestScale100kItemsAnd1000ProgressUpdates ./...
-      - name: Run Built-in Jellyfin Contract Gate (FR-26)
-        run: go run ./cmd/yijie contract-test
+      # 禁止在 GitHub Actions 中运行单元测试及自检测试套件，相关测试请在本地通过 `make test` / `make contract-test` 执行
       - name: Cross-compile Linux amd64 & arm64 binaries with build metadata
         run: |
           COMMIT_SHA="${GITHUB_SHA:-dev}"

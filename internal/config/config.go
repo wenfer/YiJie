@@ -1,0 +1,305 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
+
+	"yijie/internal/crypto"
+)
+
+const (
+	AppName     = "YiJie"
+	JellyfinVer = "12.4.0"
+	DefaultPort = 8096
+)
+
+// Build metadata injected at link time via -ldflags -X.
+var (
+	AppVersion = "0.3.0-rc.1"
+	GitCommit  = "dev"
+	BuildTime  = "unknown"
+)
+
+type Config struct {
+	ServerID                     string   `json:"server_id"`
+	ServerName                   string   `json:"server_name"`
+	Language                     string   `json:"language"`
+	SetupCompleted               bool     `json:"setup_completed"`
+	ListenAddr                   string   `json:"listen_addr"`
+	EnableUDPDiscovery           bool     `json:"enable_udp_discovery"`
+	UDPPort                      int      `json:"udp_port"`
+	MediaDirs                    []string `json:"media_dirs,omitempty"`
+	ScrapePrimaryProvider        string   `json:"scrape_primary_provider"`
+	ScrapeFallbackEnabled        bool     `json:"scrape_fallback_enabled"`
+	EnableTMDB                   bool     `json:"enable_tmdb"`
+	TMDBAPIKey                   string   `json:"tmdb_api_key,omitempty"`
+	TMDBBaseURL                  string   `json:"tmdb_base_url,omitempty"`
+	TMDBImageBaseURL             string   `json:"tmdb_image_base_url,omitempty"`
+	EnableDouban                 bool     `json:"enable_douban"`
+	DoubanCookie                 string   `json:"douban_cookie,omitempty"`
+	DoubanBaseURL                string   `json:"douban_base_url,omitempty"`
+	MetadataLanguages            []string `json:"metadata_languages"`
+	MinFreeSpaceMB               int64    `json:"min_free_space_mb"`
+	WatchStableSeconds           int      `json:"watch_stable_seconds"`
+	WatchMinSizeMB               int64    `json:"watch_min_size_mb"`
+	DirectLinkMaxTTLSec          int      `json:"direct_link_max_ttl_sec"`
+	PluginTimeoutSec             int      `json:"plugin_timeout_sec"`
+	LoginMaxFailures             int      `json:"login_max_failures"`
+	LoginLockMinutes             int      `json:"login_lock_minutes"`
+	AdminSessionDays             int      `json:"admin_session_days"`
+	PlayedThresholdPct           float64  `json:"played_threshold_pct"`
+	ResumeMinPct                 float64  `json:"resume_min_pct"`
+	ResumeMinRemMinutes          float64  `json:"resume_min_rem_minutes"`
+	TrustedProxies               []string `json:"trusted_proxies,omitempty"`
+	AllowedLANHosts              []string `json:"allowed_lan_hosts,omitempty"`
+	LogLevel                     string   `json:"log_level"`
+	TelemetryRetention           int      `json:"telemetry_retention_days"`
+	FFmpegPath                   string   `json:"ffmpeg_path,omitempty"`
+	FFprobePath                  string   `json:"ffprobe_path,omitempty"`
+	EnableTranscoding            bool     `json:"enable_transcoding"`
+	EnableExperimentalHWBackends bool     `json:"enable_experimental_hw_backends"`
+	TranscodeBackend             string   `json:"transcode_backend"`
+	TranscodeDevice              string   `json:"transcode_device,omitempty"`
+	TranscodeFormat              string   `json:"transcode_format"`
+	TranscodePreset              string   `json:"transcode_preset"`
+	TranscodeMaxConcurrent       int      `json:"transcode_max_concurrent"`
+	TranscodeThrottleSecs        int      `json:"transcode_throttle_secs"`
+	TranscodeMinFreeMB           int64    `json:"transcode_min_free_mb"`
+	EnablePreviewThumbnails      bool     `json:"enable_preview_thumbnails"`
+}
+
+func DefaultConfig() Config {
+	return Config{
+		ServerName:              AppName,
+		Language:                "zh-CN",
+		ListenAddr:              fmt.Sprintf(":%d", DefaultPort),
+		EnableUDPDiscovery:      true,
+		UDPPort:                 7359,
+		MediaDirs:               []string{},
+		ScrapePrimaryProvider:   "tmdb",
+		ScrapeFallbackEnabled:   true,
+		EnableTMDB:              true,
+		EnableDouban:            true,
+		MetadataLanguages:       []string{"zh-CN", "en-US"},
+		MinFreeSpaceMB:          500,
+		WatchStableSeconds:      15,
+		WatchMinSizeMB:          50,
+		DirectLinkMaxTTLSec:     3600,
+		PluginTimeoutSec:        10,
+		LoginMaxFailures:        5,
+		LoginLockMinutes:        5,
+		AdminSessionDays:        7,
+		PlayedThresholdPct:      90,
+		ResumeMinPct:            5,
+		ResumeMinRemMinutes:     5,
+		TrustedProxies:          []string{},
+		AllowedLANHosts:         []string{},
+		LogLevel:                "info",
+		TelemetryRetention:      30,
+		FFmpegPath:              "ffmpeg",
+		FFprobePath:             "ffprobe",
+		EnableTranscoding:       true,
+		TranscodeBackend:        "auto",
+		TranscodeFormat:         "ts",
+		TranscodePreset:         "veryfast",
+		TranscodeMaxConcurrent:  2,
+		TranscodeThrottleSecs:   30,
+		TranscodeMinFreeMB:      1024,
+		EnablePreviewThumbnails: true,
+	}
+}
+
+func (c Config) clone() Config {
+	out := c
+	if c.MediaDirs != nil {
+		out.MediaDirs = append([]string(nil), c.MediaDirs...)
+	}
+	if c.MetadataLanguages != nil {
+		out.MetadataLanguages = append([]string(nil), c.MetadataLanguages...)
+	}
+	if c.TrustedProxies != nil {
+		out.TrustedProxies = append([]string(nil), c.TrustedProxies...)
+	}
+	if c.AllowedLANHosts != nil {
+		out.AllowedLANHosts = append([]string(nil), c.AllowedLANHosts...)
+	}
+	return out
+}
+
+type Manager struct {
+	mu        sync.RWMutex
+	configDir string
+	dataDir   string
+	masterKey []byte
+	cfg       Config
+}
+
+func NewManager(configDir, dataDir string) (*Manager, error) {
+	if configDir == "" {
+		configDir = "./config"
+	}
+	if dataDir == "" {
+		dataDir = "./data"
+	}
+	absCfg, err := filepath.Abs(configDir)
+	if err != nil {
+		return nil, err
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return nil, err
+	}
+
+	m := &Manager{
+		configDir: absCfg,
+		dataDir:   absData,
+	}
+	for _, dir := range []string{
+		m.configDir,
+		m.dataDir,
+		m.LogsDir(),
+		m.BackupsDir(),
+		m.PluginsDir(),
+		m.TranscodeDir(),
+		m.ThumbnailsDir(),
+	} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("create dir %s: %w", dir, err)
+		}
+	}
+
+	masterKey, err := loadOrCreateMasterKey(filepath.Join(m.configDir, ".master.key"))
+	if err != nil {
+		return nil, err
+	}
+	m.masterKey = masterKey
+
+	cfgPath := filepath.Join(m.configDir, "config.json")
+	cfg := DefaultConfig()
+	needSave := false
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read config.json: %w", err)
+		}
+		needSave = true
+	} else if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			return nil, fmt.Errorf("parse config.json: %w", err)
+		}
+	}
+	if cfg.ServerID == "" {
+		cfg.ServerID = crypto.RandomGUID()
+		needSave = true
+	}
+	if cfg.ServerName == "" {
+		cfg.ServerName = AppName
+	}
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = fmt.Sprintf(":%d", DefaultPort)
+	}
+	if cfg.FFmpegPath == "" {
+		cfg.FFmpegPath = "ffmpeg"
+	}
+	if cfg.FFprobePath == "" {
+		cfg.FFprobePath = "ffprobe"
+	}
+	m.cfg = cfg.clone()
+	if needSave {
+		if err := writeFileAtomic(cfgPath, m.cfg); err != nil {
+			return nil, err
+		}
+	}
+	return m, nil
+}
+
+func (m *Manager) Get() Config {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.cfg.clone()
+}
+
+func (m *Manager) Update(fn func(*Config) error) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	next := m.cfg.clone()
+	if err := fn(&next); err != nil {
+		return err
+	}
+	if next.ServerID == "" {
+		next.ServerID = m.cfg.ServerID
+		if next.ServerID == "" {
+			next.ServerID = crypto.RandomGUID()
+		}
+	}
+	if err := writeFileAtomic(filepath.Join(m.configDir, "config.json"), next); err != nil {
+		return err
+	}
+	m.cfg = next.clone()
+	return nil
+}
+
+func (m *Manager) ConfigDir() string     { return m.configDir }
+func (m *Manager) DataDir() string       { return m.dataDir }
+func (m *Manager) DBPath() string        { return filepath.Join(m.dataDir, "yijie.db") }
+func (m *Manager) LogsDir() string       { return filepath.Join(m.dataDir, "logs") }
+func (m *Manager) BackupsDir() string    { return filepath.Join(m.dataDir, "backups") }
+func (m *Manager) PluginsDir() string    { return filepath.Join(m.dataDir, "plugins") }
+func (m *Manager) TranscodeDir() string  { return filepath.Join(m.dataDir, "transcode") }
+func (m *Manager) ThumbnailsDir() string { return filepath.Join(m.dataDir, "thumbnails") }
+
+func (m *Manager) MasterKey() []byte {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]byte, len(m.masterKey))
+	copy(out, m.masterKey)
+	return out
+}
+
+func loadOrCreateMasterKey(path string) ([]byte, error) {
+	if raw, err := os.ReadFile(path); err == nil {
+		if len(raw) != 32 {
+			return nil, fmt.Errorf("invalid master key length %d (expected 32)", len(raw))
+		}
+		_ = os.Chmod(path, 0o600)
+		return raw, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read master key: %w", err)
+	}
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, fmt.Errorf("generate master key: %w", err)
+	}
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, key, 0o600); err != nil {
+		return nil, fmt.Errorf("write master key: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return nil, fmt.Errorf("commit master key: %w", err)
+	}
+	return key, nil
+}
+
+func writeFileAtomic(path string, cfg Config) error {
+	data, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal config.json: %w", err)
+	}
+	data = append(data, '\n')
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return fmt.Errorf("write config.json: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("commit config.json: %w", err)
+	}
+	return nil
+}
