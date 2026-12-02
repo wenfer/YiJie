@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
 
 interface Props {
   itemId: string
@@ -134,10 +134,10 @@ export default function MediaDetail({ itemId, onBack }: Props) {
             <tbody>
               {cands.map((c) => (
                 <tr key={c.external_id}>
-                  <td>{c.title}</td>
-                  <td>{c.year || '-'}</td>
-                  <td>{c.external_id}</td>
-                  <td><button className="primary" onClick={() => bindAndScrape(c.external_id)}>绑定并重刮</button></td>
+                  <td data-label="标题">{c.title}</td>
+                  <td data-label="年份">{c.year || '-'}</td>
+                  <td data-label="TMDB ID">{c.external_id}</td>
+                  <td data-label="操作"><button className="primary" onClick={() => bindAndScrape(c.external_id)}>绑定并重刮</button></td>
                 </tr>
               ))}
             </tbody>
@@ -152,11 +152,11 @@ export default function MediaDetail({ itemId, onBack }: Props) {
           <tbody>
             {(item.sources || []).map((s: any) => (
               <tr key={s.id}>
-                <td>{s.kind}</td>
-                <td><code>{s.file_path}</code></td>
-                <td>{s.container} / {s.video_codec || '-'} / {s.audio_codec || '-'}</td>
-                <td>{s.width ? `${s.width}x${s.height}` : '-'}</td>
-                <td><span className="tag">{s.probe_status}</span></td>
+                <td data-label="类型">{s.kind}</td>
+                <td data-label="路径"><code>{s.file_path}</code></td>
+                <td data-label="容器 / 编码">{s.container} / {s.video_codec || '-'} / {s.audio_codec || '-'}</td>
+                <td data-label="分辨率">{s.width ? `${s.width}x${s.height}` : '-'}</td>
+                <td data-label="探测状态"><span className="tag">{s.probe_status}</span></td>
               </tr>
             ))}
           </tbody>

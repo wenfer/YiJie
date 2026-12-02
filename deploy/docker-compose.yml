@@ -1,6 +1,6 @@
 services:
   yijie:
-    image: yijie/yijie:0.3.0-dev
+    image: yijie/yijie:0.3.0-rc.1
     build:
       context: ..
       dockerfile: deploy/Dockerfile

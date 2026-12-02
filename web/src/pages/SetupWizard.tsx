@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
 
 interface Props {
   onDone: () => void
@@ -231,10 +231,10 @@ export default function SetupWizard({ onDone }: Props) {
                   <tbody>
                     {(probe.hardware_results || []).map((h: any) => (
                       <tr key={h.backend}>
-                        <td>{h.backend}</td>
-                        <td>{h.device_path || '-'}</td>
-                        <td><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
-                        <td>{h.reason}</td>
+                        <td data-label="后端">{h.backend}</td>
+                        <td data-label="设备节点">{h.device_path || '-'}</td>
+                        <td data-label="状态"><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
+                        <td data-label="说明">{h.reason}</td>
                       </tr>
                     ))}
                   </tbody>

@@ -78,10 +78,14 @@ type BackendStatus struct {
 	UsableV01         bool   `json:"usable_v01"` // Always false for historical V0.1 boundary
 	UsableV02         bool   `json:"usable_v02"` // Verified by real ffmpeg execution (D23 / FR-48)
 	HEVC10BitTested   bool   `json:"hevc10bit_tested"`
-	HEVC10BitHWDecode bool   `json:"hevc10bit_hw_decode"`
-	H264HWEncode      bool   `json:"h264_hw_encode"`
-	HEVCHWEncode      bool   `json:"hevc_hw_encode"`
-	DevicePath        string `json:"device_path,omitempty"`
+	HEVC10BitHWDecode   bool   `json:"hevc10bit_hw_decode"`
+	H264HWEncode        bool   `json:"h264_hw_encode"`
+	HEVCHWEncode        bool   `json:"hevc_hw_encode"`
+	AV1HWEncode         bool   `json:"av1_hw_encode"`
+	HDRToneMapSupported bool   `json:"hdr_tonemap_supported"`
+	Deprecated          bool   `json:"deprecated,omitempty"`
+	CapabilityNote      string `json:"capability_note,omitempty"`
+	DevicePath          string `json:"device_path,omitempty"`
 	Reason            string `json:"reason"`
 	ProbeDurationMs   int64  `json:"probe_duration_ms,omitempty"`
 	TestOutputExcerpt string `json:"test_output_excerpt,omitempty"`
@@ -117,9 +121,11 @@ type SystemProbeReport struct {
 	FFmpegFound     bool            `json:"ffmpeg_found"`
 	FFmpegVersion   string          `json:"ffmpeg_version,omitempty"`
 	FFmpegError     string          `json:"ffmpeg_error,omitempty"`
-	TranscodeMode   string          `json:"transcode_mode"` // "on_demand_hls_v02" or "disabled_ffmpeg_missing"
-	HardwareResults []BackendStatus `json:"hardware_results"`
-	CheckedAtUTC    string          `json:"checked_at_utc"`
+	TranscodeMode     string          `json:"transcode_mode"` // "on_demand_hls_v02" or "disabled_ffmpeg_missing"
+	AV1Encoders       []string        `json:"av1_encoders,omitempty"`
+	HDRToneMapFilters []string        `json:"hdr_tonemap_filters,omitempty"`
+	HardwareResults   []BackendStatus `json:"hardware_results"`
+	CheckedAtUTC      string          `json:"checked_at_utc"`
 }
 
 type ffprobeOutput struct {
@@ -239,9 +245,10 @@ func DetectSystem(ctx context.Context, ffprobeBin, ffmpegBin string) SystemProbe
 		report.FFmpegFound = true
 		report.FFmpegVersion = ver
 		report.TranscodeMode = "on_demand_hls_v02"
+		report.AV1Encoders, report.HDRToneMapFilters = detectFFmpegMediaCaps(ctx, ffmpegBin)
 	}
 
-	report.HardwareResults = detectHardwareNodes(ctx, now, ffmpegBin, report.FFmpegFound)
+	report.HardwareResults = detectHardwareNodes(ctx, now, ffmpegBin, report.FFmpegFound, report.HDRToneMapFilters)
 	return report
 }
 
@@ -260,25 +267,63 @@ func toolVersion(ctx context.Context, bin string) (string, error) {
 	return strings.TrimSpace(line), nil
 }
 
-func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound bool) []BackendStatus {
+func detectFFmpegMediaCaps(ctx context.Context, ffmpegBin string) (av1Encoders []string, hdrFilters []string) {
+	path, err := exec.LookPath(ffmpegBin)
+	if err != nil {
+		return nil, nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if out, err := exec.CommandContext(cctx, path, "-hide_banner", "-encoders").Output(); err == nil {
+		txt := string(out)
+		for _, cand := range []string{"av1_vaapi", "av1_qsv", "av1_nvenc", "libsvtav1", "libaom-av1"} {
+			if strings.Contains(txt, cand) {
+				av1Encoders = append(av1Encoders, cand)
+			}
+		}
+	}
+	if out, err := exec.CommandContext(cctx, path, "-hide_banner", "-filters").Output(); err == nil {
+		txt := string(out)
+		for _, cand := range []string{"tonemap_vaapi", "tonemap_opencl", "libplacebo", "tonemap"} {
+			if strings.Contains(txt, cand) {
+				hdrFilters = append(hdrFilters, cand)
+			}
+		}
+	}
+	return av1Encoders, hdrFilters
+}
+
+func hasString(list []string, target string) bool {
+	for _, item := range list {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound bool, hdrFilters []string) []BackendStatus {
 	driNode, driErr := findAccessibleDRI()
 	nvidiaNode, nvidiaErr := findAccessibleNode([]string{"/dev/nvidia0", "/dev/nvidiactl"})
 	rkmppNode, rkmppErr := findAccessibleNode([]string{"/dev/mpp_service", "/dev/rga"})
+	v4l2Node, v4l2Err := findAccessibleNode([]string{"/dev/video10", "/dev/video11", "/dev/video12"})
 
 	ffPath := ""
 	if ffmpegFound {
 		ffPath, _ = exec.LookPath(ffmpegBin)
 	}
 
-	checkBackend := func(backend, req string, detected bool, devPath string, devErr error) BackendStatus {
+	checkBackend := func(backend, req string, detected bool, devPath string, devErr error, deprecated bool, capNote string) BackendStatus {
 		st := BackendStatus{
-			Backend:      backend,
-			Requirement:  req,
-			Tier:         "experimental",
-			TierLabel:    "实验",
-			Detected:     detected,
-			DevicePath:   devPath,
-			CheckedAtUTC: now,
+			Backend:        backend,
+			Requirement:    req,
+			Tier:           "experimental",
+			TierLabel:      "实验",
+			Deprecated:     deprecated,
+			CapabilityNote: capNote,
+			Detected:       detected,
+			DevicePath:     devPath,
+			CheckedAtUTC:   now,
 		}
 		if !detected {
 			st.Reason = devErr.Error()
@@ -288,8 +333,8 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 			st.Reason = fmt.Sprintf("检测到设备节点 %s，但未找到可用的 ffmpeg", devPath)
 			return st
 		}
-		res := verifyBackendReal(ctx, ffPath, st)
-		// FR-57: only VAAPI holds verified hardware baseline; QSV/NVENC/RKMPP remain experimental until reference TC-HW passes.
+		res := verifyBackendReal(ctx, ffPath, st, hdrFilters)
+		// FR-57: only VAAPI holds verified hardware baseline; QSV/NVENC/RKMPP/V4L2 remain experimental until reference TC-HW passes.
 		if backend == "VAAPI" && res.UsableV02 {
 			res.Tier = "verified"
 			res.TierLabel = "已验证"
@@ -299,14 +344,15 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 	}
 
 	return []BackendStatus{
-		checkBackend("QSV", "Must (V0.2)", driErr == nil, driNode, driErr),
-		checkBackend("VAAPI", "Must (V0.2)", driErr == nil, driNode, driErr),
-		checkBackend("NVENC", "Must (V0.2)", nvidiaErr == nil, nvidiaNode, nvidiaErr),
-		checkBackend("RKMPP", "Should (V0.2)", rkmppErr == nil, rkmppNode, rkmppErr),
+		checkBackend("QSV", "Must (V0.2)", driErr == nil, driNode, driErr, false, "Intel QSV 实验通道（待真实 QSV TC-HW 基线）"),
+		checkBackend("VAAPI", "Must (V0.2)", driErr == nil, driNode, driErr, false, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
+		checkBackend("NVENC", "Must (V0.2)", nvidiaErr == nil, nvidiaNode, nvidiaErr, false, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
+		checkBackend("RKMPP", "Should (V0.2/V0.4 D50)", rkmppErr == nil, rkmppNode, rkmppErr, false, "Rockchip /dev/mpp_service + /dev/rga ARM64 硬件通路（实验）"),
+		checkBackend("V4L2", "Experimental (V0.4 D51)", v4l2Err == nil, v4l2Node, v4l2Err, true, "部分加速、官方已弃用（仅实验通道手动启用）"),
 	}
 }
 
-func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus) BackendStatus {
+func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus, hdrFilters []string) BackendStatus {
 	start := time.Now()
 	st.HEVC10BitTested = true
 
@@ -344,11 +390,16 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus)
 				st.Reason = "VAAPI 硬解/硬编实测失败，将使用软解回退: " + clipExcerpt(uErr.Error())
 			}
 		}
-		// Check hevc_vaapi encode readiness quickly.
+		// Check hevc_vaapi / av1_vaapi encode readiness and tonemap_vaapi readiness quickly.
 		hevcArgs := []string{"-v", "error", "-init_hw_device", "vaapi=va:" + st.DevicePath, "-i", samplePath, "-vf", "format=nv12,hwupload", "-c:v", "hevc_vaapi", "-f", "null", "-"}
 		if _, _, hErr := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, hevcArgs...); hErr == nil {
 			st.HEVCHWEncode = true
 		}
+		av1Args := []string{"-v", "error", "-init_hw_device", "vaapi=va:" + st.DevicePath, "-i", samplePath, "-vf", "format=nv12,hwupload", "-c:v", "av1_vaapi", "-f", "null", "-"}
+		if _, _, aErr := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, av1Args...); aErr == nil {
+			st.AV1HWEncode = true
+		}
+		st.HDRToneMapSupported = hasString(hdrFilters, "tonemap_vaapi") || hasString(hdrFilters, "tonemap")
 
 	case "QSV":
 		qsvArgs := []string{"-v", "error", "-init_hw_device", "qsv=hw", "-hwaccel", "qsv", "-i", samplePath, "-c:v", "h264_qsv", "-f", "null", "-"}
@@ -356,6 +407,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus)
 			st.HEVC10BitHWDecode = true
 			st.H264HWEncode = true
 			st.UsableV02 = true
+			st.HDRToneMapSupported = hasString(hdrFilters, "tonemap") || hasString(hdrFilters, "libplacebo")
 			st.Reason = "已通过 1080p HEVC 10-bit QSV 实测"
 		} else {
 			st.TestOutputExcerpt = clipExcerpt(err.Error())
@@ -368,12 +420,14 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus)
 			st.HEVC10BitHWDecode = true
 			st.H264HWEncode = true
 			st.UsableV02 = true
+			st.HDRToneMapSupported = hasString(hdrFilters, "libplacebo") || hasString(hdrFilters, "tonemap")
 			st.Reason = "已通过 1080p HEVC 10-bit NVENC 实测"
 		} else {
 			nvUpArgs := []string{"-v", "error", "-i", samplePath, "-vf", "format=nv12", "-c:v", "h264_nvenc", "-f", "null", "-"}
 			if _, _, uErr := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, nvUpArgs...); uErr == nil {
 				st.H264HWEncode = true
 				st.UsableV02 = true
+				st.HDRToneMapSupported = hasString(hdrFilters, "tonemap")
 				st.TestOutputExcerpt = clipExcerpt(err.Error())
 				st.Reason = "通过软件解码 + NVENC 编码实测"
 			} else {
@@ -388,10 +442,22 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus)
 			st.HEVC10BitHWDecode = true
 			st.H264HWEncode = true
 			st.UsableV02 = true
+			st.HDRToneMapSupported = hasString(hdrFilters, "tonemap")
 			st.Reason = "已通过 1080p HEVC 10-bit RKMPP 实测"
 		} else {
 			st.TestOutputExcerpt = clipExcerpt(err.Error())
 			st.Reason = "RKMPP 实测失败: " + clipExcerpt(err.Error())
+		}
+
+	case "V4L2":
+		v4Args := []string{"-v", "error", "-i", samplePath, "-vf", "format=yuv420p", "-c:v", "h264_v4l2m2m", "-f", "null", "-"}
+		if _, _, err := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, v4Args...); err == nil {
+			st.H264HWEncode = true
+			st.UsableV02 = true
+			st.Reason = "已通过 V4L2 M2M 编码实测（部分加速、官方已弃用，默认关闭）"
+		} else {
+			st.TestOutputExcerpt = clipExcerpt(err.Error())
+			st.Reason = "V4L2 M2M 实测失败（部分加速、官方已弃用）: " + clipExcerpt(err.Error())
 		}
 	}
 

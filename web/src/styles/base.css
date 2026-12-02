@@ -1,0 +1,181 @@
+/* ============================================================
+ * yijie Web 管理端 · 基础层
+ * 依据设计方案第 1 / 4 / 5 / 8 节
+ * ============================================================ */
+
+* {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text",
+    "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei",
+    "Segoe UI", Roboto, sans-serif;
+  font-size: var(--text-base);
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--bg-base);
+  -webkit-font-smoothing: antialiased;
+}
+
+/* ---- 5.2 背景层：2–3 个柔和色斑，让毛玻璃"有东西可糊" ---- */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(600px 600px at 15% 10%, rgba(0, 122, 255, 0.14), transparent 70%),
+    radial-gradient(500px 500px at 85% 25%, rgba(175, 82, 222, 0.12), transparent 70%),
+    radial-gradient(700px 500px at 50% 95%, rgba(90, 200, 250, 0.10), transparent 70%),
+    var(--bg-base);
+}
+
+/* 数字/日志等宽场景 */
+code, pre, .log-box, .mono {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+/* ---- 4.3 字重只用三档；标题层级 ---- */
+h1, h2, h3, h4 {
+  color: var(--text);
+  letter-spacing: 0;
+}
+
+/* 页面 Large Title（iOS 风格 28px 大标题）——各页面的页首 h2 即页面标题 */
+main > h2, .page-title {
+  font-size: var(--text-large-title);
+  line-height: 1.2;
+  font-weight: 700;
+  margin: 4px 0 16px;
+}
+
+main h3, .card h3 {
+  font-size: var(--text-title);
+  line-height: 24px;
+  font-weight: 600;
+  margin: 0 0 12px;
+}
+
+p {
+  margin: 0 0 10px;
+  color: var(--text);
+}
+
+a {
+  color: var(--primary);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+}
+
+::selection {
+  background: rgba(0, 122, 255, 0.25);
+}
+
+/* ---- 滚动条（macOS 风格细滚动条） ---- */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(60, 60, 67, 0.25) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+*::-webkit-scrollbar-thumb {
+  background: rgba(60, 60, 67, 0.25);
+  border-radius: 9999px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ---- 8. 无障碍：焦点环在毛玻璃上必须可见 ---- */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* ============================================================
+ * 5.1 毛玻璃核心配方（工具类）
+ * ============================================================ */
+
+.glass {
+  background: var(--glass-fill);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-card);
+  border-radius: var(--radius-lg);
+}
+
+.glass-thin {
+  background: var(--glass-fill-thin);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+}
+
+.glass-sidebar {
+  background: rgba(255, 255, 255, 0.55);
+  backdrop-filter: blur(var(--blur-heavy)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-heavy)) saturate(var(--saturate));
+}
+
+/* ---- 5.3 降级 1：不支持 backdrop-filter 时换实色，视觉几乎无损 ---- */
+@supports not (backdrop-filter: blur(1px)) {
+  .glass,
+  .glass-thin,
+  .glass-sidebar,
+  .card,
+  .sidebar,
+  .topbar,
+  .tabbar,
+  .toast {
+    background: var(--glass-fill-solid) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+/* ---- 5.3 降级 3：低端设备关闭 blur 改实色 ---- */
+@media (prefers-reduced-transparency: reduce) {
+  .glass,
+  .glass-thin,
+  .glass-sidebar,
+  .card,
+  .sidebar,
+  .topbar,
+  .tabbar,
+  .toast {
+    background: var(--glass-fill-solid) !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+}
+
+/* ---- 动效尊重 prefers-reduced-motion ---- */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}

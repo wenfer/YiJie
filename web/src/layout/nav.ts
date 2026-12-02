@@ -1,0 +1,62 @@
+import type { ReactElement } from 'react'
+import {
+  IconGauge,
+  IconLibrary,
+  IconOrganize,
+  IconCloud,
+  IconPuzzle,
+  IconPlay,
+  IconUsers,
+  IconGear,
+  IconMore
+} from '../components/icons'
+
+/**
+ * 导航信息架构（与既有路由一致，设计方案 2.2 节收敛规则）。
+ * tab === true 的项进入移动端底部 5 Tab；其余收进「更多」页。
+ */
+export type NavKey =
+  | 'dashboard'
+  | 'libraries'
+  | 'detail'
+  | 'organize'
+  | 'strm'
+  | 'plugins'
+  | 'playback'
+  | 'users'
+  | 'settings'
+  | 'more'
+
+export interface NavItem {
+  key: NavKey
+  label: string
+  title: string
+  icon: (props: { size?: number }) => ReactElement
+  tab?: boolean
+}
+
+export const NAV_ITEMS: NavItem[] = [
+  { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true },
+  { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true },
+  { key: 'organize', label: '监控与整理', title: '监控与整理', icon: IconOrganize, tab: true },
+  { key: 'strm', label: '网盘与 strm', title: '网盘与 strm', icon: IconCloud },
+  { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle },
+  { key: 'playback', label: '播放与转码', title: '播放与转码', icon: IconPlay, tab: true },
+  { key: 'users', label: '用户与设备', title: '用户与设备', icon: IconUsers },
+  { key: 'settings', label: '系统设置', title: '系统设置', icon: IconGear },
+  { key: 'more', label: '更多', title: '更多', icon: IconMore, tab: true }
+]
+
+/** detail 页归属媒体库（顶部标题回退） */
+export function navMeta(key: NavKey): NavItem {
+  if (key === 'detail') {
+    return { key: 'detail', label: '媒体详情', title: '媒体详情', icon: IconLibrary, tab: false }
+  }
+  return NAV_ITEMS.find((it) => it.key === key) || NAV_ITEMS[0]
+}
+
+/** 移动端底部 Tab（保持顺序：仪表盘·媒体库·整理·播放·更多） */
+export const TAB_ITEMS = NAV_ITEMS.filter((it) => it.tab)
+
+/** 「更多」页收纳项（设计方案 2.2） */
+export const MORE_ITEMS = NAV_ITEMS.filter((it) => !it.tab && it.key !== 'more')

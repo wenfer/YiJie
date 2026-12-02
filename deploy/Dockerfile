@@ -14,7 +14,9 @@ COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
 ARG TARGETARCH=amd64
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/yijie ./cmd/yijie && \
-    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/example-plugin ./cmd/example-plugin
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/example-plugin ./cmd/example-plugin && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/example-l2-plugin ./cmd/example-l2-plugin && \
+    CGO_ENABLED=0 GOOS=linux GOARCH=${TARGETARCH} go build -trimpath -ldflags="-s -w" -o /out/openlist-plugin ./cmd/openlist-plugin
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg fontconfig fonts-noto-cjk wget && \
@@ -25,6 +27,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /app
 COPY --from=go-builder /out/yijie /usr/local/bin/yijie
 COPY --from=go-builder /out/example-plugin /usr/local/share/yijie/example-plugin
+COPY --from=go-builder /out/example-l2-plugin /usr/local/share/yijie/example-l2-plugin
+COPY --from=go-builder /out/openlist-plugin /usr/local/share/yijie/openlist-plugin
 
 RUN mkdir -p /config /data /media && chown -R yijie:yijie /config /data /app
 

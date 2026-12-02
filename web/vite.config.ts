@@ -1,6 +1,8 @@
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 
+// yijie Web 管理端打包配置
+// 产物由 Go 端 go:embed 嵌入二进制（web/embed.go），构建后由 scripts/gzip.mjs 生成预压缩副本
 export default defineConfig({
   plugins: [react()],
   server: {
@@ -10,6 +12,19 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true
+    emptyOutDir: true,
+    target: 'es2020',
+    sourcemap: false,
+    minify: 'esbuild',
+    cssCodeSplit: true,
+    chunkSizeWarningLimit: 300,
+    rollupOptions: {
+      output: {
+        // 框架代码独立分包：业务页面更新时不影响 vendor 缓存
+        manualChunks: {
+          'vendor-react': ['react', 'react-dom']
+        }
+      }
+    }
   }
 })

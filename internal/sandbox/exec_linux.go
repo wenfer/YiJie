@@ -152,13 +152,19 @@ func applyResourceLimits(pol Policy) {
 	_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: maxFiles, Max: maxFiles})
 
 	if pol.MaxMemBytes > 0 {
-		// Cap RLIMIT_DATA (heap growth) to MaxMemBytes; keep RLIMIT_AS large enough for Go's virtual reservation,
-		// or enforce strict cgroup memory.max if delegated.
 		_ = unix.Setrlimit(unix.RLIMIT_DATA, &unix.Rlimit{Cur: pol.MaxMemBytes, Max: pol.MaxMemBytes})
+		// Go 64-bit runtime reserves ~512MB-1GB PROT_NONE virtual pageAlloc summary at boot, so RLIMIT_AS must be >= 2GiB
+		// while blocking multi-GB mmap exhaustion bombs without allocating physical RAM.
+		asLimit := pol.MaxMemBytes
+		const minGo64VirtualAS = 2 * 1024 * 1024 * 1024
+		if asLimit < minGo64VirtualAS {
+			asLimit = minGo64VirtualAS
+		}
+		_ = unix.Setrlimit(unix.RLIMIT_AS, &unix.Rlimit{Cur: asLimit, Max: asLimit})
 	}
 	_ = unix.Setrlimit(unix.RLIMIT_CORE, &unix.Rlimit{Cur: 0, Max: 0})
 
-	// Best-effort cgroup v2 attachment if writable (non-root fallback is prlimit above).
+	// Best-effort cgroup v2 attachment only when subtree controllers (pids/memory) are actually delegated.
 	if probeCgroupV2Writable() {
 		raw, err := os.ReadFile("/proc/self/cgroup")
 		if err == nil {
@@ -315,41 +321,73 @@ func applySeccomp() error {
 		unix.SYS_ADJTIMEX,
 		unix.SYS_UNSHARE,
 		unix.SYS_SETNS,
+		unix.SYS_OPEN_BY_HANDLE_AT,
+		unix.SYS_NAME_TO_HANDLE_AT,
+		unix.SYS_USERFAULTFD,
+		unix.SYS_PERF_EVENT_OPEN,
+		unix.SYS_KEYCTL,
+		unix.SYS_ADD_KEY,
+		unix.SYS_REQUEST_KEY,
+		unix.SYS_IO_URING_SETUP,
 	}
+	blocked = append(blocked, blockedForkSyscalls()...)
 
 	// BPF program layout:
-	// 0: ld seccomp_data.arch (offset 4)
-	// 1: jeq expectedArch -> +1, else kill
-	// 2: ret kill_process
-	// 3: ld seccomp_data.nr (offset 0)
-	// 4..4+N-1: jeq nr[i] -> jump to EPERM, else next
-	// 4+N: ret ALLOW
-	// 4+N+1: ret EPERM
+	// 0..2: verify native arch -> kill on mismatch
+	// 3: ld syscall nr
+	// 4: jeq SYS_CLONE3 -> ret ENOSYS (forces fallback to SYS_CLONE so clone(CLONE_THREAD) guard applies)
+	// 6: jeq SYS_CLONE -> check arg0 has CLONE_THREAD (0x10000); block non-thread forks with EPERM
+	// blocked list -> ret EPERM
+	// fallthrough -> ret ALLOW
 	const (
 		bpfLD  = 0x00
 		bpfW   = 0x00
 		bpfABS = 0x20
 		bpfJMP = 0x05
 		bpfJEQ = 0x10
+		bpfJSET = 0x40
 		bpfK   = 0x00
 		bpfRET = 0x06
+
+		cloneThreadFlag uint32 = 0x00010000
 	)
 	n := len(blocked)
-	prog := make([]unix.SockFilter, 0, n+6)
+	prog := make([]unix.SockFilter, 0, n+16)
 	prog = append(prog,
 		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: 4},
 		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 1, Jf: 0, K: expectedArch},
 		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetKillProcess},
 		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: 0},
 	)
+	// Offset 4: SYS_CLONE3 -> ENOSYS (jump to final ENOSYS instruction)
+	// Layout after index 3:
+	// 4: jeq SYS_CLONE3 -> jt = (n + 5) to ENOSYS
+	// 5: jeq SYS_CLONE -> jt=0, jf=4 (skip arg check -> goes to index 10)
+	// 6: ld args[0] low 32 bits (seccomp_data.args[0] at byte offset 16)
+	// 7: jset CLONE_THREAD -> jt=1 (ALLOW), jf=0
+	// 8: ret EPERM
+	// 9: ret ALLOW
+	// 10..10+n-1: jeq blocked[i] -> jt = n - i + 1 (land on ret EPERM at 10+n+1)
+	// 10+n: ret ALLOW
+	// 10+n+1: ret EPERM
+	// 10+n+2: ret ENOSYS
+	prog = append(prog,
+		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: uint8(7 + n), Jf: 0, K: unix.SYS_CLONE3},
+		unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: 0, Jf: 4, K: unix.SYS_CLONE},
+		unix.SockFilter{Code: bpfLD | bpfW | bpfABS, K: 16},
+		unix.SockFilter{Code: bpfJMP | bpfJSET | bpfK, Jt: 1, Jf: 0, K: cloneThreadFlag},
+		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetErrno | uint32(unix.EPERM)},
+		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
+	)
 	for i, nr := range blocked {
-		// Remaining instructions before EPERM return at index (4 + n + 1): (4 + n + 1) - (4 + i) - 1 = n - i
+		// PC after jeq is (10 + i + 1) = 11 + i; target EPERM is at (10 + n + 1) = 11 + n -> jt = n - i
 		jt := uint8(n - i)
 		prog = append(prog, unix.SockFilter{Code: bpfJMP | bpfJEQ | bpfK, Jt: jt, Jf: 0, K: nr})
 	}
 	prog = append(prog,
 		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetAllow},
 		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetErrno | uint32(unix.EPERM)},
+		unix.SockFilter{Code: bpfRET | bpfK, K: seccompRetErrno | uint32(unix.ENOSYS)},
 	)
 
 	fprog := unix.SockFprog{

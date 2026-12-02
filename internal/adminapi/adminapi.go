@@ -3,6 +3,7 @@ package adminapi
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,28 +54,30 @@ type Server struct {
 	events    *telemetry.EventStore
 	logger    *telemetry.Logger
 	slog      *slog.Logger
-	probeData probe.SystemProbeReport
-	contract  ContractRunner
-	mux       *http.ServeMux
-	setupMu   sync.Mutex
+	probeData        probe.SystemProbeReport
+	contract         ContractRunner
+	onLibraryChanged func(libraryID string, itemIDs []string)
+	mux              *http.ServeMux
+	setupMu          sync.Mutex
 }
 
 type Deps struct {
-	DB        *sql.DB
-	Cfg       *config.Manager
-	Auth      *auth.Service
-	Lib       *library.Service
-	Org       *organize.Service
-	Scr       *scraper.Service
-	Plugins   *pluginmgr.Manager
-	Strm      *strm.Service
-	Transcode *transcode.Manager
-	Thumbs    *thumbs.Service
-	CfgPkg    *cfgpkg.Service
-	Tasks     *tasks.Manager
-	Events    *telemetry.EventStore
-	Logger    *telemetry.Logger
-	Contract  ContractRunner
+	DB               *sql.DB
+	Cfg              *config.Manager
+	Auth             *auth.Service
+	Lib              *library.Service
+	Org              *organize.Service
+	Scr              *scraper.Service
+	Plugins          *pluginmgr.Manager
+	Strm             *strm.Service
+	Transcode        *transcode.Manager
+	Thumbs           *thumbs.Service
+	CfgPkg           *cfgpkg.Service
+	Tasks            *tasks.Manager
+	Events           *telemetry.EventStore
+	Logger           *telemetry.Logger
+	Contract         ContractRunner
+	OnLibraryChanged func(libraryID string, itemIDs []string)
 }
 
 func NewServer(d Deps) *Server {
@@ -102,9 +105,10 @@ func NewServer(d Deps) *Server {
 		tasks:     d.Tasks,
 		events:    d.Events,
 		logger:    d.Logger,
-		slog:      sl,
-		contract:  d.Contract,
-		probeData: probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
+		slog:             sl,
+		contract:         d.Contract,
+		onLibraryChanged: d.OnLibraryChanged,
+		probeData:        probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
 		mux:       http.NewServeMux(),
 	}
 	if s.org != nil && s.scr != nil {
@@ -228,6 +232,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/system/config-bundle/export", s.requireAdmin(s.handleExportConfigBundle))
 	s.mux.HandleFunc("POST /api/v1/system/config-bundle/preflight", s.requireAdmin(s.handlePreflightConfigBundle))
 	s.mux.HandleFunc("POST /api/v1/system/config-bundle/import", s.requireAdmin(s.handleImportConfigBundle))
+	s.mux.HandleFunc("GET /api/v1/system/unified-backup/export", s.requireAdmin(s.handleExportUnifiedBackup))
+	s.mux.HandleFunc("POST /api/v1/system/unified-backup/preflight", s.requireAdmin(s.handlePreflightUnifiedBackup))
+	s.mux.HandleFunc("POST /api/v1/system/unified-backup/restore", s.requireAdmin(s.handleRestoreUnifiedBackup))
 	s.mux.HandleFunc("POST /api/v1/system/contract-test", s.requireAdmin(s.handleRunContractTest))
 }
 
@@ -378,7 +385,10 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		}
 		if lib, lErr := s.lib.CreateLibrary(r.Context(), libName, libType, []string{req.MediaPath}); lErr == nil {
 			_, _ = s.tasks.Start(context.Background(), "scan:"+lib.ID, "library_scan", func(ctx context.Context, _ func(string)) error {
-				_, err := s.lib.ScanLibrary(ctx, lib.ID, false)
+				sum, err := s.lib.ScanLibrary(ctx, lib.ID, false)
+				if err == nil && s.onLibraryChanged != nil && sum != nil {
+					s.onLibraryChanged(lib.ID, sum.NewItemIDs)
+				}
 				return err
 			})
 		}
@@ -678,8 +688,13 @@ func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
 	jobID, err := s.tasks.Start(context.Background(), "scan:"+id, "library_scan", func(ctx context.Context, update func(string)) error {
 		update("正在扫描媒体库")
 		sum, err := s.lib.ScanLibrary(ctx, id, full)
-		if err == nil && sum != nil && len(sum.NewItemIDs) > 0 {
-			s.triggerAutoScrape(sum.NewItemIDs)
+		if err == nil && sum != nil {
+			if len(sum.NewItemIDs) > 0 {
+				s.triggerAutoScrape(sum.NewItemIDs)
+			}
+			if s.onLibraryChanged != nil {
+				s.onLibraryChanged(id, sum.NewItemIDs)
+			}
 		}
 		return err
 	})
@@ -1512,7 +1527,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.TranscodeBackend != nil && strings.TrimSpace(*req.TranscodeBackend) != "" {
 			bk := strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
-			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp") && !c.EnableExperimentalHWBackends {
+			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp" || bk == "v4l2") && !c.EnableExperimentalHWBackends {
 				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项（FR-57）", bk)
 			}
 			c.TranscodeBackend = bk
@@ -1624,6 +1639,86 @@ func (s *Server) handleRunContractTest(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.contract.RunReport(r.Context())
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		return
+	}
+	archive, man, err := s.cfgpkg.ExportUnifiedBackup(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if r.URL.Query().Get("format") == "json" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"filename":       "yijie-unified-backup.tar.gz",
+			"archive_base64": base64.StdEncoding.EncodeToString(archive),
+			"manifest":       man,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", `attachment; filename="yijie-unified-backup.tar.gz"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(archive)
+}
+
+func (s *Server) handlePreflightUnifiedBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		return
+	}
+	var req struct {
+		ArchiveBase64 string `json:"archive_base64"`
+		ValidateDirs  bool   `json:"validate_dirs"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
+	if err != nil || len(raw) == 0 {
+		writeErr(w, http.StatusBadRequest, "无效的备份包 base64 内容")
+		return
+	}
+	rep, err := s.cfgpkg.PreflightUnifiedBackup(r.Context(), raw, req.ValidateDirs)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		return
+	}
+	var req struct {
+		ArchiveBase64 string            `json:"archive_base64"`
+		ValidateDirs  bool              `json:"validate_dirs"`
+		Refills       map[string]string `json:"refills"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
+	if err != nil || len(raw) == 0 {
+		writeErr(w, http.StatusBadRequest, "无效的备份包 base64 内容")
+		return
+	}
+	rep, err := s.cfgpkg.RestoreUnifiedBackup(r.Context(), raw, cfgpkg.ImportOptions{
+		ValidateDirs: req.ValidateDirs,
+		Refills:      req.Refills,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)

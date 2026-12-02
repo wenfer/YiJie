@@ -605,9 +605,9 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	go captureRedactedLogs(rp, stdout)
 	go captureRedactedLogs(rp, stderr)
 
-	// Wait briefly for unix socket to appear.
+	// Wait briefly for unix socket to appear cleanly even under busy container/host startup.
 	var client *plugin.Client
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, stErr := os.Stat(sockPath); stErr == nil {
 			c, dErr := plugin.Dial("unix://" + sockPath)

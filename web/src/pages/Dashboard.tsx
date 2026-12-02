@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
+import { Skeleton, SkeletonStats } from '../components/Skeleton'
 
 export default function Dashboard() {
   const [data, setData] = useState<any>(null)
@@ -23,7 +24,16 @@ export default function Dashboard() {
   }
 
   if (err && !data) return <div className="alert err">{err}</div>
-  if (!data) return <div className="card">正在加载仪表盘...</div>
+  if (!data) {
+    return (
+      <div role="status" aria-label="仪表盘加载中">
+        <Skeleton variant="title" />
+        <SkeletonStats />
+        <SkeletonStats />
+        <div className="card"><Skeleton variant="block" /></div>
+      </div>
+    )
+  }
 
   const { stats, metrics, plugin_stats, active_sessions, recent_organizes, alerts } = data
   const pStats = plugin_stats || { installed_count: 0, running_count: 0, total_calls: 0, total_errors: 0, plugins: [] }
@@ -86,12 +96,12 @@ export default function Dashboard() {
             <tbody>
               {active_sessions.map((s: any) => (
                 <tr key={s.play_session_id}>
-                  <td>{s.username}</td>
-                  <td>{s.title}</td>
-                  <td>{s.client_name} / {s.device_name}</td>
-                  <td>{s.remote_ip}</td>
-                  <td>{s.play_method}</td>
-                  <td>{s.last_activity_at}</td>
+                  <td data-label="用户">{s.username}</td>
+                  <td data-label="条目">{s.title}</td>
+                  <td data-label="客户端 / 设备">{s.client_name} / {s.device_name}</td>
+                  <td data-label="IP">{s.remote_ip}</td>
+                  <td data-label="方式">{s.play_method}</td>
+                  <td data-label="最近活跃">{s.last_activity_at}</td>
                 </tr>
               ))}
             </tbody>
@@ -109,10 +119,10 @@ export default function Dashboard() {
             <tbody>
               {recent_organizes.map((t: any) => (
                 <tr key={t.id}>
-                  <td>{t.parsed_title}</td>
-                  <td>{t.actual_mode || t.planned_mode}</td>
-                  <td><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{t.status}</span></td>
-                  <td>{t.target_path}</td>
+                  <td data-label="标题">{t.parsed_title}</td>
+                  <td data-label="方式">{t.actual_mode || t.planned_mode}</td>
+                  <td data-label="状态"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{t.status}</span></td>
+                  <td data-label="目标路径">{t.target_path}</td>
                 </tr>
               ))}
             </tbody>

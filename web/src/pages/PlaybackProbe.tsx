@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
 
 export function PlaybackProbe() {
   const [probe, setProbe] = useState<any>(null)
@@ -145,28 +145,32 @@ export function PlaybackProbe() {
             <span className="tag">模式: {probe.transcode_mode}</span>
             <span className={`tag ${probe.ffprobe_found ? 'ok' : 'warn'}`}>ffprobe: {probe.ffprobe_found ? probe.ffprobe_version : probe.ffprobe_error}</span>
             <span className={`tag ${probe.ffmpeg_found ? 'ok' : 'warn'}`}>ffmpeg: {probe.ffmpeg_found ? probe.ffmpeg_version : probe.ffmpeg_error}</span>
+            {probe.av1_encoders?.length > 0 && <span className="tag">AV1 编码器: {probe.av1_encoders.join(', ')}</span>}
+            {probe.hdr_tonemap_filters?.length > 0 && <span className="tag">HDR/DV 色调映射: {probe.hdr_tonemap_filters.join(', ')}</span>}
           </div>
           <table>
-            <thead><tr><th>加速后端</th><th>分级 (FR-57)</th><th>版本要求</th><th>设备节点</th><th>检测状态</th><th>V0.2 10-bit 实测</th><th>说明</th></tr></thead>
+            <thead><tr><th>加速后端</th><th>分级 (FR-57)</th><th>版本要求</th><th>设备节点</th><th>检测状态</th><th>V0.2/V0.4 实测</th><th>说明</th></tr></thead>
             <tbody>
               {(probe.hardware_results || []).map((h: any) => (
                 <tr key={h.backend}>
-                  <td><strong>{h.backend}</strong></td>
-                  <td>
+                  <td data-label="加速后端"><strong>{h.backend}</strong>{h.deprecated && <span className="tag warn" style={{ marginLeft: 6 }}>官方已弃用</span>}</td>
+                  <td data-label="分级 (FR-57)">
                     <span className={`tag ${h.tier === 'verified' ? 'ok' : 'warn'}`}>
                       {h.tier_label || (h.tier === 'verified' ? '已验证' : '实验')}
                       {h.tier !== 'verified' ? '（默认关闭）' : ''}
                     </span>
                   </td>
-                  <td>{h.requirement}</td>
-                  <td><code>{h.device_path || '-'}</code></td>
-                  <td><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
-                  <td>
+                  <td data-label="版本要求">{h.requirement}</td>
+                  <td data-label="设备节点"><code>{h.device_path || '-'}</code></td>
+                  <td data-label="检测状态"><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
+                  <td data-label="V0.2/V0.4 实测">
                     <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
                       {h.usable_v02 ? (h.hevc10bit_hw_decode ? '全硬解可用' : '硬编可用（软解回退）') : '不可用/软解回退'}
                     </span>
+                    {h.av1_hw_encode && <span className="tag ok" style={{ marginLeft: 4 }}>AV1</span>}
+                    {h.hdr_tonemap_supported && <span className="tag" style={{ marginLeft: 4 }}>ToneMap</span>}
                   </td>
-                  <td>{h.reason}</td>
+                  <td data-label="说明">{h.capability_note ? `${h.capability_note}；` : ''}{h.reason}</td>
                 </tr>
               ))}
             </tbody>
@@ -191,13 +195,14 @@ export function PlaybackProbe() {
                 <option value="qsv" disabled={!enableExperimentalHW}>qsv（实验 - 默认关闭）</option>
                 <option value="nvenc" disabled={!enableExperimentalHW}>nvenc（实验 - 默认关闭）</option>
                 <option value="rkmpp" disabled={!enableExperimentalHW}>rkmpp（实验 - 默认关闭）</option>
+                <option value="v4l2" disabled={!enableExperimentalHW}>v4l2（实验 - 部分加速、官方已弃用）</option>
                 <option value="software">software（纯 libx264）</option>
               </select>
             </label>
             <label>实验级硬解后端（FR-57）
               <span className="row" style={{ gap: 6, paddingTop: 6 }}>
                 <input type="checkbox" checked={enableExperimentalHW} onChange={(e) => setEnableExperimentalHW(e.target.checked)} style={{ width: 'auto' }} />
-                手动开启实验级后端（QSV / NVENC / RKMPP）
+                手动开启实验级后端（QSV / NVENC / RKMPP / V4L2）
               </span>
             </label>
             <label>设备节点路径<input value={devicePath} onChange={(e) => setDevicePath(e.target.value)} placeholder="留空自动识别 /dev/dri/renderD128" /></label>
@@ -237,13 +242,13 @@ export function PlaybackProbe() {
             <tbody>
               {sessions.map((s: any) => (
                 <tr key={s.id}>
-                  <td><code>{s.id.slice(0, 12)}</code></td>
-                  <td>{s.format}</td>
-                  <td>{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
-                  <td>{s.fallback_reason || '-'}</td>
-                  <td>{s.throttle_secs ? `${s.buffered_ahead_sec || 0}s / ${s.throttle_secs}s (${s.throttle_count || 0}次)` : '-'}</td>
-                  <td><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流暂停中' : s.status}</span></td>
-                  <td>{s.status === 'running' ? <button className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}</td>
+                  <td data-label="会话 ID"><code>{s.id.slice(0, 12)}</code></td>
+                  <td data-label="格式">{s.format}</td>
+                  <td data-label="请求/实际后端">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
+                  <td data-label="回退原因">{s.fallback_reason || '-'}</td>
+                  <td data-label="节流缓冲">{s.throttle_secs ? `${s.buffered_ahead_sec || 0}s / ${s.throttle_secs}s (${s.throttle_count || 0}次)` : '-'}</td>
+                  <td data-label="状态"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流暂停中' : s.status}</span></td>
+                  <td data-label="操作">{s.status === 'running' ? <button className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}</td>
                 </tr>
               ))}
             </tbody>
@@ -310,10 +315,10 @@ export function UsersDevices() {
           <tbody>
             {users.map(u => (
               <tr key={u.id}>
-                <td>{u.username}</td>
-                <td>{u.role}</td>
-                <td><span className={`tag ${u.disabled ? 'err' : 'ok'}`}>{u.disabled ? '已禁用' : '正常'}</span></td>
-                <td className="row">
+                <td data-label="用户名">{u.username}</td>
+                <td data-label="角色">{u.role}</td>
+                <td data-label="状态"><span className={`tag ${u.disabled ? 'err' : 'ok'}`}>{u.disabled ? '已禁用' : '正常'}</span></td>
+                <td data-label="操作" className="row">
                   <button onClick={async () => { await api(`/api/v1/users/${u.id}/disable`, { method: 'POST', body: JSON.stringify({ disabled: !u.disabled }) }); load() }}>
                     {u.disabled ? '启用' : '禁用'}
                   </button>
@@ -333,12 +338,12 @@ export function UsersDevices() {
             <tbody>
               {devices.map(d => (
                 <tr key={d.id}>
-                  <td>{d.username}</td>
-                  <td>{d.client_name || d.token_kind} {d.client_version}</td>
-                  <td>{d.device_name || '-'}</td>
-                  <td>{d.remote_ip || '-'}</td>
-                  <td>{d.last_active_at}</td>
-                  <td><button className="danger" onClick={async () => { await api(`/api/v1/devices/${d.id}/revoke`, { method: 'POST' }); load() }}>强制下线</button></td>
+                  <td data-label="用户">{d.username}</td>
+                  <td data-label="客户端">{d.client_name || d.token_kind} {d.client_version}</td>
+                  <td data-label="设备">{d.device_name || '-'}</td>
+                  <td data-label="IP">{d.remote_ip || '-'}</td>
+                  <td data-label="最近活跃">{d.last_active_at}</td>
+                  <td data-label="操作"><button className="danger" onClick={async () => { await api(`/api/v1/devices/${d.id}/revoke`, { method: 'POST' }); load() }}>强制下线</button></td>
                 </tr>
               ))}
             </tbody>
@@ -360,6 +365,9 @@ export function SettingsPage() {
   const [backups, setBackups] = useState<any[]>([])
   const [contractRep, setContractRep] = useState<any>(null)
   const [bundleText, setBundleText] = useState('')
+  const [unifiedBase64, setUnifiedBase64] = useState('')
+  const [unifiedPreflight, setUnifiedPreflight] = useState<any>(null)
+  const [unifiedRestoreRep, setUnifiedRestoreRep] = useState<any>(null)
   const [validateDirs, setValidateDirs] = useState(false)
   const [preflightRep, setPreflightRep] = useState<any>(null)
   const [refills, setRefills] = useState<Record<string, string>>({})
@@ -447,13 +455,76 @@ export function SettingsPage() {
     } catch (e: any) { setErr(e.message) }
   }
 
+  const exportUnifiedBackup = async () => {
+    setErr(''); setMsg(''); setUnifiedRestoreRep(null)
+    try {
+      const res = await api('/api/v1/system/unified-backup/export?format=json')
+      setUnifiedBase64(res.archive_base64 || '')
+      setUnifiedPreflight(null)
+      try {
+        const bin = Uint8Array.from(atob(res.archive_base64), (c) => c.charCodeAt(0))
+        const blob = new Blob([bin], { type: 'application/gzip' })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = res.filename || 'yijie-unified-backup.tar.gz'
+        a.click()
+        URL.revokeObjectURL(url)
+      } catch {}
+      setMsg(`统一备份包已生成（含 SQLite 快照 schema v${res.manifest?.schema_version} + 脱敏配置，无明文密钥）`)
+      load()
+    } catch (e: any) { setErr(e.message) }
+  }
+
+  const preflightUnified = async () => {
+    setErr(''); setMsg(''); setUnifiedRestoreRep(null)
+    try {
+      const rep = await api('/api/v1/system/unified-backup/preflight', {
+        method: 'POST',
+        body: JSON.stringify({ archive_base64: unifiedBase64, validate_dirs: validateDirs })
+      })
+      setUnifiedPreflight(rep)
+      setPreflightRep(rep.config_preflight || null)
+      if (!rep.valid) {
+        setErr(`统一备份包预检未通过：${(rep.errors || []).join('；')}`)
+      } else {
+        setMsg(`统一备份包预检通过：SQLite integrity OK，schema v${rep.manifest?.schema_version}`)
+      }
+    } catch (e: any) { setErr(e.message) }
+  }
+
+  const restoreUnified = async () => {
+    setErr(''); setMsg('')
+    try {
+      const rep = await api('/api/v1/system/unified-backup/restore', {
+        method: 'POST',
+        body: JSON.stringify({ archive_base64: unifiedBase64, validate_dirs: validateDirs, refills })
+      })
+      setUnifiedRestoreRep(rep)
+      setMsg(rep.message || '统一备份包已导入')
+      load()
+    } catch (e: any) { setErr(e.message) }
+  }
+
   const loadBundleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0]
     if (!f) return
-    const txt = await f.text()
-    setBundleText(txt)
+    if (f.name.endsWith('.json')) {
+      const txt = await f.text()
+      setBundleText(txt)
+      setUnifiedBase64('')
+    } else {
+      const buf = new Uint8Array(await f.arrayBuffer())
+      let b64 = ''
+      for (let i = 0; i < buf.length; i += 8192) {
+        b64 += String.fromCharCode(...buf.subarray(i, i + 8192))
+      }
+      setUnifiedBase64(btoa(b64))
+    }
     setPreflightRep(null)
+    setUnifiedPreflight(null)
     setImportRep(null)
+    setUnifiedRestoreRep(null)
   }
 
   const preflightBundle = async () => {
@@ -566,11 +637,11 @@ export function SettingsPage() {
             <tbody>
               {backups.map((b: any) => (
                 <tr key={b.name}>
-                  <td><code>{b.name}</code></td>
-                  <td>{(b.size_bytes / 1024).toFixed(1)} KB</td>
-                  <td><span className={`tag ${b.integrity_ok ? 'ok' : 'err'}`}>{b.integrity_ok ? 'integrity_check OK' : b.error || '异常'}</span></td>
-                  <td>{b.modified_at}</td>
-                  <td><button onClick={() => verifyRestoreBackup(b.name)}>校验并获取回退步骤</button></td>
+                  <td data-label="备份文件名"><code>{b.name}</code></td>
+                  <td data-label="大小">{(b.size_bytes / 1024).toFixed(1)} KB</td>
+                  <td data-label="校验状态"><span className={`tag ${b.integrity_ok ? 'ok' : 'err'}`}>{b.integrity_ok ? 'integrity_check OK' : b.error || '异常'}</span></td>
+                  <td data-label="修改时间">{b.modified_at}</td>
+                  <td data-label="操作"><button onClick={() => verifyRestoreBackup(b.name)}>校验并获取回退步骤</button></td>
                 </tr>
               ))}
             </tbody>
@@ -589,11 +660,11 @@ export function SettingsPage() {
             <tbody>
               {tasksList.map((t: any) => (
                 <tr key={t.id}>
-                  <td>{t.kind}</td>
-                  <td><code>{t.key}</code></td>
-                  <td><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{t.status}</span></td>
-                  <td>{t.error || t.message || '-'}</td>
-                  <td>{t.started_at}</td>
+                  <td data-label="类型">{t.kind}</td>
+                  <td data-label="Key"><code>{t.key}</code></td>
+                  <td data-label="状态"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{t.status}</span></td>
+                  <td data-label="进度/消息">{t.error || t.message || '-'}</td>
+                  <td data-label="开始时间">{t.started_at}</td>
                 </tr>
               ))}
             </tbody>
@@ -602,18 +673,37 @@ export function SettingsPage() {
       </div>
 
       <div className="card" data-testid="config-bundle-card">
-        <h3 style={{ marginTop: 0 }}>配置包导出、预检与迁移导入（V0.3 FR-54 / SEC-02）</h3>
+        <h3 style={{ marginTop: 0 }}>统一备份包与迁移中心（V0.4 D53 / DEC-17 / FR-54 + FR-55）</h3>
         <p style={{ marginTop: 0 }}>
-          导出的配置包仅包含脱敏后的系统配置、媒体库、监控规则、<code>.strm</code> 任务与已安装插件清单；TMDB Key、插件 Cookie/Token、用户密码哈希与 <code>.master.key</code> 均不会被明文导出，导入时按清单提示补填。
+          单一统一备份入口：导出的 <code>.tar.gz</code> 备份包同时包含 <code>VACUUM INTO</code> 一致性数据库快照、脱敏配置包与版本/SHA-256 清单；TMDB Key、插件凭据与 <code>.master.key</code> 均不以明文导出，导入前强制校检版本与完整性并提示补填凭据。
         </p>
-        <div className="row" style={{ marginBottom: 12 }}>
-          <button type="button" className="primary" onClick={exportConfigBundle}>导出脱敏配置包 (JSON)</button>
-          <input type="file" accept=".json,application/json" onChange={loadBundleFile} style={{ maxWidth: 260 }} />
+        <div className="row" style={{ marginBottom: 12, flexWrap: 'wrap' }}>
+          <button type="button" className="primary" onClick={exportUnifiedBackup}>导出统一备份包 (.tar.gz)</button>
+          <button type="button" onClick={exportConfigBundle}>导出脱敏配置包 (JSON)</button>
+          <input type="file" accept=".tar.gz,.tgz,.yijiebak,.json,application/json,application/gzip" onChange={loadBundleFile} style={{ maxWidth: 260 }} />
           <label className="row" style={{ gap: 6 }}>
             <input type="checkbox" checked={validateDirs} onChange={(e) => setValidateDirs(e.target.checked)} style={{ width: 'auto' }} />
             导入前校验目录路径存在
           </label>
         </div>
+        {unifiedBase64 && (
+          <div className="row" style={{ marginBottom: 12 }}>
+            <span className="tag ok">已加载统一备份归档 ({Math.ceil(unifiedBase64.length * 0.75 / 1024)} KB)</span>
+            <button type="button" onClick={preflightUnified}>预检统一备份包</button>
+            <button type="button" className="primary" onClick={restoreUnified}>确认恢复统一备份包</button>
+          </div>
+        )}
+        {unifiedPreflight && (
+          <div className={`alert ${unifiedPreflight.valid ? 'ok' : 'err'}`} style={{ marginBottom: 10 }}>
+            <strong>统一备份包预检：{unifiedPreflight.valid ? '通过' : '已拦截'}</strong>
+            ｜DB 完整性：{unifiedPreflight.db_integrity_ok ? 'OK' : '异常'}｜Schema v{unifiedPreflight.manifest?.schema_version}
+          </div>
+        )}
+        {unifiedRestoreRep && (
+          <div className="alert ok" style={{ marginBottom: 10 }}>
+            {unifiedRestoreRep.message}（恢复前快照：<code>{unifiedRestoreRep.pre_restore_backup_path}</code>；暂存库：<code>{unifiedRestoreRep.staged_db_path}</code>）
+          </div>
+        )}
         <textarea
           rows={7}
           value={bundleText}

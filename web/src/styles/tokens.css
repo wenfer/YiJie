@@ -1,0 +1,80 @@
+/* ============================================================
+ * yijie Web 管理端 · 设计 Token
+ * 依据《设计方案-yijie-web-苹果风格-v0.1.md》第 3 / 4 节
+ * Light 主题（Dark 为二期）
+ * ============================================================ */
+
+:root {
+  /* ---- 3.1 品牌主色：iOS 系统蓝 ---- */
+  --primary: #007aff;
+  --primary-hover: #0066d6;
+  --primary-press: #004c99;
+  --primary-soft: rgba(0, 122, 255, 0.12);
+
+  /* ---- 3.2 中性色（玻璃层与文字） ---- */
+  --bg-base: #f2f3f7;
+  --glass-fill: rgba(255, 255, 255, 0.65);
+  --glass-fill-thin: rgba(255, 255, 255, 0.45);
+  --glass-fill-solid: rgba(255, 255, 255, 0.92); /* 降级实色 */
+  --glass-border: rgba(255, 255, 255, 0.55);
+  --glass-hairline: rgba(60, 60, 67, 0.12);
+  --text: #1d1d1f;
+  --text-secondary: #6e6e73;
+  --text-tertiary: #86868b;
+
+  /* ---- 3.3 语义色（iOS 系统色） ---- */
+  --ok: #34c759;
+  --ok-text: #248a3d;
+  --warn: #ff9500;
+  --warn-text: #c93400;
+  --danger: #ff3b30;
+  --danger-text: #d70015;
+  --tag-ok-bg: rgba(52, 199, 89, 0.12);
+  --tag-warn-bg: rgba(255, 149, 0, 0.12);
+  --tag-err-bg: rgba(255, 59, 48, 0.12);
+
+  /* ---- 3.4 圆角体系（Apple 连续曲率感） ---- */
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 20px;
+  --radius-pill: 9999px;
+
+  /* ---- 4.2 字号刻度（8px 基线，最多 7 档） ---- */
+  --text-xs: 12px;
+  --text-sm: 13px;
+  --text-base: 15px;
+  --text-title: 17px;
+  --text-large-title: 28px;
+  --text-stat: 32px;
+  --text-hero: 48px;
+
+  /* ---- 玻璃配方参数 ---- */
+  --blur-standard: 20px;
+  --blur-heavy: 40px;
+  --blur-modal: 8px;
+  --saturate: 180%;
+
+  /* ---- 阴影 ---- */
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.06), 0 8px 24px rgba(0, 0, 0, 0.06);
+  --shadow-float: 0 2px 8px rgba(0, 0, 0, 0.08), 0 12px 32px rgba(0, 0, 0, 0.10);
+  --focus-ring: 2px solid var(--primary);
+
+  /* ---- 布局 ---- */
+  --sidebar-w: 240px;
+  --sidebar-w-desktop: 260px;
+  --content-max: 1120px;
+  --tabbar-h: calc(56px + env(safe-area-inset-bottom, 0px));
+
+  /* ---- 动效 ---- */
+  --ease-apple: cubic-bezier(0.25, 0.1, 0.25, 1);
+  --dur-fast: 0.15s;
+  --dur-base: 0.2s;
+  --dur-slow: 0.25s;
+
+  /* ---- 层级 ---- */
+  --z-topbar: 40;
+  --z-tabbar: 40;
+  --z-sidebar: 50;
+  --z-toast: 90;
+}

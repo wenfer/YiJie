@@ -148,8 +148,11 @@ func main() {
 		CfgPkg:    cfgPkgSvc,
 		Tasks:     taskMgr,
 		Events:    events,
-		Logger:    logger,
-		Contract:  runner,
+		Logger:   logger,
+		Contract: runner,
+		OnLibraryChanged: func(libID string, items []string) {
+			jfSrv.NotifyLibraryChanged(libID, items...)
+		},
 	})
 
 	webHandler := web.Handler()

@@ -48,6 +48,8 @@ type SessionRequest struct {
 	SubtitleStreamIndex int    // embedded subtitle stream index (<0 if none)
 	SubtitleCodec       string // e.g., srt, ass, vtt, pgssub, dvd_subtitle
 	SubtitleMethod      string // "Encode" to burn in
+	VideoCodec          string // "" / "h264" (default HLS) or "av1" (D52 fMP4 experimental)
+	DynamicRange        string // "" / "SDR", "HDR10", "DOVI_P5", "DOVI_P8" (D52 tone-mapping)
 	ForceBackend        string // optional explicit backend override
 }
 
@@ -232,7 +234,8 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		requested = "auto"
 	}
 
-	stages := buildBackendLadder(requested, c.TranscodeDevice, req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0), c.EnableExperimentalHWBackends)
+	needsCPUFilter := (req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0)) || isDolbyVisionRange(req.DynamicRange)
+	stages := buildBackendLadder(requested, c.TranscodeDevice, needsCPUFilter, c.EnableExperimentalHWBackends)
 	if len(stages) == 0 {
 		stages = []string{"software"}
 	}
@@ -746,6 +749,11 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowEx
 			return []string{"software"}
 		}
 		return []string{"rkmpp", "software"}
+	case "v4l2":
+		if !allowExperimental {
+			return []string{"software"}
+		}
+		return []string{"v4l2", "software"}
 	default: // "auto"
 		if allowExperimental {
 			if _, err := os.Stat("/dev/nvidia0"); err == nil {
@@ -811,19 +819,34 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(req.InputPath), req.SubtitleStreamIndex))
 	}
 
+	dynRange := normalizeDynamicRange(req.DynamicRange)
 	if burnInBitmap {
-		filterGraph := fmt.Sprintf("[0:v:0][0:%d]overlay,format=yuv420p[v]", req.SubtitleStreamIndex)
+		prefix := ""
+		if dynRange != "" {
+			prefix = cpuToneMapFilter() + ","
+		}
+		filterGraph := fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=yuv420p[v]", req.SubtitleStreamIndex, prefix)
 		if stage == "vaapi_upload" {
-			filterGraph = fmt.Sprintf("[0:v:0][0:%d]overlay,format=nv12,hwupload[v]", req.SubtitleStreamIndex)
+			filterGraph = fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=nv12,hwupload[v]", req.SubtitleStreamIndex, prefix)
 		}
 		args = append(args, "-filter_complex", filterGraph, "-map", "[v]", "-map", "0:a:0?")
 	} else {
 		switch stage {
 		case "vaapi":
-			vfParts = append(vfParts, "scale_vaapi=format=nv12")
+			if dynRange == "HDR10" {
+				vfParts = append(vfParts, "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709")
+			} else {
+				vfParts = append(vfParts, "scale_vaapi=format=nv12")
+			}
 		case "vaapi_upload":
+			if dynRange != "" {
+				vfParts = append(vfParts, cpuToneMapFilter())
+			}
 			vfParts = append(vfParts, "format=nv12,hwupload")
 		default:
+			if dynRange != "" {
+				vfParts = append(vfParts, cpuToneMapFilter())
+			}
 			vfParts = append(vfParts, "format=yuv420p")
 		}
 		if len(vfParts) > 0 {
@@ -836,17 +859,33 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	if preset == "" {
 		preset = "veryfast"
 	}
-	switch stage {
-	case "vaapi", "vaapi_upload":
-		args = append(args, "-c:v", "h264_vaapi")
-	case "qsv":
-		args = append(args, "-c:v", "h264_qsv", "-preset", preset)
-	case "nvenc":
-		args = append(args, "-c:v", "h264_nvenc", "-preset", preset)
-	case "rkmpp":
-		args = append(args, "-c:v", "h264_rkmpp")
-	default:
-		args = append(args, "-c:v", "libx264", "-preset", preset)
+	wantAV1 := strings.EqualFold(strings.TrimSpace(req.VideoCodec), "av1") && c.EnableExperimentalHWBackends
+	if wantAV1 {
+		switch stage {
+		case "vaapi", "vaapi_upload":
+			args = append(args, "-c:v", "av1_vaapi")
+		case "qsv":
+			args = append(args, "-c:v", "av1_qsv", "-preset", preset)
+		case "nvenc":
+			args = append(args, "-c:v", "av1_nvenc", "-preset", preset)
+		default:
+			args = append(args, "-c:v", "libsvtav1")
+		}
+	} else {
+		switch stage {
+		case "vaapi", "vaapi_upload":
+			args = append(args, "-c:v", "h264_vaapi")
+		case "qsv":
+			args = append(args, "-c:v", "h264_qsv", "-preset", preset)
+		case "nvenc":
+			args = append(args, "-c:v", "h264_nvenc", "-preset", preset)
+		case "rkmpp":
+			args = append(args, "-c:v", "h264_rkmpp")
+		case "v4l2":
+			args = append(args, "-c:v", "h264_v4l2m2m")
+		default:
+			args = append(args, "-c:v", "libx264", "-preset", preset)
+		}
 	}
 
 	if req.MaxBitrate > 0 {
@@ -882,6 +921,29 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 
 	args = append(args, filepath.Join(outDir, "stream.m3u8"))
 	return args
+}
+
+func isDolbyVisionRange(s string) bool {
+	u := strings.ToUpper(strings.TrimSpace(s))
+	return u == "DOVI_P5" || u == "DOVI_P8" || u == "DV" || u == "DOLBY_VISION"
+}
+
+func normalizeDynamicRange(s string) string {
+	u := strings.ToUpper(strings.TrimSpace(s))
+	switch u {
+	case "HDR10", "HDR":
+		return "HDR10"
+	case "DOVI_P5", "DV_P5":
+		return "DOVI_P5"
+	case "DOVI_P8", "DV_P8", "DV", "DOLBY_VISION":
+		return "DOVI_P8"
+	default:
+		return ""
+	}
+}
+
+func cpuToneMapFilter() string {
+	return "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv"
 }
 
 func isBitmapSubtitleCodec(codec string) bool {

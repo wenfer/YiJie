@@ -62,6 +62,7 @@ type Server struct {
 	playMu     sync.Mutex    // orders concurrent progress updates
 	countMu    sync.Mutex
 	countCache map[string]cachedCount
+	ws         *wsHub
 	routes     []routeEntry
 }
 
@@ -82,6 +83,7 @@ func NewServer(db *sql.DB, cfg *config.Manager, authSvc *auth.Service, events *t
 		logger:     logger,
 		imgSem:     make(chan struct{}, 8),
 		countCache: make(map[string]cachedCount),
+		ws:         newWSHub(),
 	}
 	s.registerRoutes()
 	return s
@@ -182,6 +184,10 @@ func (s *Server) registerRoutes() {
 	add("POST", "/Sessions/Playing/Ping", true, s.handleSessionPing)
 	add("POST", "/Sessions/Logout", true, s.handleSessionsLogout)
 	add("DELETE", "/Videos/ActiveEncodings", true, s.handleDeleteActiveEncodings)
+
+	// D35: Jellyfin read-only status push WebSocket (/socket, /emby/socket, /embywebsocket)
+	add("", "/socket", true, s.handleWebSocket)
+	add("", "/embywebsocket", true, s.handleWebSocket)
 
 	// Legacy PlayingItems (P2)
 	add("POST", "/Users/{userId}/PlayingItems/{itemId}", true, s.handleLegacyPlayingStart)

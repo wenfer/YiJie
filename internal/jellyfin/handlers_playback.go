@@ -696,6 +696,10 @@ func (s *Server) handleSessionPlaying(w http.ResponseWriter, r *http.Request, _ 
 
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, req.ItemId, req.PositionTicks, false)
 	w.WriteHeader(http.StatusNoContent)
+	go func(uid, iid string) {
+		s.NotifySessions(uid)
+		s.NotifyUserDataChanged(uid, iid)
+	}(sess.User.ID, req.ItemId)
 }
 
 func (s *Server) handleSessionProgress(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -738,6 +742,10 @@ func (s *Server) handleSessionProgress(w http.ResponseWriter, r *http.Request, _
 
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, req.ItemId, req.PositionTicks, false)
 	w.WriteHeader(http.StatusNoContent)
+	go func(uid, iid string) {
+		s.NotifySessions(uid)
+		s.NotifyUserDataChanged(uid, iid)
+	}(sess.User.ID, req.ItemId)
 }
 
 func (s *Server) handleSessionStopped(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -771,6 +779,12 @@ func (s *Server) handleSessionStopped(w http.ResponseWriter, r *http.Request, _ 
 		s.updateUserProgressLocked(r.Context(), sess.User.ID, req.ItemId, req.PositionTicks, true)
 	}
 	w.WriteHeader(http.StatusNoContent)
+	go func(uid, iid string) {
+		s.NotifySessions(uid)
+		if iid != "" {
+			s.NotifyUserDataChanged(uid, iid)
+		}
+	}(sess.User.ID, req.ItemId)
 }
 
 func (s *Server) handleSessionPing(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -924,6 +938,7 @@ func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID st
 		return
 	}
 	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
+	go s.NotifyUserDataChanged(sess.User.ID, itemID)
 }
 
 func (s *Server) handleMarkFavorite(w http.ResponseWriter, r *http.Request, params map[string]string) {
@@ -950,6 +965,7 @@ func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID 
 		return
 	}
 	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
+	go s.NotifyUserDataChanged(sess.User.ID, itemID)
 }
 
 func (s *Server) getUserItemDataDTO(ctx context.Context, userID, itemID string) UserItemDataDto {

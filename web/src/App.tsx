@@ -1,26 +1,110 @@
-import React, { useEffect, useState } from 'react'
-import { api } from './api'
-import SetupWizard from './pages/SetupWizard'
-import Dashboard from './pages/Dashboard'
-import Libraries from './pages/Libraries'
-import MediaDetail from './pages/MediaDetail'
-import WatchOrganize from './pages/WatchOrganize'
-import { StrmPage, PluginsPage } from './pages/StrmPlugins'
-import { PlaybackProbe, UsersDevices, SettingsPage } from './pages/PlaybackProbe'
+import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react'
+import { api } from './lib/api'
+import { ToastProvider, useToast } from './hooks/useToast'
+import { useScrolled } from './hooks/useScrolled'
+import Sidebar from './layout/Sidebar'
+import BottomTabs from './layout/BottomTabs'
+import MorePage from './layout/MorePage'
+import { navMeta, type NavKey } from './layout/nav'
+import { SkeletonCard } from './components/Skeleton'
 
-type NavKey = 'dashboard' | 'libraries' | 'detail' | 'organize' | 'strm' | 'plugins' | 'playback' | 'users' | 'settings'
+/* ---- 页面全部懒加载（React.lazy + 代码分割，按需拉取） ---- */
+const SetupWizard = lazy(() => import('./pages/SetupWizard'))
+const Dashboard = lazy(() => import('./pages/Dashboard'))
+const Libraries = lazy(() => import('./pages/Libraries'))
+const MediaDetail = lazy(() => import('./pages/MediaDetail'))
+const WatchOrganize = lazy(() => import('./pages/WatchOrganize'))
+const StrmPage = lazy(() =>
+  import('./pages/StrmPlugins').then((m) => ({ default: m.StrmPage }))
+)
+const PluginsPage = lazy(() =>
+  import('./pages/StrmPlugins').then((m) => ({ default: m.PluginsPage }))
+)
+const PlaybackProbe = lazy(() =>
+  import('./pages/PlaybackProbe').then((m) => ({ default: m.PlaybackProbe }))
+)
+const UsersDevices = lazy(() =>
+  import('./pages/PlaybackProbe').then((m) => ({ default: m.UsersDevices }))
+)
+const SettingsPage = lazy(() =>
+  import('./pages/PlaybackProbe').then((m) => ({ default: m.SettingsPage }))
+)
 
-export default function App() {
+function LoginScreen({ onAuthed }: { onAuthed: () => void }) {
+  const [username, setUsername] = useState('')
+  const [password, setPassword] = useState('')
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  const toast = useToast()
+
+  const doLogin = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setErr('')
+    setBusy(true)
+    try {
+      await api('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password })
+      })
+      onAuthed()
+    } catch (e: any) {
+      // 出错时保留用户输入，仅提示错误
+      setErr(e.message)
+      toast.err(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <div className="auth-wrap page-enter">
+      <h1 className="auth-brand">yijie</h1>
+      <p className="auth-sub">媒体管理 · 登录管理端</p>
+      <div className="card">
+        {err && <div className="alert err" role="alert">{err}</div>}
+        <form onSubmit={doLogin}>
+          <div style={{ marginBottom: 12 }}>
+            <label>
+              管理员用户名
+              <input
+                value={username}
+                onChange={(e) => setUsername(e.target.value)}
+                autoComplete="username"
+                required
+              />
+            </label>
+          </div>
+          <div style={{ marginBottom: 16 }}>
+            <label>
+              密码
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                autoComplete="current-password"
+                required
+              />
+            </label>
+          </div>
+          <button type="submit" className="primary" style={{ width: '100%' }} disabled={busy} aria-busy={busy}>
+            {busy ? '登录中…' : '登录'}
+          </button>
+        </form>
+      </div>
+    </div>
+  )
+}
+
+function Shell() {
   const [loading, setLoading] = useState(true)
   const [setupDone, setSetupDone] = useState(false)
   const [authed, setAuthed] = useState(false)
   const [nav, setNav] = useState<NavKey>('dashboard')
   const [detailItemId, setDetailItemId] = useState('')
-  const [loginUser, setLoginUser] = useState('')
-  const [loginPass, setLoginPass] = useState('')
-  const [loginErr, setLoginErr] = useState('')
+  const scrolled = useScrolled()
+  const toast = useToast()
 
-  const checkState = async () => {
+  const checkState = useCallback(async () => {
     setLoading(true)
     try {
       const status = await api('/api/v1/setup/status')
@@ -36,97 +120,100 @@ export default function App() {
     } finally {
       setLoading(false)
     }
-  }
+  }, [])
 
-  useEffect(() => { checkState() }, [])
-
-  const doLogin = async (e: React.FormEvent) => {
-    e.preventDefault()
-    setLoginErr('')
-    try {
-      await api('/api/v1/auth/login', {
-        method: 'POST',
-        body: JSON.stringify({ username: loginUser, password: loginPass })
-      })
-      setAuthed(true)
-    } catch (e: any) {
-      setLoginErr(e.message)
-    }
-  }
+  useEffect(() => {
+    checkState()
+  }, [checkState])
 
   const doLogout = async () => {
-    await api('/api/v1/auth/logout', { method: 'POST' })
+    try {
+      await api('/api/v1/auth/logout', { method: 'POST' })
+      toast.ok('已退出登录')
+    } catch (e: any) {
+      toast.err(e.message)
+    }
     setAuthed(false)
+    setNav('dashboard')
   }
+
+  const navigate = useCallback((key: NavKey) => {
+    setNav(key)
+    // 切换页面回到顶部，符合移动端页面切换直觉
+    window.scrollTo({ top: 0 })
+  }, [])
 
   if (loading) {
-    return <div className="auth-wrap"><div className="card">yijie 正在加载...</div></div>
-  }
-
-  if (!setupDone) {
-    return <SetupWizard onDone={() => checkState()} />
-  }
-
-  if (!authed) {
     return (
       <div className="auth-wrap">
+        <h1 className="auth-brand">yijie</h1>
         <div className="card">
-          <h2 style={{ marginTop: 0 }}>yijie 管理端登录</h2>
-          {loginErr && <div className="alert err" role="alert">{loginErr}</div>}
-          <form onSubmit={doLogin}>
-            <div style={{ marginBottom: 12 }}>
-              <label>管理员用户名<input value={loginUser} onChange={(e) => setLoginUser(e.target.value)} required /></label>
-            </div>
-            <div style={{ marginBottom: 16 }}>
-              <label>密码<input type="password" value={loginPass} onChange={(e) => setLoginPass(e.target.value)} required /></label>
-            </div>
-            <button type="submit" className="primary" style={{ width: '100%' }}>登录</button>
-          </form>
+          <SkeletonCard />
         </div>
       </div>
     )
   }
 
-  const navItems: { key: NavKey; label: string }[] = [
-    { key: 'dashboard', label: '仪表盘' },
-    { key: 'libraries', label: '媒体库' },
-    { key: 'organize', label: '监控与整理' },
-    { key: 'strm', label: '网盘与 strm' },
-    { key: 'plugins', label: '插件' },
-    { key: 'playback', label: '播放与转码' },
-    { key: 'users', label: '用户与设备' },
-    { key: 'settings', label: '系统设置' }
-  ]
+  if (!setupDone) {
+    return (
+      <Suspense fallback={<SkeletonCard />}>
+        <SetupWizard onDone={() => checkState()} />
+      </Suspense>
+    )
+  }
+
+  if (!authed) {
+    return <LoginScreen onAuthed={() => setAuthed(true)} />
+  }
+
+  const meta = navMeta(nav)
 
   return (
     <div className="layout">
-      <aside className="sidebar" aria-label="主导航">
-        <div className="brand">yijie</div>
-        {navItems.map((it) => (
-          <button
-            key={it.key}
-            className={`nav-item ${nav === it.key || (nav === 'detail' && it.key === 'libraries') ? 'active' : ''}`}
-            onClick={() => setNav(it.key)}
-          >
-            {it.label}
-          </button>
-        ))}
-        <div style={{ marginTop: 'auto', paddingTop: 16 }}>
-          <button className="nav-item" onClick={doLogout}>退出登录</button>
+      <Sidebar nav={nav} onNavigate={navigate} onLogout={doLogout} />
+      <div style={{ flex: 1, minWidth: 0 }}>
+        {/* 移动端毛玻璃吸顶顶栏：滚动后 Large Title 收缩为小标题 */}
+        <div className={`topbar ${scrolled ? 'scrolled' : ''}`} aria-hidden={!scrolled}>
+          <div className="topbar-inner">
+            <span className="topbar-title">{meta.title}</span>
+          </div>
         </div>
-      </aside>
 
-      <main className="main">
-        {nav === 'dashboard' && <Dashboard />}
-        {nav === 'libraries' && <Libraries onSelectItem={(id) => { setDetailItemId(id); setNav('detail') }} />}
-        {nav === 'detail' && <MediaDetail itemId={detailItemId} onBack={() => setNav('libraries')} />}
-        {nav === 'organize' && <WatchOrganize />}
-        {nav === 'strm' && <StrmPage />}
-        {nav === 'plugins' && <PluginsPage />}
-        {nav === 'playback' && <PlaybackProbe />}
-        {nav === 'users' && <UsersDevices />}
-        {nav === 'settings' && <SettingsPage />}
-      </main>
+        <main className="main">
+          <div key={nav} className="page-enter">
+            <Suspense fallback={<SkeletonCard />}>
+              {nav === 'dashboard' && <Dashboard />}
+              {nav === 'libraries' && (
+                <Libraries
+                  onSelectItem={(id: string) => {
+                    setDetailItemId(id)
+                    navigate('detail')
+                  }}
+                />
+              )}
+              {nav === 'detail' && (
+                <MediaDetail itemId={detailItemId} onBack={() => navigate('libraries')} />
+              )}
+              {nav === 'organize' && <WatchOrganize />}
+              {nav === 'strm' && <StrmPage />}
+              {nav === 'plugins' && <PluginsPage />}
+              {nav === 'playback' && <PlaybackProbe />}
+              {nav === 'users' && <UsersDevices />}
+              {nav === 'settings' && <SettingsPage />}
+              {nav === 'more' && <MorePage onNavigate={navigate} onLogout={doLogout} />}
+            </Suspense>
+          </div>
+        </main>
+      </div>
+      <BottomTabs nav={nav} onNavigate={navigate} />
     </div>
+  )
+}
+
+export default function App() {
+  return (
+    <ToastProvider>
+      <Shell />
+    </ToastProvider>
   )
 }

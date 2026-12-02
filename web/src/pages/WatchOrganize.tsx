@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
 
 export default function WatchOrganize() {
   const [dirs, setDirs] = useState<any[]>([])
@@ -151,12 +151,12 @@ export default function WatchOrganize() {
             <tbody>
               {dirs.map((d) => (
                 <tr key={d.id}>
-                  <td>{d.name}</td>
-                  <td><code>{d.source_path}</code></td>
-                  <td><code>{d.target_root_path}</code></td>
-                  <td>{d.mode}</td>
-                  <td><span className={`tag ${d.status === 'active' ? 'ok' : 'err'}`}>{d.status}</span></td>
-                  <td className="row">
+                  <td data-label="名称">{d.name}</td>
+                  <td data-label="源路径"><code>{d.source_path}</code></td>
+                  <td data-label="目标目录"><code>{d.target_root_path}</code></td>
+                  <td data-label="方式">{d.mode}</td>
+                  <td data-label="状态"><span className={`tag ${d.status === 'active' ? 'ok' : 'err'}`}>{d.status}</span></td>
+                  <td data-label="操作" className="row">
                     <button onClick={() => previewDir(d.id)}>只读预览</button>
                     <button className="danger" onClick={async () => { await api(`/api/v1/watch-dirs/${d.id}`, { method: 'DELETE' }); load() }}>删除</button>
                   </td>
@@ -175,10 +175,10 @@ export default function WatchOrganize() {
             <tbody>
               {previews.map((p, idx) => (
                 <tr key={idx}>
-                  <td><code>{p.source_path}</code></td>
-                  <td>{p.parsed_title} {p.parsed_year ? `(${p.parsed_year})` : ''}</td>
-                  <td><code>{p.target_path}</code></td>
-                  <td>{p.conflict ? <span className="tag warn">冲突跳过</span> : p.needs_confirm ? <span className="tag warn">待确认</span> : <span className="tag ok">可执行</span>}</td>
+                  <td data-label="源文件"><code>{p.source_path}</code></td>
+                  <td data-label="识别结果">{p.parsed_title} {p.parsed_year ? `(${p.parsed_year})` : ''}</td>
+                  <td data-label="目标路径"><code>{p.target_path}</code></td>
+                  <td data-label="状态">{p.conflict ? <span className="tag warn">冲突跳过</span> : p.needs_confirm ? <span className="tag warn">待确认</span> : <span className="tag ok">可执行</span>}</td>
                 </tr>
               ))}
             </tbody>
@@ -206,11 +206,11 @@ export default function WatchOrganize() {
             <tbody>
               {tasks.map((t) => (
                 <tr key={t.id}>
-                  <td>{t.parsed_title}</td>
-                  <td>{t.actual_mode || t.planned_mode}</td>
-                  <td><code>{t.target_path}</code></td>
-                  <td><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{t.status}</span> {t.reason}</td>
-                  <td className="row">
+                  <td data-label="标题">{t.parsed_title}</td>
+                  <td data-label="方式">{t.actual_mode || t.planned_mode}</td>
+                  <td data-label="目标路径"><code>{t.target_path}</code></td>
+                  <td data-label="状态 / 说明"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{t.status}</span> {t.reason}</td>
+                  <td data-label="操作" className="row">
                     {t.status === 'needs_confirm' && <button onClick={() => { setConfirmTask(t); setConfirmTitle(t.parsed_title); setConfirmYear(t.parsed_year ? String(t.parsed_year) : '') }}>指定条目</button>}
                     {(t.status === 'pending' || t.status === 'failed') && <button className="primary" onClick={() => runAction(t.id, 'execute')}>执行</button>}
                     {t.status === 'completed' && t.actual_mode !== 'copy' && <button className="danger" onClick={() => runAction(t.id, 'rollback')}>单条回滚</button>}

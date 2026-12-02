@@ -1,0 +1,340 @@
+/* ============================================================
+ * yijie Web 管理端 · 布局层
+ * 依据设计方案第 2 节（移动优先断点）+ 第 6 节导航组件
+ * Base(<992px)：底部 Tab 栏；≥992px：左侧毛玻璃侧边栏
+ * ============================================================ */
+
+.layout {
+  display: flex;
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+/* ---- 主内容区 ---- */
+.main {
+  flex: 1;
+  min-width: 0;
+  padding: 16px 16px calc(var(--tabbar-h) + 24px); /* 移动端为底部 Tab 留空间 */
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (min-width: 992px) {
+  .main {
+    padding: 24px 32px 48px;
+  }
+}
+
+@media (min-width: 1200px) {
+  .main {
+    max-width: calc(var(--content-max) + 64px);
+  }
+}
+
+/* ============================================================
+ * 桌面侧边栏（≥992px 显示，<992px 隐藏）
+ * ============================================================ */
+
+.sidebar {
+  display: none;
+  position: sticky;
+  top: 0;
+  height: 100vh;
+  height: 100dvh;
+  width: var(--sidebar-w);
+  flex-shrink: 0;
+  flex-direction: column;
+  padding: 16px 12px;
+  border-right: 1px solid var(--glass-border);
+  z-index: var(--z-sidebar);
+}
+
+@media (min-width: 992px) {
+  .sidebar {
+    display: flex;
+  }
+}
+
+@media (min-width: 1200px) {
+  .sidebar {
+    width: var(--sidebar-w-desktop);
+  }
+}
+
+.sidebar .brand {
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text);
+  padding: 8px 12px 16px;
+  border-bottom: 1px solid var(--glass-hairline);
+  margin-bottom: 12px;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px; /* 触控目标 ≥ 44px */
+  text-align: left;
+  padding: 8px 12px;
+  margin-bottom: 2px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: var(--text-title);
+  font-weight: 600;
+  transition: background var(--dur-base) var(--ease-apple),
+    color var(--dur-base) var(--ease-apple);
+}
+
+.nav-item:hover {
+  background: rgba(120, 120, 128, 0.12);
+  color: var(--text);
+}
+
+/* 选中态：主色 12% 透明胶囊 */
+.nav-item.active,
+.nav-item[aria-current="page"] {
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.nav-item .nav-icon {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+}
+
+.sidebar .logout-zone {
+  margin-top: auto;
+  padding-top: 16px;
+  border-top: 1px solid var(--glass-hairline);
+}
+
+/* ============================================================
+ * 毛玻璃吸顶顶栏（含 Large Title 收缩态小标题）
+ * ============================================================ */
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: var(--z-topbar);
+  height: 0; /* 纯覆盖层，不占布局空间 */
+}
+
+.topbar-inner {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 16px;
+  background: var(--glass-fill-thin);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  border-bottom: 1px solid var(--glass-hairline);
+  opacity: 0;
+  transform: translateY(-8px);
+  transition: opacity var(--dur-slow) var(--ease-apple),
+    transform var(--dur-slow) var(--ease-apple);
+  pointer-events: none;
+}
+
+@media (min-width: 992px) {
+  .topbar {
+    display: none;
+  }
+}
+
+/* 滚动后出现：Large Title 收缩为顶栏小标题（17px Semibold） */
+.topbar.scrolled .topbar-inner {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.topbar-title {
+  font-size: var(--text-title);
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ============================================================
+ * 移动端底部 Tab 栏（<992px 显示）
+ * 5 Tab：仪表盘 · 媒体库 · 整理 · 播放 · 更多
+ * ============================================================ */
+
+.tabbar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: var(--z-tabbar);
+  display: flex;
+  padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+  background: var(--glass-fill-thin);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  border-top: 1px solid var(--glass-hairline);
+}
+
+@media (min-width: 992px) {
+  .tabbar {
+    display: none;
+  }
+}
+
+.tab-item {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  min-height: 50px;
+  min-width: 44px;
+  padding: 4px 0;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-md);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 16px;
+  transition: color var(--dur-base) var(--ease-apple),
+    transform var(--dur-fast) var(--ease-apple);
+}
+
+.tab-item:active {
+  transform: scale(0.94);
+}
+
+.tab-item.active,
+.tab-item[aria-current="page"] {
+  color: var(--primary);
+}
+
+.tab-item .nav-icon {
+  width: 24px;
+  height: 24px;
+}
+
+/* ============================================================
+ * 「更多」页（移动端收纳次级导航）
+ * iOS 设置风格的分组列表
+ * ============================================================ */
+
+.more-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.more-group {
+  padding: 8px;
+}
+
+.more-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  padding: 10px 12px;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-md);
+  color: var(--text);
+  font-size: var(--text-title);
+  font-weight: 400;
+  text-align: left;
+  transition: background var(--dur-base) var(--ease-apple);
+}
+
+.more-item:hover {
+  background: rgba(120, 120, 128, 0.08);
+}
+
+.more-item:active {
+  background: rgba(120, 120, 128, 0.14);
+}
+
+.more-item + .more-item {
+  border-top: 1px solid var(--glass-hairline);
+  border-top-left-radius: 0;
+  border-top-right-radius: 0;
+}
+
+.more-item .nav-icon {
+  width: 26px;
+  height: 26px;
+  color: var(--primary);
+  flex-shrink: 0;
+}
+
+.more-item .more-chevron {
+  margin-left: auto;
+  width: 16px;
+  height: 16px;
+  color: var(--text-tertiary);
+}
+
+.more-item.danger {
+  color: var(--danger);
+}
+
+.more-item.danger .nav-icon {
+  color: var(--danger);
+}
+
+/* ============================================================
+ * 登录 / 初始化向导容器
+ * ============================================================ */
+
+.auth-wrap {
+  max-width: 480px;
+  margin: 48px auto;
+  padding: 0 16px;
+}
+
+.auth-brand {
+  text-align: center;
+  font-size: var(--text-hero);
+  line-height: 52px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  margin: 24px 0 8px;
+}
+
+.auth-sub {
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  margin-bottom: 24px;
+}
+
+/* ============================================================
+ * 页面切换动画：内容区淡入 + 上移 8px（设计方案第 7 节）
+ * ============================================================ */
+
+.page-enter {
+  animation: page-in var(--dur-slow) var(--ease-apple) both;
+}
+
+@keyframes page-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

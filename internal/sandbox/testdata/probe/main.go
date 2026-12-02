@@ -34,6 +34,34 @@ type probeResult struct {
 }
 
 func main() {
+	defaultMode := os.Getenv("PROBE_MODE")
+	if defaultMode == "forkbomb" {
+		// Controlled fork-limit probe: attempt 24 concurrent child processes inside cgroup pids.max cap.
+		denied := 0
+		for i := 0; i < 24; i++ {
+			r1, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
+			if errno != 0 {
+				denied++
+				continue
+			}
+			if r1 == 0 {
+				time.Sleep(800 * time.Millisecond)
+				os.Exit(0)
+			}
+		}
+		fmt.Printf("FORK_DENIED=%d\n", denied)
+		if denied == 0 {
+			os.Exit(3)
+		}
+		return
+	}
+	if defaultMode == "membomb" {
+		// Controlled memory-limit probe: attempt allocating 2.5GiB virtual memory inside 2GiB RLIMIT_AS cap (zero physical RAM touched before ENOMEM).
+		b := make([]byte, 2560*1024*1024)
+		fmt.Printf("MEM_ALLOC_MB=%d\n", len(b)/(1024*1024))
+		return
+	}
+
 	secretFile := os.Getenv("TEST_HOST_SECRET")
 	outsideWrite := os.Getenv("TEST_OUTSIDE_WRITE")
 	allowedRead := os.Getenv("TEST_ALLOWED_READ")

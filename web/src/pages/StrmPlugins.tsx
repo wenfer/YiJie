@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
 
 export function StrmPage() {
   const [tasks, setTasks] = useState<any[]>([])
@@ -85,13 +85,13 @@ export function StrmPage() {
             <tbody>
               {tasks.map(t => (
                 <tr key={t.id}>
-                  <td>{t.name}</td>
-                  <td>{t.plugin_id}</td>
-                  <td><code>{t.remote_path}</code></td>
-                  <td><code>{t.target_dir}</code></td>
-                  <td><code>{t.cron_expr || '仅手动'}</code></td>
-                  <td>{t.last_status || '未运行'} {t.last_generated_count ? `(${t.last_generated_count})` : ''}</td>
-                  <td className="row">
+                  <td data-label="名称">{t.name}</td>
+                  <td data-label="插件">{t.plugin_id}</td>
+                  <td data-label="远端目录"><code>{t.remote_path}</code></td>
+                  <td data-label="目标目录"><code>{t.target_dir}</code></td>
+                  <td data-label="定时规则"><code>{t.cron_expr || '仅手动'}</code></td>
+                  <td data-label="最近状态">{t.last_status || '未运行'} {t.last_generated_count ? `(${t.last_generated_count})` : ''}</td>
+                  <td data-label="操作" className="row">
                     <button className="primary" onClick={async () => {
                       try {
                         const r = await api(`/api/v1/strm/tasks/${t.id}/run`, { method: 'POST' })
@@ -116,12 +116,12 @@ export function StrmPage() {
             <tbody>
               {cache.map(c => (
                 <tr key={c.cache_key}>
-                  <td>{c.plugin_id}</td>
-                  <td><code>{c.file_id}</code></td>
-                  <td>{c.mode}</td>
-                  <td><code>{c.url_masked || '-'}</code></td>
-                  <td><span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>{c.status}</span></td>
-                  <td>{c.expires_at}</td>
+                  <td data-label="插件">{c.plugin_id}</td>
+                  <td data-label="文件 ID"><code>{c.file_id}</code></td>
+                  <td data-label="投递模式">{c.mode}</td>
+                  <td data-label="脱敏直链"><code>{c.url_masked || '-'}</code></td>
+                  <td data-label="状态"><span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>{c.status}</span></td>
+                  <td data-label="过期时间">{c.expires_at}</td>
                 </tr>
               ))}
             </tbody>
@@ -326,12 +326,12 @@ export function PluginsPage() {
             <tbody>
               {plugins.map(p => (
                 <tr key={p.id}>
-                  <td><strong>{p.name}</strong></td>
-                  <td><code>{p.id}</code></td>
-                  <td>{p.version} / v{p.contract_version}</td>
-                  <td>{(p.capabilities || []).join(', ')}</td>
-                  <td><span className={`tag ${p.status === 'running' ? 'ok' : p.status === 'error' || p.status === 'disabled' ? 'err' : 'warn'}`}>{p.status}</span> {p.last_error}</td>
-                  <td className="row">
+                  <td data-label="名称"><strong>{p.name}</strong></td>
+                  <td data-label="ID"><code>{p.id}</code></td>
+                  <td data-label="版本 / 契约">{p.version} / v{p.contract_version}</td>
+                  <td data-label="能力">{(p.capabilities || []).join(', ')}</td>
+                  <td data-label="状态"><span className={`tag ${p.status === 'running' ? 'ok' : p.status === 'error' || p.status === 'disabled' ? 'err' : 'warn'}`}>{p.status}</span> {p.last_error}</td>
+                  <td data-label="操作" className="row">
                     <button onClick={() => inspectPlugin(p)}>详情与配置</button>
                     {p.status === 'running' ? (
                       <button onClick={async () => { await api(`/api/v1/plugins/${p.id}/disable`, { method: 'POST' }); load() }}>停止</button>
@@ -440,11 +440,11 @@ export function PluginsPage() {
                   const resId = it.resource_id || it.resource || it.id
                   return (
                     <tr key={resId}>
-                      <td>{it.title}</td>
-                      <td><code>{resId}</code></td>
-                      <td>{it.size_bytes ? `${(it.size_bytes / (1024 * 1024)).toFixed(0)} MB` : '-'}</td>
-                      <td>{it.extra || it.source || '-'}</td>
-                      <td className="row">
+                      <td data-label="标题">{it.title}</td>
+                      <td data-label="资源标识"><code>{resId}</code></td>
+                      <td data-label="大小">{it.size_bytes ? `${(it.size_bytes / (1024 * 1024)).toFixed(0)} MB` : '-'}</td>
+                      <td data-label="附加信息">{it.extra || it.source || '-'}</td>
+                      <td data-label="L2 操作" className="row">
                         {hasCap(activeL2, 'L2.AddOffline') && (
                           <button type="button" onClick={() => runL2Action('offline', resId)}>添加离线任务</button>
                         )}
@@ -485,11 +485,11 @@ export function PluginsPage() {
             <tbody>
               {(pluginStats.plugins || []).map((st: any) => (
                 <tr key={st.plugin_id}>
-                  <td><code>{st.plugin_id}</code></td>
-                  <td>{st.calls}</td>
-                  <td>{st.errors}</td>
-                  <td>{st.avg_latency_ms} ms</td>
-                  <td>{st.last_called_at || '-'}</td>
+                  <td data-label="插件 ID"><code>{st.plugin_id}</code></td>
+                  <td data-label="调用次数">{st.calls}</td>
+                  <td data-label="错误次数">{st.errors}</td>
+                  <td data-label="平均耗时">{st.avg_latency_ms} ms</td>
+                  <td data-label="最近调用">{st.last_called_at || '-'}</td>
                 </tr>
               ))}
             </tbody>

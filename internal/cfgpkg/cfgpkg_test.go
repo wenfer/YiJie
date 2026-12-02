@@ -141,4 +141,40 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 	if maskedDst["base_url"] != "https://cdn.example.com/root" || maskedDst["cookie"] != "********" {
 		t.Fatalf("imported plugin config mismatch: %+v", maskedDst)
 	}
+
+	// 4. D53 Unified Backup Bundle (DB snapshot + sanitized config + manifest)
+	archive, uMan, err := svcSrc.ExportUnifiedBackup(ctx)
+	if err != nil {
+		t.Fatalf("ExportUnifiedBackup failed: %v", err)
+	}
+	if uMan.Format != UnifiedFormatName || uMan.SchemaVersion == 0 || uMan.DBSHA256 == "" || uMan.ConfigSHA256 == "" {
+		t.Fatalf("unexpected unified manifest: %+v", uMan)
+	}
+	pre, err := svcDst.PreflightUnifiedBackup(ctx, archive, true)
+	if err != nil || !pre.Valid || !pre.DBIntegrityOK || len(pre.PendingCredentials) != 2 {
+		t.Fatalf("PreflightUnifiedBackup failed: pre=%+v err=%v", pre, err)
+	}
+	// Corrupt archive -> preflight MUST reject and Restore MUST refuse without changing config!
+	corrupt := append([]byte(nil), archive...)
+	corrupt[len(corrupt)-12] ^= 0xff
+	if badPre, _ := svcDst.PreflightUnifiedBackup(ctx, corrupt, true); badPre.Valid {
+		t.Fatalf("expected corrupt unified archive rejected")
+	}
+	if _, rErr := svcDst.RestoreUnifiedBackup(ctx, corrupt, ImportOptions{}); rErr == nil {
+		t.Fatalf("expected corrupt restore refused")
+	}
+	// Valid unified restore -> takes pre-restore snapshot, stages verified DB, restores config + refills!
+	resRep, err := svcDst.RestoreUnifiedBackup(ctx, archive, ImportOptions{
+		ValidateDirs: true,
+		Refills:      map[string]string{"system:tmdb_api_key": "UNIFIED_TMDB_OK"},
+	})
+	if err != nil || resRep.StagedDBPath == "" || resRep.PreRestoreBackupPath == "" {
+		t.Fatalf("RestoreUnifiedBackup failed: rep=%+v err=%v", resRep, err)
+	}
+	if _, sErr := os.Stat(resRep.StagedDBPath); sErr != nil {
+		t.Fatalf("staged db missing: %v", sErr)
+	}
+	if dstCfg.Get().TMDBAPIKey != "UNIFIED_TMDB_OK" {
+		t.Fatalf("expected unified refill applied, got %q", dstCfg.Get().TMDBAPIKey)
+	}
 }

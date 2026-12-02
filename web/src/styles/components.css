@@ -1,0 +1,573 @@
+/* ============================================================
+ * yijie Web 管理端 · 组件层
+ * 依据设计方案第 6 节（组件清单与状态矩阵）+ 第 7 节（微交互）
+ * 保留既有 class 名：card / tag / alert / row / form-grid / steps /
+ * step-pill / log-box / empty-state / grid-4 / stat-box 等
+ * ============================================================ */
+
+/* ---- 玻璃卡片 ---- */
+.card {
+  background: var(--glass-fill);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-card);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  margin-bottom: 16px;
+}
+
+@media (min-width: 768px) {
+  .card {
+    padding: 18px 20px;
+  }
+}
+
+/* ============================================================
+ * 按钮（状态矩阵：默认/hover/按压/聚焦/加载/禁用）
+ * ============================================================ */
+
+button {
+  cursor: pointer;
+  border: 1px solid var(--glass-hairline);
+  background: rgba(255, 255, 255, 0.5);
+  color: var(--text);
+  padding: 8px 16px;
+  min-height: 38px;
+  border-radius: var(--radius-md);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  transition: transform var(--dur-fast) var(--ease-apple),
+    background var(--dur-base) var(--ease-apple),
+    border-color var(--dur-base) var(--ease-apple),
+    box-shadow var(--dur-base) var(--ease-apple),
+    opacity var(--dur-base) var(--ease-apple);
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (pointer: coarse) {
+  button {
+    min-height: 44px; /* 触控目标 ≥ 44×44px */
+  }
+}
+
+button:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.75);
+  border-color: rgba(60, 60, 67, 0.18);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  button:hover:not(:disabled) {
+    transform: scale(1.03);
+  }
+}
+
+button:active:not(:disabled) {
+  transform: scale(0.96);
+  transition-duration: var(--dur-fast);
+}
+
+button:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 主按钮：#007AFF 实色 */
+button.primary {
+  background: var(--primary);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+button.primary:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+button.primary:active:not(:disabled) {
+  background: var(--primary-press);
+}
+
+/* 危险按钮 */
+button.danger {
+  background: var(--tag-err-bg);
+  color: var(--danger);
+  border-color: transparent;
+}
+
+button.danger:hover:not(:disabled) {
+  background: rgba(255, 59, 48, 0.2);
+}
+
+/* 危险实色按钮（删除确认等） */
+button.danger-solid {
+  background: var(--danger);
+  color: #ffffff;
+  border-color: transparent;
+}
+
+/* 加载态按钮 */
+button[aria-busy="true"] {
+  cursor: progress;
+}
+
+/* ============================================================
+ * 输入框（玻璃底，聚焦描边 + 主色光晕）
+ * ============================================================ */
+
+input, select, textarea {
+  width: 100%;
+  min-height: 38px;
+  padding: 8px 12px;
+  border: 1px solid var(--glass-hairline);
+  border-radius: var(--radius-md);
+  background: rgba(255, 255, 255, 0.5);
+  color: var(--text);
+  font-size: var(--text-sm);
+  transition: border-color var(--dur-base) var(--ease-apple),
+    box-shadow var(--dur-base) var(--ease-apple);
+}
+
+@media (pointer: coarse) {
+  input, select, textarea {
+    min-height: 44px;
+  }
+}
+
+input:focus, select:focus, textarea:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 4px rgba(0, 122, 255, 0.20);
+}
+
+input::placeholder, textarea::placeholder {
+  color: var(--text-tertiary);
+}
+
+input:disabled, select:disabled, textarea:disabled {
+  opacity: 0.4;
+}
+
+label {
+  display: block;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+label > input, label > select, label > textarea {
+  margin-top: 4px;
+  font-weight: 400;
+}
+
+/* ============================================================
+ * 布局工具（保留既有 class 名）
+ * ============================================================ */
+
+.row {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.form-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+
+@media (min-width: 768px) {
+  .form-grid {
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  }
+}
+
+.grid-4 {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr); /* 移动双列 */
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+@media (min-width: 768px) {
+  .grid-4 {
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+  }
+}
+
+.muted {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+/* ---- 统计卡片 ---- */
+.stat-box {
+  background: var(--glass-fill);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-card);
+  border-radius: var(--radius-lg);
+  padding: 14px 16px;
+}
+
+.stat-label {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.stat-val {
+  font-size: var(--text-stat);
+  line-height: 36px;
+  font-weight: 700;
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+/* ============================================================
+ * 表格（桌面：玻璃表头 + hairline 分隔；移动：<768px 每行一卡，
+ * 由 td[data-label] 生成字段名，符合设计方案 6 节"移动端改卡片列表"）
+ * ============================================================ */
+
+.table-scroll {
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: var(--text-sm);
+}
+
+th, td {
+  text-align: left;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--glass-hairline);
+  vertical-align: top;
+}
+
+th {
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-size: var(--text-xs);
+  background: rgba(255, 255, 255, 0.4);
+  position: sticky;
+  top: 0;
+}
+
+tbody tr:last-child td {
+  border-bottom: none;
+}
+
+tbody tr {
+  transition: background var(--dur-fast) var(--ease-apple);
+}
+
+tbody tr:hover {
+  background: rgba(120, 120, 128, 0.06);
+}
+
+/* ---- 移动端卡片化：<768px 隐藏表头，每行渲染为一张卡 ---- */
+@media (max-width: 767.98px) {
+  table {
+    display: block;
+    min-width: 0;
+  }
+
+  table thead {
+    display: none; /* 字段名改由 td::before(attr(data-label)) 承担 */
+  }
+
+  table tbody,
+  table tr,
+  table td {
+    display: block;
+    width: 100%;
+  }
+
+  table tr {
+    background: rgba(255, 255, 255, 0.5);
+    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    padding: 10px 14px;
+    margin-bottom: 12px;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
+  }
+
+  table tr:last-child {
+    margin-bottom: 0;
+  }
+
+  table td {
+    padding: 6px 0;
+    border-bottom: none;
+  }
+
+  /* 字段名标签（WCAG 1.3.1：数据与表头关联保留） */
+  table td::before {
+    content: attr(data-label);
+    display: block;
+    font-size: var(--text-xs);
+    font-weight: 600;
+    color: var(--text-secondary);
+    margin-bottom: 2px;
+  }
+
+  /* 无 data-label 的单元格（兜底）不生成空标签 */
+  table td:not([data-label])::before {
+    content: none;
+  }
+
+  /* 操作列保持横向按钮排布，触控目标不缩水 */
+  table td.row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 10px;
+  }
+}
+
+/* ============================================================
+ * 状态标签（语义色浅底胶囊，色值 + 文字双通道）
+ * ============================================================ */
+
+.tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-xs);
+  font-weight: 600;
+  border: none;
+  background: rgba(120, 120, 128, 0.12);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.tag.ok  { color: var(--ok-text);   background: var(--tag-ok-bg); }
+.tag.warn{ color: var(--warn-text); background: var(--tag-warn-bg); }
+.tag.err { color: var(--danger-text); background: var(--tag-err-bg); }
+
+/* ============================================================
+ * 提示条
+ * ============================================================ */
+
+.alert {
+  padding: 12px 16px;
+  border-radius: var(--radius-md);
+  border: none;
+  margin-bottom: 12px;
+  font-size: var(--text-sm);
+  background: rgba(120, 120, 128, 0.10);
+  color: var(--text);
+}
+
+.alert.err {
+  background: var(--tag-err-bg);
+  color: var(--danger-text);
+  border-left: 3px solid var(--danger);
+}
+
+.alert.warn {
+  background: var(--tag-warn-bg);
+  color: var(--warn-text);
+  border-left: 3px solid var(--warn);
+}
+
+.alert.ok {
+  background: var(--tag-ok-bg);
+  color: var(--ok-text);
+  border-left: 3px solid var(--ok);
+}
+
+/* ============================================================
+ * 步骤条（iOS 分段控件：全圆胶囊，选中实色主色）
+ * ============================================================ */
+
+.steps {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 16px;
+  background: rgba(120, 120, 128, 0.12);
+  border-radius: var(--radius-pill);
+  padding: 3px;
+}
+
+.step-pill {
+  flex: 1;
+  text-align: center;
+  padding: 7px 4px;
+  min-height: 32px;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  border: none;
+  color: var(--text-secondary);
+  transition: background var(--dur-slow) var(--ease-apple),
+    color var(--dur-slow) var(--ease-apple);
+}
+
+.step-pill.active {
+  background: var(--primary);
+  color: #ffffff;
+}
+
+/* ============================================================
+ * 日志框（等宽场景不玻璃化，保证可读性）
+ * ============================================================ */
+
+.log-box {
+  background: #1d1d1f;
+  color: #f5f5f7;
+  font-size: 12px;
+  line-height: 1.6;
+  padding: 14px 16px;
+  border-radius: var(--radius-lg);
+  max-height: 280px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ============================================================
+ * 空态（居中线性图标 + 次要文字）
+ * ============================================================ */
+
+.empty-state {
+  text-align: center;
+  padding: 32px 16px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.empty-state svg {
+  width: 40px;
+  height: 40px;
+  color: var(--text-tertiary);
+  margin-bottom: 8px;
+}
+
+/* ============================================================
+ * Toast（顶部下滑玻璃胶囊，左侧语义色圆点）
+ * ============================================================ */
+
+.toast-viewport {
+  position: fixed;
+  top: calc(12px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: var(--z-toast);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: min(420px, calc(100vw - 24px));
+  pointer-events: none;
+}
+
+.toast {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 16px;
+  background: var(--glass-fill);
+  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-float);
+  border-radius: var(--radius-pill);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text);
+  animation: toast-in var(--dur-slow) var(--ease-apple) both;
+}
+
+.toast.leaving {
+  animation: toast-out var(--dur-base) var(--ease-apple) both;
+}
+
+.toast-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.toast.ok .toast-dot   { background: var(--ok); }
+.toast.err .toast-dot  { background: var(--danger); }
+.toast.info .toast-dot { background: var(--primary); }
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.96);
+  }
+}
+
+/* ============================================================
+ * 骨架屏（渐变 shimmer 1.2s 循环，仅 opacity/transform）
+ * ============================================================ */
+
+.skeleton {
+  position: relative;
+  overflow: hidden;
+  background: rgba(120, 120, 128, 0.16);
+  border-radius: var(--radius-sm);
+  min-height: 14px;
+}
+
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  transform: translateX(-100%);
+  background: linear-gradient(
+    90deg,
+    transparent,
+    rgba(255, 255, 255, 0.55),
+    transparent
+  );
+  animation: shimmer 1.2s infinite;
+}
+
+@keyframes shimmer {
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.skeleton.skeleton-text {
+  height: 14px;
+  margin-bottom: 8px;
+}
+
+.skeleton.skeleton-title {
+  height: 24px;
+  width: 40%;
+  margin-bottom: 12px;
+}
+
+.skeleton.skeleton-block {
+  height: 88px;
+}

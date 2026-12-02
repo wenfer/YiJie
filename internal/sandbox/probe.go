@@ -176,8 +176,10 @@ func probeCgroupV2Writable() bool {
 	if err := os.Mkdir(testDir, 0o755); err != nil {
 		return false
 	}
-	_ = os.Remove(testDir)
-	return true
+	defer os.Remove(testDir)
+	_, pErr := os.Stat(filepath.Join(testDir, "pids.max"))
+	_, mErr := os.Stat(filepath.Join(testDir, "memory.max"))
+	return pErr == nil && mErr == nil
 }
 
 func probeLandlockABI() (int, error) {

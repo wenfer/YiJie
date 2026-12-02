@@ -18,8 +18,8 @@ func TestDetectSystemAndProbeMedia(t *testing.T) {
 	} else if rep.TranscodeMode != "disabled_ffmpeg_missing" {
 		t.Fatalf("unexpected transcode mode when ffmpeg missing: %s", rep.TranscodeMode)
 	}
-	if len(rep.HardwareResults) != 4 {
-		t.Fatalf("expected 4 hardware backend checks (QSV/VAAPI/NVENC/RKMPP), got %d", len(rep.HardwareResults))
+	if len(rep.HardwareResults) != 5 {
+		t.Fatalf("expected 5 hardware backend checks (QSV/VAAPI/NVENC/RKMPP/V4L2), got %d", len(rep.HardwareResults))
 	}
 	for _, h := range rep.HardwareResults {
 		if h.UsableV01 {

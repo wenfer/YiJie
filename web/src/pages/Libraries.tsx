@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api } from '../lib/api'
+import { Skeleton } from '../components/Skeleton'
 
 interface Props {
   onSelectItem: (id: string) => void
@@ -121,12 +122,12 @@ export default function Libraries({ onSelectItem }: Props) {
             <tbody>
               {libs.map((l) => (
                 <tr key={l.id}>
-                  <td><strong>{l.name}</strong></td>
-                  <td>{l.type}</td>
-                  <td>{(l.paths || []).join(', ')}</td>
-                  <td>{l.item_count}</td>
-                  <td><span className="tag">{l.scan_status}</span></td>
-                  <td className="row">
+                  <td data-label="名称"><strong>{l.name}</strong></td>
+                  <td data-label="类型">{l.type}</td>
+                  <td data-label="路径">{(l.paths || []).join(', ')}</td>
+                  <td data-label="条目数">{l.item_count}</td>
+                  <td data-label="扫描状态"><span className="tag">{l.scan_status}</span></td>
+                  <td data-label="操作" className="row">
                     <button onClick={() => scanLib(l.id)}>扫描</button>
                     <button onClick={() => cleanupMissing(l.id)}>清理缺失</button>
                     <button className="danger" onClick={() => deleteLib(l.id)}>删除</button>
@@ -168,17 +169,21 @@ export default function Libraries({ onSelectItem }: Props) {
               <tbody>
                 {needsConfirmTasks.map((t) => (
                   <tr key={t.id}>
-                    <td><code>{t.source_path}</code></td>
-                    <td>{t.parsed_title || '-'}</td>
-                    <td>{t.reason}</td>
-                    <td><span className="tag warn">待确认（请前往“监控与整理”指定条目）</span></td>
+                    <td data-label="源文件"><code>{t.source_path}</code></td>
+                    <td data-label="暂定标题">{t.parsed_title || '-'}</td>
+                    <td data-label="原因">{t.reason}</td>
+                    <td data-label="状态"><span className="tag warn">待确认（请前往“监控与整理”指定条目）</span></td>
                   </tr>
                 ))}
               </tbody>
             </table>
           )
         ) : loading ? (
-          <p>正在加载...</p>
+          <div role="status" aria-label="加载中">
+            <Skeleton style={{ width: '90%' }} />
+            <Skeleton style={{ width: '82%' }} />
+            <Skeleton style={{ width: '88%' }} />
+          </div>
         ) : items.length === 0 ? (
           <div className="empty-state">没有匹配的媒体条目</div>
         ) : (
@@ -187,12 +192,12 @@ export default function Libraries({ onSelectItem }: Props) {
             <tbody>
               {items.map((it) => (
                 <tr key={it.id}>
-                  <td><strong>{it.title}</strong></td>
-                  <td>{it.type}</td>
-                  <td>{it.year || '-'}</td>
-                  <td><span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>{it.scrape_status}</span></td>
-                  <td>{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
-                  <td><button onClick={() => onSelectItem(it.id)}>详情与编辑</button></td>
+                  <td data-label="标题"><strong>{it.title}</strong></td>
+                  <td data-label="类型">{it.type}</td>
+                  <td data-label="年份">{it.year || '-'}</td>
+                  <td data-label="刮削状态"><span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>{it.scrape_status}</span></td>
+                  <td data-label="状态">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
+                  <td data-label="操作"><button onClick={() => onSelectItem(it.id)}>详情与编辑</button></td>
                 </tr>
               ))}
             </tbody>

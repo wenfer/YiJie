@@ -93,6 +93,27 @@ func (d *DB) Path() string {
 	return d.path
 }
 
+// CurrentSchemaVersion returns the highest migration version recorded in schema_migrations.
+func CurrentSchemaVersion(ctx context.Context, q *sql.DB) (int, error) {
+	var v int
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// MaxEmbeddedSchemaVersion returns the highest SQL migration version embedded in this build.
+func MaxEmbeddedSchemaVersion() (int, error) {
+	specs, err := loadEmbeddedMigrations()
+	if err != nil {
+		return 0, err
+	}
+	if len(specs) == 0 {
+		return 0, nil
+	}
+	return specs[len(specs)-1].Version, nil
+}
+
 // LastMigration returns metadata about the most recent migration check/run.
 func (d *DB) LastMigration() MigrationOutcome {
 	return d.lastMigration
