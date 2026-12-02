@@ -1,27 +1,26 @@
-# yijie D01 Jellyfin 10.10.x 兼容协议基线
+# yijie D01 Jellyfin 12.4.0（12.x）兼容协议基线
 
-> 基线版本号：对外报告 `10.10.6`（`10.10.x`）｜参考来源：PRD 7.5 & 需求梳理 v0.3 第 6 节
+> 基线版本号：对外报告 `12.4.0`（对齐官方 Jellyfin `12.x`）｜参考来源：Jellyfin OpenAPI 12.x 规范与 PRD 7.5
 
 ## 1. 全局编码与鉴权约定（FR-13）
 
-1. **客户端服务器类型约定（DEC-18）**：所有客户端必须以 **Jellyfin 服务器类型** 添加 `yijie`；`/emby/*` 仅作为历史兜底别名，不承诺 Emby 协议兼容。
+1. **客户端服务器类型约定（DEC-18 / DEC-21）**：所有客户端必须以 **Jellyfin 服务器类型**添加 `yijie`；上游 Jellyfin 12.0+ 已正式移除 `/emby/*` 与 `/mediabrowser/*` 路由前缀，本服务仅将 `/emby/*` 作为可选 P2 历史兜底别名，不承诺 Emby 协议兼容。
 2. **UDP 局域网发现（7359/udp，DEC-18）**：Docker 部署如需客户端广播自动发现，必须配置 `network_mode: host`（bridge 模式下广播包无法跨网段送达）。
 3. **JSON 命名**：所有 Jellyfin 接口响应使用 `PascalCase`。
-2. **ID 格式**：32 位无横线小写十六进制 GUID（基于稳定路径/命名空间确定性生成，如 `md5`/`sha256` 截断为 128-bit hex）。
-3. **时间与日期**：
+4. **ID 格式**：32 位无横线小写十六进制 GUID（基于稳定路径/命名空间确定性生成，如 `md5`/`sha256` 截断为 128-bit hex）。
+5. **时间与日期**：
    - 时长/播放进度：`ticks`（1 秒 = `10,000,000` ticks）。
    - 日期时间：ISO 8601 UTC（如 `2026-12-01T00:00:00.0000000Z`）。
-4. **路由匹配**：
-   - 全路由大小写不敏感。
-   - 支持 `/emby/*` 前缀别名，Strip 前缀后与根路由走同一鉴权与处理器。
-   - 请求 JSON 体未知字段静默忽略。
-5. **数组与分隔符**：
+6. **用户名与路由规范（Jellyfin 12.x）**：
+   - 用户名严格大小写不敏感（创建与登录均按小写归一化防重复账号）。
+   - 全路由大小写不敏感；请求 JSON 体未知字段静默忽略。
+7. **数组与分隔符**：
    - 查询数组参数支持逗号 `,` 或竖线 `|`（`genres` / `studios` / `tags` / `officialRatings` 优先支持竖线分隔，同时兼容逗号）。
-6. **Token 提取顺序（三入口等价）**：
-   - Header `X-Emby-Token`
-   - Header `Authorization` / `X-Emby-Authorization` 中的 `MediaBrowser Token="..."`（或 `Emby Token="..."`）
-   - Query 参数 `api_key` 或 `ApiKey`
-7. **客户端识别**：解析 `X-Emby-Authorization` / `Authorization` 中的 `Client`、`Device`、`DeviceId`、`Version`，结合 `User-Agent` 识别 `VidHub` / `SenPlayer` / `Infuse` / `Fileball`。
+8. **Token 提取顺序（12.4 标准优先，兼容兜底）**：
+   - 首选标准 Header：`Authorization: MediaBrowser Client="...", Device="...", DeviceId="...", Version="...", Token="..."`（及 `Authorization: Bearer ...`）
+   - 备选标准 Query（适用于外部直链播放/图片下载）：`?ApiKey=...`
+   - 历史兼容兜底（上游 Jellyfin 12.0+ 默认已禁用）：`X-Emby-Authorization`、`X-Emby-Token`、`?api_key=`
+9. **客户端识别**：解析 `Authorization`（及兜底 `X-Emby-Authorization`）中的 `Client`、`Device`、`DeviceId`、`Version`，结合 `User-Agent` 记录连接客户端类型。
 
 ## 2. 接口清单（P0 / P1 / P2）
 

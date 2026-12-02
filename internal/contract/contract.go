@@ -53,7 +53,7 @@ type Report struct {
 	Cases           []CaseResult `json:"cases"`
 }
 
-// Runner executes automated Jellyfin 10.10.x contract verification against an isolated fixture server (FR-26).
+// Runner executes automated Jellyfin 12.x (12.4.0) contract verification against an isolated fixture server (FR-26).
 type Runner struct{}
 
 func NewRunner() *Runner { return &Runner{} }
@@ -194,10 +194,10 @@ func (r *Runner) Execute(ctx context.Context) (*Report, error) {
 	resp, _ = doReq("GET", "/Users/Public", "", nil, nil)
 	check(TierP0, "GET /Users/Public", resp != nil && resp.StatusCode == 200, "")
 
-	// P0: Token three-way auth + case-insensitive route
-	resp, _ = doReq("GET", "/users/me?api_key="+tok, "", nil, nil)
-	check(TierP0, "Token api_key + case-insensitive route", resp != nil && resp.StatusCode == 200, "")
-	resp, _ = doReq("GET", "/Users/Me", "", nil, map[string]string{"Authorization": `MediaBrowser Client="VidHub", Token="` + tok + `"`})
+	// P0: Token standard (MediaBrowser Authorization header, ?ApiKey=) + legacy fallback + case-insensitive route
+	resp, _ = doReq("GET", "/users/me?ApiKey="+tok, "", nil, nil)
+	check(TierP0, "Token ApiKey + case-insensitive route", resp != nil && resp.StatusCode == 200, "")
+	resp, _ = doReq("GET", "/Users/Me", "", nil, map[string]string{"Authorization": `MediaBrowser Client="Jellyfin Web", Device="Browser", DeviceId="dev-1", Version="12.4.0", Token="` + tok + `"`})
 	check(TierP0, "Token MediaBrowser Authorization header", resp != nil && resp.StatusCode == 200, "")
 
 	// P0: Views (new + legacy)

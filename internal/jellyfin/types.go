@@ -1,6 +1,6 @@
 package jellyfin
 
-// PascalCase response DTOs matching Jellyfin 10.10.x contract (FR-13).
+// PascalCase response DTOs matching Jellyfin 12.x (12.4.0) contract (FR-13).
 
 type PublicSystemInfo struct {
 	LocalAddress           string `json:"LocalAddress"`

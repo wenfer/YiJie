@@ -115,7 +115,7 @@ func (s *Server) SetWebSocketKeepAlive(d time.Duration) {
 	}
 }
 
-// handleWebSocket serves Jellyfin 10.10.x /socket and /embywebsocket read-only push channels (D35).
+// handleWebSocket serves Jellyfin 12.x /socket (plus legacy /embywebsocket alias) read-only push channels (D35).
 func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") ||
 		!headerHasToken(r.Header.Get("Connection"), "upgrade") {

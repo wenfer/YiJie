@@ -48,7 +48,7 @@ type cachedCount struct {
 	expiresAt time.Time
 }
 
-// Server implements the Jellyfin 10.10.x compatible HTTP layer (FR-13 ~ FR-25).
+// Server implements the Jellyfin 12.x (12.4.0) compatible HTTP layer (FR-13 ~ FR-25).
 type Server struct {
 	db         *sql.DB
 	cfg        *config.Manager

@@ -75,7 +75,7 @@ func TestJellyfinCompatVerticalSlice(t *testing.T) {
 	var pub PublicSystemInfo
 	_ = json.NewDecoder(resp.Body).Decode(&pub)
 	resp.Body.Close()
-	if pub.ProductName != "yijie" || pub.Version != "10.10.6" {
+	if pub.ProductName != "yijie" || pub.Version != config.JellyfinVer {
 		t.Fatalf("unexpected public info: %+v", pub)
 	}
 

@@ -431,11 +431,10 @@ var (
 	authVersionRe = regexp.MustCompile(`(?i)Version="([^"]+)"`)
 )
 
-// ExtractJellyfinToken extracts token from X-Emby-Token, Authorization/X-Emby-Authorization, or api_key query param (FR-13).
+// ExtractJellyfinToken prioritizes Jellyfin 12.x standard headers/params (Authorization: MediaBrowser/Bearer, ?ApiKey=)
+// and preserves legacy X-Emby-* / ?api_key= only as trailing fallback (FR-13 / DEC-18).
 func ExtractJellyfinToken(r *http.Request) string {
-	if t := strings.TrimSpace(r.Header.Get("X-Emby-Token")); t != "" {
-		return t
-	}
+	q := r.URL.Query()
 	for _, h := range []string{r.Header.Get("Authorization"), r.Header.Get("X-Emby-Authorization")} {
 		if m := authTokenRe.FindStringSubmatch(h); len(m) == 2 && m[1] != "" {
 			return m[1]
@@ -444,8 +443,13 @@ func ExtractJellyfinToken(r *http.Request) string {
 			return strings.TrimSpace(h[7:])
 		}
 	}
-	q := r.URL.Query()
-	for _, k := range []string{"api_key", "ApiKey", "X-Emby-Token"} {
+	if v := strings.TrimSpace(q.Get("ApiKey")); v != "" {
+		return v
+	}
+	if t := strings.TrimSpace(r.Header.Get("X-Emby-Token")); t != "" {
+		return t
+	}
+	for _, k := range []string{"api_key", "X-Emby-Token"} {
 		if v := strings.TrimSpace(q.Get(k)); v != "" {
 			return v
 		}
@@ -453,15 +457,15 @@ func ExtractJellyfinToken(r *http.Request) string {
 	return ""
 }
 
-// ExtractClientInfo parses client identity from Emby/Jellyfin headers and User-Agent (FR-42).
+// ExtractClientInfo parses client identity preferring Jellyfin 12.x standard Authorization headers (FR-42).
 func ExtractClientInfo(r *http.Request, trustedProxies []string) ClientInfo {
 	info := ClientInfo{
 		UserAgent: r.UserAgent(),
 		RemoteIP:  ExtractRemoteIP(r, trustedProxies),
 	}
-	header := r.Header.Get("X-Emby-Authorization")
+	header := r.Header.Get("Authorization")
 	if header == "" {
-		header = r.Header.Get("Authorization")
+		header = r.Header.Get("X-Emby-Authorization")
 	}
 	if m := authClientRe.FindStringSubmatch(header); len(m) == 2 {
 		info.ClientName = m[1]
