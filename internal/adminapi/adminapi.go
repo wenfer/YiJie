@@ -524,16 +524,23 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	// Stream first-byte P50 from local telemetry_events
 	firstByteP50 := s.computeFirstByteP50(ctx)
 
-	// Active playback sessions
+	// Active playback sessions (self-reap stale abandoned sessions older than 3 minutes)
+	nowUTC := time.Now().UTC()
+	staleCutoff := nowUTC.Add(-3 * time.Minute).Format(time.RFC3339Nano)
+	_, _ = s.db.ExecContext(ctx, `
+		UPDATE playback_sessions SET state = 'stopped', stopped_at = ?
+		WHERE state = 'playing' AND julianday(last_activity_at) < julianday(?)
+	`, nowUTC.Format(time.RFC3339Nano), staleCutoff)
+
 	activeSessions := []map[string]any{}
 	sRows, err := s.db.QueryContext(ctx, `
 		SELECT p.play_session_id, u.username, m.title, p.client_name, p.device_name, p.remote_ip, p.play_method, p.position_ticks, p.last_activity_at
 		FROM playback_sessions p
 		JOIN users u ON u.id = p.user_id
 		JOIN media_items m ON m.id = p.item_id
-		WHERE p.state = 'playing'
+		WHERE p.state = 'playing' AND julianday(p.last_activity_at) >= julianday(?)
 		ORDER BY p.last_activity_at DESC LIMIT 20
-	`)
+	`, staleCutoff)
 	if err == nil {
 		for sRows.Next() {
 			var id, uname, title, cli, dev, ip, pm, act string
@@ -1528,7 +1535,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if req.TranscodeBackend != nil && strings.TrimSpace(*req.TranscodeBackend) != "" {
 			bk := strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
 			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp" || bk == "v4l2") && !c.EnableExperimentalHWBackends {
-				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项（FR-57）", bk)
+				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项", bk)
 			}
 			c.TranscodeBackend = bk
 		}
@@ -1627,7 +1634,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		"verified":    true,
 		"backup_path": bakPath,
 		"target_db":   s.cfg.DBPath(),
-		"message":     "备份完整性检查通过。按 DEC-07 安全规范，请先停止 yijie 服务进程，再恢复该备份副本并配合原配置/密钥启动目标版本。",
+		"message":     "备份完整性检查通过。出于安全考虑，请先停止 yijie 服务进程，再恢复该备份副本并配合原配置/密钥启动目标版本。",
 	})
 }
 

@@ -372,12 +372,14 @@ func (s *Server) buildSessionsSnapshotFor(ctx context.Context, userID, role stri
 	}
 	activePlay := make(map[string]playRow)
 	if s.db != nil {
+		s.reapStalePlaybackSessions(ctx, DefaultPlaybackSessionIdleTimeout)
+		cutoff := time.Now().UTC().Add(-DefaultPlaybackSessionIdleTimeout).Format(time.RFC3339Nano)
 		rows, qErr := s.db.QueryContext(ctx, `
 			SELECT user_id, device_id, item_id, media_source_id, play_method, position_ticks, is_paused, state
 			FROM playback_sessions
-			WHERE state = 'playing'
+			WHERE state = 'playing' AND julianday(last_activity_at) >= julianday(?)
 			ORDER BY last_activity_at DESC
-		`)
+		`, cutoff)
 		if qErr == nil {
 			defer rows.Close()
 			for rows.Next() {
@@ -432,7 +434,7 @@ func (s *Server) NotifySessions(userID string) {
 		return
 	}
 	for _, c := range s.ws.snapshotClients() {
-		if c.role != "admin" && c.userID != userID {
+		if userID != "" && c.role != "admin" && c.userID != userID {
 			continue
 		}
 		snap := s.buildSessionsSnapshotFor(context.Background(), c.userID, c.role)

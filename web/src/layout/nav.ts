@@ -30,6 +30,8 @@ export type NavKey =
 export interface NavItem {
   key: NavKey
   label: string
+  /** 移动端底部 Tab 缩写（设计方案 2.2：整理、播放），缺省用 label */
+  shortLabel?: string
   title: string
   icon: (props: { size?: number }) => ReactElement
   tab?: boolean
@@ -38,10 +40,10 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true },
   { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true },
-  { key: 'organize', label: '监控与整理', title: '监控与整理', icon: IconOrganize, tab: true },
+  { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, tab: true },
   { key: 'strm', label: '网盘与 strm', title: '网盘与 strm', icon: IconCloud },
   { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle },
-  { key: 'playback', label: '播放与转码', title: '播放与转码', icon: IconPlay, tab: true },
+  { key: 'playback', label: '播放与转码', shortLabel: '播放', title: '播放与转码', icon: IconPlay, tab: true },
   { key: 'users', label: '用户与设备', title: '用户与设备', icon: IconUsers },
   { key: 'settings', label: '系统设置', title: '系统设置', icon: IconGear },
   { key: 'more', label: '更多', title: '更多', icon: IconMore, tab: true }

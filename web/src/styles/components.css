@@ -23,6 +23,35 @@
   }
 }
 
+/* 5.3 GPU 限制：同屏玻璃层 ≤ 6。
+ * 预算 = 外壳（桌面侧边栏 1 / 移动顶栏+Tab 2）+ Toast 1 + 页面卡片 ≤ 3。
+ * 同级第 4 张起的卡片改为实色，外观接近、不做 backdrop-filter。 */
+.card ~ .card ~ .card ~ .card {
+  background: var(--glass-fill-solid);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+}
+
+/* 第 9 节风险提示：禁止玻璃嵌套（卡片里再套卡片时内层退化为实色浅底） */
+.card .card,
+.glass .card,
+.card .glass {
+  background: var(--surface-muted);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  border-color: var(--glass-hairline);
+}
+
+/* 卡片内的次级信息块（非玻璃，替代嵌套 .card） */
+.inset-panel {
+  background: var(--surface-muted);
+  border: 1px solid var(--glass-hairline);
+  border-radius: var(--radius-md);
+  padding: 12px 14px;
+  overflow-wrap: anywhere;
+}
+
 /* ============================================================
  * 按钮（状态矩阵：默认/hover/按压/聚焦/加载/禁用）
  * ============================================================ */
@@ -33,7 +62,8 @@ button {
   background: rgba(255, 255, 255, 0.5);
   color: var(--text);
   padding: 8px 16px;
-  min-height: 38px;
+  min-height: 44px; /* 第 8 节：按钮/表格行按钮 ≥ 44×44px，所有指针类型一致 */
+  min-width: 44px;
   border-radius: var(--radius-md);
   font-size: var(--text-sm);
   font-weight: 600;
@@ -43,12 +73,6 @@ button {
     box-shadow var(--dur-base) var(--ease-apple),
     opacity var(--dur-base) var(--ease-apple);
   -webkit-tap-highlight-color: transparent;
-}
-
-@media (pointer: coarse) {
-  button {
-    min-height: 44px; /* 触控目标 ≥ 44×44px */
-  }
 }
 
 button:hover:not(:disabled) {
@@ -201,11 +225,9 @@ label > input, label > select, label > textarea {
   font-size: var(--text-sm);
 }
 
-/* ---- 统计卡片 ---- */
+/* ---- 统计卡片（成组出现，不做毛玻璃，避免突破同屏 ≤ 6 层上限） ---- */
 .stat-box {
-  background: var(--glass-fill);
-  backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
-  -webkit-backdrop-filter: blur(var(--blur-standard)) saturate(var(--saturate));
+  background: var(--glass-fill-solid);
   border: 1px solid var(--glass-border);
   box-shadow: var(--shadow-card);
   border-radius: var(--radius-lg);
@@ -345,7 +367,13 @@ tbody tr:hover {
   border: none;
   background: rgba(120, 120, 128, 0.12);
   color: var(--text-secondary);
-  white-space: nowrap;
+  /* 长诊断文本（如 ffmpeg 版本串）允许折行，不撑破卡片与视口 */
+  max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  line-height: 18px;
 }
 
 .tag.ok  { color: var(--ok-text);   background: var(--tag-ok-bg); }

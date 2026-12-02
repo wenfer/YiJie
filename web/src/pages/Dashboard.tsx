@@ -41,7 +41,7 @@ export default function Dashboard() {
   return (
     <div>
       <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-        <h2 style={{ margin: 0 }}>仪表盘</h2>
+        <h1 style={{ margin: 0 }}>仪表盘</h1>
         <button onClick={load}>刷新</button>
       </div>
       {err && <div className="alert err">刷新失败：{err}</div>}
@@ -54,9 +54,9 @@ export default function Dashboard() {
       </div>
 
       <div className="grid-4">
-        <div className="stat-box"><div className="stat-label">插件安装 / 运行</div><div className="stat-val">{pStats.installed_count} / {pStats.running_count}</div></div>
-        <div className="stat-box"><div className="stat-label">插件本地调用次数</div><div className="stat-val">{pStats.total_calls}</div></div>
-        <div className="stat-box"><div className="stat-label">插件调用异常</div><div className="stat-val">{pStats.total_errors}</div></div>
+        <div className="stat-box"><div className="stat-label">插件安装 / 运行</div><div className="stat-val">{pStats.installed_count ?? 0} / {pStats.running_count ?? 0}</div></div>
+        <div className="stat-box"><div className="stat-label">插件本地调用次数</div><div className="stat-val">{pStats.total_calls ?? 0}</div></div>
+        <div className="stat-box"><div className="stat-label">插件调用异常</div><div className="stat-val">{pStats.total_errors ?? 0}</div></div>
         <div className="stat-box"><div className="stat-label">插件统计上报</div><div className="stat-val" style={{ fontSize: 15 }}>仅本地 SQLite（0 外部上报）</div></div>
       </div>
 
@@ -68,7 +68,7 @@ export default function Dashboard() {
           <div className="stat-label">转码引擎</div>
           <div className="stat-val" style={{ fontSize: 15 }}>
             {metrics.transcode_status === 'enabled_v02'
-              ? `V0.2 按需 HLS（活跃 ${metrics.active_transcodes || 0} / 回退 ${metrics.transcode_fallbacks || 0}）`
+              ? `按需 HLS（活跃 ${metrics.active_transcodes || 0} / 回退 ${metrics.transcode_fallbacks || 0}）`
               : '已关闭（直放模式）'}
           </div>
         </div>
@@ -76,7 +76,7 @@ export default function Dashboard() {
 
       {alerts.length > 0 && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>系统告警</h3>
+          <h2 style={{ marginTop: 0 }}>系统告警</h2>
           {alerts.map((a: any) => (
             <div key={a.id} className={`alert ${a.level === 'error' ? 'err' : 'warn'} row`} style={{ justifyContent: 'space-between' }}>
               <div><strong>[{a.module}]</strong> {a.message}</div>
@@ -87,7 +87,7 @@ export default function Dashboard() {
       )}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>活动播放会话</h3>
+        <h2 style={{ marginTop: 0 }}>活动播放会话</h2>
         {active_sessions.length === 0 ? (
           <div className="empty-state">当前无活动播放会话</div>
         ) : (
@@ -110,7 +110,7 @@ export default function Dashboard() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>最近整理记录</h3>
+        <h2 style={{ marginTop: 0 }}>最近整理记录</h2>
         {(!recent_organizes || recent_organizes.length === 0) ? (
           <div className="empty-state">暂无整理记录</div>
         ) : (

@@ -11,6 +11,7 @@ interface MorePageProps {
 export default function MorePage({ onNavigate, onLogout }: MorePageProps) {
   return (
     <div className="more-list page-enter">
+      <h1 className="page-title" style={{ marginBottom: 4 }}>更多</h1>
       <div className="more-group glass">
         {MORE_ITEMS.map((it) => (
           <button

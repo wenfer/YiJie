@@ -26,7 +26,7 @@ var openlistManifest = plugin.Manifest{
 	Version:         "0.4.0",
 	ContractVersion: "1.2",
 	Entrypoint:      "openlist-plugin",
-	Description:     "官方独立 OpenList 桥接参考插件（DEC-14）：仅对接用户自建 OpenList 实例，在 5 层 OS 沙箱内通过 UDS 出站代理访问。",
+	Description:     "官方独立 OpenList 桥接参考插件：仅对接用户自建 OpenList 实例，在 5 层 OS 沙箱内通过 UDS 出站代理访问。",
 	Capabilities:    []string{"L1.ListDir", "L1.GetPlayURL"},
 	ConfigSchema: []plugin.ConfigField{
 		{Key: "base_url", Label: "自建 OpenList 地址", Type: "string", Required: true, Default: "http://127.0.0.1:5244", Description: "例如 https://openlist.example.com 或局域网地址"},

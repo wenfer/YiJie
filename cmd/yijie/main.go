@@ -181,6 +181,9 @@ func main() {
 	pm.StartEnabledPlugins(ctx)
 	defer pm.ShutdownAll()
 
+	// Clear abandoned playback sessions left from an unclean shutdown, then maintain watch/strm/session lifecycle cleanly.
+	jfSrv.ReapStalePlaybackSessions(context.Background(), jellyfin.DefaultPlaybackSessionIdleTimeout)
+
 	go func() {
 		ticker := time.NewTicker(10 * time.Second)
 		defer ticker.Stop()
@@ -192,6 +195,7 @@ func main() {
 				_, _ = orgSvc.PollOnce(ctx)
 				_ = strmSvc.RunScheduledTasks(ctx, time.Now().UTC())
 				transcodeMgr.PruneIdle(10 * time.Minute)
+				jfSrv.ReapStalePlaybackSessions(ctx, jellyfin.DefaultPlaybackSessionIdleTimeout)
 			}
 		}
 	}()

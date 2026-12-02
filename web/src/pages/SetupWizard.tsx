@@ -110,7 +110,7 @@ export default function SetupWizard({ onDone }: Props) {
   return (
     <div className="auth-wrap">
       <div className="card">
-        <h2 style={{ marginTop: 0 }}>yijie 初始化向导</h2>
+        <h1 style={{ marginTop: 0 }}>yijie 初始化向导</h1>
         <div className="steps" aria-label="初始化步骤">
           {labels.map((l, idx) => (
             <div key={l} className={`step-pill ${step === idx + 1 ? 'active' : ''}`}>{l}</div>
@@ -127,7 +127,7 @@ export default function SetupWizard({ onDone }: Props) {
                 <option value="en-US">English</option>
               </select>
             </label>
-            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--border, #2d3748)' }}>
+            <div style={{ marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--glass-hairline)' }}>
               <strong>从已有脱敏配置包迁移导入（可选）</strong>
               <textarea
                 rows={4}
@@ -185,7 +185,7 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 3 && (
           <div>
-            <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>可选：立即指定一个已有媒体目录（留空则稍后在“媒体库”中添加）。</p>
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>可选：立即指定一个已有媒体目录（留空则稍后在“媒体库”中添加）。</p>
             <div className="form-grid">
               <label>媒体库名称
                 <input value={libraryName} onChange={(e) => setLibraryName(e.target.value)} style={{ marginTop: 4 }} />
@@ -213,7 +213,7 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 4 && (
           <div>
-            <p style={{ color: 'var(--text-muted)', marginTop: 0 }}>V0.2 执行真实 1080p HEVC 10-bit 硬件与媒体工具探测，硬解不可用仍支持软解回退与客户端直放。</p>
+            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>将执行真实 1080p HEVC 10-bit 硬件与媒体工具探测，硬解不可用仍支持软解回退与客户端直放。</p>
             {probing ? (
               <p>正在探测设备与 ffprobe...</p>
             ) : probe ? (
@@ -250,8 +250,8 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 5 && (
           <div>
-            <p>确认配置后完成初始化。客户端请务必选择 <strong>Jellyfin</strong> 服务器类型连接（不承诺 Emby 兼容；容器内局域网 UDP 自动发现需使用 host 网络，DEC-18）：</p>
-            <div className="card" style={{ background: 'var(--surface-muted)' }}>
+            <p>确认配置后完成初始化。客户端请务必选择 <strong>Jellyfin</strong> 服务器类型连接（不承诺 Emby 兼容；容器内局域网 UDP 自动发现需使用 host 网络）：</p>
+            <div className="inset-panel">
               <div>服务器地址：<code>{window.location.origin}</code></div>
               <div>管理员账号：<code>{username}</code></div>
               <div>默认媒体目录：<code>{mediaPath || '（稍后配置）'}</code></div>

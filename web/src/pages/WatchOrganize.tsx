@@ -105,14 +105,14 @@ export default function WatchOrganize() {
   return (
     <div>
       <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-        <h2 style={{ margin: 0 }}>监控与整理</h2>
+        <h1 style={{ margin: 0 }}>监控与整理</h1>
         <button onClick={pollNow}>立即检查监控目录</button>
       </div>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>新增监控目录</h3>
+        <h2 style={{ marginTop: 0 }}>新增监控目录</h2>
         <form onSubmit={createDir} className="form-grid">
           <label>名称<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
           <label>监控源路径<input value={sourcePath} onChange={(e) => setSourcePath(e.target.value)} placeholder="/downloads" required /></label>
@@ -144,7 +144,7 @@ export default function WatchOrganize() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>监控目录列表</h3>
+        <h2 style={{ marginTop: 0 }}>监控目录列表</h2>
         {dirs.length === 0 ? <div className="empty-state">暂无监控目录</div> : (
           <table>
             <thead><tr><th>名称</th><th>源路径</th><th>目标目录</th><th>方式</th><th>状态</th><th>操作</th></tr></thead>
@@ -169,7 +169,7 @@ export default function WatchOrganize() {
 
       {previews.length > 0 && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>预览结果（只读，未修改磁盘）</h3>
+          <h2 style={{ marginTop: 0 }}>预览结果（只读，未修改磁盘）</h2>
           <table>
             <thead><tr><th>源文件</th><th>识别结果</th><th>目标路径</th><th>状态</th></tr></thead>
             <tbody>
@@ -188,7 +188,7 @@ export default function WatchOrganize() {
 
       {confirmTask && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>人工确认识别：{confirmTask.source_path}</h3>
+          <h2 style={{ marginTop: 0 }}>人工确认识别：{confirmTask.source_path}</h2>
           <form onSubmit={submitConfirm} className="row">
             <input placeholder="标题" value={confirmTitle} onChange={(e) => setConfirmTitle(e.target.value)} style={{ maxWidth: 260 }} required />
             <input placeholder="年份" type="number" value={confirmYear} onChange={(e) => setConfirmYear(e.target.value)} style={{ maxWidth: 120 }} />
@@ -199,7 +199,7 @@ export default function WatchOrganize() {
       )}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>整理任务与回滚日志</h3>
+        <h2 style={{ marginTop: 0 }}>整理任务与回滚日志</h2>
         {tasks.length === 0 ? <div className="empty-state">暂无整理任务</div> : (
           <table>
             <thead><tr><th>标题</th><th>方式</th><th>目标路径</th><th>状态 / 说明</th><th>操作</th></tr></thead>

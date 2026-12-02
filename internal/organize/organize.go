@@ -586,7 +586,7 @@ func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTas
 	}
 
 	if Mode(t.ActualMode) == ModeCopy {
-		return nil, errors.New("复制方式（copy）整理不提供回滚，请人工核查清理目标副本（DEC-13）")
+		return nil, errors.New("复制方式（copy）整理不提供回滚，请人工核查清理目标副本")
 	}
 
 	wd, err := s.getWatchDir(ctx, wdID)
@@ -628,7 +628,7 @@ func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTas
 			return nil, fmt.Errorf("删除整理目标失败: %w", err)
 		}
 	case ModeCopy:
-		return nil, errors.New("复制方式（copy）整理不提供回滚，请人工核查清理目标副本（DEC-13）")
+		return nil, errors.New("复制方式（copy）整理不提供回滚，请人工核查清理目标副本")
 	case ModeMove:
 		// Move: refuse if source_path now has another file (conflict protection).
 		if _, err := os.Stat(t.SourcePath); err == nil {

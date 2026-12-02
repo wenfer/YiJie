@@ -88,12 +88,12 @@ export default function Libraries({ onSelectItem }: Props) {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>媒体库</h2>
+      <h1 style={{ marginTop: 0 }}>媒体库</h1>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>新建媒体库</h3>
+        <h2 style={{ marginTop: 0 }}>新建媒体库</h2>
         <form onSubmit={createLib} className="form-grid">
           <label>名称<input value={newName} onChange={(e) => setNewName(e.target.value)} required /></label>
           <label>类型
@@ -113,7 +113,7 @@ export default function Libraries({ onSelectItem }: Props) {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>已配置媒体库</h3>
+        <h2 style={{ marginTop: 0 }}>已配置媒体库</h2>
         {libs.length === 0 ? (
           <div className="empty-state">暂无媒体库，请先创建一个媒体库。</div>
         ) : (
@@ -141,7 +141,7 @@ export default function Libraries({ onSelectItem }: Props) {
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-          <h3 style={{ margin: 0 }}>媒体条目</h3>
+          <h2 style={{ margin: 0 }}>媒体条目</h2>
           <div className="row">
             <select value={libFilter} onChange={(e) => setLibFilter(e.target.value)} style={{ width: 150 }}>
               <option value="">全部媒体库</option>

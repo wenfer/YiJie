@@ -50,12 +50,12 @@ export function StrmPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>网盘与 strm</h2>
+      <h1 style={{ marginTop: 0 }}>网盘与 strm</h1>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>新建 strm 生成任务</h3>
+        <h2 style={{ marginTop: 0 }}>新建 strm 生成任务</h2>
         <form onSubmit={createTask} className="form-grid">
           <label>任务名<input value={name} onChange={(e) => setName(e.target.value)} required /></label>
           <label>插件
@@ -78,7 +78,7 @@ export function StrmPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>strm 任务列表</h3>
+        <h2 style={{ marginTop: 0 }}>strm 任务列表</h2>
         {tasks.length === 0 ? <div className="empty-state">暂无 strm 生成任务</div> : (
           <table>
             <thead><tr><th>名称</th><th>插件</th><th>远端目录</th><th>目标目录</th><th>定时规则</th><th>最近状态</th><th>操作</th></tr></thead>
@@ -109,7 +109,7 @@ export function StrmPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>直链缓存状态（已脱敏）</h3>
+        <h2 style={{ marginTop: 0 }}>直链缓存状态（已脱敏）</h2>
         {cache.length === 0 ? <div className="empty-state">暂无缓存记录</div> : (
           <table>
             <thead><tr><th>插件</th><th>文件 ID</th><th>投递模式</th><th>脱敏直链</th><th>状态</th><th>过期时间</th></tr></thead>
@@ -278,14 +278,14 @@ export function PluginsPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>插件管理</h2>
+      <h1 style={{ marginTop: 0 }}>插件管理</h1>
       <div className="alert warn">
-        <strong>第三方插件沙箱与风险声明（DEC-12）：</strong>yijie 核心不内置任何网盘接入，也不对第三方插件造成的网盘风控或封号担责。Linux 宿主启用 5 层 OS 沙箱（进程隔离、资源限额、Landlock 文件隔离、seccomp-bpf、user/netns + UDS 出站代理）强制执行 manifest 权限；低内核降级环境默认拒绝启用，须管理员显式确认并写审计日志。
+        <strong>第三方插件沙箱与风险声明：</strong>yijie 核心不内置任何网盘接入，也不对第三方插件造成的网盘风控或封号担责。Linux 宿主启用 5 层 OS 沙箱（进程隔离、资源限额、Landlock 文件隔离、seccomp-bpf、user/netns + UDS 出站代理）强制执行 manifest 权限；低内核降级环境默认拒绝启用，须管理员显式确认并写审计日志。
       </div>
       {sandboxInfo && (
         <div className="card" data-testid="sandbox-status-card">
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-            <h3 style={{ margin: 0 }}>宿主 Linux OS 沙箱隔离等级</h3>
+            <h2 style={{ margin: 0 }}>宿主 Linux OS 沙箱隔离等级</h2>
             <span className={`tag ${sandboxInfo.level === 'strict' ? 'ok' : 'err'}`}>
               {sandboxInfo.level === 'strict' ? '严格 (5/5 层可用)' : sandboxInfo.level === 'partial' ? '部分隔离 (需确认降级)' : '无内核隔离 (高风险)'}
             </span>
@@ -311,7 +311,7 @@ export function PluginsPage() {
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>安装本地插件包（.zip / .tar.gz）</h3>
+        <h2 style={{ marginTop: 0 }}>安装本地插件包（.zip / .tar.gz）</h2>
         <form onSubmit={installArchive} className="row">
           <input value={archivePath} onChange={(e) => setArchivePath(e.target.value)} placeholder="/path/to/plugin.tar.gz" style={{ maxWidth: 420 }} required />
           <button type="submit" className="primary">安装插件</button>
@@ -319,7 +319,7 @@ export function PluginsPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>已安装插件</h3>
+        <h2 style={{ marginTop: 0 }}>已安装插件</h2>
         {plugins.length === 0 ? <div className="empty-state">暂无已安装插件</div> : (
           <table>
             <thead><tr><th>名称</th><th>ID</th><th>版本 / 契约</th><th>能力</th><th>状态</th><th>操作</th></tr></thead>
@@ -349,7 +349,7 @@ export function PluginsPage() {
 
       {enableTarget && (
         <div className="card" style={{ borderColor: '#f59e0b' }}>
-          <h3 style={{ marginTop: 0 }}>启用前权限与风险核对：{enableTarget.name} ({enableTarget.id})</h3>
+          <h2 style={{ marginTop: 0 }}>启用前权限与风险核对：{enableTarget.name} ({enableTarget.id})</h2>
           <p><strong>版本 / 契约：</strong>{enableTarget.version} / v{enableTarget.contract_version}</p>
           <p><strong>声明能力：</strong>{(enableTarget.capabilities || []).join(', ') || '无'}</p>
           <p><strong>网络域名白名单：</strong>{(enableTarget.permissions?.network_domains || []).join(', ') || '无'}</p>
@@ -360,7 +360,7 @@ export function PluginsPage() {
           </div>
           {sandboxInfo && sandboxInfo.level !== 'strict' && (
             <div className="alert err">
-              <strong>沙箱降级确认（DEC-12）：</strong>当前宿主缺失 {(sandboxInfo.missing_layers || []).join('、')}，默认禁止启用。若确认降级运行，系统将记录审计日志与系统告警。
+              <strong>沙箱降级确认：</strong>当前宿主缺失 {(sandboxInfo.missing_layers || []).join('、')}，默认禁止启用。若确认降级运行，系统将记录审计日志与系统告警。
               <label className="row" style={{ gap: 6, marginTop: 6 }}>
                 <input type="checkbox" checked={degradedConfirm} onChange={(e) => setDegradedConfirm(e.target.checked)} style={{ width: 'auto' }} />
                 我明确知晓缺失上述隔离层并授权该插件降级运行
@@ -380,7 +380,7 @@ export function PluginsPage() {
 
       {selected && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>插件详情：{selected.name}</h3>
+          <h2 style={{ marginTop: 0 }}>插件详情：{selected.name}</h2>
           <p><strong>声明权限：</strong>域名 {(selected.permissions?.network_domains || []).join(', ') || '无'}；读取 {(selected.permissions?.read_dirs || []).join(', ') || '无'}；写入 {(selected.permissions?.write_dirs || []).join(', ') || '无'}</p>
           <form onSubmit={upgradePlugin} className="row" style={{ marginBottom: 12 }}>
             <input value={upgradeArchivePath} onChange={(e) => setUpgradeArchivePath(e.target.value)} placeholder="升级包路径 (.zip / .tar.gz)" style={{ maxWidth: 360 }} required />
@@ -407,7 +407,7 @@ export function PluginsPage() {
               setMsg('插件加密配置已保存')
             }}>保存配置</button>
           </div>
-          <h4>脱敏运行日志</h4>
+          <h3>脱敏运行日志</h3>
           <div className="log-box">{logs.length ? logs.join('\n') : '暂无日志'}</div>
         </div>
       )}
@@ -415,7 +415,7 @@ export function PluginsPage() {
       {activeL2 && (
         <div className="card" data-testid="l2-panel">
           <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-            <h3 style={{ margin: 0 }}>L2 扩展能力调试台 <span className="tag warn">experimental</span>（{activeL2.name} / v{activeL2.contract_version}）</h3>
+            <h2 style={{ margin: 0 }}>L2 扩展能力调试台 <span className="tag warn">实验性</span>（{activeL2.name} / v{activeL2.contract_version}）</h2>
             {l2Plugins.length > 1 && (
               <select value={activeL2.id} onChange={(e) => setL2PluginId(e.target.value)} style={{ maxWidth: 240 }}>
                 {l2Plugins.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.id})</option>)}
@@ -423,7 +423,7 @@ export function PluginsPage() {
             )}
           </div>
           <p className="muted" style={{ marginTop: 0 }}>
-            <strong>experimental（DEC-16）：</strong>L2 扩展契约当前处于实验阶段，不承诺向后兼容；仅对已启用且显式声明 <code>L2.*</code> 能力的插件开放，核心不内置资源站点或下载器（FR-38）。
+            <strong>实验性功能：</strong>L2 扩展契约当前处于实验阶段，不承诺向后兼容；仅对已启用且显式声明 <code>L2.*</code> 能力的插件开放，核心不内置资源站点或下载器。
           </p>
           {hasCap(activeL2, 'L2.Search') && (
             <form onSubmit={runL2Search} className="row" style={{ marginBottom: 12 }}>
@@ -474,7 +474,7 @@ export function PluginsPage() {
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>插件安装与调用统计（仅本地 SQLite 统计，无外部上报）</h3>
+          <h2 style={{ margin: 0 }}>插件安装与调用统计（仅本地 SQLite 统计，无外部上报）</h2>
           <span className="muted">已安装 {pluginStats.installed_count}｜运行中 {pluginStats.running_count}｜总调用 {pluginStats.total_calls}｜错误 {pluginStats.total_errors}</span>
         </div>
         {(pluginStats.plugins || []).length === 0 ? (

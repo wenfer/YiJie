@@ -103,7 +103,7 @@ export function PlaybackProbe() {
   return (
     <div>
       <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-        <h2 style={{ margin: 0 }}>播放与转码</h2>
+        <h1 style={{ margin: 0 }}>播放与转码</h1>
         <div className="row">
           <button className="primary" onClick={runBenchmark} disabled={benchLoading}>
             {benchLoading ? '正在执行 1080p HEVC 10-bit 实测...' : '一键硬解测试'}
@@ -116,12 +116,12 @@ export function PlaybackProbe() {
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="alert warn">
-        <strong>V0.2 转码策略说明：</strong>继续遵循“直放优先”，客户端未限码率且支持直放时绝不拉起 ffmpeg；仅在客户端明确禁用直放、限制码率低于源码率或请求烧录字幕时按需生成 HLS（TS / fMP4），任一硬件阶段失败将自动分阶段回退软解并记录告警。
+        <strong>转码策略说明：</strong>遵循“直放优先”，客户端未限码率且支持直放时绝不拉起 ffmpeg；仅在客户端明确禁用直放、限制码率低于源码率或请求烧录字幕时按需生成 HLS（TS / fMP4），任一硬件阶段失败将自动分阶段回退软解并记录告警。
       </div>
 
       {bench && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>1080p HEVC 10-bit 基准测试报告（FR-48）</h3>
+          <h2 style={{ marginTop: 0 }}>1080p HEVC 10-bit 基准测试报告</h2>
           <div className="row" style={{ marginBottom: 8 }}>
             <span className="tag">目标后端：{bench.backend}</span>
             <span className={`tag ${bench.effective_mode === 'hw_full' || bench.effective_mode === 'hw_upload' ? 'ok' : 'warn'}`}>
@@ -149,21 +149,21 @@ export function PlaybackProbe() {
             {probe.hdr_tonemap_filters?.length > 0 && <span className="tag">HDR/DV 色调映射: {probe.hdr_tonemap_filters.join(', ')}</span>}
           </div>
           <table>
-            <thead><tr><th>加速后端</th><th>分级 (FR-57)</th><th>版本要求</th><th>设备节点</th><th>检测状态</th><th>V0.2/V0.4 实测</th><th>说明</th></tr></thead>
+            <thead><tr><th>加速后端</th><th>分级</th><th>支持级别</th><th>设备节点</th><th>检测状态</th><th>实测</th><th>说明</th></tr></thead>
             <tbody>
               {(probe.hardware_results || []).map((h: any) => (
                 <tr key={h.backend}>
                   <td data-label="加速后端"><strong>{h.backend}</strong>{h.deprecated && <span className="tag warn" style={{ marginLeft: 6 }}>官方已弃用</span>}</td>
-                  <td data-label="分级 (FR-57)">
+                  <td data-label="分级">
                     <span className={`tag ${h.tier === 'verified' ? 'ok' : 'warn'}`}>
                       {h.tier_label || (h.tier === 'verified' ? '已验证' : '实验')}
                       {h.tier !== 'verified' ? '（默认关闭）' : ''}
                     </span>
                   </td>
-                  <td data-label="版本要求">{h.requirement}</td>
+                  <td data-label="支持级别">{h.requirement}</td>
                   <td data-label="设备节点"><code>{h.device_path || '-'}</code></td>
                   <td data-label="检测状态"><span className={`tag ${h.detected ? 'ok' : 'warn'}`}>{h.detected ? '检测到设备' : '未可用'}</span></td>
-                  <td data-label="V0.2/V0.4 实测">
+                  <td data-label="实测">
                     <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
                       {h.usable_v02 ? (h.hevc10bit_hw_decode ? '全硬解可用' : '硬编可用（软解回退）') : '不可用/软解回退'}
                     </span>
@@ -180,11 +180,11 @@ export function PlaybackProbe() {
 
       {settings && (
         <div className="card">
-          <h3 style={{ marginTop: 0 }}>按需转码参数与并发限额</h3>
+          <h2 style={{ marginTop: 0 }}>按需转码参数与并发限额</h2>
           <form onSubmit={saveTranscodeCfg} className="form-grid">
             <label>启用按需 HLS 转码
               <select value={enableTranscoding ? 'true' : 'false'} onChange={(e) => setEnableTranscoding(e.target.value === 'true')}>
-                <option value="true">开启（V0.2 按需）</option>
+                <option value="true">开启（按需）</option>
                 <option value="false">关闭（仅直放）</option>
               </select>
             </label>
@@ -199,7 +199,7 @@ export function PlaybackProbe() {
                 <option value="software">software（纯 libx264）</option>
               </select>
             </label>
-            <label>实验级硬解后端（FR-57）
+            <label>实验级硬解后端
               <span className="row" style={{ gap: 6, paddingTop: 6 }}>
                 <input type="checkbox" checked={enableExperimentalHW} onChange={(e) => setEnableExperimentalHW(e.target.checked)} style={{ width: 'auto' }} />
                 手动开启实验级后端（QSV / NVENC / RKMPP / V4L2）
@@ -233,7 +233,7 @@ export function PlaybackProbe() {
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>转码会话与硬件回退记录</h3>
+          <h2 style={{ margin: 0 }}>转码会话与硬件回退记录</h2>
           <button onClick={() => loadAll(false)}>刷新会话</button>
         </div>
         {sessions.length === 0 ? <div className="empty-state">当前无活跃或历史转码会话</div> : (
@@ -291,12 +291,12 @@ export function UsersDevices() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>用户与设备</h2>
+      <h1 style={{ marginTop: 0 }}>用户与设备</h1>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>新增用户</h3>
+        <h2 style={{ marginTop: 0 }}>新增用户</h2>
         <form onSubmit={createUser} className="row">
           <input placeholder="用户名" value={username} onChange={(e) => setUsername(e.target.value)} style={{ maxWidth: 180 }} required />
           <input placeholder="密码" type="password" value={password} onChange={(e) => setPassword(e.target.value)} style={{ maxWidth: 180 }} required />
@@ -309,7 +309,7 @@ export function UsersDevices() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>用户列表</h3>
+        <h2 style={{ marginTop: 0 }}>用户列表</h2>
         <table>
           <thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
@@ -331,7 +331,7 @@ export function UsersDevices() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>已连接客户端与会话</h3>
+        <h2 style={{ marginTop: 0 }}>已连接客户端与会话</h2>
         {devices.length === 0 ? <div className="empty-state">暂无已连接设备</div> : (
           <table>
             <thead><tr><th>用户</th><th>客户端</th><th>设备</th><th>IP</th><th>最近活跃</th><th>操作</th></tr></thead>
@@ -562,12 +562,12 @@ export function SettingsPage() {
 
   return (
     <div>
-      <h2 style={{ marginTop: 0 }}>系统设置</h2>
+      <h1 style={{ marginTop: 0 }}>系统设置</h1>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>基础与元数据源配置</h3>
+        <h2 style={{ marginTop: 0 }}>基础与元数据源配置</h2>
         <form onSubmit={save} className="form-grid">
           <label>服务器显示名称<input value={serverName} onChange={(e) => setServerName(e.target.value)} /></label>
           <label>TMDB API Key<input type="password" value={tmdbKey} onChange={(e) => setTmdbKey(e.target.value)} placeholder="填入个人 TMDB API Key" /></label>
@@ -592,12 +592,12 @@ export function SettingsPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>关于 {settings.app_name} 与持久化说明</h3>
+        <h2 style={{ marginTop: 0 }}>关于 {settings.app_name} 与持久化说明</h2>
         <p>产品名：<strong>{settings.app_name}</strong>｜版本：{settings.app_version}｜Jellyfin 协议基线：{settings.jellyfin_version}｜ServerId：<code>{settings.server_id}</code></p>
         <p>配置目录：<code>{settings.config_dir}</code>｜数据目录：<code>{settings.data_dir}</code></p>
         {settings.sandbox_status && (
           <p>
-            Linux 插件沙箱能力（DEC-12）：
+            Linux 插件沙箱能力：
             <span className={`tag ${settings.sandbox_status.level === 'strict' ? 'ok' : 'err'}`}>
               {settings.sandbox_status.level}
             </span>{' '}
@@ -627,9 +627,9 @@ export function SettingsPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>升级前自动备份与恢复指引（FR-55 / DEC-07）</h3>
+        <h2 style={{ marginTop: 0 }}>升级前自动备份与恢复指引</h2>
         <p style={{ marginTop: 0 }}>
-          升级检测到新数据库迁移时，服务会在修改表结构前自动通过 <code>VACUUM INTO</code> 在 <code>{settings.backups_dir}</code> 生成并校验完整性备份；若迁移失败将自动回滚旧库副本。按 DEC-07 原则，应用不直接映射 Docker socket，升级镜像回退由外部运维执行。
+          升级检测到新数据库迁移时，服务会在修改表结构前自动通过 <code>VACUUM INTO</code> 在 <code>{settings.backups_dir}</code> 生成并校验完整性备份；若迁移失败将自动回滚旧库副本。出于安全考虑，应用不直接映射 Docker socket，升级镜像回退由外部运维执行。
         </p>
         {backups.length === 0 ? <div className="empty-state">暂无数据库备份文件</div> : (
           <table>
@@ -651,7 +651,7 @@ export function SettingsPage() {
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>后台任务调度与执行状态</h3>
+          <h2 style={{ margin: 0 }}>后台任务调度与执行状态</h2>
           <button onClick={load}>刷新任务</button>
         </div>
         {tasksList.length === 0 ? <div className="empty-state">暂无后台任务记录</div> : (
@@ -673,7 +673,7 @@ export function SettingsPage() {
       </div>
 
       <div className="card" data-testid="config-bundle-card">
-        <h3 style={{ marginTop: 0 }}>统一备份包与迁移中心（V0.4 D53 / DEC-17 / FR-54 + FR-55）</h3>
+        <h2 style={{ marginTop: 0 }}>统一备份包与迁移中心</h2>
         <p style={{ marginTop: 0 }}>
           单一统一备份入口：导出的 <code>.tar.gz</code> 备份包同时包含 <code>VACUUM INTO</code> 一致性数据库快照、脱敏配置包与版本/SHA-256 清单；TMDB Key、插件凭据与 <code>.master.key</code> 均不以明文导出，导入前强制校检版本与完整性并提示补填凭据。
         </p>
@@ -756,7 +756,7 @@ export function SettingsPage() {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>脱敏运行日志</h3>
+        <h2 style={{ marginTop: 0 }}>脱敏运行日志</h2>
         <div className="log-box">{logs.length ? logs.join('\n') : '暂无日志'}</div>
       </div>
     </div>

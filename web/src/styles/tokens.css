@@ -18,6 +18,7 @@
   --glass-fill-solid: rgba(255, 255, 255, 0.92); /* 降级实色 */
   --glass-border: rgba(255, 255, 255, 0.55);
   --glass-hairline: rgba(60, 60, 67, 0.12);
+  --surface-muted: rgba(120, 120, 128, 0.08); /* 卡片内次级信息块（非玻璃） */
   --text: #1d1d1f;
   --text-secondary: #6e6e73;
   --text-tertiary: #86868b;

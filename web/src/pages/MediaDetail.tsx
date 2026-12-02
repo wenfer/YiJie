@@ -94,13 +94,13 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     <div>
       <div className="row" style={{ marginBottom: 12 }}>
         <button onClick={onBack}>返回媒体库</button>
-        <h2 style={{ margin: 0 }}>{item.title}</h2>
+        <h1 style={{ margin: 0 }}>{item.title}</h1>
       </div>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>直接编辑元数据</h3>
+        <h2 style={{ marginTop: 0 }}>直接编辑元数据</h2>
         <form onSubmit={saveEdit}>
           <div className="form-grid">
             <label>标题<input value={title} onChange={(e) => setTitle(e.target.value)} required /></label>
@@ -122,7 +122,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>修正识别与重新刮削</h3>
+        <h2 style={{ marginTop: 0 }}>修正识别与重新刮削</h2>
         <div className="row" style={{ marginBottom: 10 }}>
           <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} style={{ maxWidth: 320 }} />
           <button onClick={doSearch}>搜索 TMDB</button>
@@ -146,7 +146,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
       </div>
 
       <div className="card">
-        <h3 style={{ marginTop: 0 }}>媒体来源与探测信息</h3>
+        <h2 style={{ marginTop: 0 }}>媒体来源与探测信息</h2>
         <table>
           <thead><tr><th>类型</th><th>路径</th><th>容器 / 编码</th><th>分辨率</th><th>探测状态</th></tr></thead>
           <tbody>
@@ -165,7 +165,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
       <div className="card">
         <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-          <h3 style={{ margin: 0 }}>外挂字幕与预览缩略图（V0.2）</h3>
+          <h2 style={{ margin: 0 }}>外挂字幕与预览缩略图</h2>
           <div className="row">
             <button onClick={() => generateThumbnails('preview')}>生成预览图</button>
             <button onClick={() => generateThumbnails('chapter')}>生成章节图</button>

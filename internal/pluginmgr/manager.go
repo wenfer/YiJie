@@ -282,7 +282,7 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 	if m.sandboxHost.Level != sandbox.LevelStrict {
 		degraded := len(degradedConfirmed) > 0 && degradedConfirmed[0]
 		if !degraded {
-			return fmt.Errorf("当前宿主机沙箱等级为 %q（缺失：%s），默认拒绝启用；请管理员显式确认降级运行（DEC-12）",
+			return fmt.Errorf("当前宿主机沙箱等级为 %q（缺失：%s），默认拒绝启用；请管理员显式确认降级运行",
 				m.sandboxHost.Level, strings.Join(m.sandboxHost.MissingLayers, "、"))
 		}
 		if m.events != nil {

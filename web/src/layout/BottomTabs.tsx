@@ -22,7 +22,7 @@ export default function BottomTabs({ nav, onNavigate }: BottomTabsProps) {
             onClick={() => onNavigate(it.key)}
           >
             <it.icon size={24} />
-            {it.label}
+            {it.shortLabel ?? it.label}
           </button>
         )
       })}

@@ -344,11 +344,11 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 	}
 
 	return []BackendStatus{
-		checkBackend("QSV", "Must (V0.2)", driErr == nil, driNode, driErr, false, "Intel QSV 实验通道（待真实 QSV TC-HW 基线）"),
-		checkBackend("VAAPI", "Must (V0.2)", driErr == nil, driNode, driErr, false, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
-		checkBackend("NVENC", "Must (V0.2)", nvidiaErr == nil, nvidiaNode, nvidiaErr, false, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
-		checkBackend("RKMPP", "Should (V0.2/V0.4 D50)", rkmppErr == nil, rkmppNode, rkmppErr, false, "Rockchip /dev/mpp_service + /dev/rga ARM64 硬件通路（实验）"),
-		checkBackend("V4L2", "Experimental (V0.4 D51)", v4l2Err == nil, v4l2Node, v4l2Err, true, "部分加速、官方已弃用（仅实验通道手动启用）"),
+		checkBackend("QSV", "必选", driErr == nil, driNode, driErr, false, "Intel QSV 实验通道（待真实 QSV TC-HW 基线）"),
+		checkBackend("VAAPI", "必选", driErr == nil, driNode, driErr, false, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
+		checkBackend("NVENC", "必选", nvidiaErr == nil, nvidiaNode, nvidiaErr, false, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
+		checkBackend("RKMPP", "推荐", rkmppErr == nil, rkmppNode, rkmppErr, false, "Rockchip /dev/mpp_service + /dev/rga ARM64 硬件通路（实验）"),
+		checkBackend("V4L2", "实验", v4l2Err == nil, v4l2Node, v4l2Err, true, "部分加速、官方已弃用（仅实验通道手动启用）"),
 	}
 }
 

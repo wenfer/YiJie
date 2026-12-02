@@ -48,19 +48,27 @@ h1, h2, h3, h4 {
   letter-spacing: 0;
 }
 
-/* 页面 Large Title（iOS 风格 28px 大标题）——各页面的页首 h2 即页面标题 */
-main > h2, .page-title {
+/* 第 8 节标题层级：每页一个 h1（Large Title），卡片标题 h2，卡片内小节 h3 */
+main h1, .page-title, .auth-wrap .card > h1 {
   font-size: var(--text-large-title);
-  line-height: 1.2;
+  line-height: 34px;
   font-weight: 700;
   margin: 4px 0 16px;
+  overflow-wrap: anywhere;
 }
 
-main h3, .card h3 {
+main h2, .card h2 {
   font-size: var(--text-title);
   line-height: 24px;
   font-weight: 600;
   margin: 0 0 12px;
+}
+
+main h3, .card h3 {
+  font-size: var(--text-base);
+  line-height: 22px;
+  font-weight: 600;
+  margin: 12px 0 8px;
 }
 
 p {

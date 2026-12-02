@@ -795,6 +795,40 @@ func (s *Server) handleSessionPing(w http.ResponseWriter, r *http.Request, _ map
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// DefaultPlaybackSessionIdleTimeout marks abandoned playing sessions (e.g. client force-kill without /Stopped) as stopped (FR-44).
+const DefaultPlaybackSessionIdleTimeout = 3 * time.Minute
+
+func (s *Server) reapStalePlaybackSessions(ctx context.Context, maxIdle time.Duration) int64 {
+	if s.db == nil {
+		return 0
+	}
+	if maxIdle <= 0 {
+		maxIdle = DefaultPlaybackSessionIdleTimeout
+	}
+	now := time.Now().UTC()
+	cutoff := now.Add(-maxIdle).Format(time.RFC3339Nano)
+	nowStr := now.Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE playback_sessions
+		SET state = 'stopped', stopped_at = ?
+		WHERE state = 'playing' AND julianday(last_activity_at) < julianday(?)
+	`, nowStr, cutoff)
+	if err != nil {
+		return 0
+	}
+	n, _ := res.RowsAffected()
+	return n
+}
+
+// ReapStalePlaybackSessions transitions timed-out active playback sessions to 'stopped' without losing saved progress or inflating PlayCount (FR-44).
+func (s *Server) ReapStalePlaybackSessions(ctx context.Context, maxIdle time.Duration) int64 {
+	n := s.reapStalePlaybackSessions(ctx, maxIdle)
+	if n > 0 {
+		go s.NotifySessions("")
+	}
+	return n
+}
+
 func (s *Server) handleLegacyPlayingStart(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]

@@ -208,6 +208,7 @@
   color: var(--text-secondary);
   font-size: var(--text-xs);
   line-height: 16px;
+  white-space: nowrap; /* 320px 下 Tab 文案不折行 */
   transition: color var(--dur-base) var(--ease-apple),
     transform var(--dur-fast) var(--ease-apple);
 }
