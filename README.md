@@ -111,6 +111,7 @@ services:
     image: ghcr.io/wenfer/yijie:latest
     container_name: yijie
     restart: unless-stopped
+    privileged: true
     network_mode: host
     environment:
       - TZ=Asia/Shanghai
