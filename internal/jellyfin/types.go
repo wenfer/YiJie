@@ -41,6 +41,8 @@ type UserPolicy struct {
 	EnableVideoPlaybackTranscoding   bool  `json:"EnableVideoPlaybackTranscoding"`
 	EnablePlaybackRemuxing           bool  `json:"EnablePlaybackRemuxing"`
 	EnableContentDownloading         bool  `json:"EnableContentDownloading"`
+	EnableContentDeletion            bool  `json:"EnableContentDeletion"`
+	EnableContentDeletionFromFolders []any `json:"EnableContentDeletionFromFolders"`
 	EnableAllFolders                 bool  `json:"EnableAllFolders"`
 	EnabledFolders                   []any `json:"EnabledFolders"`
 	BlockedChannels                  []any `json:"BlockedChannels"`

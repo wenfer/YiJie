@@ -444,3 +444,160 @@ func TestUploadInstallAndUpgradePluginArchive(t *testing.T) {
 		t.Fatalf("expected upgraded plugin upload-test v0.2.0, got %+v", list)
 	}
 }
+
+func TestAdminDeleteItemAndUserDeletePermission(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	orgSvc := organize.NewService(d.DB, cfg, libSvc, events)
+	scrSvc := scraper.NewService(d.DB, cfg, events, nil)
+	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
+	strmSvc := strm.NewService(d.DB, cfg, pm, libSvc, events)
+	tm := tasks.NewManager()
+
+	var removedLib string
+	var removedIDs []string
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Org: orgSvc, Scr: scrSvc,
+		Plugins: pm, Strm: strmSvc, Tasks: tm, Events: events, Contract: contract.NewRunner(),
+		OnLibraryItemsRemoved: func(libID string, itemIDs []string) {
+			removedLib = libID
+			removedIDs = append([]string{}, itemIDs...)
+		},
+	})
+
+	mediaRoot := filepath.Join(tmp, "movies")
+	movieDir := filepath.Join(mediaRoot, "TestMovie (2024)")
+	if err := os.MkdirAll(movieDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	movieFile := filepath.Join(movieDir, "TestMovie.2024.mkv")
+	if err := os.WriteFile(movieFile, []byte("video"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	setupBody, _ := json.Marshal(map[string]any{
+		"language":     "zh-CN",
+		"username":     "rootadmin",
+		"password":     "adminpass",
+		"library_name": "电影",
+		"library_type": "movie",
+		"media_path":   mediaRoot,
+	})
+	setupReq := httptest.NewRequest("POST", "/api/v1/setup/complete", bytes.NewReader(setupBody))
+	setupRec := httptest.NewRecorder()
+	srv.ServeHTTP(setupRec, setupReq)
+	if setupRec.Code != http.StatusOK {
+		t.Fatalf("setup/complete failed: %d %s", setupRec.Code, setupRec.Body.String())
+	}
+	var setupRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(setupRec.Body.Bytes(), &setupRes)
+	if setupRes.Token == "" {
+		t.Fatalf("expected non-empty setup token")
+	}
+
+	var libID, itemID string
+	_ = d.QueryRow(`SELECT id FROM libraries LIMIT 1`).Scan(&libID)
+	if err := d.QueryRow(`SELECT id FROM media_items WHERE library_id = ? LIMIT 1`, libID).Scan(&itemID); err != nil || itemID == "" {
+		sum, scanErr := libSvc.ScanLibrary(ctx, libID, false)
+		if scanErr != nil || len(sum.NewItemIDs) == 0 {
+			t.Fatalf("scan failed: sum=%+v err=%v", sum, scanErr)
+		}
+		itemID = sum.NewItemIDs[0]
+	}
+
+	// Create ordinary user with can_delete=false
+	createBody, _ := json.Marshal(map[string]any{
+		"username":   "member1",
+		"password":   "pass1234",
+		"role":       "user",
+		"can_delete": false,
+	})
+	createReq := httptest.NewRequest("POST", "/api/v1/users", bytes.NewReader(createBody))
+	createReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	createRec := httptest.NewRecorder()
+	srv.ServeHTTP(createRec, createReq)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create user failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	var created auth.User
+	_ = json.Unmarshal(createRec.Body.Bytes(), &created)
+	if created.CanDelete {
+		t.Fatalf("expected can_delete=false initially")
+	}
+
+	// Toggle delete permission to true
+	permBody, _ := json.Marshal(map[string]any{"can_delete": true})
+	permReq := httptest.NewRequest("POST", "/api/v1/users/"+created.ID+"/delete-permission", bytes.NewReader(permBody))
+	permReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	permRec := httptest.NewRecorder()
+	srv.ServeHTTP(permRec, permReq)
+	if permRec.Code != http.StatusOK {
+		t.Fatalf("toggle delete-permission failed: %d %s", permRec.Code, permRec.Body.String())
+	}
+	users, err := authSvc.ListUsers(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, u := range users {
+		if u.ID == created.ID {
+			found = true
+			if !u.CanDelete {
+				t.Fatalf("expected user %s can_delete=true after update", u.ID)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("created user not in ListUsers")
+	}
+
+	// Ordinary user must still be blocked on admin item delete endpoint (403)
+	_, memberTok, err := authSvc.Authenticate(ctx, "member1", "pass1234", "admin", auth.ClientInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forbidReq := httptest.NewRequest("DELETE", "/api/v1/items/"+itemID, nil)
+	forbidReq.Header.Set("Authorization", "Bearer "+memberTok)
+	forbidRec := httptest.NewRecorder()
+	srv.ServeHTTP(forbidRec, forbidReq)
+	if forbidRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin calling admin delete endpoint, got %d", forbidRec.Code)
+	}
+
+	// Admin deletes item + containing folder
+	delReq := httptest.NewRequest("DELETE", "/api/v1/items/"+itemID+"?delete_files=true&delete_folder=true", nil)
+	delReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	delRec := httptest.NewRecorder()
+	srv.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("admin delete item failed: %d %s", delRec.Code, delRec.Body.String())
+	}
+	var delRes library.DeleteResult
+	if err := json.Unmarshal(delRec.Body.Bytes(), &delRes); err != nil {
+		t.Fatal(err)
+	}
+	if len(delRes.DeletedFolders) != 1 || delRes.DeletedFolders[0] != movieDir {
+		t.Fatalf("expected DeletedFolders=[%s], got %+v", movieDir, delRes)
+	}
+	if _, err := os.Stat(movieDir); !os.IsNotExist(err) {
+		t.Fatalf("expected movieDir removed from disk, stat err=%v", err)
+	}
+	if removedLib != libID || len(removedIDs) != 1 || removedIDs[0] != itemID {
+		t.Fatalf("expected OnLibraryItemsRemoved(%q, [%q]), got (%q, %v)", libID, itemID, removedLib, removedIDs)
+	}
+}

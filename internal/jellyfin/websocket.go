@@ -479,27 +479,48 @@ func (s *Server) NotifyUserDataChanged(userID string, itemIDs ...string) {
 
 // NotifyLibraryChanged broadcasts a "LibraryChanged" message to connected WebSocket clients (D35).
 func (s *Server) NotifyLibraryChanged(libraryID string, itemIDs ...string) {
+	var folders []string
+	if libraryID != "" {
+		folders = []string{libraryID}
+	}
+	s.broadcastLibraryChanged(folders, nil, itemIDs, nil)
+}
+
+// NotifyLibraryItemsRemoved broadcasts a "LibraryChanged" removal message to connected WebSocket clients.
+func (s *Server) NotifyLibraryItemsRemoved(libraryID string, itemIDs ...string) {
+	var folders []string
+	if libraryID != "" {
+		folders = []string{libraryID}
+	}
+	s.broadcastLibraryChanged(nil, folders, nil, itemIDs)
+}
+
+func (s *Server) broadcastLibraryChanged(foldersAdded, foldersRemoved, itemsAdded, itemsRemoved []string) {
 	if s.ws == nil || s.ws.ClientCount() == 0 {
 		return
 	}
-	added := itemIDs
-	if added == nil {
-		added = []string{}
+	nonNil := func(xs []string) []string {
+		if xs == nil {
+			return []string{}
+		}
+		return xs
 	}
-	folders := []string{}
-	if libraryID != "" {
-		folders = []string{libraryID}
+	fa := nonNil(foldersAdded)
+	fr := nonNil(foldersRemoved)
+	cf := fa
+	if len(cf) == 0 {
+		cf = fr
 	}
 	msg := map[string]any{
 		"MessageType": "LibraryChanged",
 		"MessageId":   newWSMessageID(),
 		"Data": map[string]any{
-			"FoldersAddedTo":      folders,
-			"FoldersRemovedFrom":  []string{},
-			"ItemsAdded":          added,
-			"ItemsRemoved":        []string{},
-			"ItemsUpdated":        []string{},
-			"CollectionFolders":   folders,
+			"FoldersAddedTo":     fa,
+			"FoldersRemovedFrom": fr,
+			"ItemsAdded":         nonNil(itemsAdded),
+			"ItemsRemoved":       nonNil(itemsRemoved),
+			"ItemsUpdated":       []string{},
+			"CollectionFolders":  cf,
 		},
 	}
 	for _, c := range s.ws.snapshotClients() {

@@ -23,6 +23,7 @@ export function PlaybackProbe() {
   const [err, setErr] = useState('')
 
   const [enableTranscoding, setEnableTranscoding] = useState(true)
+  const [enableAdaptive, setEnableAdaptive] = useState(true)
   const [enableExperimentalHW, setEnableExperimentalHW] = useState(false)
   const [backend, setBackend] = useState('auto')
   const [devicePath, setDevicePath] = useState('')
@@ -45,6 +46,7 @@ export function PlaybackProbe() {
       setSessions(Array.isArray(sess) ? sess : [])
       if (s) {
         setEnableTranscoding(Boolean(s.enable_transcoding))
+        setEnableAdaptive(s.enable_adaptive_transcoding !== false)
         setEnableExperimentalHW(Boolean(s.enable_experimental_hw_backends))
         setBackend(s.transcode_backend || 'auto')
         setDevicePath(s.transcode_device || '')
@@ -95,6 +97,7 @@ export function PlaybackProbe() {
         method: 'PUT',
         body: JSON.stringify({
           enable_transcoding: enableTranscoding,
+          enable_adaptive_transcoding: enableAdaptive,
           enable_experimental_hw_backends: enableExperimentalHW,
           transcode_backend: backend,
           transcode_device: devicePath,
@@ -355,6 +358,18 @@ export function PlaybackProbe() {
                     </select>
                     <span className="field-hint">Preset 越快首帧越快、CPU 占用越低；越慢码率压缩更佳</span>
                   </label>
+                  <label className="toggle-card">
+                    <div>
+                      <div className="toggle-card-title">网络自适应分辨率与码率（ABR）</div>
+                      <div className="toggle-card-desc">根据客户端网络速度与带宽上限自动匹配分辨率阶梯并输出多码率 master.m3u8</div>
+                    </div>
+                    <input
+                      type="checkbox"
+                      className="switch-input"
+                      checked={enableAdaptive}
+                      onChange={(e) => setEnableAdaptive(e.target.checked)}
+                    />
+                  </label>
                 </div>
               </section>
 
@@ -497,19 +512,24 @@ export function PlaybackProbe() {
         {sessions.length === 0 ? <div className="empty-state">当前无活跃或历史转码会话</div> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>会话 ID</th><th>格式</th><th>请求/实际后端</th><th>回退原因</th><th>节流缓冲</th><th>状态</th><th>操作</th></tr></thead>
+              <thead><tr><th>会话 ID</th><th>格式</th><th>分辨率 / 码率</th><th>请求/实际后端</th><th>回退原因</th><th>节流缓冲</th><th>状态</th><th>操作</th></tr></thead>
               <tbody>
-                {sessions.map((s: any) => (
+                {sessions.map((s: any) => {
+                  const resLabel = s.target_width && s.target_height ? `${s.target_width}×${s.target_height}` : '原画分辨率'
+                  const brMbps = s.bitrate ? `${(s.bitrate / 1_000_000).toFixed(2)} Mbps` : '-'
+                  return (
                   <tr key={s.id}>
                     <td data-label="会话 ID"><code>{String(s.id || '').slice(0, 12)}</code></td>
                     <td data-label="格式">{s.format}</td>
+                    <td data-label="分辨率 / 码率">{resLabel} · {brMbps}</td>
                     <td data-label="请求/实际后端">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
                     <td data-label="回退原因">{s.fallback_reason || '-'}</td>
                     <td data-label="节流缓冲">{s.throttle_secs ? `${s.buffered_ahead_sec || 0}s / ${s.throttle_secs}s (${s.throttle_count || 0}次)` : '-'}</td>
                     <td data-label="状态"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流暂停中' : s.status}</span></td>
                     <td data-label="操作">{s.status === 'running' ? <button type="button" className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}</td>
                   </tr>
-                ))}
+                  )
+                })}
               </tbody>
             </table>
           </div>
@@ -525,6 +545,7 @@ export function UsersDevices() {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [role, setRole] = useState('user')
+  const [canDelete, setCanDelete] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
 
@@ -542,8 +563,11 @@ export function UsersDevices() {
     e.preventDefault()
     setErr(''); setMsg('')
     try {
-      await api('/api/v1/users', { method: 'POST', body: JSON.stringify({ username, password, role }) })
-      setUsername(''); setPassword('')
+      await api('/api/v1/users', {
+        method: 'POST',
+        body: JSON.stringify({ username, password, role, can_delete: role === 'admin' ? true : canDelete })
+      })
+      setUsername(''); setPassword(''); setCanDelete(false)
       setMsg('用户创建成功')
       load()
     } catch (e: any) { setErr(e.message) }
@@ -564,6 +588,16 @@ export function UsersDevices() {
             <option value="user">普通用户</option>
             <option value="admin">管理员</option>
           </select>
+          <label className="row" style={{ gap: 6 }}>
+            <input
+              type="checkbox"
+              checked={role === 'admin' ? true : canDelete}
+              disabled={role === 'admin'}
+              onChange={(e) => setCanDelete(e.target.checked)}
+              style={{ width: 'auto' }}
+            />
+            允许删除媒体
+          </label>
           <button type="submit" className="primary">创建用户</button>
         </form>
       </div>
@@ -571,21 +605,30 @@ export function UsersDevices() {
       <div className="card">
         <h2 style={{ marginTop: 0 }}>用户列表</h2>
         <table>
-          <thead><tr><th>用户名</th><th>角色</th><th>状态</th><th>操作</th></tr></thead>
+          <thead><tr><th>用户名</th><th>角色</th><th>删除权限</th><th>状态</th><th>操作</th></tr></thead>
           <tbody>
-            {users.map(u => (
+            {users.map(u => {
+              const allowsDel = u.role === 'admin' || !!u.can_delete
+              return (
               <tr key={u.id}>
                 <td data-label="用户名">{u.username}</td>
                 <td data-label="角色">{u.role}</td>
+                <td data-label="删除权限"><span className={`tag ${allowsDel ? 'ok' : ''}`}>{allowsDel ? '允许删除' : '仅只读'}</span></td>
                 <td data-label="状态"><span className={`tag ${u.disabled ? 'err' : 'ok'}`}>{u.disabled ? '已禁用' : '正常'}</span></td>
                 <td data-label="操作" className="row">
+                  {u.role !== 'admin' && (
+                    <button onClick={async () => { await api(`/api/v1/users/${u.id}/delete-permission`, { method: 'POST', body: JSON.stringify({ can_delete: !u.can_delete }) }); load() }}>
+                      {u.can_delete ? '禁止删除' : '允许删除'}
+                    </button>
+                  )}
                   <button onClick={async () => { await api(`/api/v1/users/${u.id}/disable`, { method: 'POST', body: JSON.stringify({ disabled: !u.disabled }) }); load() }}>
                     {u.disabled ? '启用' : '禁用'}
                   </button>
                   <button className="danger" onClick={async () => { await api(`/api/v1/users/${u.id}`, { method: 'DELETE' }); load() }}>删除</button>
                 </td>
               </tr>
-            ))}
+              )
+            })}
           </tbody>
         </table>
       </div>

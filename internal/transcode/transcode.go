@@ -43,6 +43,17 @@ type SessionRequest struct {
 	InputPath           string
 	Format              string // "ts" or "fmp4"
 	MaxBitrate          int64  // bits per second
+	SourceWidth         int
+	SourceHeight        int
+	SourceBitrate       int64
+	MaxWidth            int
+	MaxHeight           int
+	TargetWidth         int    // resolved output width (0 = keep source)
+	TargetHeight        int    // resolved output height (0 = keep source)
+	CapWidth            int    // non-upscaling max width when source dimensions are unknown
+	CapHeight           int    // non-upscaling max height when source dimensions are unknown
+	VideoBitrate        int64  // resolved target video bps
+	AudioBitrate        int64  // resolved target audio bps
 	StartTicks          int64  // Jellyfin ticks (10,000,000 ticks/sec)
 	SubtitleFile        string // external text subtitle path for burn-in (D25)
 	SubtitleStreamIndex int    // embedded subtitle stream index (<0 if none)
@@ -66,6 +77,10 @@ type SessionInfo struct {
 	ActualBackend    string `json:"actual_backend"`
 	FallbackReason   string `json:"fallback_reason,omitempty"`
 	Bitrate          int64  `json:"bitrate"`
+	VideoBitrate     int64  `json:"video_bitrate,omitempty"`
+	AudioBitrate     int64  `json:"audio_bitrate,omitempty"`
+	TargetWidth      int    `json:"target_width,omitempty"`
+	TargetHeight     int    `json:"target_height,omitempty"`
 	StartTicks       int64  `json:"start_ticks"`
 	SubtitleMethod   string `json:"subtitle_method,omitempty"`
 	ThrottleSecs     int    `json:"throttle_secs"`
@@ -162,11 +177,48 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		req.PlaySessionID = crypto.RandomGUID()
 	}
 
-	// Reuse matching active session or stop superseded session on Seek (StartTicks changed).
+	// Resolve target resolution & audio/video bitrate allocation when adaptive transcoding is enabled
+	// or explicit caps are given.
+	if req.TargetWidth == 0 || req.TargetHeight == 0 || req.VideoBitrate == 0 || req.AudioBitrate == 0 {
+		if c.EnableAdaptiveTranscoding || req.MaxWidth > 0 || req.MaxHeight > 0 {
+			tgt := SelectAdaptiveTarget(req.SourceWidth, req.SourceHeight, req.MaxBitrate, req.MaxWidth, req.MaxHeight)
+			if req.TargetWidth == 0 {
+				req.TargetWidth = tgt.Width
+			}
+			if req.TargetHeight == 0 {
+				req.TargetHeight = tgt.Height
+			}
+			if req.CapWidth == 0 {
+				req.CapWidth = tgt.CapWidth
+			}
+			if req.CapHeight == 0 {
+				req.CapHeight = tgt.CapHeight
+			}
+			if req.VideoBitrate == 0 {
+				req.VideoBitrate = tgt.VideoBitrate
+			}
+			if req.AudioBitrate == 0 {
+				req.AudioBitrate = tgt.AudioBitrate
+			}
+		} else if req.MaxBitrate > 0 {
+			req.VideoBitrate = int64(float64(req.MaxBitrate) * 0.85)
+			if req.VideoBitrate < 128_000 {
+				req.VideoBitrate = 128_000
+			}
+			req.AudioBitrate = 128_000
+		}
+	}
+
+	// Reuse matching active session or stop superseded session on Seek / ABR variant switch.
 	m.mu.Lock()
 	for id, s := range m.sessions {
 		if s.info.PlaySessionID == req.PlaySessionID && s.info.ItemID == req.ItemID && s.info.Status == "running" {
-			if s.info.StartTicks == req.StartTicks && s.info.Format == req.Format && s.info.Bitrate == req.MaxBitrate && s.info.SubtitleMethod == req.SubtitleMethod {
+			if s.info.StartTicks == req.StartTicks &&
+				s.info.Format == req.Format &&
+				s.info.Bitrate == req.MaxBitrate &&
+				s.info.TargetWidth == req.TargetWidth &&
+				s.info.TargetHeight == req.TargetHeight &&
+				s.info.SubtitleMethod == req.SubtitleMethod {
 				s.mu.Lock()
 				s.lastAcc = time.Now().UTC()
 				info := s.info
@@ -343,6 +395,10 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 			ActualBackend:    stage,
 			FallbackReason:   fallbackReason,
 			Bitrate:          req.MaxBitrate,
+			VideoBitrate:     req.VideoBitrate,
+			AudioBitrate:     req.AudioBitrate,
+			TargetWidth:      req.TargetWidth,
+			TargetHeight:     req.TargetHeight,
 			StartTicks:       req.StartTicks,
 			SubtitleMethod:   req.SubtitleMethod,
 			ThrottleSecs:     c.TranscodeThrottleSecs,
@@ -601,6 +657,26 @@ func (m *Manager) StopByPlaySessionOrDevice(playSessionID, deviceID string) int 
 	return len(targets)
 }
 
+// StopByItemID terminates all active transcode sessions for a given media item before deletion.
+func (m *Manager) StopByItemID(itemID string) int {
+	if itemID == "" {
+		return 0
+	}
+	m.mu.Lock()
+	var targets []*activeSession
+	for id, s := range m.sessions {
+		if s.info.ItemID == itemID {
+			targets = append(targets, s)
+			delete(m.sessions, id)
+		}
+	}
+	m.mu.Unlock()
+	for _, s := range targets {
+		m.terminateSession(s)
+	}
+	return len(targets)
+}
+
 // ShutdownAll kills all active transcode subprocesses and removes their temp directories during graceful server shutdown.
 func (m *Manager) ShutdownAll() {
 	m.mu.Lock()
@@ -820,10 +896,21 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	}
 
 	dynRange := normalizeDynamicRange(req.DynamicRange)
+	needsScale := req.TargetWidth > 0 && req.TargetHeight > 0 &&
+		(req.SourceWidth <= 0 || req.SourceHeight <= 0 || req.TargetWidth != req.SourceWidth || req.TargetHeight != req.SourceHeight)
+	scaleExpr := ""
+	if needsScale {
+		scaleExpr = fmt.Sprintf("scale=%d:%d:flags=bilinear", req.TargetWidth, req.TargetHeight)
+	} else if req.CapWidth > 0 && req.CapHeight > 0 && (req.SourceWidth <= 0 || req.SourceHeight <= 0) {
+		scaleExpr = fmt.Sprintf("scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear", req.CapWidth, req.CapHeight)
+	}
 	if burnInBitmap {
 		prefix := ""
 		if dynRange != "" {
 			prefix = cpuToneMapFilter() + ","
+		}
+		if scaleExpr != "" {
+			prefix += scaleExpr + ","
 		}
 		filterGraph := fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=yuv420p[v]", req.SubtitleStreamIndex, prefix)
 		if stage == "vaapi_upload" {
@@ -835,6 +922,11 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		case "vaapi":
 			if dynRange == "HDR10" {
 				vfParts = append(vfParts, "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709")
+				if needsScale {
+					vfParts = append(vfParts, fmt.Sprintf("scale_vaapi=w=%d:h=%d:format=nv12", req.TargetWidth, req.TargetHeight))
+				}
+			} else if needsScale {
+				vfParts = append(vfParts, fmt.Sprintf("scale_vaapi=w=%d:h=%d:format=nv12", req.TargetWidth, req.TargetHeight))
 			} else {
 				vfParts = append(vfParts, "scale_vaapi=format=nv12")
 			}
@@ -842,10 +934,16 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 			if dynRange != "" {
 				vfParts = append(vfParts, cpuToneMapFilter())
 			}
+			if scaleExpr != "" {
+				vfParts = append(vfParts, scaleExpr)
+			}
 			vfParts = append(vfParts, "format=nv12,hwupload")
 		default:
 			if dynRange != "" {
 				vfParts = append(vfParts, cpuToneMapFilter())
+			}
+			if scaleExpr != "" {
+				vfParts = append(vfParts, scaleExpr)
 			}
 			vfParts = append(vfParts, "format=yuv420p")
 		}
@@ -888,18 +986,29 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		}
 	}
 
-	if req.MaxBitrate > 0 {
-		vBitrate := int64(float64(req.MaxBitrate) * 0.85)
+	vBitrate := req.VideoBitrate
+	if vBitrate <= 0 && req.MaxBitrate > 0 {
+		vBitrate = int64(float64(req.MaxBitrate) * 0.85)
 		if vBitrate < 128000 {
 			vBitrate = 128000
 		}
+	}
+	if vBitrate > 0 {
 		maxRate := vBitrate
 		bufSize := vBitrate * 2
 		args = append(args, "-b:v", strconv.FormatInt(vBitrate, 10), "-maxrate", strconv.FormatInt(maxRate, 10), "-bufsize", strconv.FormatInt(bufSize, 10))
 	}
 
+	aBitrateK := int64(128)
+	if req.AudioBitrate > 0 {
+		aBitrateK = req.AudioBitrate / 1000
+		if aBitrateK < 48 {
+			aBitrateK = 48
+		}
+	}
+
 	args = append(args,
-		"-c:a", "aac", "-ac", "2", "-b:a", "128k",
+		"-c:a", "aac", "-ac", "2", "-b:a", fmt.Sprintf("%dk", aBitrateK),
 		"-f", "hls",
 		"-hls_time", "4",
 		"-hls_list_size", "0",

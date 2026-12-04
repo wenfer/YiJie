@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -57,28 +58,30 @@ type Server struct {
 	slog      *slog.Logger
 	probeData        probe.SystemProbeReport
 	contract         ContractRunner
-	onLibraryChanged func(libraryID string, itemIDs []string)
-	mux              *http.ServeMux
-	setupMu          sync.Mutex
+	onLibraryChanged      func(libraryID string, itemIDs []string)
+	onLibraryItemsRemoved func(libraryID string, itemIDs []string)
+	mux                   *http.ServeMux
+	setupMu               sync.Mutex
 }
 
 type Deps struct {
-	DB               *sql.DB
-	Cfg              *config.Manager
-	Auth             *auth.Service
-	Lib              *library.Service
-	Org              *organize.Service
-	Scr              *scraper.Service
-	Plugins          *pluginmgr.Manager
-	Strm             *strm.Service
-	Transcode        *transcode.Manager
-	Thumbs           *thumbs.Service
-	CfgPkg           *cfgpkg.Service
-	Tasks            *tasks.Manager
-	Events           *telemetry.EventStore
-	Logger           *telemetry.Logger
-	Contract         ContractRunner
-	OnLibraryChanged func(libraryID string, itemIDs []string)
+	DB                    *sql.DB
+	Cfg                   *config.Manager
+	Auth                  *auth.Service
+	Lib                   *library.Service
+	Org                   *organize.Service
+	Scr                   *scraper.Service
+	Plugins               *pluginmgr.Manager
+	Strm                  *strm.Service
+	Transcode             *transcode.Manager
+	Thumbs                *thumbs.Service
+	CfgPkg                *cfgpkg.Service
+	Tasks                 *tasks.Manager
+	Events                *telemetry.EventStore
+	Logger                *telemetry.Logger
+	Contract              ContractRunner
+	OnLibraryChanged      func(libraryID string, itemIDs []string)
+	OnLibraryItemsRemoved func(libraryID string, itemIDs []string)
 }
 
 func NewServer(d Deps) *Server {
@@ -107,9 +110,10 @@ func NewServer(d Deps) *Server {
 		events:    d.Events,
 		logger:    d.Logger,
 		slog:             sl,
-		contract:         d.Contract,
-		onLibraryChanged: d.OnLibraryChanged,
-		probeData:        probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
+		contract:              d.Contract,
+		onLibraryChanged:      d.OnLibraryChanged,
+		onLibraryItemsRemoved: d.OnLibraryItemsRemoved,
+		probeData:             probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
 		mux:       http.NewServeMux(),
 	}
 	if s.org != nil && s.scr != nil {
@@ -172,6 +176,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/items", s.requireAdmin(s.handleAdminItems))
 	s.mux.HandleFunc("GET /api/v1/items/{id}", s.requireAdmin(s.handleAdminItemDetail))
 	s.mux.HandleFunc("PATCH /api/v1/items/{id}", s.requireAdmin(s.handleEditItemMetadata))
+	s.mux.HandleFunc("DELETE /api/v1/items/{id}", s.requireAdmin(s.handleDeleteAdminItem))
 	s.mux.HandleFunc("POST /api/v1/items/{id}/scrape", s.requireAdmin(s.handleScrapeItem))
 	s.mux.HandleFunc("GET /api/v1/items/{id}/thumbnails", s.requireAdmin(s.handleListItemThumbnails))
 	s.mux.HandleFunc("POST /api/v1/items/{id}/thumbnails", s.requireAdmin(s.handleGenerateItemThumbnails))
@@ -220,6 +225,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/users", s.requireAdmin(s.handleListUsers))
 	s.mux.HandleFunc("POST /api/v1/users", s.requireAdmin(s.handleCreateUser))
 	s.mux.HandleFunc("POST /api/v1/users/{id}/disable", s.requireAdmin(s.handleDisableUser))
+	s.mux.HandleFunc("POST /api/v1/users/{id}/delete-permission", s.requireAdmin(s.handleSetUserDeletePermission))
 	s.mux.HandleFunc("DELETE /api/v1/users/{id}", s.requireAdmin(s.handleDeleteUser))
 	s.mux.HandleFunc("GET /api/v1/devices", s.requireAdmin(s.handleListDevices))
 	s.mux.HandleFunc("POST /api/v1/devices/{tokenId}/revoke", s.requireAdmin(s.handleRevokeDevice))
@@ -1114,6 +1120,54 @@ func (s *Server) handleGenerateItemThumbnails(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusOK, list)
 }
 
+func (s *Server) handleDeleteAdminItem(w http.ResponseWriter, r *http.Request) {
+	if s.lib == nil {
+		writeErr(w, http.StatusNotImplemented, "媒体库服务未启用")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少条目 ID")
+		return
+	}
+	q := r.URL.Query()
+	deleteFiles := parseAdminBoolDefault(q.Get("delete_files"), true)
+	deleteFolder := parseAdminBoolDefault(q.Get("delete_folder"), true)
+
+	if s.transcode != nil {
+		s.transcode.StopByItemID(id)
+	}
+	res, err := s.lib.DeleteItem(r.Context(), id, library.DeleteOptions{
+		DeleteFiles:  deleteFiles,
+		DeleteFolder: deleteFolder,
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "媒体条目不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if res != nil {
+		if s.onLibraryItemsRemoved != nil {
+			s.onLibraryItemsRemoved(res.LibraryID, res.DeletedItemIDs)
+		} else if s.onLibraryChanged != nil {
+			s.onLibraryChanged(res.LibraryID, nil)
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func parseAdminBoolDefault(raw string, def bool) bool {
+	if raw = strings.TrimSpace(raw); raw != "" {
+		if b, err := strconv.ParseBool(raw); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
 func (s *Server) handleEditItemMetadata(w http.ResponseWriter, r *http.Request) {
 	var edit scraper.EditableMetadata
 	if err := json.NewDecoder(r.Body).Decode(&edit); err != nil {
@@ -1767,9 +1821,10 @@ func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Username string    `json:"username"`
-		Password string    `json:"password"`
-		Role     auth.Role `json:"role"`
+		Username  string    `json:"username"`
+		Password  string    `json:"password"`
+		Role      auth.Role `json:"role"`
+		CanDelete *bool     `json:"can_delete"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -1780,7 +1835,27 @@ func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if req.CanDelete != nil && *req.CanDelete != u.AllowsDelete() {
+		if err := s.auth.SetUserCanDelete(r.Context(), u.ID, *req.CanDelete); err == nil {
+			u.CanDelete = u.Role == auth.RoleAdmin || *req.CanDelete
+		}
+	}
 	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) handleSetUserDeletePermission(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CanDelete bool `json:"can_delete"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.auth.SetUserCanDelete(r.Context(), r.PathValue("id"), req.CanDelete); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "can_delete": req.CanDelete})
 }
 
 func (s *Server) handleDisableUser(w http.ResponseWriter, r *http.Request) {
@@ -1937,7 +2012,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"telemetry_retention_days": c.TelemetryRetention,
 		"trusted_proxies":          c.TrustedProxies,
 		"allowed_lan_hosts":        c.AllowedLANHosts,
-		"enable_transcoding":             c.EnableTranscoding,
+		"enable_transcoding":              c.EnableTranscoding,
+		"enable_adaptive_transcoding":     c.EnableAdaptiveTranscoding,
 		"enable_experimental_hw_backends": c.EnableExperimentalHWBackends,
 		"transcode_backend":              c.TranscodeBackend,
 		"transcode_device":         c.TranscodeDevice,
@@ -1984,6 +2060,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		PlayedThresholdPct      *float64 `json:"played_threshold_pct"`
 		ResumeMinPct            *float64 `json:"resume_min_pct"`
 		EnableTranscoding            *bool    `json:"enable_transcoding"`
+		EnableAdaptiveTranscoding    *bool    `json:"enable_adaptive_transcoding"`
 		EnableExperimentalHWBackends *bool    `json:"enable_experimental_hw_backends"`
 		TranscodeBackend             *string  `json:"transcode_backend"`
 		TranscodeDevice         *string  `json:"transcode_device"`
@@ -2079,6 +2156,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.EnableTranscoding != nil {
 			c.EnableTranscoding = *req.EnableTranscoding
+		}
+		if req.EnableAdaptiveTranscoding != nil {
+			c.EnableAdaptiveTranscoding = *req.EnableAdaptiveTranscoding
 		}
 		if req.EnableExperimentalHWBackends != nil {
 			c.EnableExperimentalHWBackends = *req.EnableExperimentalHWBackends

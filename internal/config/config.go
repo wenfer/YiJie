@@ -62,6 +62,7 @@ type Config struct {
 	FFmpegPath                   string   `json:"ffmpeg_path,omitempty"`
 	FFprobePath                  string   `json:"ffprobe_path,omitempty"`
 	EnableTranscoding            bool     `json:"enable_transcoding"`
+	EnableAdaptiveTranscoding    bool     `json:"enable_adaptive_transcoding"`
 	EnableExperimentalHWBackends bool     `json:"enable_experimental_hw_backends"`
 	TranscodeBackend             string   `json:"transcode_backend"`
 	TranscodeDevice              string   `json:"transcode_device,omitempty"`
@@ -103,8 +104,9 @@ func DefaultConfig() Config {
 		TelemetryRetention:      30,
 		FFmpegPath:              "ffmpeg",
 		FFprobePath:             "ffprobe",
-		EnableTranscoding:       true,
-		TranscodeBackend:        "auto",
+		EnableTranscoding:         true,
+		EnableAdaptiveTranscoding: true,
+		TranscodeBackend:          "auto",
 		TranscodeFormat:         "ts",
 		TranscodePreset:         "veryfast",
 		TranscodeMaxConcurrent:  2,
@@ -173,12 +175,6 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 		}
 	}
 
-	masterKey, err := loadOrCreateMasterKey(filepath.Join(m.configDir, ".master.key"))
-	if err != nil {
-		return nil, err
-	}
-	m.masterKey = masterKey
-
 	cfgPath := filepath.Join(m.configDir, "config.json")
 	cfg := DefaultConfig()
 	needSave := false
@@ -193,6 +189,12 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 			return nil, fmt.Errorf("parse config.json: %w", err)
 		}
 	}
+
+	masterKey, err := loadOrCreateMasterKey(filepath.Join(m.configDir, ".master.key"), !cfg.SetupCompleted)
+	if err != nil {
+		return nil, err
+	}
+	m.masterKey = masterKey
 	if cfg.ServerID == "" {
 		cfg.ServerID = crypto.RandomGUID()
 		needSave = true
@@ -261,7 +263,7 @@ func (m *Manager) MasterKey() []byte {
 	return out
 }
 
-func loadOrCreateMasterKey(path string) ([]byte, error) {
+func loadOrCreateMasterKey(path string, allowCreate bool) ([]byte, error) {
 	if raw, err := os.ReadFile(path); err == nil {
 		if len(raw) != 32 {
 			return nil, fmt.Errorf("invalid master key length %d (expected 32)", len(raw))
@@ -270,6 +272,9 @@ func loadOrCreateMasterKey(path string) ([]byte, error) {
 		return raw, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("read master key: %w", err)
+	}
+	if !allowCreate {
+		return nil, fmt.Errorf("master key missing at %s after setup completed (fail-closed per SEC-01)", path)
 	}
 
 	key := make([]byte, 32)

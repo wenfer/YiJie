@@ -14,6 +14,7 @@ import (
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
+	"yijie/internal/library"
 	"yijie/internal/telemetry"
 	"yijie/internal/thumbs"
 	"yijie/internal/transcode"
@@ -31,6 +32,12 @@ type TranscodeManager interface {
 	GetSession(id string) (transcode.SessionInfo, bool)
 	ResolveSegmentPath(transcodeID, filename string) (string, error)
 	StopByPlaySessionOrDevice(playSessionID, deviceID string) int
+	StopByItemID(itemID string) int
+}
+
+// ItemDeleter handles deleting media items and optionally their files and folders.
+type ItemDeleter interface {
+	DeleteItem(ctx context.Context, itemID string, opts library.DeleteOptions) (*library.DeleteResult, error)
 }
 
 // ThumbnailProvider exposes V0.2 preview/chapter thumbnails (FR-53).
@@ -55,13 +62,15 @@ type Server struct {
 	auth       *auth.Service
 	events     *telemetry.EventStore
 	logger     *slog.Logger
-	strm       StrmDeliverer
-	transcode  TranscodeManager
-	thumbs     ThumbnailProvider
+	strm      StrmDeliverer
+	transcode TranscodeManager
+	thumbs    ThumbnailProvider
+	deleter   ItemDeleter
 	imgSem     chan struct{} // bounded image resize concurrency (FR-18)
 	playMu     sync.Mutex    // orders concurrent progress updates
 	countMu    sync.Mutex
 	countCache map[string]cachedCount
+	bw         *bandwidthTracker
 	ws         *wsHub
 	routes     []routeEntry
 }
@@ -83,6 +92,7 @@ func NewServer(db *sql.DB, cfg *config.Manager, authSvc *auth.Service, events *t
 		logger:     logger,
 		imgSem:     make(chan struct{}, 8),
 		countCache: make(map[string]cachedCount),
+		bw:         newBandwidthTracker(),
 		ws:         newWSHub(),
 	}
 	s.registerRoutes()
@@ -99,6 +109,18 @@ func (s *Server) SetTranscodeManager(t TranscodeManager) {
 
 func (s *Server) SetThumbnailService(th ThumbnailProvider) {
 	s.thumbs = th
+}
+
+// SetLibraryService injects the library service for item/folder deletion.
+func (s *Server) SetLibraryService(d ItemDeleter) {
+	s.deleter = d
+}
+
+func (s *Server) itemDeleter() ItemDeleter {
+	if s.deleter != nil {
+		return s.deleter
+	}
+	return library.NewService(s.db, s.cfg, s.events)
 }
 
 func (s *Server) registerRoutes() {
@@ -135,6 +157,7 @@ func (s *Server) registerRoutes() {
 	add("GET", "/UserViews", true, s.handleUserViews)
 	add("GET", "/Users/{userId}/Views", true, s.handleUserViews)
 	add("GET", "/Items", true, s.handleItems)
+	add("DELETE", "/Items", true, s.handleDeleteItems)
 	add("GET", "/Users/{userId}/Items", true, s.handleItems)
 	add("GET", "/Items/Root", true, s.handleItemsRoot)
 	add("GET", "/Users/{userId}/Items/Root", true, s.handleItemsRoot)
@@ -148,7 +171,9 @@ func (s *Server) registerRoutes() {
 	add("GET", "/Shows/{seriesId}/Seasons", true, s.handleShowSeasons)
 	add("GET", "/Shows/{seriesId}/Episodes", true, s.handleShowEpisodes)
 	add("GET", "/Items/{itemId}", true, s.handleItemDetail)
+	add("DELETE", "/Items/{itemId}", true, s.handleDeleteItem)
 	add("GET", "/Users/{userId}/Items/{itemId}", true, s.handleItemDetail)
+	add("DELETE", "/Users/{userId}/Items/{itemId}", true, s.handleDeleteItem)
 	add("GET", "/Items/{itemId}/Similar", true, s.handleSimilarItems)
 	add("GET", "/Persons", true, s.handlePersons)
 	add("GET", "/Search/Hints", true, s.handleSearchHints)
@@ -164,8 +189,10 @@ func (s *Server) registerRoutes() {
 	// P0/P1: PlaybackInfo, Stream, HLS Transcode, Subtitles, Download
 	add("GET", "/Items/{itemId}/PlaybackInfo", true, s.handlePlaybackInfo)
 	add("POST", "/Items/{itemId}/PlaybackInfo", true, s.handlePlaybackInfo)
+	add("GET", "/Videos/SpeedTest", true, s.handleSpeedTest)
 	add("GET", "/Videos/{itemId}/main.m3u8", true, s.handleHLSPlaylist)
-	add("GET", "/Videos/{itemId}/master.m3u8", true, s.handleHLSPlaylist)
+	add("GET", "/Videos/{itemId}/live.m3u8", true, s.handleHLSPlaylist)
+	add("GET", "/Videos/{itemId}/master.m3u8", true, s.handleHLSMasterPlaylist)
 	add("GET", "/Videos/{itemId}/hls/{transcodeId}/{file}", true, s.handleHLSSegment)
 	add("GET", "/Videos/{itemId}/stream", true, s.handleVideoStream)
 	add("HEAD", "/Videos/{itemId}/stream", true, s.handleVideoStream)
@@ -519,9 +546,11 @@ func (s *Server) toUserDTO(u auth.User, serverID, lastLogin string) UserDto {
 			EnableMediaPlayback:            true,
 			EnableAudioPlaybackTranscoding: c.EnableTranscoding,
 			EnableVideoPlaybackTranscoding: c.EnableTranscoding,
-			EnablePlaybackRemuxing:         c.EnableTranscoding,
-			EnableContentDownloading:       true,
-			EnableAllFolders:               true,
+			EnablePlaybackRemuxing:           c.EnableTranscoding,
+			EnableContentDownloading:         true,
+			EnableContentDeletion:            u.AllowsDelete(),
+			EnableContentDeletionFromFolders: []any{},
+			EnableAllFolders:                 true,
 			EnabledFolders:                 []any{},
 			BlockedChannels:                []any{},
 			LoginAttemptsBeforeLockout:     c.LoginMaxFailures,

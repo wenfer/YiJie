@@ -133,6 +133,7 @@ func main() {
 	jfSrv.SetStrmDeliverer(strmSvc)
 	jfSrv.SetTranscodeManager(transcodeMgr)
 	jfSrv.SetThumbnailService(thumbSvc)
+	jfSrv.SetLibraryService(libSvc)
 
 	admSrv := adminapi.NewServer(adminapi.Deps{
 		DB:        database.DB,
@@ -152,6 +153,9 @@ func main() {
 		Contract: runner,
 		OnLibraryChanged: func(libID string, items []string) {
 			jfSrv.NotifyLibraryChanged(libID, items...)
+		},
+		OnLibraryItemsRemoved: func(libID string, items []string) {
+			jfSrv.NotifyLibraryItemsRemoved(libID, items...)
 		},
 	})
 

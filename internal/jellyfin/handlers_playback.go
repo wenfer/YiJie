@@ -162,19 +162,30 @@ func (s *Server) loadExternalSubtitles(ctx context.Context, sourceID string) []s
 	return out
 }
 
+type playbackDeviceProfile struct {
+	MaxStreamingBitrate int64 `json:"MaxStreamingBitrate"`
+}
+
 type playbackInfoReq struct {
-	MediaSourceId       string `json:"MediaSourceId"`
-	MaxStreamingBitrate int64  `json:"MaxStreamingBitrate"`
-	EnableDirectPlay    *bool  `json:"EnableDirectPlay"`
-	EnableDirectStream  *bool  `json:"EnableDirectStream"`
-	EnableTranscoding   *bool  `json:"EnableTranscoding"`
-	SubtitleStreamIndex *int   `json:"SubtitleStreamIndex"`
-	StartTimeTicks      int64  `json:"StartTimeTicks"`
-	SegmentContainer    string `json:"SegmentContainer"`
+	MediaSourceId         string                 `json:"MediaSourceId"`
+	MaxStreamingBitrate   int64                  `json:"MaxStreamingBitrate"`
+	NetworkBandwidthBps   int64                  `json:"NetworkBandwidthBps"`
+	EstimatedBandwidthBps int64                  `json:"EstimatedBandwidthBps"`
+	MaxWidth              int                    `json:"MaxWidth"`
+	MaxHeight             int                    `json:"MaxHeight"`
+	EnableDirectPlay      *bool                  `json:"EnableDirectPlay"`
+	EnableDirectStream    *bool                  `json:"EnableDirectStream"`
+	EnableTranscoding     *bool                  `json:"EnableTranscoding"`
+	EnableAdaptiveBitrate *bool                  `json:"EnableAdaptiveBitrate"`
+	SubtitleStreamIndex   *int                   `json:"SubtitleStreamIndex"`
+	StartTimeTicks        int64                  `json:"StartTimeTicks"`
+	SegmentContainer      string                 `json:"SegmentContainer"`
+	DeviceProfile         *playbackDeviceProfile `json:"DeviceProfile"`
 }
 
 func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	itemID := params["itemId"]
+	sess := sessionFromReq(r)
 	var req playbackInfoReq
 	if r.Method == http.MethodPost && r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -194,6 +205,9 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 		}
 		req.MaxStreamingBitrate = v
 	}
+	if req.MaxStreamingBitrate == 0 && req.DeviceProfile != nil && req.DeviceProfile.MaxStreamingBitrate > 0 {
+		req.MaxStreamingBitrate = req.DeviceProfile.MaxStreamingBitrate
+	}
 	if req.MaxStreamingBitrate < 0 {
 		// FR-50: reject invalid negative bitrate.
 		writeJSON(w, http.StatusBadRequest, PlaybackInfoResponse{
@@ -201,6 +215,12 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 			ErrorCode:    "NoCompatibleStream",
 		})
 		return
+	}
+	if req.MaxWidth == 0 && q.Get("MaxWidth") != "" {
+		req.MaxWidth, _ = strconv.Atoi(q.Get("MaxWidth"))
+	}
+	if req.MaxHeight == 0 && q.Get("MaxHeight") != "" {
+		req.MaxHeight, _ = strconv.Atoi(q.Get("MaxHeight"))
 	}
 	if req.EnableDirectPlay == nil && q.Get("EnableDirectPlay") != "" {
 		b := strings.EqualFold(q.Get("EnableDirectPlay"), "true")
@@ -213,6 +233,10 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 	if req.EnableTranscoding == nil && q.Get("EnableTranscoding") != "" {
 		b := strings.EqualFold(q.Get("EnableTranscoding"), "true")
 		req.EnableTranscoding = &b
+	}
+	if req.EnableAdaptiveBitrate == nil && q.Get("EnableAdaptiveBitrate") != "" {
+		b := strings.EqualFold(q.Get("EnableAdaptiveBitrate"), "true")
+		req.EnableAdaptiveBitrate = &b
 	}
 	if req.SubtitleStreamIndex == nil && q.Get("SubtitleStreamIndex") != "" {
 		if idx, err := strconv.Atoi(q.Get("SubtitleStreamIndex")); err == nil {
@@ -236,10 +260,44 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 	c := s.cfg.Get()
 	transcodingAllowed := s.transcode != nil && c.EnableTranscoding && (req.EnableTranscoding == nil || *req.EnableTranscoding)
 
+	remoteIP := auth.ExtractRemoteIP(r, c.TrustedProxies)
+	explicitNetSpeed := req.NetworkBandwidthBps
+	if explicitNetSpeed <= 0 {
+		explicitNetSpeed = req.EstimatedBandwidthBps
+	}
+	if explicitNetSpeed <= 0 {
+		explicitNetSpeed = extractRequestNetworkSpeedBps(r)
+	}
+	if explicitNetSpeed > 0 {
+		s.bw.SetExplicit(sess.Client.DeviceID, remoteIP, explicitNetSpeed)
+	}
+
+	measuredSpeed := explicitNetSpeed
+	if measuredSpeed <= 0 && c.EnableAdaptiveTranscoding {
+		measuredSpeed = s.bw.Estimate(sess.Client.DeviceID, remoteIP)
+	}
+	safeNetBudget := safeBitrateBudget(measuredSpeed)
+
+	adaptiveRequested := (req.EnableAdaptiveBitrate != nil && *req.EnableAdaptiveBitrate) ||
+		strings.EqualFold(q.Get("Adaptive"), "true") ||
+		strings.EqualFold(q.Get("TranscodeMode"), "abr")
+
+	effectiveBitrate := req.MaxStreamingBitrate
+	if c.EnableAdaptiveTranscoding {
+		if effectiveBitrate == 0 && safeNetBudget > 0 {
+			if explicitNetSpeed > 0 || adaptiveRequested || req.EnableDirectPlay == nil || !*req.EnableDirectPlay {
+				effectiveBitrate = safeNetBudget
+			}
+		} else if effectiveBitrate > 0 && explicitNetSpeed > 0 && safeNetBudget > 0 && safeNetBudget < effectiveBitrate {
+			effectiveBitrate = safeNetBudget
+		}
+	}
+
 	directDisabled := (req.EnableDirectPlay != nil && !*req.EnableDirectPlay) || (req.EnableDirectStream != nil && !*req.EnableDirectStream)
-	bitrateTooLow := req.MaxStreamingBitrate > 0 && sources[0].Bitrate > 0 && req.MaxStreamingBitrate < sources[0].Bitrate
+	bitrateTooLow := effectiveBitrate > 0 && sources[0].Bitrate > 0 && effectiveBitrate < sources[0].Bitrate
+	resTooHigh := (req.MaxWidth > 0 || req.MaxHeight > 0) && exceedsDimensionCap(sources[0].MediaStreams, req.MaxWidth, req.MaxHeight)
 	subBurnIn := strings.EqualFold(q.Get("SubtitleMethod"), "Encode") && req.SubtitleStreamIndex != nil && *req.SubtitleStreamIndex >= 0
-	needTranscode := directDisabled || bitrateTooLow || subBurnIn
+	needTranscode := directDisabled || bitrateTooLow || resTooHigh || subBurnIn || (c.EnableAdaptiveTranscoding && adaptiveRequested)
 
 	if needTranscode {
 		if !transcodingAllowed {
@@ -259,6 +317,11 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 			fmtOut = "ts"
 		}
 
+		playlistPath := "main.m3u8"
+		if c.EnableAdaptiveTranscoding && adaptiveRequested {
+			playlistPath = "master.m3u8"
+		}
+
 		for i := range sources {
 			if sources[i].IsRemote && s.strm == nil {
 				writeJSON(w, http.StatusBadRequest, PlaybackInfoResponse{
@@ -271,8 +334,14 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 			uParams.Set("MediaSourceId", sources[i].Id)
 			uParams.Set("PlaySessionId", playSessionID)
 			uParams.Set("Container", fmtOut)
-			if req.MaxStreamingBitrate > 0 {
-				uParams.Set("MaxStreamingBitrate", strconv.FormatInt(req.MaxStreamingBitrate, 10))
+			if effectiveBitrate > 0 {
+				uParams.Set("MaxStreamingBitrate", strconv.FormatInt(effectiveBitrate, 10))
+			}
+			if req.MaxWidth > 0 {
+				uParams.Set("MaxWidth", strconv.Itoa(req.MaxWidth))
+			}
+			if req.MaxHeight > 0 {
+				uParams.Set("MaxHeight", strconv.Itoa(req.MaxHeight))
 			}
 			if req.StartTimeTicks > 0 {
 				uParams.Set("StartTimeTicks", strconv.FormatInt(req.StartTimeTicks, 10))
@@ -285,7 +354,7 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 			sources[i].SupportsDirectStream = false
 			sources[i].SupportsTranscoding = true
 			sources[i].DirectStreamUrl = ""
-			sources[i].TranscodingUrl = fmt.Sprintf("/Videos/%s/main.m3u8?%s", itemID, uParams.Encode())
+			sources[i].TranscodingUrl = fmt.Sprintf("/Videos/%s/%s?%s", itemID, playlistPath, uParams.Encode())
 			sources[i].TranscodingSubProtocol = "hls"
 			sources[i].TranscodingContainer = fmtOut
 		}
@@ -295,6 +364,164 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 		MediaSources:  sources,
 		PlaySessionId: playSessionID,
 	})
+}
+
+func exceedsDimensionCap(streams []MediaStream, maxW, maxH int) bool {
+	for _, st := range streams {
+		if st.Type != "Video" {
+			continue
+		}
+		if maxW > 0 && st.Width > maxW {
+			return true
+		}
+		if maxH > 0 && st.Height > maxH {
+			return true
+		}
+	}
+	return false
+}
+
+// handleSpeedTest streams deterministic zero-overhead bytes so clients can measure real downlink throughput.
+func (s *Server) handleSpeedTest(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+	size := int64(512 * 1024)
+	if raw := strings.TrimSpace(r.URL.Query().Get("bytes")); raw != "" {
+		if v, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			size = v
+		}
+	}
+	if size < 64*1024 {
+		size = 64 * 1024
+	}
+	if size > 4*1024*1024 {
+		size = 4 * 1024 * 1024
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	var chunk [32 * 1024]byte
+	rem := size
+	for rem > 0 {
+		n := int64(len(chunk))
+		if rem < n {
+			n = rem
+		}
+		if _, err := w.Write(chunk[:n]); err != nil {
+			return
+		}
+		rem -= n
+	}
+}
+
+// handleHLSMasterPlaylist serves a multi-variant HLS ABR master playlist (#EXT-X-STREAM-INF)
+// ordered by the client's observed network speed so players can switch resolution/bitrate dynamically.
+func (s *Server) handleHLSMasterPlaylist(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	if s.transcode == nil {
+		http.Error(w, "transcoding unavailable", http.StatusNotImplemented)
+		return
+	}
+	c := s.cfg.Get()
+	if !c.EnableTranscoding {
+		http.Error(w, "transcoding disabled", http.StatusBadRequest)
+		return
+	}
+	if !c.EnableAdaptiveTranscoding {
+		s.handleHLSPlaylist(w, r, params)
+		return
+	}
+
+	sess := sessionFromReq(r)
+	itemID := params["itemId"]
+	q := r.URL.Query()
+	sourceID := strings.TrimSpace(q.Get("MediaSourceId"))
+	src, err := s.pickSource(r.Context(), itemID, sourceID)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	maxBitrate, err := strconv.ParseInt(q.Get("MaxStreamingBitrate"), 10, 64)
+	if q.Get("MaxStreamingBitrate") != "" && (err != nil || maxBitrate < 0) {
+		http.Error(w, "invalid MaxStreamingBitrate", http.StatusBadRequest)
+		return
+	}
+	maxWidth, _ := strconv.Atoi(q.Get("MaxWidth"))
+	maxHeight, _ := strconv.Atoi(q.Get("MaxHeight"))
+
+	remoteIP := auth.ExtractRemoteIP(r, c.TrustedProxies)
+	netSpeed := extractRequestNetworkSpeedBps(r)
+	if netSpeed > 0 {
+		s.bw.SetExplicit(sess.Client.DeviceID, remoteIP, netSpeed)
+	} else {
+		netSpeed = s.bw.Estimate(sess.Client.DeviceID, remoteIP)
+	}
+	safeBudget := safeBitrateBudget(netSpeed)
+
+	variants := transcode.BuildAdaptiveLadder(src.width, src.height, src.bitrate, maxBitrate, maxWidth, maxHeight)
+	if safeBudget > 0 && len(variants) > 1 {
+		// Move the best-matching variant for current network speed to index 0 so ABR starts buffer-free.
+		bestIdx := len(variants) - 1
+		for i, v := range variants {
+			if v.TotalBandwidth <= safeBudget {
+				bestIdx = i
+				break
+			}
+		}
+		if bestIdx > 0 {
+			best := variants[bestIdx]
+			copy(variants[1:bestIdx+1], variants[0:bestIdx])
+			variants[0] = best
+		}
+	}
+
+	fmtOut := strings.ToLower(strings.TrimSpace(q.Get("Container")))
+	if fmtOut != "fmp4" && fmtOut != "ts" {
+		fmtOut = c.TranscodeFormat
+		if fmtOut != "fmp4" {
+			fmtOut = "ts"
+		}
+	}
+	hlsVersion := 3
+	if fmtOut == "fmp4" {
+		hlsVersion = 6
+	}
+
+	playSessionID := strings.TrimSpace(q.Get("PlaySessionId"))
+	if playSessionID == "" {
+		playSessionID = crypto.RandomGUID()
+	}
+
+	var b strings.Builder
+	b.WriteString("#EXTM3U\n")
+	fmt.Fprintf(&b, "#EXT-X-VERSION:%d\n", hlsVersion)
+	for _, v := range variants {
+		vp := url.Values{}
+		vp.Set("MediaSourceId", src.id)
+		vp.Set("PlaySessionId", playSessionID)
+		vp.Set("Container", fmtOut)
+		vp.Set("MaxStreamingBitrate", strconv.FormatInt(v.TotalBandwidth, 10))
+		vp.Set("MaxWidth", strconv.Itoa(v.Width))
+		vp.Set("MaxHeight", strconv.Itoa(v.Height))
+		if st := strings.TrimSpace(q.Get("StartTimeTicks")); st != "" {
+			vp.Set("StartTimeTicks", st)
+		}
+		if si := strings.TrimSpace(q.Get("SubtitleStreamIndex")); si != "" {
+			vp.Set("SubtitleStreamIndex", si)
+		}
+		if sm := strings.TrimSpace(q.Get("SubtitleMethod")); sm != "" {
+			vp.Set("SubtitleMethod", sm)
+		}
+		if tok := auth.ExtractJellyfinToken(r); tok != "" && q.Get("api_key") != "" {
+			vp.Set("api_key", tok)
+		}
+		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,RESOLUTION=%dx%d,CODECS=\"avc1.640028,mp4a.40.2\"\n",
+			v.TotalBandwidth, v.TotalBandwidth, v.Width, v.Height)
+		fmt.Fprintf(&b, "/Videos/%s/main.m3u8?%s\n", itemID, vp.Encode())
+	}
+
+	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write([]byte(b.String()))
 }
 
 func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, params map[string]string) {
@@ -347,6 +574,20 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		http.Error(w, "invalid MaxStreamingBitrate", http.StatusBadRequest)
 		return
 	}
+	maxWidth, _ := strconv.Atoi(q.Get("MaxWidth"))
+	maxHeight, _ := strconv.Atoi(q.Get("MaxHeight"))
+	c := s.cfg.Get()
+	remoteIP := auth.ExtractRemoteIP(r, c.TrustedProxies)
+	if netSpeed := extractRequestNetworkSpeedBps(r); netSpeed > 0 {
+		s.bw.SetExplicit(sess.Client.DeviceID, remoteIP, netSpeed)
+		if maxBitrate == 0 && c.EnableAdaptiveTranscoding {
+			maxBitrate = safeBitrateBudget(netSpeed)
+		}
+	} else if maxBitrate == 0 && c.EnableAdaptiveTranscoding {
+		if est := s.bw.Estimate(sess.Client.DeviceID, remoteIP); est > 0 {
+			maxBitrate = safeBitrateBudget(est)
+		}
+	}
 	startTicks, _ := strconv.ParseInt(q.Get("StartTimeTicks"), 10, 64)
 	subIdx := -1
 	subFile := ""
@@ -365,7 +606,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 			subCodec = cd
 		}
 	} else if subMethod == "Encode" && subIdx >= 0 {
-		subCodec = probe.ProbeSubtitleCodec(r.Context(), s.cfg.Get().FFprobePath, inputPath, subIdx)
+		subCodec = probe.ProbeSubtitleCodec(r.Context(), c.FFprobePath, inputPath, subIdx)
 	}
 
 	info, err := s.transcode.StartOrReuse(r.Context(), transcode.SessionRequest{
@@ -377,6 +618,11 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		InputPath:           inputPath,
 		Format:              q.Get("Container"),
 		MaxBitrate:          maxBitrate,
+		SourceWidth:         src.width,
+		SourceHeight:        src.height,
+		SourceBitrate:       src.bitrate,
+		MaxWidth:            maxWidth,
+		MaxHeight:           maxHeight,
 		StartTicks:          startTicks,
 		SubtitleFile:        subFile,
 		SubtitleStreamIndex: subIdx,
@@ -456,7 +702,14 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request, params
 	case ".m3u8":
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	}
-	http.ServeFile(w, r, segPath)
+	sess := sessionFromReq(r)
+	remoteIP := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
+	sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+	startAt := time.Now()
+	http.ServeFile(sw, r, segPath)
+	if sw.status >= 200 && sw.status < 300 {
+		s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startAt))
+	}
 }
 
 func (s *Server) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -520,10 +773,14 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 		if ct := contentTypeForContainer(src.container); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
-		// Wrap ResponseWriter to capture actual status code for NFR-02 telemetry.
+		// Wrap ResponseWriter to capture actual status code and bytes for telemetry & adaptive bandwidth estimation.
 		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 		http.ServeContent(sw, r, filepath.Base(localPath), info.ModTime(), f)
 		statusCode = sw.status
+		if sw.status >= 200 && sw.status < 300 {
+			remoteIP := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
+			s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
+		}
 
 	case "http_strm":
 		if s.strm != nil {
@@ -1057,11 +1314,18 @@ func boolToInt(b bool) int {
 type statusCaptureWriter struct {
 	http.ResponseWriter
 	status int
+	bytes  int64
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	n, err := w.ResponseWriter.Write(p)
+	w.bytes += int64(n)
+	return n, err
 }
 
 func (s *Server) handleItemThumbnails(w http.ResponseWriter, r *http.Request, params map[string]string) {

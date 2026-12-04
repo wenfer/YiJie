@@ -17,6 +17,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
   const [searchQ, setSearchQ] = useState('')
   const [searchProvider, setSearchProvider] = useState('auto')
   const [cands, setCands] = useState<any[]>([])
+  const [deleting, setDeleting] = useState(false)
   const [err, setErr] = useState('')
   const [msg, setMsg] = useState('')
 
@@ -89,13 +90,36 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     } catch (e: any) { setErr(e.message) }
   }
 
+  const deleteMedia = async (deleteFolder: boolean) => {
+    const prompt = deleteFolder
+      ? `确认删除「${item?.title || '该媒体'}」及媒体所在文件夹？\n（若所在文件夹与媒体库根目录或其他媒体共享，将仅删除当前媒体及相关文件）`
+      : `确认仅删除「${item?.title || '该媒体'}」媒体条目及对应文件（保留所在文件夹）？`
+    if (!window.confirm(prompt)) return
+    setErr(''); setMsg(''); setDeleting(true)
+    try {
+      await api(`/api/v1/items/${itemId}?delete_files=true&delete_folder=${deleteFolder}`, {
+        method: 'DELETE'
+      })
+      onBack()
+    } catch (e: any) {
+      setErr(e.message)
+      setDeleting(false)
+    }
+  }
+
   if (!item) return <div className="card">{err ? <div className="alert err">{err}</div> : '正在加载...'}</div>
 
   return (
     <div>
-      <div className="row" style={{ marginBottom: 12 }}>
-        <button onClick={onBack}>返回媒体库</button>
-        <h1 style={{ margin: 0 }}>{item.title}</h1>
+      <div className="row" style={{ marginBottom: 12, justifyContent: 'space-between' }}>
+        <div className="row">
+          <button onClick={onBack}>返回媒体库</button>
+          <h1 style={{ margin: 0 }}>{item.title}</h1>
+        </div>
+        <div className="row">
+          <button className="danger" disabled={deleting} onClick={() => deleteMedia(false)}>仅删文件</button>
+          <button className="danger" disabled={deleting} onClick={() => deleteMedia(true)}>删除媒体及文件夹</button>
+        </div>
       </div>
       {err && <div className="alert err">{err}</div>}
       {msg && <div className="alert ok">{msg}</div>}

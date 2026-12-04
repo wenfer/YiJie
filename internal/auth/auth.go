@@ -36,9 +36,15 @@ type User struct {
 	Username     string `json:"username"`
 	Role         Role   `json:"role"`
 	Disabled     bool   `json:"disabled"`
+	CanDelete    bool   `json:"can_delete"`
 	TokenVersion int    `json:"token_version"`
 	CreatedAt    string `json:"created_at"`
 	UpdatedAt    string `json:"updated_at"`
+}
+
+// AllowsDelete reports whether the user may delete media items and their folders via client/API.
+func (u User) AllowsDelete() bool {
+	return u.Role == RoleAdmin || u.CanDelete
 }
 
 type ClientInfo struct {
@@ -114,9 +120,13 @@ func (s *Service) CreateUser(ctx context.Context, username, password string, rol
 	}
 	now := s.now().UTC().Format(time.RFC3339Nano)
 	id := crypto.StableGUID("user", strings.ToLower(username))
+	canDel := 0
+	if role == RoleAdmin {
+		canDel = 1
+	}
 	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO users(id, username, password_hash, role, disabled, failed_attempts, token_version, created_at, updated_at) VALUES(?, ?, ?, ?, 0, 0, 1, ?, ?)`,
-		id, username, hash, string(role), now, now)
+		`INSERT INTO users(id, username, password_hash, role, disabled, can_delete, failed_attempts, token_version, created_at, updated_at) VALUES(?, ?, ?, ?, 0, ?, 0, 1, ?, ?)`,
+		id, username, hash, string(role), canDel, now, now)
 	if err != nil {
 		return nil, fmt.Errorf("insert user: %w", err)
 	}
@@ -124,6 +134,7 @@ func (s *Service) CreateUser(ctx context.Context, username, password string, rol
 		ID:           id,
 		Username:     username,
 		Role:         role,
+		CanDelete:    canDel != 0,
 		TokenVersion: 1,
 		CreatedAt:    now,
 		UpdatedAt:    now,
@@ -144,12 +155,14 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 		u              User
 		passHash       string
 		failedAttempts int
+		canDel         int
 		lockedUntilRaw sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, role, disabled, failed_attempts, locked_until, token_version, created_at, updated_at FROM users WHERE LOWER(username) = LOWER(?)`,
+		`SELECT id, username, password_hash, role, disabled, can_delete, failed_attempts, locked_until, token_version, created_at, updated_at FROM users WHERE LOWER(username) = LOWER(?)`,
 		username,
-	).Scan(&u.ID, &u.Username, &passHash, &u.Role, &u.Disabled, &failedAttempts, &lockedUntilRaw, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt)
+	).Scan(&u.ID, &u.Username, &passHash, &u.Role, &u.Disabled, &canDel, &failedAttempts, &lockedUntilRaw, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt)
+	u.CanDelete = canDel != 0
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// Perform dummy bcrypt work? Keep response consistent to avoid username enumeration (SEC-05).
@@ -275,10 +288,11 @@ func (s *Service) ValidateToken(ctx context.Context, rawToken, remoteIP string) 
 		revoked       int
 		tokVersion    int
 		userDisabled  int
+		userCanDelete int
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT t.id, t.token_kind, t.client_name, t.device_name, t.device_id, t.client_version, t.user_agent, t.remote_ip, t.last_active_at, t.token_version, t.expires_at, t.revoked,
-		       u.id, u.username, u.role, u.disabled, u.token_version, u.created_at, u.updated_at
+		       u.id, u.username, u.role, u.disabled, u.can_delete, u.token_version, u.created_at, u.updated_at
 		FROM auth_tokens t
 		JOIN users u ON u.id = t.user_id
 		WHERE t.token_hash = ?
@@ -286,13 +300,14 @@ func (s *Service) ValidateToken(ctx context.Context, rawToken, remoteIP string) 
 		&sess.TokenID, &sess.TokenKind, &sess.Client.ClientName, &sess.Client.DeviceName,
 		&sess.Client.DeviceID, &sess.Client.ClientVersion, &sess.Client.UserAgent, &prevIP,
 		&lastActiveRaw, &tokVersion, &expiresRaw, &revoked,
-		&sess.User.ID, &sess.User.Username, &sess.User.Role, &userDisabled, &sess.User.TokenVersion, &sess.User.CreatedAt, &sess.User.UpdatedAt,
+		&sess.User.ID, &sess.User.Username, &sess.User.Role, &userDisabled, &userCanDelete, &sess.User.TokenVersion, &sess.User.CreatedAt, &sess.User.UpdatedAt,
 	)
 	if err != nil {
 		return nil, ErrUnauthorized
 	}
 	sess.Client.RemoteIP = prevIP
 	sess.User.Disabled = userDisabled != 0
+	sess.User.CanDelete = userCanDelete != 0
 	if revoked != 0 || sess.User.Disabled || tokVersion != sess.User.TokenVersion {
 		return nil, ErrUnauthorized
 	}
@@ -361,7 +376,7 @@ func (s *Service) ChangePassword(ctx context.Context, userID, newPassword string
 }
 
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, username, role, disabled, token_version, created_at, updated_at FROM users ORDER BY created_at ASC`)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, username, role, disabled, can_delete, token_version, created_at, updated_at FROM users ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -369,14 +384,31 @@ func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
 	var out []User
 	for rows.Next() {
 		var u User
-		var dis int
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &dis, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		var dis, canDel int
+		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &dis, &canDel, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt); err != nil {
 			return nil, err
 		}
 		u.Disabled = dis != 0
+		u.CanDelete = canDel != 0
 		out = append(out, u)
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) SetUserCanDelete(ctx context.Context, userID string, allow bool) error {
+	v := 0
+	if allow {
+		v = 1
+	}
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `UPDATE users SET can_delete = ?, updated_at = ? WHERE id = ?`, v, now, userID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *Service) DeleteUser(ctx context.Context, userID string) error {

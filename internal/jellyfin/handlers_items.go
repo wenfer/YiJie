@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"
@@ -19,7 +20,9 @@ import (
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 
+	"yijie/internal/auth"
 	"yijie/internal/crypto"
+	"yijie/internal/library"
 )
 
 func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -311,6 +314,79 @@ func (s *Server) handleItemDetail(w http.ResponseWriter, r *http.Request, params
 		return
 	}
 	writeJSON(w, http.StatusOK, items[0])
+}
+
+func (s *Server) handleDeleteItem(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	itemID := strings.TrimSpace(params["itemId"])
+	if itemID == "" {
+		http.Error(w, "missing itemId", http.StatusBadRequest)
+		return
+	}
+	s.deleteJellyfinItems(w, r, []string{itemID}, true)
+}
+
+func (s *Server) handleDeleteItems(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+	q := r.URL.Query()
+	raw := q.Get("Ids")
+	if strings.TrimSpace(raw) == "" {
+		raw = q.Get("ids")
+	}
+	ids := splitMultiParam(raw)
+	if len(ids) == 0 {
+		http.Error(w, "missing Ids", http.StatusBadRequest)
+		return
+	}
+	s.deleteJellyfinItems(w, r, ids, len(ids) == 1)
+}
+
+func (s *Server) deleteJellyfinItems(w http.ResponseWriter, r *http.Request, ids []string, notFoundOnMissing bool) {
+	sess := sessionFromReq(r)
+	if sess == nil || !sess.User.AllowsDelete() {
+		http.Error(w, "forbidden: content deletion is disabled for this user", http.StatusForbidden)
+		return
+	}
+	q := r.URL.Query()
+	opts := library.DeleteOptions{
+		DeleteFiles:  parseBoolQueryDefault(q.Get, true, "deleteFiles", "delete_files"),
+		DeleteFolder: parseBoolQueryDefault(q.Get, true, "deleteFolder", "delete_folder"),
+	}
+	deleter := s.itemDeleter()
+	for _, id := range ids {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if s.transcode != nil {
+			s.transcode.StopByItemID(id)
+		}
+		res, err := deleter.DeleteItem(r.Context(), id, opts)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				if notFoundOnMissing {
+					http.NotFound(w, r)
+					return
+				}
+				continue
+			}
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		if res != nil {
+			s.NotifyLibraryItemsRemoved(res.LibraryID, res.DeletedItemIDs...)
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func parseBoolQueryDefault(get func(string) string, def bool, keys ...string) bool {
+	for _, k := range keys {
+		if v := strings.TrimSpace(get(k)); v != "" {
+			if b, err := strconv.ParseBool(v); err == nil {
+				return b
+			}
+		}
+	}
+	return def
 }
 
 func (s *Server) handleShowSeasons(w http.ResponseWriter, r *http.Request, params map[string]string) {
@@ -703,6 +779,10 @@ func fitDimensions(w, h, maxW, maxH int) (int, int) {
 
 func (s *Server) scanItemRows(ctx context.Context, rows *sql.Rows, includeDetails bool) ([]BaseItemDto, error) {
 	c := s.cfg.Get()
+	canDelete := false
+	if sess, _ := ctx.Value(sessionContextKey).(*auth.AuthSession); sess != nil {
+		canDelete = sess.User.AllowsDelete()
+	}
 	items := make([]BaseItemDto, 0)
 	for rows.Next() {
 		var (
@@ -793,7 +873,7 @@ func (s *Server) scanItemRows(ctx context.Context, rows *sql.Rows, includeDetail
 			ServerId:          c.ServerID,
 			Id:                id,
 			DateCreated:       createdAt,
-			CanDelete:         false,
+			CanDelete:         canDelete,
 			CanDownload:       !isFolder,
 			PremiereDate:      premiere,
 			Overview:          overview,
