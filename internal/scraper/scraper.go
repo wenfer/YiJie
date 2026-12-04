@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"yijie/internal/config"
 	"yijie/internal/crypto"
@@ -204,19 +205,28 @@ func (s *Service) SearchWithProvider(ctx context.Context, query string, year int
 		lang = langs[0]
 	}
 	req := strings.ToLower(strings.TrimSpace(providerName))
+	searchOnce := func(prov Provider) ([]SearchCandidate, error) {
+		cands, err := prov.Search(ctx, query, year, mediaType, lang)
+		if err == nil && len(cands) == 0 {
+			if cleaned := mediautil.CleanMediaTitle(query); cleaned != "" && !strings.EqualFold(cleaned, strings.TrimSpace(query)) {
+				cands, err = prov.Search(ctx, cleaned, year, mediaType, lang)
+			}
+		}
+		return cands, err
+	}
 	if req != "" && req != "auto" {
 		providers := s.resolveProviders(req, false)
 		if len(providers) == 0 {
 			return nil, fmt.Errorf("未找到刮削源: %s", req)
 		}
-		return providers[0].Search(ctx, query, year, mediaType, lang)
+		return searchOnce(providers[0])
 	}
 
 	providers := s.resolveProviders("auto", true)
 	var merged []SearchCandidate
 	var firstErr error
 	for _, prov := range providers {
-		cands, err := prov.Search(ctx, query, year, mediaType, lang)
+		cands, err := searchOnce(prov)
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err
@@ -337,6 +347,12 @@ func (s *Service) ScrapeItemWithProvider(ctx context.Context, itemID, externalID
 		}
 	}
 
+	sourcePath := s.sampleSourcePath(ctx, itemID, typ)
+	queries, embTMDB, _ := mediautil.BuildSearchQueries(searchTitle, sourcePath)
+	if externalID == "" && embTMDB != "" && (reqProv == "" || reqProv == "tmdb" || s.customProvider) {
+		externalID = embTMDB
+	}
+
 	candidatesProviders := s.resolveProviders(reqProv, false)
 	if len(candidatesProviders) == 0 {
 		return fmt.Errorf("无可用刮削源")
@@ -360,14 +376,7 @@ func (s *Service) ScrapeItemWithProvider(ctx context.Context, itemID, externalID
 
 			extID := externalID
 			if extID == "" {
-				var cands []SearchCandidate
-				var sErr error
-				for _, lang := range langs {
-					cands, sErr = prov.Search(ctx, searchTitle, searchYear, mediaType, lang)
-					if sErr != nil || len(cands) > 0 {
-						break
-					}
-				}
+				cands, sErr := searchWithFallbacks(ctx, prov, queries, searchYear, mediaType, langs)
 				if sErr != nil {
 					lastErr = sErr
 					if errors.Is(sErr, ErrInvalidAPIKey) {
@@ -758,25 +767,28 @@ type TMDBProvider struct {
 	cfg     *config.Manager
 	cfgFn   func() config.Config
 	client  *http.Client
+	limiter *rateLimiter
 	baseURL string
 	imgBase string
 }
 
 func NewTMDBProvider(cfg *config.Manager, client *http.Client) *TMDBProvider {
-	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
-	}
 	var fn func() config.Config
 	if cfg != nil {
 		fn = cfg.Get
 	}
-	return &TMDBProvider{
+	p := &TMDBProvider{
 		cfg:     cfg,
 		cfgFn:   fn,
-		client:  client,
+		limiter: newRateLimiter(250 * time.Millisecond),
 		baseURL: "https://api.themoviedb.org/3",
 		imgBase: "https://image.tmdb.org/t/p/w500",
 	}
+	if client == nil {
+		client = NewProxyHTTPClient(30*time.Second, func() string { return p.readCfg().ScrapeProxyURL })
+	}
+	p.client = client
+	return p
 }
 
 func (p *TMDBProvider) Name() string { return "tmdb" }
@@ -854,7 +866,7 @@ func (p *TMDBProvider) Search(ctx context.Context, query string, year int, media
 	}
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s/search/%s?%s", p.effectiveBaseURL(), mediaType, params.Encode()), nil)
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, sanitizeTMDBError(err, key)
 	}
@@ -888,22 +900,34 @@ func (p *TMDBProvider) Search(ctx context.Context, query string, year int, media
 		return nil, err
 	}
 
-	// Prefer exact year + exact title + higher popularity so undated low-popularity items don't outrank exact matches.
-	qLower := strings.ToLower(strings.TrimSpace(query))
+	// Prefer exact year (with ±1 tolerance), normalized title match, and higher popularity.
+	normQ := normalizeCompareTitle(query)
 	scoreResult := func(title, origTitle, dateStr string, pop float64) float64 {
 		sc := math.Log1p(pop) * 10
-		if yr := 0; len(dateStr) >= 4 {
-			if y, err := strconv.Atoi(dateStr[:4]); err == nil {
-				yr = y
-			}
-			if year > 0 && yr == year {
-				sc += 100
-			} else if year > 0 && yr > 0 && yr != year {
-				sc -= 50
+		if len(dateStr) >= 4 {
+			if yr, err := strconv.Atoi(dateStr[:4]); err == nil && year > 0 && yr > 0 {
+				diff := yr - year
+				if diff < 0 {
+					diff = -diff
+				}
+				switch {
+				case diff == 0:
+					sc += 100
+				case diff == 1:
+					sc += 40
+				default:
+					sc -= 30
+				}
 			}
 		}
-		if strings.ToLower(strings.TrimSpace(title)) == qLower || strings.ToLower(strings.TrimSpace(origTitle)) == qLower {
-			sc += 80
+		normT := normalizeCompareTitle(title)
+		normOT := normalizeCompareTitle(origTitle)
+		if normQ != "" {
+			if normT == normQ || normOT == normQ {
+				sc += 80
+			} else if strings.Contains(normT, normQ) || strings.Contains(normOT, normQ) {
+				sc += 25
+			}
 		}
 		return sc
 	}
@@ -988,7 +1012,7 @@ func (p *TMDBProvider) FetchDetail(ctx context.Context, externalID, mediaType st
 	}
 
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, sanitizeTMDBError(err, key)
 	}
@@ -1094,7 +1118,7 @@ func (p *TMDBProvider) FetchDetail(ctx context.Context, externalID, mediaType st
 
 func (p *TMDBProvider) DownloadImage(ctx context.Context, imageURL string) ([]byte, error) {
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, imageURL, nil)
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -1114,4 +1138,84 @@ func sanitizeTMDBError(err error, key string) error {
 		msg = strings.ReplaceAll(msg, key, "[REDACTED]")
 	}
 	return errors.New(msg)
+}
+
+func (s *Service) sampleSourcePath(ctx context.Context, itemID, typ string) string {
+	var fp string
+	if _ = s.db.QueryRowContext(ctx, `SELECT file_path FROM media_sources WHERE item_id = ? AND missing = 0 ORDER BY created_at ASC LIMIT 1`, itemID).Scan(&fp); fp != "" {
+		return fp
+	}
+	if typ == "Series" || typ == "Season" {
+		_ = s.db.QueryRowContext(ctx, `
+			SELECT ms.file_path
+			FROM media_sources ms
+			JOIN media_items m ON m.id = ms.item_id
+			WHERE m.series_id = ? AND ms.missing = 0
+			ORDER BY ms.created_at ASC
+			LIMIT 1
+		`, itemID).Scan(&fp)
+	}
+	return fp
+}
+
+func searchWithFallbacks(ctx context.Context, prov Provider, queries []string, year int, mediaType string, langs []string) ([]SearchCandidate, error) {
+	if len(queries) == 0 {
+		return nil, nil
+	}
+	// Pass 1: search each candidate title with strict year (clean titles succeed on first query+lang = 1 API call).
+	for _, q := range queries {
+		for _, lang := range langs {
+			cands, err := prov.Search(ctx, q, year, mediaType, lang)
+			if err != nil {
+				return nil, err
+			}
+			if len(cands) > 0 {
+				return cands, nil
+			}
+		}
+	}
+	// Pass 2: if year-constrained search returned nothing, retry top queries without year constraint (handles Season 2+ or +/-1 release years).
+	if year > 0 {
+		maxPass2 := len(queries)
+		if maxPass2 > 3 {
+			maxPass2 = 3
+		}
+		for _, q := range queries[:maxPass2] {
+			for _, lang := range langs {
+				cands, err := prov.Search(ctx, q, 0, mediaType, lang)
+				if err != nil {
+					return nil, err
+				}
+				if len(cands) > 0 {
+					sort.SliceStable(cands, func(i, j int) bool {
+						return absYearDiff(cands[i].Year, year) < absYearDiff(cands[j].Year, year)
+					})
+					return cands, nil
+				}
+			}
+		}
+	}
+	return nil, nil
+}
+
+func absYearDiff(candYear, wantYear int) int {
+	if candYear <= 0 || wantYear <= 0 {
+		return 1000
+	}
+	d := candYear - wantYear
+	if d < 0 {
+		return -d
+	}
+	return d
+}
+
+func normalizeCompareTitle(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

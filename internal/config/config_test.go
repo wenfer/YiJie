@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"yijie/internal/crypto"
@@ -47,5 +48,46 @@ func TestManagerMasterKeyAndFailClosed(t *testing.T) {
 	}
 	if _, err := NewManager(cfgDir, dataDir); err == nil {
 		t.Fatalf("expected error when master key is missing after setup completed")
+	}
+}
+
+func TestConfigSecretsEncryptedAtRest(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+
+	mgr, err := NewManager(cfgDir, dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secretTMDB = "tmdb-secret-value-123"
+	const secretCookie = "dbcl2=cookie-value-456"
+	if err := mgr.Update(func(c *Config) error {
+		c.TMDBAPIKey = secretTMDB
+		c.DoubanCookie = secretCookie
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(cfgDir, "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStr := string(raw)
+	if strings.Contains(rawStr, secretTMDB) || strings.Contains(rawStr, secretCookie) {
+		t.Fatalf("expected secrets encrypted on disk, got plaintext in config.json: %s", rawStr)
+	}
+	if !strings.Contains(rawStr, "enc:v1:") {
+		t.Fatalf("expected enc:v1: ciphertext prefix in config.json")
+	}
+
+	reloaded, err := NewManager(cfgDir, dataDir)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	got := reloaded.Get()
+	if got.TMDBAPIKey != secretTMDB || got.DoubanCookie != secretCookie {
+		t.Fatalf("expected decrypted secrets in memory, got tmdb=%q douban=%q", got.TMDBAPIKey, got.DoubanCookie)
 	}
 }

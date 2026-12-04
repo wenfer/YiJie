@@ -286,13 +286,18 @@ func (s *Service) RestoreUnifiedBackup(ctx context.Context, archiveBytes []byte,
 		return nil, err
 	}
 
+	// 4. Schedule staged DB snapshot to auto-apply on next startup.
+	if err := db.SchedulePendingRestore(bDir, filepath.Base(stagedDBPath)); err != nil {
+		return nil, err
+	}
+
 	return &UnifiedRestoreReport{
 		PreRestoreBackupPath: preRestorePath,
 		StagedDBPath:         stagedDBPath,
 		TargetDBPath:         s.cfg.DBPath(),
 		ConfigImport:         *cfgRep,
 		RemainingPrompts:     cfgRep.RemainingPrompts,
-		Message:              "统一备份包校验通过：完整配置与凭据已实时生效；历史 SQLite 快照已校验并暂存，如需连同历史库替换请在停服后覆盖 " + s.cfg.DBPath() + "。",
+		Message:              "统一备份包校验通过：完整配置与凭据已实时生效；历史 SQLite 快照已校验并标记为待恢复，下次重启 YiJie 时将自动原子替换数据库。",
 	}, nil
 }
 

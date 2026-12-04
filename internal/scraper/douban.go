@@ -30,25 +30,28 @@ type DoubanProvider struct {
 	cfg        *config.Manager
 	cfgFn      func() config.Config
 	client     *http.Client
+	limiter    *rateLimiter
 	baseURL    string
 	suggestURL string
 }
 
 func NewDoubanProvider(cfg *config.Manager, client *http.Client) *DoubanProvider {
-	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
-	}
 	var fn func() config.Config
 	if cfg != nil {
 		fn = cfg.Get
 	}
-	return &DoubanProvider{
+	p := &DoubanProvider{
 		cfg:        cfg,
 		cfgFn:      fn,
-		client:     client,
+		limiter:    newRateLimiter(1200 * time.Millisecond),
 		baseURL:    defaultDoubanBaseURL,
 		suggestURL: defaultDoubanSuggestURL,
 	}
+	if client == nil {
+		client = NewProxyHTTPClient(20*time.Second, func() string { return p.readCfg().ScrapeProxyURL })
+	}
+	p.client = client
+	return p
 }
 
 func NewDoubanProviderWithEndpoints(cfg *config.Manager, client *http.Client, baseURL, suggestURL string) *DoubanProvider {
@@ -137,7 +140,7 @@ func (p *DoubanProvider) searchRexxar(ctx context.Context, query string, year in
 	p.applyHeaders(req, "https://m.douban.com/")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -228,7 +231,7 @@ func (p *DoubanProvider) searchSuggest(ctx context.Context, query string, year i
 	}
 	p.applyHeaders(req, "https://movie.douban.com/")
 
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -320,7 +323,7 @@ func (p *DoubanProvider) fetchDetailEndpoint(ctx context.Context, mediaType, id 
 	}
 	p.applyHeaders(req, "https://m.douban.com/")
 
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, err
 	}
@@ -465,7 +468,7 @@ func (p *DoubanProvider) DownloadImage(ctx context.Context, imageURL string) ([]
 		return nil, err
 	}
 	p.applyHeaders(req, "https://movie.douban.com/")
-	resp, err := p.client.Do(req)
+	resp, err := doWithRetry(ctx, p.client, req, p.limiter, 2)
 	if err != nil {
 		return nil, err
 	}

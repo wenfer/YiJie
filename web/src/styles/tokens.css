@@ -1,56 +1,58 @@
 /* ============================================================
  * yijie Web 管理端 · 设计 Token
- * 依据 Apple 风格设计 Token 规范
- * Light 主题（Dark 为二期）
+ * 支持 Light / Dark / Increase Contrast / Reduce Transparency
  * ============================================================ */
 
 :root {
-  /* ---- 3.1 品牌主色：iOS 系统蓝 ---- */
+  /* ---- 品牌主色：iOS / macOS 系统蓝 ---- */
   --primary: #007aff;
   --primary-hover: #0066d6;
   --primary-press: #004c99;
+  --primary-text: #0062cc;
   --primary-soft: rgba(0, 122, 255, 0.12);
 
-  /* ---- 3.2 中性色（实色表面与文字） ---- */
+  /* ---- 中性色（实色表面与语义文字） ---- */
   --bg-base: #f2f3f7;
   --surface: #ffffff;
   --surface-subtle: #f7f8fa;
+  --surface-translucent: rgba(255, 255, 255, 0.82);
   --glass-fill: var(--surface);
   --glass-fill-thin: var(--surface);
   --glass-fill-solid: var(--surface);
-  --glass-border: rgba(60, 60, 67, 0.12);
-  --glass-hairline: rgba(60, 60, 67, 0.12);
-  --surface-muted: rgba(120, 120, 128, 0.08); /* 卡片内次级信息块 */
+  --glass-border: rgba(60, 60, 67, 0.14);
+  --glass-hairline: rgba(60, 60, 67, 0.14);
+  --surface-muted: rgba(120, 120, 128, 0.08);
+  --media-thumb-bg: rgba(120, 120, 128, 0.12);
   --text: #1d1d1f;
-  --text-secondary: #6e6e73;
-  --text-tertiary: #86868b;
+  --text-secondary: #5c5c61;
+  --text-tertiary: #636366;
 
-  /* ---- 3.3 语义色（iOS 系统色） ---- */
+  /* ---- 语义色 ---- */
   --ok: #34c759;
-  --ok-text: #248a3d;
+  --ok-text: #196f30;
   --warn: #ff9500;
-  --warn-text: #c93400;
+  --warn-text: #b23b00;
   --danger: #ff3b30;
-  --danger-text: #d70015;
-  --tag-ok-bg: rgba(52, 199, 89, 0.12);
-  --tag-warn-bg: rgba(255, 149, 0, 0.12);
-  --tag-err-bg: rgba(255, 59, 48, 0.12);
+  --danger-text: #c40014;
+  --tag-ok-bg: rgba(52, 199, 89, 0.14);
+  --tag-warn-bg: rgba(255, 149, 0, 0.14);
+  --tag-err-bg: rgba(255, 59, 48, 0.13);
 
-  /* ---- 3.4 圆角体系 ---- */
+  /* ---- 圆角体系 ---- */
   --radius-sm: 6px;
   --radius-md: 10px;
   --radius-lg: 12px;
   --radius-xl: 14px;
   --radius-pill: 9999px;
 
-  /* ---- 4.2 字号刻度（8px 基线，最多 7 档） ---- */
-  --text-xs: 12px;
-  --text-sm: 13px;
-  --text-base: 15px;
-  --text-title: 17px;
-  --text-large-title: 28px;
-  --text-stat: 32px;
-  --text-hero: 48px;
+  /* ---- 字号刻度（rem，响应浏览器/系统字号缩放） ---- */
+  --text-xs: 0.75rem;
+  --text-sm: 0.875rem;
+  --text-base: 0.9375rem;
+  --text-title: 1.0625rem;
+  --text-large-title: 1.75rem;
+  --text-stat: 2rem;
+  --text-hero: 3rem;
 
   /* ---- 阴影 ---- */
   --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04);
@@ -60,6 +62,7 @@
   /* ---- 布局 ---- */
   --sidebar-w: 240px;
   --sidebar-w-desktop: 256px;
+  --sidebar-w-collapsed: 68px;
   --content-max: 1840px;
   --tabbar-h: calc(56px + env(safe-area-inset-bottom, 0px));
 
@@ -74,4 +77,68 @@
   --z-tabbar: 40;
   --z-sidebar: 50;
   --z-toast: 90;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-base: #000000;
+    --surface: #1c1c1e;
+    --surface-subtle: #242426;
+    --surface-translucent: rgba(28, 28, 30, 0.82);
+    --glass-border: rgba(235, 235, 245, 0.16);
+    --glass-hairline: rgba(235, 235, 245, 0.16);
+    --surface-muted: rgba(118, 118, 128, 0.24);
+    --media-thumb-bg: rgba(255, 255, 255, 0.08);
+    --text: #f5f5f7;
+    --text-secondary: #a1a1a6;
+    --text-tertiary: #98989d;
+
+    --primary: #0a84ff;
+    --primary-hover: #2994ff;
+    --primary-press: #006be0;
+    --primary-text: #5cb0ff;
+    --primary-soft: rgba(10, 132, 255, 0.20);
+
+    --ok: #30d158;
+    --ok-text: #4cd964;
+    --warn: #ff9f0a;
+    --warn-text: #ffb340;
+    --danger: #ff453a;
+    --danger-text: #ff6961;
+    --tag-ok-bg: rgba(52, 199, 89, 0.20);
+    --tag-warn-bg: rgba(255, 159, 10, 0.20);
+    --tag-err-bg: rgba(255, 69, 58, 0.20);
+
+    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.32);
+    --shadow-float: 0 8px 28px rgba(0, 0, 0, 0.48);
+  }
+}
+
+@media (prefers-contrast: more) {
+  :root {
+    --glass-border: rgba(0, 0, 0, 0.38);
+    --glass-hairline: rgba(0, 0, 0, 0.38);
+    --text-secondary: #3a3a3c;
+    --text-tertiary: #48484a;
+    --primary-text: #004ea8;
+    --ok-text: #125824;
+    --warn-text: #8f2d00;
+    --danger-text: #a50011;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --glass-border: rgba(255, 255, 255, 0.45);
+      --glass-hairline: rgba(255, 255, 255, 0.45);
+      --text-secondary: #d1d1d6;
+      --text-tertiary: #c7c7cc;
+      --primary-text: #82c4ff;
+    }
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  :root {
+    --surface-translucent: var(--surface);
+  }
 }

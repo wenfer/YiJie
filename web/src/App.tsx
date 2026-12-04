@@ -1,11 +1,12 @@
 import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react'
 import { api } from './lib/api'
 import { ToastProvider, useToast } from './hooks/useToast'
+import { ConfirmProvider } from './hooks/useConfirm'
 import { useScrolled } from './hooks/useScrolled'
 import Sidebar from './layout/Sidebar'
 import BottomTabs from './layout/BottomTabs'
 import MorePage from './layout/MorePage'
-import { buildLocationPath, navMeta, parseLocationPath, type NavKey } from './layout/nav'
+import { buildLocationPath, hasUserPerm, navMeta, parseLocationPath, type AdminUserInfo, type NavKey } from './layout/nav'
 import { SkeletonCard } from './components/Skeleton'
 
 /* ---- 页面全部懒加载（React.lazy + 代码分割，chunk 失效自动刷新恢复） ---- */
@@ -68,43 +69,32 @@ const Libraries = lazyWithRetry(() => import('./pages/Libraries'))
 const MediaDetail = lazyWithRetry(() => import('./pages/MediaDetail'))
 const WatchOrganize = lazyWithRetry(() => import('./pages/WatchOrganize'))
 const ScraperConfig = lazyWithRetry(() => import('./pages/ScraperConfig'))
-const StrmPage = lazyWithRetry(() =>
-  import('./pages/StrmPlugins').then((m) => ({ default: m.StrmPage }))
-)
-const PluginsPage = lazyWithRetry(() =>
-  import('./pages/StrmPlugins').then((m) => ({ default: m.PluginsPage }))
-)
-const PlaybackProbe = lazyWithRetry(() =>
-  import('./pages/PlaybackProbe').then((m) => ({ default: m.PlaybackProbe }))
-)
-const UsersDevices = lazyWithRetry(() =>
-  import('./pages/PlaybackProbe').then((m) => ({ default: m.UsersDevices }))
-)
-const SettingsPage = lazyWithRetry(() =>
-  import('./pages/PlaybackProbe').then((m) => ({ default: m.SettingsPage }))
-)
+const StrmPage = lazyWithRetry(() => import('./pages/StrmPage'))
+const LiveTVPage = lazyWithRetry(() => import('./pages/LiveTVPage'))
+const PluginsPage = lazyWithRetry(() => import('./pages/PluginsPage'))
+const PlaybackProbe = lazyWithRetry(() => import('./pages/PlaybackProbe'))
+const UsersDevices = lazyWithRetry(() => import('./pages/UsersDevices'))
+const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage'))
 
-function LoginScreen({ onAuthed }: { onAuthed: () => void }) {
+function LoginScreen({ onAuthed }: { onAuthed: (u?: AdminUserInfo | null) => void }) {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [err, setErr] = useState('')
   const [busy, setBusy] = useState(false)
-  const toast = useToast()
 
   const doLogin = async (e: React.FormEvent) => {
     e.preventDefault()
     setErr('')
     setBusy(true)
     try {
-      await api('/api/v1/auth/login', {
+      const res = await api<{ user?: AdminUserInfo }>('/api/v1/auth/login', {
         method: 'POST',
         body: JSON.stringify({ username, password })
       })
-      onAuthed()
+      onAuthed(res?.user || null)
     } catch (e: any) {
-      // 出错时保留用户输入，仅提示错误
+      // 出错时保留用户输入，仅在登录卡片内提示错误
       setErr(e.message)
-      toast.err(e.message)
     } finally {
       setBusy(false)
     }
@@ -119,7 +109,7 @@ function LoginScreen({ onAuthed }: { onAuthed: () => void }) {
         <form onSubmit={doLogin}>
           <div style={{ marginBottom: 12 }}>
             <label>
-              管理员用户名
+              用户名
               <input
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
@@ -154,6 +144,7 @@ function Shell() {
   const [loading, setLoading] = useState(true)
   const [setupDone, setSetupDone] = useState(false)
   const [authed, setAuthed] = useState(false)
+  const [currentUser, setCurrentUser] = useState<AdminUserInfo | null>(null)
   const [nav, setNav] = useState<NavKey>(initialRoute.nav)
   const [detailItemId, setDetailItemId] = useState(initialRoute.itemId)
   const scrolled = useScrolled()
@@ -166,9 +157,11 @@ function Shell() {
       setSetupDone(Boolean(status.setup_completed))
       if (status.setup_completed) {
         try {
-          await api('/api/v1/auth/me')
+          const me = await api<AdminUserInfo>('/api/v1/auth/me')
+          setCurrentUser(me || null)
           setAuthed(true)
         } catch {
+          setCurrentUser(null)
           setAuthed(false)
         }
       }
@@ -193,12 +186,18 @@ function Shell() {
 
   useEffect(() => {
     if (!authed) return
+    if (currentUser && !hasUserPerm(currentUser, navMeta(nav).requiredPerm)) {
+      setNav('dashboard')
+      setDetailItemId('')
+      window.history.replaceState(null, '', '/admin/dashboard')
+      return
+    }
     const targetPath = buildLocationPath(nav, detailItemId)
     if (window.location.pathname !== targetPath) {
       window.history.replaceState(null, '', targetPath)
     }
     document.title = `${navMeta(nav).title} · YiJie`
-  }, [authed, nav, detailItemId])
+  }, [authed, currentUser, nav, detailItemId])
 
   const navigate = useCallback((key: NavKey, nextItemId = '') => {
     const targetItemId = key === 'detail' ? nextItemId : ''
@@ -220,6 +219,7 @@ function Shell() {
       toast.err(e.message)
     }
     setAuthed(false)
+    setCurrentUser(null)
     setNav('dashboard')
     setDetailItemId('')
     window.history.replaceState(null, '', '/admin/dashboard')
@@ -245,14 +245,22 @@ function Shell() {
   }
 
   if (!authed) {
-    return <LoginScreen onAuthed={() => setAuthed(true)} />
+    return (
+      <LoginScreen
+        onAuthed={(u) => {
+          if (u) setCurrentUser(u)
+          setAuthed(true)
+          if (!u) checkState()
+        }}
+      />
+    )
   }
 
   const meta = navMeta(nav)
 
   return (
     <div className="layout">
-      <Sidebar nav={nav} onNavigate={navigate} onLogout={doLogout} />
+      <Sidebar nav={nav} currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />
       <div style={{ flex: 1, minWidth: 0 }}>
         {/* 移动端毛玻璃吸顶顶栏：滚动后 Large Title 收缩为小标题 */}
         <div className={`topbar ${scrolled ? 'scrolled' : ''}`} aria-hidden={!scrolled}>
@@ -270,6 +278,7 @@ function Shell() {
                   onSelectItem={(id: string) => {
                     navigate('detail', id)
                   }}
+                  onNavigate={navigate}
                 />
               )}
               {nav === 'detail' && (
@@ -278,16 +287,17 @@ function Shell() {
               {nav === 'organize' && <WatchOrganize />}
               {nav === 'scraper' && <ScraperConfig />}
               {nav === 'strm' && <StrmPage />}
+              {nav === 'livetv' && <LiveTVPage />}
               {nav === 'plugins' && <PluginsPage />}
               {nav === 'playback' && <PlaybackProbe />}
-              {nav === 'users' && <UsersDevices />}
+              {nav === 'users' && <UsersDevices currentUserId={currentUser?.id} />}
               {nav === 'settings' && <SettingsPage />}
-              {nav === 'more' && <MorePage onNavigate={navigate} onLogout={doLogout} />}
+              {nav === 'more' && <MorePage currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />}
             </Suspense>
           </div>
         </main>
       </div>
-      <BottomTabs nav={nav} onNavigate={navigate} />
+      <BottomTabs nav={nav} currentUser={currentUser} onNavigate={navigate} />
     </div>
   )
 }
@@ -296,7 +306,9 @@ export default function App() {
   return (
     <AppErrorBoundary>
       <ToastProvider>
-        <Shell />
+        <ConfirmProvider>
+          <Shell />
+        </ConfirmProvider>
       </ToastProvider>
     </AppErrorBoundary>
   )

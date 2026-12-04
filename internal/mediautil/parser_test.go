@@ -1,6 +1,7 @@
 package mediautil
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -279,4 +280,234 @@ func FuzzParseFilename(f *testing.F) {
 			t.Fatalf("unexpected type %q for %q", res.Type, p)
 		}
 	})
+}
+
+func TestParseFilenameObfuscatedAndRealWorldCases(t *testing.T) {
+	type check struct {
+		name    string
+		path    string
+		typ     string
+		title   string
+		year    int
+		season  int
+		episode int
+		tmdbID  string
+		imdbID  string
+		altWant string
+	}
+
+	cases := []check{
+		{
+			name:  "zero-width invisible chars",
+			path:  "/movies/流\u200b浪\u200b地\u200b球2.2023.4K.mp4",
+			typ:   "Movie",
+			title: "流浪地球2",
+			year:  2023,
+		},
+		{
+			name:  "fullwidth ascii & brackets",
+			path:  "/movies/Ｉｎｃｅｐｔｉｏｎ（２０１０）１０８０Ｐ.mkv",
+			typ:   "Movie",
+			title: "Inception",
+			year:  2010,
+		},
+		{
+			name:  "cjk hyphen obfuscation",
+			path:  "/movies/流-浪-地-球-2.2023.WEB-DL.mp4",
+			typ:   "Movie",
+			title: "流浪地球2",
+			year:  2023,
+		},
+		{
+			name:  "cjk underscore obfuscation",
+			path:  "/movies/盗_梦_空_间.2010.4K.mp4",
+			typ:   "Movie",
+			title: "盗梦空间",
+			year:  2010,
+		},
+		{
+			name:    "cjk dot obfuscation tv",
+			path:    "/tv/庆.余.年.S01E01.mp4",
+			typ:     "Episode",
+			title:   "庆余年",
+			season:  1,
+			episode: 1,
+		},
+		{
+			name:    "cjk decorative star obfuscation",
+			path:    "/tv/狂★飙.第01集.1080p.mp4",
+			typ:     "Episode",
+			title:   "狂飙",
+			season:  1,
+			episode: 1,
+		},
+		{
+			name:  "cjk space obfuscation",
+			path:  "/movies/流 浪 地 球 2.2023.mp4",
+			typ:   "Movie",
+			title: "流浪地球2",
+			year:  2023,
+		},
+		{
+			name:  "site domain ad prefix",
+			path:  "/movies/阳光电影www.ygdy8.com.盗梦空间.2010.BD.1080p.中英双字.mkv",
+			typ:   "Movie",
+			title: "盗梦空间",
+			year:  2010,
+		},
+		{
+			name:  "chinese brackets and promo suffix",
+			path:  "/movies/【电影天堂】《让子弹飞》2010.国语中字.无水印.mp4",
+			typ:   "Movie",
+			title: "让子弹飞",
+			year:  2010,
+		},
+		{
+			name:  "promo bracket prefix",
+			path:  "/movies/[更多资源关注公众号test]奥本海默.2023.4K.杜比视界.mkv",
+			typ:   "Movie",
+			title: "奥本海默",
+			year:  2023,
+		},
+		{
+			name:  "tech tags without year (english)",
+			path:  "/movies/Inception.1080p.BluRay.x264-SPARKS.mkv",
+			typ:   "Movie",
+			title: "Inception",
+		},
+		{
+			name:  "tech tags without year (chinese)",
+			path:  "/movies/流浪地球2.2160p.WEB-DL.H265.HDR10+.国语中字-FRDS.mp4",
+			typ:   "Movie",
+			title: "流浪地球2",
+		},
+		{
+			name:    "bilingual movie splits primary and alt",
+			path:    "/movies/盗梦空间.Inception.2010.2160p.BluRay.mkv",
+			typ:     "Movie",
+			title:   "盗梦空间",
+			year:    2010,
+			altWant: "Inception",
+		},
+		{
+			name:    "bilingual tv splits primary and alt",
+			path:    "/tv/繁花.Blossoms.Shanghai.S01E01.2023.4K.mp4",
+			typ:     "Episode",
+			title:   "繁花",
+			year:    2023,
+			season:  1,
+			episode: 1,
+			altWant: "Blossoms Shanghai",
+		},
+		{
+			name:    "anime fansub dash episode",
+			path:    "/anime/[ANi] 葬送的芙莉莲 - 12 [1080P][Baha][WEB-DL][CHT].mp4",
+			typ:     "Episode",
+			title:   "葬送的芙莉莲",
+			season:  1,
+			episode: 12,
+		},
+		{
+			name:    "anime fansub english dash episode",
+			path:    "/anime/[Lilith-Raws] Sousou no Frieren - 01 [1080p].mkv",
+			typ:     "Episode",
+			title:   "Sousou no Frieren",
+			season:  1,
+			episode: 1,
+		},
+		{
+			name:    "all bracketed fansub release",
+			path:    "/anime/[字幕组][葬送的芙莉莲][05][1080P].mkv",
+			typ:     "Episode",
+			title:   "葬送的芙莉莲",
+			season:  1,
+			episode: 5,
+		},
+		{
+			name:    "chinese numerals season and episode",
+			path:    "/tv/庆余年.第二季.第十二集.4K.mp4",
+			typ:     "Episode",
+			title:   "庆余年",
+			season:  2,
+			episode: 12,
+		},
+		{
+			name:   "embedded tmdb id",
+			path:   "/movies/流浪地球2 {tmdb-842675}.2023.4K.mkv",
+			typ:    "Movie",
+			title:  "流浪地球2",
+			year:   2023,
+			tmdbID: "842675",
+		},
+		{
+			name:   "embedded imdb id",
+			path:   "/movies/Oppenheimer (2023) [imdb-tt15398776].mkv",
+			typ:    "Movie",
+			title:  "Oppenheimer",
+			year:   2023,
+			imdbID: "tt15398776",
+		},
+		{
+			name:  "hash obfuscated filename recovers from parent dir",
+			path:  "/downloads/流浪地球2.2023.4K.HDR/a9f3e21b8c7d.mkv",
+			typ:   "Movie",
+			title: "流浪地球2",
+			year:  2023,
+		},
+		{
+			name:    "numeric episode filename recovers from non-generic season dir",
+			path:    "/downloads/庆余年.2019.S01.4K/01.mp4",
+			typ:     "Episode",
+			title:   "庆余年",
+			year:    2019,
+			season:  1,
+			episode: 1,
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := ParseFilename(c.path)
+			if got.Ambiguous {
+				t.Fatalf("expected non-ambiguous parse for %q, got %+v", c.path, got)
+			}
+			if got.Type != c.typ || got.Title != c.title || got.Year != c.year || got.Season != c.season || got.Episode != c.episode {
+				t.Fatalf("mismatch for %q: got=%+v, want typ=%s title=%q year=%d S%dE%d", c.path, got, c.typ, c.title, c.year, c.season, c.episode)
+			}
+			if c.tmdbID != "" && got.TMDBID != c.tmdbID {
+				t.Fatalf("tmdbID mismatch: got %q want %q", got.TMDBID, c.tmdbID)
+			}
+			if c.imdbID != "" && got.IMDBID != c.imdbID {
+				t.Fatalf("imdbID mismatch: got %q want %q", got.IMDBID, c.imdbID)
+			}
+			if c.altWant != "" {
+				found := false
+				for _, a := range got.AltTitles {
+					if a == c.altWant {
+						found = true
+					}
+				}
+				if !found {
+					t.Fatalf("expected AltTitles to contain %q, got %v", c.altWant, got.AltTitles)
+				}
+			}
+		})
+	}
+}
+
+func TestCleanMediaTitleAndBuildSearchQueries(t *testing.T) {
+	if got := CleanMediaTitle("【电影天堂】流-浪-地-球-2.2023.4K.HDR10+.国语中字"); got != "流浪地球2" {
+		t.Fatalf("CleanMediaTitle unexpected: %q", got)
+	}
+	queries, tmdbID, imdbID := BuildSearchQueries(
+		"盗梦空间.Inception.2010.BluRay",
+		"/movies/盗梦空间 (2010) {tmdb-27205} [imdb-tt1375666].mkv",
+	)
+	if tmdbID != "27205" || imdbID != "tt1375666" {
+		t.Fatalf("unexpected extracted ids: tmdb=%q imdb=%q", tmdbID, imdbID)
+	}
+	wantPrefixes := []string{"盗梦空间 Inception", "盗梦空间", "Inception"}
+	if len(queries) < 3 || !reflect.DeepEqual(queries[:3], wantPrefixes) {
+		t.Fatalf("unexpected BuildSearchQueries order: got %v, want prefix %v", queries, wantPrefixes)
+	}
 }

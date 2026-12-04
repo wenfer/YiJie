@@ -424,3 +424,106 @@ func TestDoubanProviderAndMultiSourceFallback(t *testing.T) {
 		t.Fatalf("unexpected NFO: %+v err=%v", nfo, err)
 	}
 }
+
+type fallbackStubProvider struct {
+	queriesSeen []string
+	yearsSeen   []int
+	detailIDs   []string
+}
+
+func (f *fallbackStubProvider) Name() string { return "tmdb" }
+
+func (f *fallbackStubProvider) Search(_ context.Context, query string, year int, mediaType, _ string) ([]SearchCandidate, error) {
+	f.queriesSeen = append(f.queriesSeen, query)
+	f.yearsSeen = append(f.yearsSeen, year)
+	// Simulate Season 2 year mismatch: only returns result when year == 0 on clean series title "庆余年".
+	if query == "庆余年" && year == 0 {
+		return []SearchCandidate{{
+			ExternalID: "91994",
+			Provider:   "tmdb",
+			MediaType:  mediaType,
+			Title:      "庆余年",
+			Year:       2019,
+		}}, nil
+	}
+	return nil, nil
+}
+
+func (f *fallbackStubProvider) FetchDetail(_ context.Context, externalID, _ string, _, _ int, _ string) (*MetadataDetail, error) {
+	f.detailIDs = append(f.detailIDs, externalID)
+	return &MetadataDetail{
+		ExternalID: externalID,
+		Provider:   "tmdb",
+		Title:      "庆余年",
+		Overview:   "范闲初入京都。",
+		Year:       2019,
+		Rating:     8.0,
+	}, nil
+}
+
+func (f *fallbackStubProvider) DownloadImage(_ context.Context, _ string) ([]byte, error) {
+	return nil, errors.New("no image")
+}
+
+func TestScraperYearRelaxationAndEmbeddedTMDBID(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	libSvc := library.NewService(d.DB, cfg, events)
+
+	tvDir := filepath.Join(tmp, "tv")
+	epDir := filepath.Join(tvDir, "庆余年")
+	_ = os.MkdirAll(epDir, 0o755)
+	_ = os.WriteFile(filepath.Join(epDir, "庆余年.Joy.of.Life.S02E01.2024.4K.mp4"), []byte("video"), 0o644)
+
+	tvLib, _ := libSvc.CreateLibrary(ctx, "TV", library.TypeSeries, []string{tvDir})
+	_, _ = libSvc.ScanLibrary(ctx, tvLib.ID, false)
+
+	var seriesID string
+	if err := d.QueryRow(`SELECT id FROM media_items WHERE type = 'Series' LIMIT 1`).Scan(&seriesID); err != nil {
+		t.Fatal(err)
+	}
+
+	movDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(movDir, 0o755)
+	_ = os.WriteFile(filepath.Join(movDir, "ObfuscatedName {tmdb-27205}.mkv"), []byte("video"), 0o644)
+	movLib, _ := libSvc.CreateLibrary(ctx, "Movies", library.TypeMovie, []string{movDir})
+	movSum, _ := libSvc.ScanLibrary(ctx, movLib.ID, false)
+	movID := movSum.NewItemIDs[0]
+
+	stub := &fallbackStubProvider{}
+	scr := NewService(d.DB, cfg, events, stub)
+	scr.WithSleep(func(context.Context, time.Duration) error { return nil })
+
+	// 1. Series with bilingual + year=2024 triggers alt-title / year-relaxed fallback and finds 庆余年 (2019).
+	if err := scr.ScrapeItem(ctx, seriesID, "", true, false); err != nil {
+		t.Fatalf("ScrapeItem fallback failed: %v (queries=%v years=%v)", err, stub.queriesSeen, stub.yearsSeen)
+	}
+	var gotSeriesTMDB string
+	_ = d.QueryRow(`SELECT tmdb_id FROM media_items WHERE id = ?`, seriesID).Scan(&gotSeriesTMDB)
+	if gotSeriesTMDB != "91994" {
+		t.Fatalf("expected series tmdb_id=91994, got %q", gotSeriesTMDB)
+	}
+
+	// 2. Movie with embedded {tmdb-27205} skips search completely and fetches detail directly by ID.
+	searchCountBefore := len(stub.queriesSeen)
+	if err := scr.ScrapeItem(ctx, movID, "", true, false); err != nil {
+		t.Fatalf("ScrapeItem embedded tmdb failed: %v", err)
+	}
+	if len(stub.queriesSeen) != searchCountBefore {
+		t.Fatalf("expected embedded TMDB ID to skip search, got extra queries: %v", stub.queriesSeen[searchCountBefore:])
+	}
+	if len(stub.detailIDs) < 2 || stub.detailIDs[len(stub.detailIDs)-1] != "27205" {
+		t.Fatalf("expected direct detail fetch for 27205, got %v", stub.detailIDs)
+	}
+}

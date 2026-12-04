@@ -97,15 +97,27 @@ button.primary:active:not(:disabled) {
   background: var(--primary-press);
 }
 
+/* 轻量高亮按钮：表格行内操作使用，避免整页多个实心主按钮抢焦点 */
+button.tinted {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  border-color: transparent;
+}
+
+button.tinted:hover:not(:disabled) {
+  background: rgba(0, 122, 255, 0.20);
+  border-color: transparent;
+}
+
 /* 危险按钮 */
 button.danger {
   background: var(--tag-err-bg);
-  color: var(--danger);
+  color: var(--danger-text);
   border-color: transparent;
 }
 
 button.danger:hover:not(:disabled) {
-  background: rgba(255, 59, 48, 0.2);
+  background: rgba(255, 59, 48, 0.22);
 }
 
 /* 危险实色按钮（删除确认等） */
@@ -113,6 +125,10 @@ button.danger-solid {
   background: var(--danger);
   color: #ffffff;
   border-color: transparent;
+}
+
+button.danger-solid:hover:not(:disabled) {
+  filter: brightness(0.92);
 }
 
 /* 加载态按钮 */
@@ -227,11 +243,17 @@ label > input, label > select, label > textarea {
 
 .stat-val {
   font-size: var(--text-stat);
-  line-height: 36px;
+  line-height: 1.2;
   font-weight: 700;
   margin-top: 4px;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
+}
+
+.stat-sub {
+  margin-top: 4px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 /* ============================================================
@@ -370,6 +392,13 @@ tbody tr:hover {
 .tag.warn{ color: var(--warn-text); background: var(--tag-warn-bg); }
 .tag.err { color: var(--danger-text); background: var(--tag-err-bg); }
 
+@media (prefers-contrast: more) {
+  .tag,
+  .alert {
+    border: 1px solid currentColor;
+  }
+}
+
 /* ============================================================
  * 提示条
  * ============================================================ */
@@ -464,6 +493,14 @@ tbody tr:hover {
   font-size: var(--text-sm);
 }
 
+.empty-state-actions {
+  margin-top: 12px;
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .empty-state svg {
   width: 40px;
   height: 40px;
@@ -493,8 +530,10 @@ tbody tr:hover {
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 12px 16px;
-  background: var(--surface);
+  padding: 10px 12px 10px 16px;
+  background: var(--surface-translucent);
+  backdrop-filter: saturate(1.4) blur(18px);
+  -webkit-backdrop-filter: saturate(1.4) blur(18px);
   border: 1px solid var(--glass-hairline);
   box-shadow: var(--shadow-float);
   border-radius: var(--radius-md);
@@ -502,6 +541,34 @@ tbody tr:hover {
   font-weight: 600;
   color: var(--text);
   animation: toast-in var(--dur-slow) var(--ease-apple) both;
+}
+
+.toast-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast-close {
+  width: 28px;
+  min-width: 28px;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 1rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.toast-close:hover:not(:disabled) {
+  background: var(--surface-muted);
+  color: var(--text);
 }
 
 .toast.leaving {
@@ -598,10 +665,17 @@ tbody tr:hover {
   z-index: 1000;
   background: rgba(15, 23, 42, 0.46);
   backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 20px;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .modal-backdrop {
+    background: rgba(15, 23, 42, 0.72);
+  }
 }
 
 .modal-dialog {
@@ -617,6 +691,17 @@ tbody tr:hover {
   gap: 16px;
   overflow-y: auto;
   animation: modal-in 0.18s var(--ease-apple) both;
+}
+
+.modal-dialog:focus {
+  outline: none;
+}
+
+.confirm-dialog-message {
+  margin: 0;
+  font-size: var(--text-sm);
+  color: var(--text-secondary);
+  line-height: 1.55;
 }
 
 @keyframes modal-in {
@@ -639,9 +724,9 @@ tbody tr:hover {
 
 .modal-title {
   margin: 0;
-  font-size: 18px;
+  font-size: 1.125rem;
   font-weight: 700;
-  line-height: 24px;
+  line-height: 1.35;
   color: var(--text);
 }
 
@@ -652,16 +737,16 @@ tbody tr:hover {
 }
 
 .modal-close {
-  width: 32px;
-  min-width: 32px;
-  height: 32px;
-  min-height: 32px;
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
   padding: 0;
   border-radius: var(--radius-pill);
   border: none;
   background: var(--surface-muted);
   color: var(--text-secondary);
-  font-size: 18px;
+  font-size: 1.125rem;
   line-height: 1;
   display: inline-flex;
   align-items: center;
@@ -676,8 +761,8 @@ tbody tr:hover {
 
 .modal-dialog input:not([type="checkbox"]),
 .modal-dialog select {
-  height: 40px;
-  min-height: 40px;
+  min-height: 2.5rem;
+  height: auto;
 }
 
 .input-action-row {
@@ -691,13 +776,13 @@ tbody tr:hover {
   flex: 1;
   min-width: 0;
   margin-top: 0;
-  height: 40px;
-  min-height: 40px;
+  min-height: 2.5rem;
+  height: auto;
 }
 
 .input-action-row button {
-  height: 40px;
-  min-height: 40px;
+  min-height: 2.5rem;
+  height: auto;
   padding: 0 14px;
   flex-shrink: 0;
   white-space: nowrap;
@@ -706,16 +791,23 @@ tbody tr:hover {
 .modal-footer {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
+  justify-content: flex-end;
+  gap: 10px;
   padding-top: 14px;
   border-top: 1px solid var(--glass-hairline);
 }
 
 .modal-footer button {
-  height: 40px;
-  min-height: 40px;
+  min-height: 2.5rem;
+  height: auto;
   padding: 0 18px;
+}
+
+@media (pointer: coarse) {
+  .modal-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
 }
 
 .segmented-full {
@@ -1032,6 +1124,18 @@ tbody tr:hover {
   transition: background var(--dur-base) var(--ease-apple);
 }
 
+.switch-input::before {
+  content: "";
+  position: absolute;
+  inset: -4px;
+}
+
+@media (pointer: coarse) {
+  .switch-input::before {
+    inset: -10px -4px;
+  }
+}
+
 .switch-input::after {
   content: "";
   position: absolute;
@@ -1229,6 +1333,14 @@ tbody tr:hover {
   flex-shrink: 0;
 }
 
+@media (pointer: coarse) {
+  .path-remove-btn {
+    min-height: 44px;
+    height: auto;
+    padding: 0 14px;
+  }
+}
+
 .path-remove-btn:hover:not(:disabled) {
   background: rgba(255, 59, 48, 0.2);
 }
@@ -1307,7 +1419,7 @@ tbody tr:hover {
 }
 
 .sandbox-pill.warn .sandbox-pill-dot {
-  background: #f59e0b;
+  background: var(--warn);
 }
 
 .sandbox-pill.err .sandbox-pill-dot {
@@ -1340,10 +1452,30 @@ tbody tr:hover {
 
 .page-footnote {
   margin: 12px 4px 0;
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.5;
   color: var(--text-tertiary);
   text-align: center;
+}
+
+.dashboard-health-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+@media (min-width: 640px) {
+  .dashboard-health-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (min-width: 1200px) {
+  .dashboard-health-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 14px;
+  }
 }
 
 .qr-auth-box {

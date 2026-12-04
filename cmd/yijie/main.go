@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -23,6 +24,7 @@ import (
 	"yijie/internal/db"
 	"yijie/internal/jellyfin"
 	"yijie/internal/library"
+	"yijie/internal/livetv"
 	"yijie/internal/organize"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/probe"
@@ -122,6 +124,7 @@ func main() {
 	scrSvc := scraper.NewService(database.DB, cfgMgr, events, nil)
 	pm := pluginmgr.NewManager(database.DB, cfgMgr, events, slog)
 	strmSvc := strm.NewService(database.DB, cfgMgr, pm, libSvc, events)
+	liveTVSvc := livetv.NewService(database.DB, cfgMgr, events)
 	transcodeMgr := transcode.NewManager(database.DB, cfgMgr, events, slog)
 	defer transcodeMgr.ShutdownAll()
 	thumbSvc := thumbs.NewService(database.DB, cfgMgr, transcodeMgr, events)
@@ -131,6 +134,7 @@ func main() {
 
 	jfSrv := jellyfin.NewServer(database.DB, cfgMgr, authSvc, events, slog)
 	jfSrv.SetStrmDeliverer(strmSvc)
+	jfSrv.SetLiveTVService(liveTVSvc)
 	jfSrv.SetTranscodeManager(transcodeMgr)
 	jfSrv.SetThumbnailService(thumbSvc)
 	jfSrv.SetLibraryService(libSvc)
@@ -144,6 +148,7 @@ func main() {
 		Scr:       scrSvc,
 		Plugins:   pm,
 		Strm:      strmSvc,
+		LiveTV:    liveTVSvc,
 		Transcode: transcodeMgr,
 		Thumbs:    thumbSvc,
 		CfgPkg:    cfgPkgSvc,
@@ -157,6 +162,7 @@ func main() {
 		OnLibraryItemsRemoved: func(libID string, items []string) {
 			jfSrv.NotifyLibraryItemsRemoved(libID, items...)
 		},
+		OnAuthorizeQuickConnect: jfSrv.AuthorizeQuickConnect,
 	})
 
 	webHandler := web.Handler()
@@ -188,21 +194,31 @@ func main() {
 	// Clear abandoned playback sessions left from an unclean shutdown, then maintain watch/strm/session lifecycle cleanly.
 	jfSrv.ReapStalePlaybackSessions(context.Background(), jellyfin.DefaultPlaybackSessionIdleTimeout)
 
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
+	// Independent non-blocking periodic schedulers (each guarded against overlapping runs).
+	startPeriodicLoop(ctx, 10*time.Second, func() {
+		_, _ = orgSvc.PollOnce(ctx)
+	})
+	startPeriodicLoop(ctx, 15*time.Second, func() {
+		_ = strmSvc.RunScheduledTasks(ctx, time.Now().UTC())
+	})
+	startPeriodicLoop(ctx, 60*time.Second, func() {
+		libSvc.RunScheduledScans(ctx, time.Now().UTC(), func(libID string, sum *library.ScanSummary) {
+			if sum == nil {
 				return
-			case <-ticker.C:
-				_, _ = orgSvc.PollOnce(ctx)
-				_ = strmSvc.RunScheduledTasks(ctx, time.Now().UTC())
-				transcodeMgr.PruneIdle(10 * time.Minute)
-				jfSrv.ReapStalePlaybackSessions(ctx, jellyfin.DefaultPlaybackSessionIdleTimeout)
 			}
-		}
-	}()
+			if len(sum.NewItemIDs) > 0 {
+				admSrv.TriggerAutoScrape(sum.NewItemIDs)
+			}
+			jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
+		})
+	})
+	startPeriodicLoop(ctx, 30*time.Second, func() {
+		transcodeMgr.PruneIdle(10 * time.Minute)
+		jfSrv.ReapStalePlaybackSessions(ctx, jellyfin.DefaultPlaybackSessionIdleTimeout)
+	})
+	startPeriodicLoop(ctx, 60*time.Second, func() {
+		_ = liveTVSvc.RunScheduledSyncs(ctx, time.Now().UTC())
+	})
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -224,6 +240,27 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+}
+
+func startPeriodicLoop(ctx context.Context, interval time.Duration, fn func()) {
+	go func() {
+		var running atomic.Bool
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				if running.CompareAndSwap(false, true) {
+					go func() {
+						defer running.Store(false)
+						fn()
+					}()
+				}
+			}
+		}
+	}()
 }
 
 func envOrDefault(k, def string) string {

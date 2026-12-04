@@ -103,3 +103,46 @@ func TestUpgradePreBackupBlocksAndAutoRollbackFR55(t *testing.T) {
 		t.Fatalf("expected verified backup listed in bakDir, got %+v err=%v", list, err)
 	}
 }
+
+func TestScheduleAndApplyPendingRestoreOnStartup(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "yijie.db")
+	bakDir := filepath.Join(tmp, "backups")
+	if err := os.MkdirAll(bakDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	d, err := OpenWithBackupDir(dbPath, bakDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO users(id, username, password_hash, role, disabled, created_at, updated_at) VALUES('u1', 'keep_me', 'h', 'admin', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	bakName := "good-snap.db"
+	if err := d.ConsistentBackup(context.Background(), filepath.Join(bakDir, bakName)); err != nil {
+		t.Fatal(err)
+	}
+	// Mutate current DB after snapshot
+	if _, err := d.Exec(`DELETE FROM users WHERE id = 'u1'`); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.Close()
+
+	if err := SchedulePendingRestore(bakDir, bakName); err != nil {
+		t.Fatalf("SchedulePendingRestore failed: %v", err)
+	}
+	reopened, err := OpenWithBackupDir(dbPath, bakDir)
+	if err != nil {
+		t.Fatalf("OpenWithBackupDir with pending restore failed: %v", err)
+	}
+	defer reopened.Close()
+
+	var uname string
+	if err := reopened.QueryRow(`SELECT username FROM users WHERE id = 'u1'`).Scan(&uname); err != nil || uname != "keep_me" {
+		t.Fatalf("expected restored user 'keep_me', got %q err=%v", uname, err)
+	}
+	if _, err := os.Stat(filepath.Join(bakDir, pendingRestoreMarker)); !os.IsNotExist(err) {
+		t.Fatalf("expected pending restore marker removed, stat err=%v", err)
+	}
+}

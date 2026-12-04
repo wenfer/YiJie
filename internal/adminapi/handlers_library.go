@@ -1,0 +1,527 @@
+package adminapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"yijie/internal/library"
+	"yijie/internal/scraper"
+	"yijie/internal/telemetry"
+	"yijie/internal/thumbs"
+)
+
+func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
+	list, err := s.lib.ListLibraries(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name             string              `json:"name"`
+		Type             library.LibraryType `json:"type"`
+		Paths            []string            `json:"paths"`
+		ScanIntervalMins *int                `json:"scan_interval_mins"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	lib, err := s.lib.CreateLibrary(r.Context(), req.Name, req.Type, req.Paths)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.ScanIntervalMins != nil {
+		if err := s.lib.SetScanInterval(r.Context(), lib.ID, *req.ScanIntervalMins); err == nil {
+			lib.ScanIntervalMins = *req.ScanIntervalMins
+		}
+	}
+	writeJSON(w, http.StatusCreated, lib)
+}
+
+func (s *Server) handleUpdateLibrary(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name             string   `json:"name"`
+		Paths            []string `json:"paths"`
+		ScanIntervalMins *int     `json:"scan_interval_mins"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	id := r.PathValue("id")
+	if err := s.lib.UpdateLibrary(r.Context(), id, req.Name, req.Paths); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.ScanIntervalMins != nil {
+		if err := s.lib.SetScanInterval(r.Context(), id, *req.ScanIntervalMins); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
+	if err := s.lib.DeleteLibrary(r.Context(), r.PathValue("id")); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleScrapeLibrary(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
+	if s.scr == nil {
+		writeErr(w, http.StatusNotImplemented, "刮削服务未挂载")
+		return
+	}
+	jobID, err := s.tasks.Start(context.Background(), "scrape:"+id, "library_scrape", func(ctx context.Context, update func(string)) error {
+		update("正在批量刮削媒体库")
+		s.scr.ResumeAutoScrape()
+		rows, qErr := s.db.QueryContext(ctx, `
+			SELECT id FROM media_items
+			WHERE library_id = ? AND type IN ('Movie','Series','Video') AND (scrape_status != 'completed' OR ? = 1)
+			ORDER BY created_at DESC
+		`, id, func() int {
+			if force {
+				return 1
+			}
+			return 0
+		}())
+		if qErr != nil {
+			return qErr
+		}
+		var itemIDs []string
+		for rows.Next() {
+			var itemID string
+			if rows.Scan(&itemID) == nil {
+				itemIDs = append(itemIDs, itemID)
+			}
+		}
+		_ = rows.Close()
+		for i, itemID := range itemIDs {
+			if ctx.Err() != nil || s.scr.IsAutoScrapeStopped() {
+				break
+			}
+			update(fmt.Sprintf("正在刮削 %d / %d", i+1, len(itemIDs)))
+			_ = s.scr.ScrapeItem(ctx, itemID, "", force, false)
+		}
+		if s.onLibraryChanged != nil {
+			s.onLibraryChanged(id, itemIDs)
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": jobID})
+}
+
+func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	full := r.URL.Query().Get("full") == "true"
+	jobID, err := s.tasks.Start(context.Background(), "scan:"+id, "library_scan", func(ctx context.Context, update func(string)) error {
+		update("正在扫描媒体库")
+		sum, err := s.lib.ScanLibrary(ctx, id, full)
+		if err == nil && sum != nil {
+			if len(sum.NewItemIDs) > 0 {
+				s.TriggerAutoScrape(sum.NewItemIDs)
+			}
+			if s.onLibraryChanged != nil {
+				s.onLibraryChanged(id, sum.NewItemIDs)
+			}
+		}
+		return err
+	})
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"job_id": jobID})
+}
+
+func (s *Server) handleCleanupMissing(w http.ResponseWriter, r *http.Request) {
+	n, err := s.lib.CleanupMissing(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int64{"removed": n})
+}
+
+func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	libID := q.Get("library_id")
+	typ := q.Get("type")
+	missing := q.Get("missing")
+	search := strings.TrimSpace(q.Get("q"))
+	paged := q.Get("paged") == "1" || q.Get("paged") == "true"
+
+	limit := 200
+	if paged {
+		limit = 50
+	}
+	if rawLim := strings.TrimSpace(q.Get("limit")); rawLim != "" {
+		if v, err := strconv.Atoi(rawLim); err == nil {
+			if v < 1 {
+				v = 1
+			} else if v > 500 {
+				v = 500
+			}
+			limit = v
+		}
+	}
+	offset := 0
+	if rawOff := strings.TrimSpace(q.Get("offset")); rawOff != "" {
+		if v, err := strconv.Atoi(rawOff); err == nil && v >= 0 {
+			offset = v
+		}
+	}
+
+	where := []string{"1=1"}
+	args := []any{}
+	if libID != "" {
+		where = append(where, "library_id = ?")
+		args = append(args, libID)
+	}
+	if typ != "" {
+		where = append(where, "type = ?")
+		args = append(args, typ)
+	} else {
+		where = append(where, "type IN ('Movie','Series','Video')")
+	}
+	if missing == "1" || missing == "true" {
+		where = append(where, "missing = 1")
+	}
+	if search != "" {
+		where = append(where, "(title LIKE ? OR original_title LIKE ?)")
+		args = append(args, "%"+search+"%", "%"+search+"%")
+	}
+
+	whereSQL := strings.Join(where, " AND ")
+	var total int
+	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*) FROM media_items WHERE `+whereSQL, args...).Scan(&total); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	queryArgs := append(append([]any{}, args...), limit, offset)
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, library_id, type, title, original_title, overview, COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
+		       runtime_ticks, tmdb_id, poster_path, scrape_status, scrape_error, missing, created_at, updated_at
+		FROM media_items
+		WHERE `+whereSQL+`
+		ORDER BY created_at DESC LIMIT ? OFFSET ?
+	`, queryArgs...)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	out := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, lid, ityp, title, orig, overview, tmdbID, poster, scStat, scErr, cat, uat string
+		var year, sea, ep, miss int
+		var ticks int64
+		if rows.Scan(&id, &lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &poster, &scStat, &scErr, &miss, &cat, &uat) == nil {
+			out = append(out, map[string]any{
+				"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig,
+				"overview": overview, "year": year, "season_number": sea, "episode_number": ep,
+				"runtime_ticks": ticks, "tmdb_id": tmdbID, "has_poster": poster != "",
+				"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
+				"created_at": cat, "updated_at": uat,
+			})
+		}
+	}
+	w.Header().Set("X-Total-Count", strconv.Itoa(total))
+	if paged {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":  out,
+			"total":  total,
+			"limit":  limit,
+			"offset": offset,
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	var (
+		lid, ityp, title, orig, overview, tmdbID, doubanID, imdbID, genresJSON, lockedJSON, nfoPath, poster, backdrop, scStat, scErr, cat, uat string
+		year, sea, ep, miss                                                                                                                   int
+		ticks                                                                                                                                 int64
+	)
+	err := s.db.QueryRowContext(r.Context(), `
+		SELECT library_id, type, title, original_title, overview, COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
+		       runtime_ticks, tmdb_id, COALESCE(douban_id,''), imdb_id, genres_json, locked_fields_json, nfo_path, poster_path, COALESCE(backdrop_path,''), scrape_status, scrape_error, missing, created_at, updated_at
+		FROM media_items WHERE id = ?
+	`, id).Scan(&lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &doubanID, &imdbID, &genresJSON, &lockedJSON, &nfoPath, &poster, &backdrop, &scStat, &scErr, &miss, &cat, &uat)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "条目不存在")
+		return
+	}
+
+	var genres, locked []string
+	_ = json.Unmarshal([]byte(genresJSON), &genres)
+	_ = json.Unmarshal([]byte(lockedJSON), &locked)
+
+	sources := []map[string]any{}
+	sRows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, file_path, kind, strm_target, container, video_codec, audio_codec, width, height, size_bytes, probe_status, probe_error, missing
+		FROM media_sources WHERE item_id = ?
+	`, id)
+	if err == nil {
+		for sRows.Next() {
+			var sid, fp, kind, st, cont, vc, ac, ps, pe string
+			var wPx, hPx, sMiss int
+			var sz int64
+			if sRows.Scan(&sid, &fp, &kind, &st, &cont, &vc, &ac, &wPx, &hPx, &sz, &ps, &pe, &sMiss) == nil {
+				sources = append(sources, map[string]any{
+					"id": sid, "file_path": fp, "kind": kind, "strm_target": telemetry.RedactURL(st),
+					"container": cont, "video_codec": vc, "audio_codec": ac, "width": wPx, "height": hPx,
+					"size_bytes": sz, "probe_status": ps, "probe_error": pe, "missing": sMiss != 0,
+				})
+			}
+		}
+		_ = sRows.Close()
+	}
+
+	subtitles := []map[string]any{}
+	subRows, _ := s.db.QueryContext(r.Context(), `SELECT id, source_id, stream_index, file_path, language, title, codec FROM external_subtitles WHERE item_id = ? ORDER BY stream_index ASC`, id)
+	if subRows != nil {
+		for subRows.Next() {
+			var subID, subSrcID, sfp, slang, stitle, scodec string
+			var sidx int
+			if subRows.Scan(&subID, &subSrcID, &sidx, &sfp, &slang, &stitle, &scodec) == nil {
+				subtitles = append(subtitles, map[string]any{
+					"id": subID, "source_id": subSrcID, "stream_index": sidx, "file_path": sfp,
+					"language": slang, "title": stitle, "codec": scodec,
+				})
+			}
+		}
+		_ = subRows.Close()
+	}
+
+	var thumbsList []thumbs.ThumbnailRecord
+	if s.thumbs != nil {
+		thumbsList, _ = s.thumbs.ListThumbnails(r.Context(), id, "")
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig,
+		"overview": overview, "year": year, "season_number": sea, "episode_number": ep,
+		"runtime_ticks": ticks, "tmdb_id": tmdbID, "douban_id": doubanID, "imdb_id": imdbID, "genres": genres,
+		"locked_fields": locked, "nfo_path": nfoPath, "has_poster": poster != "", "has_backdrop": backdrop != "",
+		"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
+		"sources": sources, "subtitles": subtitles, "thumbnails": thumbsList, "created_at": cat, "updated_at": uat,
+	})
+}
+
+func (s *Server) handleReprobeItem(w http.ResponseWriter, r *http.Request) {
+	if s.lib == nil {
+		writeErr(w, http.StatusNotImplemented, "媒体库服务未启用")
+		return
+	}
+	n, err := s.lib.ReprobeItem(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"probed": n})
+}
+
+func (s *Server) handleListItemThumbnails(w http.ResponseWriter, r *http.Request) {
+	if s.thumbs == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
+	list, err := s.thumbs.ListThumbnails(r.Context(), r.PathValue("id"), r.URL.Query().Get("kind"))
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleGenerateItemThumbnails(w http.ResponseWriter, r *http.Request) {
+	if s.thumbs == nil {
+		writeErr(w, http.StatusNotImplemented, "预览图服务未启用")
+		return
+	}
+	var req struct {
+		Kind        string `json:"kind"`
+		IntervalSec int    `json:"interval_sec"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	list, err := s.thumbs.GenerateItemThumbnails(r.Context(), r.PathValue("id"), req.Kind, req.IntervalSec)
+	if err != nil {
+		code := http.StatusBadRequest
+		if errors.Is(err, thumbs.ErrThrottledByPlayback) {
+			code = http.StatusTooManyRequests
+		}
+		writeErr(w, code, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleDeleteAdminItem(w http.ResponseWriter, r *http.Request) {
+	if s.lib == nil {
+		writeErr(w, http.StatusNotImplemented, "媒体库服务未启用")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少条目 ID")
+		return
+	}
+	q := r.URL.Query()
+	deleteFiles := parseAdminBoolDefault(q.Get("delete_files"), true)
+	deleteFolder := parseAdminBoolDefault(q.Get("delete_folder"), true)
+
+	if s.transcode != nil {
+		s.transcode.StopByItemID(id)
+	}
+	res, err := s.lib.DeleteItem(r.Context(), id, library.DeleteOptions{
+		DeleteFiles:  deleteFiles,
+		DeleteFolder: deleteFolder,
+	})
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "媒体条目不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if res != nil {
+		if s.onLibraryItemsRemoved != nil {
+			s.onLibraryItemsRemoved(res.LibraryID, res.DeletedItemIDs)
+		} else if s.onLibraryChanged != nil {
+			s.onLibraryChanged(res.LibraryID, nil)
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func parseAdminBoolDefault(raw string, def bool) bool {
+	if raw = strings.TrimSpace(raw); raw != "" {
+		if b, err := strconv.ParseBool(raw); err == nil {
+			return b
+		}
+	}
+	return def
+}
+
+func (s *Server) handleEditItemMetadata(w http.ResponseWriter, r *http.Request) {
+	var edit scraper.EditableMetadata
+	if err := json.NewDecoder(r.Body).Decode(&edit); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.scr.EditMetadata(r.Context(), r.PathValue("id"), edit); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleScrapeItem(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ExternalID      string `json:"external_id"`
+		Provider        string `json:"provider"`
+		ForceRemote     bool   `json:"force_remote"`
+		OverwriteLocked bool   `json:"overwrite_locked"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if err := s.scr.ScrapeItemWithProvider(r.Context(), r.PathValue("id"), req.ExternalID, req.Provider, req.ForceRemote || req.ExternalID != "", req.OverwriteLocked); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleScrapeSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	mediaType := r.URL.Query().Get("type")
+	provider := r.URL.Query().Get("provider")
+	cands, err := s.scr.SearchWithProvider(r.Context(), q, 0, mediaType, provider)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, cands)
+}
+
+func (s *Server) handleScrapeTest(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Provider       string `json:"provider"`
+		Query          string `json:"query"`
+		ScrapeProxyURL string `json:"scrape_proxy_url"`
+		TMDBAPIKey     string `json:"tmdb_api_key"`
+		TMDBBaseURL    string `json:"tmdb_base_url"`
+		DoubanCookie   string `json:"douban_cookie"`
+		DoubanBaseURL  string `json:"douban_base_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	cfgSnap := s.cfg.Get()
+	if strings.TrimSpace(req.ScrapeProxyURL) != "" {
+		cfgSnap.ScrapeProxyURL = strings.TrimSpace(req.ScrapeProxyURL)
+	}
+	if strings.TrimSpace(req.TMDBAPIKey) != "" && req.TMDBAPIKey != "********" {
+		cfgSnap.TMDBAPIKey = strings.TrimSpace(req.TMDBAPIKey)
+	}
+	if strings.TrimSpace(req.TMDBBaseURL) != "" {
+		cfgSnap.TMDBBaseURL = strings.TrimSpace(req.TMDBBaseURL)
+	}
+	if strings.TrimSpace(req.DoubanCookie) != "" && req.DoubanCookie != "********" {
+		cfgSnap.DoubanCookie = strings.TrimSpace(req.DoubanCookie)
+	}
+	if strings.TrimSpace(req.DoubanBaseURL) != "" {
+		cfgSnap.DoubanBaseURL = strings.TrimSpace(req.DoubanBaseURL)
+	}
+	start := time.Now()
+	cands, err := scraper.TestProvider(r.Context(), cfgSnap, req.Provider, req.Query)
+	latency := time.Since(start).Milliseconds()
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	sampleTitle, sampleID := "", ""
+	if len(cands) > 0 {
+		sampleTitle = cands[0].Title
+		sampleID = cands[0].ExternalID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"provider":     strings.ToLower(strings.TrimSpace(req.Provider)),
+		"count":        len(cands),
+		"sample_title": sampleTitle,
+		"sample_id":    sampleID,
+		"latency_ms":   latency,
+	})
+}
+
+// --- Watch & Organize ---
+

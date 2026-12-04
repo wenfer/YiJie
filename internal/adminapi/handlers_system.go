@@ -1,0 +1,752 @@
+package adminapi
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"yijie/internal/auth"
+	"yijie/internal/cfgpkg"
+	"yijie/internal/config"
+	"yijie/internal/db"
+	"yijie/internal/library"
+	"yijie/internal/probe"
+	"yijie/internal/transcode"
+)
+
+func (s *Server) handleListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.auth.ListUsers(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, users)
+}
+
+func (s *Server) handleCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req auth.CreateUserInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	u, err := s.auth.CreateUserWithOptions(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, u)
+}
+
+func (s *Server) handleUpdateUser(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	var req auth.UpdateUserAuthzInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if cur := currentAdminSession(r); cur != nil && cur.User.ID == targetID {
+		if req.RoleID != nil && strings.TrimSpace(*req.RoleID) != "" && *req.RoleID != cur.User.RoleID {
+			writeErr(w, http.StatusBadRequest, "不能修改当前登录账号的角色")
+			return
+		}
+	}
+	u, err := s.auth.UpdateUserAuthz(r.Context(), targetID, req)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, u)
+}
+
+func (s *Server) handleSetUserDeletePermission(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		CanDelete bool `json:"can_delete"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.auth.SetUserCanDelete(r.Context(), r.PathValue("id"), req.CanDelete); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true, "can_delete": req.CanDelete})
+}
+
+func (s *Server) handleChangeUserPassword(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.auth.ChangePassword(r.Context(), r.PathValue("id"), req.Password); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDisableUser(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	var req struct {
+		Disabled bool `json:"disabled"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Disabled {
+		if cur := currentAdminSession(r); cur != nil && cur.User.ID == targetID {
+			writeErr(w, http.StatusBadRequest, "不能删除或禁用当前登录的管理员账号")
+			return
+		}
+	}
+	if err := s.auth.SetUserDisabled(r.Context(), targetID, req.Disabled); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleDeleteUser(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	if cur := currentAdminSession(r); cur != nil && cur.User.ID == targetID {
+		writeErr(w, http.StatusBadRequest, "不能删除或禁用当前登录的管理员账号")
+		return
+	}
+	if err := s.auth.DeleteUser(r.Context(), targetID); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleRevokeUserSessions(w http.ResponseWriter, r *http.Request) {
+	targetID := r.PathValue("id")
+	if err := s.auth.RevokeAllUserTokens(r.Context(), targetID); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListDevices(w http.ResponseWriter, r *http.Request) {
+	list, err := s.auth.ListActiveTokens(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
+	if err := s.auth.RevokeTokenByID(r.Context(), r.PathValue("tokenId")); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAuthorizeQuickConnect(w http.ResponseWriter, r *http.Request) {
+	if s.onAuthorizeQuickConnect == nil {
+		writeErr(w, http.StatusNotImplemented, "QuickConnect 未挂载")
+		return
+	}
+	var req struct {
+		Code   string `json:"code"`
+		UserID string `json:"user_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	uid := strings.TrimSpace(req.UserID)
+	if uid == "" {
+		if cur := currentAdminSession(r); cur != nil {
+			uid = cur.User.ID
+		}
+	}
+	if err := s.onAuthorizeQuickConnect(req.Code, uid); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// --- System Probe, Settings, Tasks, Logs, Backup, ContractTest ---
+
+func (s *Server) handleGetProbe(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.probeData)
+}
+
+func (s *Server) handleRunProbe(w http.ResponseWriter, r *http.Request) {
+	c := s.cfg.Get()
+	s.probeData = probe.DetectSystem(r.Context(), c.FFprobePath, c.FFmpegPath)
+	writeJSON(w, http.StatusOK, s.probeData)
+}
+
+func (s *Server) handleTranscodeBenchmark(w http.ResponseWriter, r *http.Request) {
+	c := s.cfg.Get()
+	var req struct {
+		Backend    string `json:"backend"`
+		DevicePath string `json:"device_path"`
+		Preset     string `json:"preset"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Backend == "" {
+		req.Backend = c.TranscodeBackend
+	}
+	if req.DevicePath == "" {
+		req.DevicePath = c.TranscodeDevice
+	}
+	if req.Preset == "" {
+		req.Preset = c.TranscodePreset
+	}
+	res := probe.RunHardwareBenchmark(r.Context(), c.FFmpegPath, req.Backend, req.DevicePath, req.Preset)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListTranscodeSessions(w http.ResponseWriter, r *http.Request) {
+	out := []transcode.SessionInfo{}
+	if s.transcode != nil {
+		out = s.transcode.ListActive()
+	}
+	// Also append recent stopped/failed DB sessions not already in memory.
+	seen := make(map[string]bool, len(out))
+	for _, x := range out {
+		seen[x.ID] = true
+	}
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, play_session_id, user_id, item_id, media_source_id, format, requested_backend, actual_backend, fallback_reason, bitrate, start_ticks, subtitle_method, status, temp_dir, started_at
+		FROM transcode_sessions ORDER BY started_at DESC LIMIT 30
+	`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var x transcode.SessionInfo
+			if rows.Scan(&x.ID, &x.PlaySessionID, &x.UserID, &x.ItemID, &x.MediaSourceID, &x.Format, &x.RequestedBackend, &x.ActualBackend, &x.FallbackReason, &x.Bitrate, &x.StartTicks, &x.SubtitleMethod, &x.Status, &x.TempDir, &x.StartedAt) == nil {
+				if !seen[x.ID] {
+					out = append(out, x)
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleStopTranscodeSession(w http.ResponseWriter, r *http.Request) {
+	if s.transcode == nil {
+		writeErr(w, http.StatusNotImplemented, "转码服务未启用")
+		return
+	}
+	ok := s.transcode.StopSession(r.PathValue("id"))
+	writeJSON(w, http.StatusOK, map[string]bool{"stopped": ok})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	c := s.cfg.Get()
+	// SEC-02: mask TMDB API key & Douban cookie in GET response.
+	maskedKey := ""
+	if c.TMDBAPIKey != "" {
+		maskedKey = "********"
+	}
+	maskedDoubanCookie := ""
+	if c.DoubanCookie != "" {
+		maskedDoubanCookie = "********"
+	}
+	primaryProv := c.ScrapePrimaryProvider
+	if primaryProv == "" {
+		primaryProv = "tmdb"
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"server_id":                      c.ServerID,
+		"server_name":                    c.ServerName,
+		"language":                       c.Language,
+		"media_dirs":                     nonNilStrings(c.MediaDirs),
+		"enable_udp_discovery":           c.EnableUDPDiscovery,
+		"enable_quick_connect":           c.EnableQuickConnect,
+		"scrape_primary_provider":        primaryProv,
+		"scrape_fallback_enabled":        c.ScrapeFallbackEnabled,
+		"scrape_proxy_url":               c.ScrapeProxyURL,
+		"enable_tmdb":                    c.EnableTMDB,
+		"has_tmdb_api_key":               c.TMDBAPIKey != "",
+		"tmdb_api_key_masked":            maskedKey,
+		"tmdb_base_url":                  c.TMDBBaseURL,
+		"tmdb_image_base_url":            c.TMDBImageBaseURL,
+		"enable_douban":                  c.EnableDouban,
+		"has_douban_cookie":              c.DoubanCookie != "",
+		"douban_cookie_masked":           maskedDoubanCookie,
+		"douban_base_url":                c.DoubanBaseURL,
+		"metadata_languages":             c.MetadataLanguages,
+		"min_free_space_mb":        c.MinFreeSpaceMB,
+		"watch_stable_seconds":     c.WatchStableSeconds,
+		"watch_min_size_mb":        c.WatchMinSizeMB,
+		"direct_link_max_ttl_sec":  c.DirectLinkMaxTTLSec,
+		"plugin_timeout_sec":       c.PluginTimeoutSec,
+		"login_max_failures":       c.LoginMaxFailures,
+		"login_lock_minutes":       c.LoginLockMinutes,
+		"admin_session_days":       c.AdminSessionDays,
+		"played_threshold_pct":     c.PlayedThresholdPct,
+		"resume_min_pct":           c.ResumeMinPct,
+		"resume_min_rem_minutes":   c.ResumeMinRemMinutes,
+		"log_level":                c.LogLevel,
+		"telemetry_retention_days": c.TelemetryRetention,
+		"trusted_proxies":          c.TrustedProxies,
+		"allowed_lan_hosts":        c.AllowedLANHosts,
+		"enable_transcoding":              c.EnableTranscoding,
+		"enable_adaptive_transcoding":     c.EnableAdaptiveTranscoding,
+		"enable_experimental_hw_backends": c.EnableExperimentalHWBackends,
+		"transcode_backend":              c.TranscodeBackend,
+		"transcode_device":         c.TranscodeDevice,
+		"transcode_format":         c.TranscodeFormat,
+		"transcode_preset":         c.TranscodePreset,
+		"transcode_max_concurrent": c.TranscodeMaxConcurrent,
+		"transcode_throttle_secs":  c.TranscodeThrottleSecs,
+		"transcode_min_free_mb":    c.TranscodeMinFreeMB,
+		"enable_preview_thumbnails": c.EnablePreviewThumbnails,
+		"config_dir":               s.cfg.ConfigDir(),
+		"data_dir":                 s.cfg.DataDir(),
+		"backups_dir":              s.cfg.BackupsDir(),
+		"transcode_dir":            s.cfg.TranscodeDir(),
+		"app_name":                 config.AppName,
+		"app_version":              config.AppVersion,
+		"git_commit":               config.GitCommit,
+		"build_time":               config.BuildTime,
+		"jellyfin_version":         config.JellyfinVer,
+		"sandbox_status":           s.plugins.SandboxReport(),
+	})
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		ServerName              *string   `json:"server_name"`
+		Language                *string   `json:"language"`
+		MediaDirs               *[]string `json:"media_dirs"`
+		EnableUDPDiscovery      *bool     `json:"enable_udp_discovery"`
+		EnableQuickConnect      *bool     `json:"enable_quick_connect"`
+		TrustedProxies          *[]string `json:"trusted_proxies"`
+		AllowedLANHosts         *[]string `json:"allowed_lan_hosts"`
+		ScrapePrimaryProvider   *string   `json:"scrape_primary_provider"`
+		ScrapeFallbackEnabled   *bool     `json:"scrape_fallback_enabled"`
+		ScrapeProxyURL          *string   `json:"scrape_proxy_url"`
+		EnableTMDB              *bool     `json:"enable_tmdb"`
+		TMDBAPIKey              *string   `json:"tmdb_api_key"`
+		TMDBBaseURL             *string   `json:"tmdb_base_url"`
+		TMDBImageBaseURL        *string   `json:"tmdb_image_base_url"`
+		EnableDouban            *bool     `json:"enable_douban"`
+		DoubanCookie            *string   `json:"douban_cookie"`
+		DoubanBaseURL           *string   `json:"douban_base_url"`
+		MetadataLanguages       []string `json:"metadata_languages"`
+		MinFreeSpaceMB          *int64   `json:"min_free_space_mb"`
+		WatchStableSeconds      *int     `json:"watch_stable_seconds"`
+		WatchMinSizeMB          *int64   `json:"watch_min_size_mb"`
+		DirectLinkMaxTTLSec     *int     `json:"direct_link_max_ttl_sec"`
+		PluginTimeoutSec        *int     `json:"plugin_timeout_sec"`
+		LogLevel                *string  `json:"log_level"`
+		PlayedThresholdPct      *float64 `json:"played_threshold_pct"`
+		ResumeMinPct            *float64 `json:"resume_min_pct"`
+		EnableTranscoding            *bool    `json:"enable_transcoding"`
+		EnableAdaptiveTranscoding    *bool    `json:"enable_adaptive_transcoding"`
+		EnableExperimentalHWBackends *bool    `json:"enable_experimental_hw_backends"`
+		TranscodeBackend             *string  `json:"transcode_backend"`
+		TranscodeDevice         *string  `json:"transcode_device"`
+		TranscodeFormat         *string  `json:"transcode_format"`
+		TranscodePreset         *string  `json:"transcode_preset"`
+		TranscodeMaxConcurrent  *int     `json:"transcode_max_concurrent"`
+		TranscodeThrottleSecs   *int     `json:"transcode_throttle_secs"`
+		TranscodeMinFreeMB      *int64   `json:"transcode_min_free_mb"`
+		EnablePreviewThumbnails *bool    `json:"enable_preview_thumbnails"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	err := s.cfg.Update(func(c *config.Config) error {
+		if req.ServerName != nil && strings.TrimSpace(*req.ServerName) != "" {
+			c.ServerName = strings.TrimSpace(*req.ServerName)
+		}
+		if req.Language != nil && *req.Language != "" {
+			c.Language = *req.Language
+		}
+		if req.MediaDirs != nil {
+			dirs := normalizeMediaDirs(*req.MediaDirs, "")
+			for _, d := range dirs {
+				if err := library.ValidateDirAccessible(d, false); err != nil {
+					return err
+				}
+			}
+			c.MediaDirs = dirs
+		}
+		if req.EnableUDPDiscovery != nil {
+			c.EnableUDPDiscovery = *req.EnableUDPDiscovery
+		}
+		if req.EnableQuickConnect != nil {
+			c.EnableQuickConnect = *req.EnableQuickConnect
+		}
+		if req.TrustedProxies != nil {
+			c.TrustedProxies = normalizeStringSlice(*req.TrustedProxies)
+		}
+		if req.AllowedLANHosts != nil {
+			c.AllowedLANHosts = normalizeStringSlice(*req.AllowedLANHosts)
+		}
+		if req.ScrapePrimaryProvider != nil && strings.TrimSpace(*req.ScrapePrimaryProvider) != "" {
+			sp := strings.ToLower(strings.TrimSpace(*req.ScrapePrimaryProvider))
+			if sp != "tmdb" && sp != "douban" {
+				return fmt.Errorf("不支持的主刮削源: %s", sp)
+			}
+			c.ScrapePrimaryProvider = sp
+		}
+		if req.ScrapeFallbackEnabled != nil {
+			c.ScrapeFallbackEnabled = *req.ScrapeFallbackEnabled
+		}
+		if req.ScrapeProxyURL != nil {
+			c.ScrapeProxyURL = strings.TrimSpace(*req.ScrapeProxyURL)
+		}
+		if req.EnableTMDB != nil {
+			c.EnableTMDB = *req.EnableTMDB
+		}
+		if req.TMDBAPIKey != nil && *req.TMDBAPIKey != "********" {
+			c.TMDBAPIKey = strings.TrimSpace(*req.TMDBAPIKey)
+			s.scr.ResumeAutoScrape()
+		}
+		if req.TMDBBaseURL != nil {
+			c.TMDBBaseURL = strings.TrimSpace(*req.TMDBBaseURL)
+		}
+		if req.TMDBImageBaseURL != nil {
+			c.TMDBImageBaseURL = strings.TrimSpace(*req.TMDBImageBaseURL)
+		}
+		if req.EnableDouban != nil {
+			c.EnableDouban = *req.EnableDouban
+		}
+		if req.DoubanCookie != nil && *req.DoubanCookie != "********" {
+			c.DoubanCookie = strings.TrimSpace(*req.DoubanCookie)
+			s.scr.ResumeAutoScrape()
+		}
+		if req.DoubanBaseURL != nil {
+			c.DoubanBaseURL = strings.TrimSpace(*req.DoubanBaseURL)
+		}
+		if len(req.MetadataLanguages) > 0 {
+			c.MetadataLanguages = req.MetadataLanguages
+		}
+		if req.MinFreeSpaceMB != nil && *req.MinFreeSpaceMB > 0 {
+			c.MinFreeSpaceMB = *req.MinFreeSpaceMB
+		}
+		if req.WatchStableSeconds != nil && *req.WatchStableSeconds > 0 {
+			c.WatchStableSeconds = *req.WatchStableSeconds
+		}
+		if req.WatchMinSizeMB != nil && *req.WatchMinSizeMB >= 0 {
+			c.WatchMinSizeMB = *req.WatchMinSizeMB
+		}
+		if req.DirectLinkMaxTTLSec != nil && *req.DirectLinkMaxTTLSec > 0 {
+			c.DirectLinkMaxTTLSec = *req.DirectLinkMaxTTLSec
+		}
+		if req.PluginTimeoutSec != nil && *req.PluginTimeoutSec > 0 {
+			c.PluginTimeoutSec = *req.PluginTimeoutSec
+		}
+		if req.LogLevel != nil {
+			c.LogLevel = *req.LogLevel
+			if s.logger != nil {
+				s.logger.SetLevel(*req.LogLevel)
+			}
+		}
+		if req.PlayedThresholdPct != nil && *req.PlayedThresholdPct > 0 && *req.PlayedThresholdPct <= 100 {
+			c.PlayedThresholdPct = *req.PlayedThresholdPct
+		}
+		if req.ResumeMinPct != nil && *req.ResumeMinPct >= 0 && *req.ResumeMinPct < 100 {
+			c.ResumeMinPct = *req.ResumeMinPct
+		}
+		if req.EnableTranscoding != nil {
+			c.EnableTranscoding = *req.EnableTranscoding
+		}
+		if req.EnableAdaptiveTranscoding != nil {
+			c.EnableAdaptiveTranscoding = *req.EnableAdaptiveTranscoding
+		}
+		if req.EnableExperimentalHWBackends != nil {
+			c.EnableExperimentalHWBackends = *req.EnableExperimentalHWBackends
+		}
+		if req.TranscodeBackend != nil && strings.TrimSpace(*req.TranscodeBackend) != "" {
+			bk := strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
+			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp" || bk == "v4l2") && !c.EnableExperimentalHWBackends {
+				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项", bk)
+			}
+			c.TranscodeBackend = bk
+		}
+		if req.TranscodeDevice != nil {
+			c.TranscodeDevice = strings.TrimSpace(*req.TranscodeDevice)
+		}
+		if req.TranscodeFormat != nil && (*req.TranscodeFormat == "ts" || *req.TranscodeFormat == "fmp4") {
+			c.TranscodeFormat = *req.TranscodeFormat
+		}
+		if req.TranscodePreset != nil && strings.TrimSpace(*req.TranscodePreset) != "" {
+			c.TranscodePreset = strings.TrimSpace(*req.TranscodePreset)
+		}
+		if req.TranscodeMaxConcurrent != nil && *req.TranscodeMaxConcurrent > 0 && *req.TranscodeMaxConcurrent <= 16 {
+			c.TranscodeMaxConcurrent = *req.TranscodeMaxConcurrent
+		}
+		if req.TranscodeThrottleSecs != nil && *req.TranscodeThrottleSecs > 0 {
+			c.TranscodeThrottleSecs = *req.TranscodeThrottleSecs
+		}
+		if req.TranscodeMinFreeMB != nil && *req.TranscodeMinFreeMB >= 100 {
+			c.TranscodeMinFreeMB = *req.TranscodeMinFreeMB
+		}
+		if req.EnablePreviewThumbnails != nil {
+			c.EnablePreviewThumbnails = *req.EnablePreviewThumbnails
+		}
+		return nil
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListBackgroundTasks(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.tasks.List())
+}
+
+func (s *Server) handleGetSystemLogs(w http.ResponseWriter, _ *http.Request) {
+	logFile := filepath.Join(s.cfg.LogsDir(), "yijie.log")
+	f, err := os.Open(logFile)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"lines": []string{}})
+		return
+	}
+	defer f.Close()
+	raw, _ := io.ReadAll(io.LimitReader(f, 256*1024))
+	allLines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(allLines) > 150 {
+		allLines = allLines[len(allLines)-150:]
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lines": allLines})
+}
+
+func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
+	list, err := db.ListBackups(r.Context(), s.cfg.BackupsDir(), true)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, list)
+}
+
+func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
+	ts := time.Now().UTC().Format("20060102-150405")
+	dest := filepath.Join(s.cfg.BackupsDir(), "yijie-backup-"+ts+".db")
+	escaped := strings.ReplaceAll(dest, "'", "''")
+	if _, err := s.db.ExecContext(r.Context(), "VACUUM INTO '"+escaped+"'"); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"backup_path": dest})
+}
+
+func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		BackupName string `json:"backup_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	name := filepath.Base(strings.TrimSpace(req.BackupName))
+	if name == "" || name == "." || name == ".." || !strings.HasSuffix(name, ".db") {
+		writeErr(w, http.StatusBadRequest, "无效的备份文件名")
+		return
+	}
+	bakPath := filepath.Join(s.cfg.BackupsDir(), name)
+	if err := db.SchedulePendingRestore(s.cfg.BackupsDir(), name); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"verified":    true,
+		"scheduled":   true,
+		"backup_path": bakPath,
+		"target_db":   s.cfg.DBPath(),
+		"message":     "备份完整性检查通过，已标记为待恢复数据库。下次重启 YiJie 进程时将自动原子替换生效。",
+	})
+}
+
+func normalizeStringSlice(in []string) []string {
+	out := make([]string, 0, len(in))
+	seen := make(map[string]bool)
+	for _, raw := range in {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func (s *Server) handleRunContractTest(w http.ResponseWriter, r *http.Request) {
+	if s.contract == nil {
+		writeErr(w, http.StatusNotImplemented, "契约测试未挂载")
+		return
+	}
+	rep, err := s.contract.RunReport(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		return
+	}
+	archive, man, err := s.cfgpkg.ExportUnifiedBackup(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if r.URL.Query().Get("format") == "json" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"filename":       "yijie-unified-backup.tar.gz",
+			"archive_base64": base64.StdEncoding.EncodeToString(archive),
+			"manifest":       man,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/gzip")
+	w.Header().Set("Content-Disposition", `attachment; filename="yijie-unified-backup.tar.gz"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(archive)
+}
+
+func (s *Server) handlePreflightUnifiedBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		return
+	}
+	var req struct {
+		ArchiveBase64 string `json:"archive_base64"`
+		ValidateDirs  bool   `json:"validate_dirs"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
+	if err != nil || len(raw) == 0 {
+		writeErr(w, http.StatusBadRequest, "无效的备份包 base64 内容")
+		return
+	}
+	rep, err := s.cfgpkg.PreflightUnifiedBackup(r.Context(), raw, req.ValidateDirs)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		return
+	}
+	var req struct {
+		ArchiveBase64 string            `json:"archive_base64"`
+		ValidateDirs  bool              `json:"validate_dirs"`
+		Refills       map[string]string `json:"refills"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
+	if err != nil || len(raw) == 0 {
+		writeErr(w, http.StatusBadRequest, "无效的备份包 base64 内容")
+		return
+	}
+	rep, err := s.cfgpkg.RestoreUnifiedBackup(r.Context(), raw, cfgpkg.ImportOptions{
+		ValidateDirs: req.ValidateDirs,
+		Refills:      req.Refills,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleExportConfigBundle(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未挂载")
+		return
+	}
+	bundle, err := s.cfgpkg.Export(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (s *Server) handleSetupConfigPreflight(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Get().SetupCompleted {
+		writeErr(w, http.StatusForbidden, "初始化已完成，请登录后在系统页面操作")
+		return
+	}
+	s.handlePreflightConfigBundle(w, r)
+}
+
+func (s *Server) handleSetupConfigImport(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Get().SetupCompleted {
+		writeErr(w, http.StatusForbidden, "初始化已完成，请登录后在系统页面操作")
+		return
+	}
+	s.handleImportConfigBundle(w, r)
+}
+
+func (s *Server) handlePreflightConfigBundle(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未挂载")
+		return
+	}
+	var req struct {
+		Bundle       cfgpkg.ConfigBundle `json:"bundle"`
+		ValidateDirs bool                `json:"validate_dirs"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "配置包 JSON 格式错误")
+		return
+	}
+	rep := s.cfgpkg.Preflight(r.Context(), req.Bundle, req.ValidateDirs)
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleImportConfigBundle(w http.ResponseWriter, r *http.Request) {
+	if s.cfgpkg == nil {
+		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未挂载")
+		return
+	}
+	var req struct {
+		Bundle       cfgpkg.ConfigBundle `json:"bundle"`
+		ValidateDirs bool                `json:"validate_dirs"`
+		Refills      map[string]string   `json:"refills"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "配置包 JSON 格式错误")
+		return
+	}
+	rep, err := s.cfgpkg.Import(r.Context(), req.Bundle, cfgpkg.ImportOptions{
+		ValidateDirs: req.ValidateDirs,
+		Refills:      req.Refills,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}

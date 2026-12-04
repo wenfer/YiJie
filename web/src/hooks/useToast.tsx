@@ -1,16 +1,18 @@
-import React, { createContext, useCallback, useContext, useRef, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 
 /**
- * Toast 系统：顶部下滑玻璃胶囊，成功/错误左侧语义色圆点。
+ * Toast 系统：顶部浮动通知胶囊，支持悬停/聚焦暂停计时与显式关闭。
  * 用法：const toast = useToast(); toast.ok('已保存'); toast.err(e.message)
  */
 
 export type ToastKind = 'ok' | 'err' | 'info'
+
 interface ToastItem {
   id: number
   kind: ToastKind
   text: string
   leaving: boolean
+  durationMs: number
 }
 
 interface ToastApi {
@@ -26,28 +28,56 @@ const LEAVE_MS = 200
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
   const seq = useRef(0)
+  const timers = useRef<Map<number, number>>(new Map())
 
-  const remove = useCallback((id: number) => {
-    // 先标记 leaving 播放退出动画，再真正移除
-    setItems((cur) => cur.map((t) => (t.id === id ? { ...t, leaving: true } : t)))
-    setTimeout(() => {
-      setItems((cur) => cur.filter((t) => t.id !== id))
-    }, LEAVE_MS)
+  const clearTimer = useCallback((id: number) => {
+    const t = timers.current.get(id)
+    if (t !== undefined) {
+      window.clearTimeout(t)
+      timers.current.delete(id)
+    }
+  }, [])
+
+  const remove = useCallback(
+    (id: number) => {
+      clearTimer(id)
+      setItems((cur) => cur.map((t) => (t.id === id ? { ...t, leaving: true } : t)))
+      window.setTimeout(() => {
+        setItems((cur) => cur.filter((t) => t.id !== id))
+      }, LEAVE_MS)
+    },
+    [clearTimer]
+  )
+
+  const scheduleDismiss = useCallback(
+    (id: number, durationMs: number) => {
+      clearTimer(id)
+      const handle = window.setTimeout(() => remove(id), durationMs)
+      timers.current.set(id, handle)
+    },
+    [clearTimer, remove]
+  )
+
+  useEffect(() => {
+    return () => {
+      timers.current.forEach((h) => window.clearTimeout(h))
+      timers.current.clear()
+    }
   }, [])
 
   const show = useCallback(
-    (text: string, kind: ToastKind = 'info', durationMs = 2600) => {
+    (text: string, kind: ToastKind = 'info', durationMs = 3000) => {
       const id = ++seq.current
-      setItems((cur) => [...cur.slice(-3), { id, kind, text, leaving: false }])
-      setTimeout(() => remove(id), durationMs)
+      setItems((cur) => [...cur.slice(-3), { id, kind, text, leaving: false, durationMs }])
+      scheduleDismiss(id, durationMs)
     },
-    [remove]
+    [scheduleDismiss]
   )
 
   const apiRef: ToastApi = {
     show,
-    ok: (text, d) => show(text, 'ok', d),
-    err: (text, d) => show(text, 'err', d ?? 3600)
+    ok: (text, d) => show(text, 'ok', d ?? 3000),
+    err: (text, d) => show(text, 'err', d ?? 6000)
   }
 
   return (
@@ -59,9 +89,25 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             key={t.id}
             className={`toast ${t.kind} ${t.leaving ? 'leaving' : ''}`}
             role={t.kind === 'err' ? 'alert' : 'status'}
+            onMouseEnter={() => clearTimer(t.id)}
+            onMouseLeave={() => {
+              if (!t.leaving) scheduleDismiss(t.id, Math.min(t.durationMs, 2500))
+            }}
+            onFocus={() => clearTimer(t.id)}
+            onBlur={() => {
+              if (!t.leaving) scheduleDismiss(t.id, Math.min(t.durationMs, 2500))
+            }}
           >
             <span className="toast-dot" aria-hidden="true" />
-            <span>{t.text}</span>
+            <span className="toast-text">{t.text}</span>
+            <button
+              type="button"
+              className="toast-close"
+              aria-label="关闭提示"
+              onClick={() => remove(t.id)}
+            >
+              ×
+            </button>
           </div>
         ))}
       </div>
@@ -72,7 +118,6 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 export function useToast(): ToastApi {
   const ctx = useContext(ToastContext)
   if (!ctx) {
-    // 未包裹 Provider 时降级为 no-op，避免崩溃
     return { show: () => {}, ok: () => {}, err: () => {} }
   }
   return ctx

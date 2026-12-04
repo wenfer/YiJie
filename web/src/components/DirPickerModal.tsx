@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { api } from '../lib/api'
+import Modal from './Modal'
 
 interface DirEntry {
   name: string
@@ -17,7 +17,8 @@ interface BrowseResp {
 interface Props {
   open: boolean
   initialPath?: string
-  mode?: 'setup' | 'system'
+  mode?: 'setup' | 'system' | 'plugin'
+  pluginId?: string
   title?: string
   onSelect: (path: string) => void
   onClose: () => void
@@ -27,6 +28,7 @@ export default function DirPickerModal({
   open,
   initialPath = '',
   mode = 'system',
+  pluginId = '',
   title = '选择服务器目录',
   onSelect,
   onClose
@@ -40,15 +42,21 @@ export default function DirPickerModal({
   const [loading, setLoading] = useState(false)
   const [err, setErr] = useState('')
 
-  const endpoint = mode === 'setup' ? '/api/v1/setup/browse-dirs' : '/api/v1/system/browse-dirs'
+  const isPlugin = mode === 'plugin'
+  const endpoint = isPlugin
+    ? `/api/v1/plugins/${encodeURIComponent(pluginId)}/browse-dirs`
+    : mode === 'setup'
+      ? '/api/v1/setup/browse-dirs'
+      : '/api/v1/system/browse-dirs'
 
   const loadDir = async (target: string, hidden = showHidden, fallbackRoot = false) => {
+    if (isPlugin && !pluginId) return
     setLoading(true)
     setErr('')
     try {
       const qs = new URLSearchParams()
       if (target) qs.set('path', target)
-      if (hidden) qs.set('show_hidden', '1')
+      if (!isPlugin && hidden) qs.set('show_hidden', '1')
       const res: BrowseResp = await api(`${endpoint}?${qs.toString()}`)
       setCurrentPath(res.path || '/')
       setPathInput(res.path || '/')
@@ -70,40 +78,16 @@ export default function DirPickerModal({
     if (!open) return
     const start = initialPath.trim() || '/'
     loadDir(start, showHidden, start !== '/').catch(() => {})
-  }, [open])
+  }, [open, pluginId])
 
-  useEffect(() => {
-    if (!open) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [open, onClose])
-
-  if (!open) return null
-
-  return createPortal(
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose()
-      }}
+  return (
+    <Modal
+      open={open}
+      title={title}
+      subtitle={isPlugin ? `浏览云端目录（插件：${pluginId}）` : '浏览并选择服务器上的目录路径'}
+      onClose={onClose}
     >
-      <div className="modal-dialog">
-        <div className="modal-header">
-          <div>
-            <h2 className="modal-title">{title}</h2>
-            <p className="modal-subtitle">浏览并选择服务器上的目录路径</p>
-          </div>
-          <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>
-            ×
-          </button>
-        </div>
-
+      {!isPlugin && (
         <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
           <span className="muted" style={{ fontSize: 12 }}>快捷入口：</span>
           {roots.map((r) => (
@@ -116,15 +100,21 @@ export default function DirPickerModal({
                 padding: '4px 10px',
                 fontSize: 12,
                 borderColor: currentPath === r ? 'var(--primary)' : undefined,
-                color: currentPath === r ? 'var(--primary)' : undefined
+                color: currentPath === r ? 'var(--primary-text)' : undefined
               }}
             >
               {r}
             </button>
           ))}
         </div>
+      )}
 
         <div className="input-action-row" style={{ marginTop: 0 }}>
+          {isPlugin && (
+            <button type="button" disabled={loading || currentPath === '/'} onClick={() => loadDir('/')}>
+              根目录 /
+            </button>
+          )}
           <button
             type="button"
             disabled={!parentPath || loading}
@@ -152,20 +142,22 @@ export default function DirPickerModal({
           </button>
         </div>
 
-        <div className="row" style={{ justifyContent: 'space-between' }}>
-          <label className="row" style={{ gap: 6, fontSize: 12, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={showHidden}
-              onChange={(e) => {
-                const next = e.target.checked
-                setShowHidden(next)
-                loadDir(currentPath, next)
-              }}
-              style={{ width: 'auto', minHeight: 'auto' }}
-            />
-            显示隐藏目录（以 . 开头）
-          </label>
+        <div className="row" style={{ justifyContent: isPlugin ? 'flex-end' : 'space-between' }}>
+          {!isPlugin && (
+            <label className="row" style={{ gap: 6, fontSize: 12, cursor: 'pointer' }}>
+              <input
+                type="checkbox"
+                checked={showHidden}
+                onChange={(e) => {
+                  const next = e.target.checked
+                  setShowHidden(next)
+                  loadDir(currentPath, next)
+                }}
+                style={{ width: 'auto', minHeight: 'auto' }}
+              />
+              显示隐藏目录（以 . 开头）
+            </label>
+          )}
           <span className="muted" style={{ fontSize: 12 }}>
             共 {entries.length} 个子目录
           </span>
@@ -209,23 +201,21 @@ export default function DirPickerModal({
           当前目录：<code>{currentPath}</code>
         </div>
 
-        <div className="modal-footer" style={{ justifyContent: 'flex-end', paddingTop: 12 }}>
-          <button type="button" onClick={onClose}>
-            取消
-          </button>
-          <button
-            type="button"
-            className="primary"
-            onClick={() => {
-              onSelect(currentPath)
-              onClose()
-            }}
-          >
-            选择此目录
-          </button>
-        </div>
+      <div className="modal-footer" style={{ paddingTop: 12 }}>
+        <button type="button" onClick={onClose}>
+          取消
+        </button>
+        <button
+          type="button"
+          className="primary"
+          onClick={() => {
+            onSelect(currentPath)
+            onClose()
+          }}
+        >
+          选择此目录
+        </button>
       </div>
-    </div>,
-    document.body
+    </Modal>
   )
 }

@@ -206,6 +206,54 @@ func (s *Service) DeleteWatchDir(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Service) UpdateWatchDir(ctx context.Context, id string, wd WatchDir) (*WatchDir, error) {
+	wd.Name = strings.TrimSpace(wd.Name)
+	wd.SourcePath = filepath.Clean(strings.TrimSpace(wd.SourcePath))
+	wd.TargetRootPath = strings.TrimSpace(wd.TargetRootPath)
+	wd.TargetLibraryID = strings.TrimSpace(wd.TargetLibraryID)
+	if wd.TargetRootPath != "" {
+		wd.TargetRootPath = filepath.Clean(wd.TargetRootPath)
+	}
+	if wd.Name == "" {
+		return nil, errors.New("watch directory name required")
+	}
+	if wd.Mode != ModeHardlink && wd.Mode != ModeMove && wd.Mode != ModeCopy {
+		wd.Mode = ModeHardlink
+	}
+	if err := library.ValidateDirAccessible(wd.SourcePath, wd.Mode == ModeMove); err != nil {
+		return nil, fmt.Errorf("监控目录校验失败: %w", err)
+	}
+	if wd.TargetRootPath != "" {
+		if err := library.ValidateDirAccessible(wd.TargetRootPath, true); err != nil {
+			return nil, fmt.Errorf("目标媒体库目录校验失败: %w", err)
+		}
+		if wd.TargetLibraryID == "" {
+			if matched, _, ok := s.resolveLibraryForPath(ctx, wd.TargetRootPath); ok {
+				wd.TargetLibraryID = matched.ID
+			}
+		}
+	}
+	if wd.MinSizeMB <= 0 {
+		wd.MinSizeMB = s.cfg.Get().WatchMinSizeMB
+	}
+	if wd.StableSeconds <= 0 {
+		wd.StableSeconds = s.cfg.Get().WatchStableSeconds
+	}
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE watch_dirs
+		SET name = ?, source_path = ?, target_library_id = ?, target_root_path = ?, mode = ?, naming_template = ?, min_size_mb = ?, stable_seconds = ?, auto_execute = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`, wd.Name, wd.SourcePath, wd.TargetLibraryID, wd.TargetRootPath, string(wd.Mode), wd.NamingTemplate, wd.MinSizeMB, wd.StableSeconds, boolInt(wd.AutoExecute), boolInt(wd.Enabled), now, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("监控目录不存在")
+	}
+	return s.getWatchDir(ctx, id)
+}
+
 // PollOnce checks all enabled watch directories for newly stabilized media files (FR-02).
 func (s *Service) PollOnce(ctx context.Context) (int, error) {
 	dirs, err := s.ListWatchDirs(ctx)

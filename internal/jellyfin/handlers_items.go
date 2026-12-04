@@ -25,8 +25,25 @@ import (
 	"yijie/internal/library"
 )
 
+func userLibraryFilterSQL(u auth.User, col string) (string, []any) {
+	if u.IsAdmin() || u.AllowAllLibraries {
+		return "", nil
+	}
+	if len(u.AllowedLibraryIDs) == 0 {
+		return "1 = 0", nil
+	}
+	ph := make([]string, len(u.AllowedLibraryIDs))
+	args := make([]any, len(u.AllowedLibraryIDs))
+	for i, id := range u.AllowedLibraryIDs {
+		ph[i] = "?"
+		args[i] = id
+	}
+	return col + " IN (" + strings.Join(ph, ",") + ")", args
+}
+
 func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	c := s.cfg.Get()
+	sess := sessionFromReq(r)
 	rows, err := s.db.QueryContext(r.Context(), `SELECT id, name, type, created_at FROM libraries ORDER BY created_at ASC`)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -38,6 +55,9 @@ func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[s
 	for rows.Next() {
 		var id, name, typ, createdAt string
 		if err := rows.Scan(&id, &name, &typ, &createdAt); err != nil {
+			continue
+		}
+		if sess != nil && !sess.User.CanAccessLibrary(id) {
 			continue
 		}
 		collType := "movies"
@@ -58,6 +78,21 @@ func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[s
 			CollectionType: collType,
 			LocationType:   "FileSystem",
 			ImageTags:      map[string]string{},
+			BackdropImageTags: []string{},
+		})
+	}
+	allowLiveTV := sess == nil || sess.User.AllowsLiveTV()
+	if allowLiveTV && s.livetv != nil && s.livetv.CountEnabledChannels(r.Context()) > 0 {
+		items = append(items, BaseItemDto{
+			Name:              "电视直播",
+			ServerId:          c.ServerID,
+			Id:                s.liveTVViewID(),
+			PlayAccess:        "Full",
+			IsFolder:          true,
+			Type:              "CollectionFolder",
+			CollectionType:    "livetv",
+			LocationType:      "Virtual",
+			ImageTags:         map[string]string{},
 			BackdropImageTags: []string{},
 		})
 	}
@@ -88,6 +123,26 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, _ map[strin
 	q := r.URL.Query()
 	parentID := strings.TrimSpace(q.Get("ParentId"))
 	includeTypes := splitMultiParam(q.Get("IncludeItemTypes"))
+	if s.livetv != nil {
+		if parentID == s.liveTVViewID() {
+			if sess != nil && !sess.User.AllowsLiveTV() {
+				writeJSON(w, http.StatusOK, QueryResult{Items: []BaseItemDto{}, TotalRecordCount: 0})
+				return
+			}
+			s.handleLiveTvChannels(w, r, nil)
+			return
+		}
+		for _, t := range includeTypes {
+			if strings.EqualFold(t, "TvChannel") || strings.EqualFold(t, "LiveTvChannel") {
+				if sess != nil && !sess.User.AllowsLiveTV() {
+					writeJSON(w, http.StatusOK, QueryResult{Items: []BaseItemDto{}, TotalRecordCount: 0})
+					return
+				}
+				s.handleLiveTvChannels(w, r, nil)
+				return
+			}
+		}
+	}
 	searchTerm := strings.TrimSpace(q.Get("SearchTerm"))
 	personIDs := splitMultiParam(q.Get("PersonIds"))
 	genres := splitMultiParam(q.Get("Genres"))
@@ -111,6 +166,12 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, _ map[strin
 
 	where := []string{"m.missing = 0"}
 	args := []any{}
+	if sess != nil {
+		if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+			where = append(where, libCond)
+			args = append(args, libArgs...)
+		}
+	}
 
 	if parentID != "" {
 		if recursive {
@@ -287,7 +348,13 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, _ map[strin
 func (s *Server) handleItemDetail(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
-	rows, err := s.db.QueryContext(r.Context(), `
+	detailWhere := "m.id = ? AND m.missing = 0"
+	detailArgs := []any{sess.User.ID, itemID}
+	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+		detailWhere += " AND " + libCond
+		detailArgs = append(detailArgs, libArgs...)
+	}
+	rows, err := s.db.QueryContext(r.Context(), fmt.Sprintf(`
 		SELECT m.id, m.library_id, COALESCE(m.parent_id,''), COALESCE(m.series_id,''), COALESCE(m.season_id,''),
 		       m.type, m.title, m.original_title, m.sort_title, m.overview, COALESCE(m.year,0), COALESCE(m.premiere_date,''),
 		       COALESCE(m.season_number,0), COALESCE(m.episode_number,0), m.runtime_ticks, m.tmdb_id, m.imdb_id,
@@ -296,8 +363,8 @@ func (s *Server) handleItemDetail(w http.ResponseWriter, r *http.Request, params
 		       COALESCE(u.position_ticks,0), COALESCE(u.played,0), COALESCE(u.play_count,0), COALESCE(u.is_favorite,0), COALESCE(u.last_played_at,'')
 		FROM media_items m
 		LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
-		WHERE m.id = ? AND m.missing = 0
-	`, sess.User.ID, itemID)
+		WHERE %s
+	`, detailWhere), detailArgs...)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -310,6 +377,12 @@ func (s *Server) handleItemDetail(w http.ResponseWriter, r *http.Request, params
 		return
 	}
 	if len(items) == 0 {
+		if s.livetv != nil && sess.User.AllowsLiveTV() {
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.Enabled {
+				writeJSON(w, http.StatusOK, s.channelToBaseItem(*ch, s.cfg.Get().ServerID))
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -356,6 +429,13 @@ func (s *Server) deleteJellyfinItems(w http.ResponseWriter, r *http.Request, ids
 		if id == "" {
 			continue
 		}
+		var itemLibID string
+		if qErr := s.db.QueryRowContext(r.Context(), `SELECT library_id FROM media_items WHERE id = ? AND missing = 0`, id).Scan(&itemLibID); qErr == nil {
+			if !sess.User.CanAccessLibrary(itemLibID) {
+				http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+				return
+			}
+		}
 		if s.transcode != nil {
 			s.transcode.StopByItemID(id)
 		}
@@ -392,7 +472,13 @@ func parseBoolQueryDefault(get func(string) string, def bool, keys ...string) bo
 func (s *Server) handleShowSeasons(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	seriesID := params["seriesId"]
-	rows, err := s.db.QueryContext(r.Context(), `
+	where := "m.series_id = ? AND m.type = 'Season' AND m.missing = 0"
+	args := []any{sess.User.ID, seriesID}
+	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+		where += " AND " + libCond
+		args = append(args, libArgs...)
+	}
+	rows, err := s.db.QueryContext(r.Context(), fmt.Sprintf(`
 		SELECT m.id, m.library_id, COALESCE(m.parent_id,''), COALESCE(m.series_id,''), COALESCE(m.season_id,''),
 		       m.type, m.title, m.original_title, m.sort_title, m.overview, COALESCE(m.year,0), COALESCE(m.premiere_date,''),
 		       COALESCE(m.season_number,0), COALESCE(m.episode_number,0), m.runtime_ticks, m.tmdb_id, m.imdb_id,
@@ -401,9 +487,9 @@ func (s *Server) handleShowSeasons(w http.ResponseWriter, r *http.Request, param
 		       COALESCE(u.position_ticks,0), COALESCE(u.played,0), COALESCE(u.play_count,0), COALESCE(u.is_favorite,0), COALESCE(u.last_played_at,'')
 		FROM media_items m
 		LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
-		WHERE m.series_id = ? AND m.type = 'Season' AND m.missing = 0
+		WHERE %s
 		ORDER BY COALESCE(m.season_number, 0) ASC
-	`, sess.User.ID, seriesID)
+	`, where), args...)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -421,6 +507,10 @@ func (s *Server) handleShowEpisodes(w http.ResponseWriter, r *http.Request, para
 
 	where := "m.series_id = ? AND m.type = 'Episode' AND m.missing = 0"
 	args := []any{sess.User.ID, seriesID}
+	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+		where += " AND " + libCond
+		args = append(args, libArgs...)
+	}
 	if seasonID != "" {
 		where += " AND m.season_id = ?"
 		args = append(args, seasonID)
@@ -454,7 +544,14 @@ func (s *Server) handleShowEpisodes(w http.ResponseWriter, r *http.Request, para
 func (s *Server) handleResumeItems(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	sess := sessionFromReq(r)
 	limit := parseIntDefault(r.URL.Query().Get("Limit"), 20)
-	rows, err := s.db.QueryContext(r.Context(), `
+	where := "u.user_id = ? AND u.position_ticks > 0 AND u.played = 0 AND m.missing = 0 AND m.type IN ('Movie','Episode','Video')"
+	args := []any{sess.User.ID}
+	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+		where += " AND " + libCond
+		args = append(args, libArgs...)
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(r.Context(), fmt.Sprintf(`
 		SELECT m.id, m.library_id, COALESCE(m.parent_id,''), COALESCE(m.series_id,''), COALESCE(m.season_id,''),
 		       m.type, m.title, m.original_title, m.sort_title, m.overview, COALESCE(m.year,0), COALESCE(m.premiere_date,''),
 		       COALESCE(m.season_number,0), COALESCE(m.episode_number,0), m.runtime_ticks, m.tmdb_id, m.imdb_id,
@@ -463,10 +560,10 @@ func (s *Server) handleResumeItems(w http.ResponseWriter, r *http.Request, _ map
 		       u.position_ticks, u.played, u.play_count, u.is_favorite, COALESCE(u.last_played_at,'')
 		FROM user_item_data u
 		JOIN media_items m ON m.id = u.item_id
-		WHERE u.user_id = ? AND u.position_ticks > 0 AND u.played = 0 AND m.missing = 0 AND m.type IN ('Movie','Episode','Video')
+		WHERE %s
 		ORDER BY u.updated_at DESC
 		LIMIT ?
-	`, sess.User.ID, limit)
+	`, where), args...)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -484,6 +581,10 @@ func (s *Server) handleLatestItems(w http.ResponseWriter, r *http.Request, _ map
 
 	where := "m.missing = 0 AND m.type IN ('Movie','Series','Video')"
 	args := []any{sess.User.ID}
+	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+		where += " AND " + libCond
+		args = append(args, libArgs...)
+	}
 	if parentID != "" {
 		where += " AND m.library_id = ?"
 		args = append(args, parentID)
@@ -519,6 +620,10 @@ func (s *Server) handleNextUp(w http.ResponseWriter, r *http.Request, _ map[stri
 
 	where := "m.type = 'Episode' AND m.missing = 0 AND COALESCE(u.played, 0) = 0"
 	args := []any{sess.User.ID}
+	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
+		where += " AND " + libCond
+		args = append(args, libArgs...)
+	}
 	if seriesID != "" {
 		where += " AND m.series_id = ?"
 		args = append(args, seriesID)
@@ -588,15 +693,25 @@ func (s *Server) handlePersons(w http.ResponseWriter, r *http.Request, _ map[str
 }
 
 func (s *Server) handleSearchHints(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+	sess := sessionFromReq(r)
 	term := strings.TrimSpace(r.URL.Query().Get("SearchTerm"))
 	limit := parseIntDefault(r.URL.Query().Get("Limit"), 25)
-	rows, err := s.db.QueryContext(r.Context(), `
+	where := "missing = 0 AND type IN ('Movie','Series','Episode','Video') AND (title LIKE ? OR original_title LIKE ?)"
+	args := []any{"%" + term + "%", "%" + term + "%"}
+	if sess != nil {
+		if libCond, libArgs := userLibraryFilterSQL(sess.User, "library_id"); libCond != "" {
+			where += " AND " + libCond
+			args = append(args, libArgs...)
+		}
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(r.Context(), fmt.Sprintf(`
 		SELECT id, title, COALESCE(year,0), type, runtime_ticks, COALESCE(series_id,''), poster_path
 		FROM media_items
-		WHERE missing = 0 AND type IN ('Movie','Series','Episode','Video') AND (title LIKE ? OR original_title LIKE ?)
+		WHERE %s
 		ORDER BY sort_title ASC
 		LIMIT ?
-	`, "%"+term+"%", "%"+term+"%", limit)
+	`, where), args...)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -661,6 +776,15 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request, params 
 	err := s.db.QueryRowContext(r.Context(), `SELECT poster_path, backdrop_path, thumb_path, COALESCE(series_id,'') FROM media_items WHERE id = ?`, itemID).
 		Scan(&poster, &backdrop, &thumb, &seriesID)
 	if err != nil {
+		if s.livetv != nil {
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.LogoURL != "" {
+				lowerLogo := strings.ToLower(ch.LogoURL)
+				if strings.HasPrefix(lowerLogo, "http://") || strings.HasPrefix(lowerLogo, "https://") {
+					http.Redirect(w, r, ch.LogoURL, http.StatusFound)
+					return
+				}
+			}
+		}
 		http.NotFound(w, r)
 		return
 	}
@@ -780,8 +904,16 @@ func fitDimensions(w, h, maxW, maxH int) (int, int) {
 func (s *Server) scanItemRows(ctx context.Context, rows *sql.Rows, includeDetails bool) ([]BaseItemDto, error) {
 	c := s.cfg.Get()
 	canDelete := false
+	canDownload := true
+	canPlay := true
 	if sess, _ := ctx.Value(sessionContextKey).(*auth.AuthSession); sess != nil {
 		canDelete = sess.User.AllowsDelete()
+		canDownload = sess.User.AllowsDownload()
+		canPlay = sess.User.AllowsPlay()
+	}
+	playAccess := "Full"
+	if !canPlay {
+		playAccess = "None"
 	}
 	items := make([]BaseItemDto, 0)
 	for rows.Next() {
@@ -874,14 +1006,14 @@ func (s *Server) scanItemRows(ctx context.Context, rows *sql.Rows, includeDetail
 			Id:                id,
 			DateCreated:       createdAt,
 			CanDelete:         canDelete,
-			CanDownload:       !isFolder,
+			CanDownload:       !isFolder && canDownload,
 			PremiereDate:      premiere,
 			Overview:          overview,
 			ProductionYear:    year,
 			OfficialRating:    officialRating,
 			CommunityRating:   rating,
 			RunTimeTicks:      runtimeTicks,
-			PlayAccess:        "Full",
+			PlayAccess:        playAccess,
 			IsFolder:          isFolder,
 			Type:              typ,
 			ParentId:          parentID,

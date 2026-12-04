@@ -15,6 +15,7 @@ import (
 	"yijie/internal/auth"
 	"yijie/internal/config"
 	"yijie/internal/library"
+	"yijie/internal/livetv"
 	"yijie/internal/telemetry"
 	"yijie/internal/thumbs"
 	"yijie/internal/transcode"
@@ -66,12 +67,14 @@ type Server struct {
 	transcode TranscodeManager
 	thumbs    ThumbnailProvider
 	deleter   ItemDeleter
-	imgSem     chan struct{} // bounded image resize concurrency (FR-18)
+	livetv    *livetv.Service
+	imgSem    chan struct{} // bounded image resize concurrency (FR-18)
 	playMu     sync.Mutex    // orders concurrent progress updates
 	countMu    sync.Mutex
 	countCache map[string]cachedCount
 	bw         *bandwidthTracker
 	ws         *wsHub
+	qc         *quickConnectStore
 	routes     []routeEntry
 }
 
@@ -94,6 +97,7 @@ func NewServer(db *sql.DB, cfg *config.Manager, authSvc *auth.Service, events *t
 		countCache: make(map[string]cachedCount),
 		bw:         newBandwidthTracker(),
 		ws:         newWSHub(),
+		qc:         newQuickConnectStore(),
 	}
 	s.registerRoutes()
 	return s
@@ -114,6 +118,11 @@ func (s *Server) SetThumbnailService(th ThumbnailProvider) {
 // SetLibraryService injects the library service for item/folder deletion.
 func (s *Server) SetLibraryService(d ItemDeleter) {
 	s.deleter = d
+}
+
+// SetLiveTVService injects the Live TV service for IPTV channel discovery and playback.
+func (s *Server) SetLiveTVService(svc *livetv.Service) {
+	s.livetv = svc
 }
 
 func (s *Server) itemDeleter() ItemDeleter {
@@ -146,6 +155,11 @@ func (s *Server) registerRoutes() {
 	add("GET", "/Branding/Css", false, s.handleBrandingCSS)
 	add("GET", "/Branding/Css.css", false, s.handleBrandingCSS)
 	add("GET", "/QuickConnect/Enabled", false, s.handleQuickConnectEnabled)
+	add("GET", "/QuickConnect/Initiate", false, s.handleQuickConnectInitiate)
+	add("POST", "/QuickConnect/Initiate", false, s.handleQuickConnectInitiate)
+	add("GET", "/QuickConnect/Connect", false, s.handleQuickConnectConnect)
+	add("POST", "/QuickConnect/Authorize", true, s.handleQuickConnectAuthorize)
+	add("POST", "/Users/AuthenticateWithQuickConnect", false, s.handleAuthenticateWithQuickConnect)
 
 	// P0: Auth & Users
 	add("POST", "/Users/AuthenticateByName", false, s.handleAuthenticateByName)
@@ -177,6 +191,14 @@ func (s *Server) registerRoutes() {
 	add("GET", "/Items/{itemId}/Similar", true, s.handleSimilarItems)
 	add("GET", "/Persons", true, s.handlePersons)
 	add("GET", "/Search/Hints", true, s.handleSearchHints)
+
+	// Live TV / IPTV
+	add("GET", "/LiveTv/Info", true, s.handleLiveTvInfo)
+	add("GET", "/LiveTv/Channels", true, s.handleLiveTvChannels)
+	add("GET", "/LiveTv/Channels/{channelId}", true, s.handleLiveTvChannelByID)
+	add("GET", "/LiveTv/Programs", true, s.handleLiveTvProgramsEmpty)
+	add("POST", "/LiveTv/Programs", true, s.handleLiveTvProgramsEmpty)
+	add("GET", "/LiveTv/Programs/Recommended", true, s.handleLiveTvProgramsEmpty)
 
 	// P0: Images
 	add("GET", "/Items/{itemId}/Images/{imageType}", false, s.handleItemImage)
@@ -286,7 +308,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Prevent horizontal privilege escalation if {userId} in path differs from caller unless admin (FR-43/SEC-04).
-		if uid := params["userId"]; uid != "" && !strings.EqualFold(uid, sess.User.ID) && sess.User.Role != auth.RoleAdmin {
+		if uid := params["userId"]; uid != "" && !strings.EqualFold(uid, sess.User.ID) && !sess.User.IsAdmin() {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
@@ -415,7 +437,7 @@ func (s *Server) handleBrandingCSS(w http.ResponseWriter, _ *http.Request, _ map
 }
 
 func (s *Server) handleQuickConnectEnabled(w http.ResponseWriter, _ *http.Request, _ map[string]string) {
-	writeJSON(w, http.StatusOK, false)
+	writeJSON(w, http.StatusOK, s.cfg.Get().EnableQuickConnect)
 }
 
 type authByNameReq struct {
@@ -441,7 +463,7 @@ func (s *Server) handleAuthenticateByName(w http.ResponseWriter, r *http.Request
 				"reason":      err.Error(),
 			})
 		}
-		if errors.Is(err, auth.ErrAccountLocked) || errors.Is(err, auth.ErrAccountDisabled) || errors.Is(err, auth.ErrInvalidCredentials) {
+		if errors.Is(err, auth.ErrAccountLocked) || errors.Is(err, auth.ErrAccountDisabled) || errors.Is(err, auth.ErrAccountExpired) || errors.Is(err, auth.ErrSessionLimitExceeded) || errors.Is(err, auth.ErrInvalidCredentials) {
 			// FR-15: wrong password returns 401 empty body.
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -492,9 +514,10 @@ func (s *Server) handleUsersPublic(w http.ResponseWriter, r *http.Request, _ map
 		return
 	}
 	c := s.cfg.Get()
+	now := time.Now().UTC()
 	out := make([]UserDto, 0, len(users))
 	for _, u := range users {
-		if u.Disabled {
+		if u.Disabled || u.IsExpired(now) {
 			continue
 		}
 		out = append(out, s.toUserDTO(u, c.ServerID, ""))
@@ -510,7 +533,7 @@ func (s *Server) handleUsersMe(w http.ResponseWriter, r *http.Request, _ map[str
 func (s *Server) handleUsersByID(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	uid := params["userId"]
-	if !strings.EqualFold(uid, sess.User.ID) && sess.User.Role != auth.RoleAdmin {
+	if !strings.EqualFold(uid, sess.User.ID) && !sess.User.IsAdmin() {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
@@ -532,6 +555,14 @@ func (s *Server) handleUsersByID(w http.ResponseWriter, r *http.Request, params 
 
 func (s *Server) toUserDTO(u auth.User, serverID, lastLogin string) UserDto {
 	c := s.cfg.Get()
+	enableAllFolders := u.IsAdmin() || u.AllowAllLibraries
+	enabledFolders := make([]any, 0, len(u.AllowedLibraryIDs))
+	if !enableAllFolders {
+		for _, id := range u.AllowedLibraryIDs {
+			enabledFolders = append(enabledFolders, id)
+		}
+	}
+	allowTranscode := c.EnableTranscoding && u.AllowsTranscode()
 	return UserDto{
 		Name:                  u.Username,
 		ServerId:              serverID,
@@ -541,19 +572,20 @@ func (s *Server) toUserDTO(u auth.User, serverID, lastLogin string) UserDto {
 		LastLoginDate:         lastLogin,
 		LastActivityDate:      lastLogin,
 		Policy: UserPolicy{
-			IsAdministrator:                u.Role == auth.RoleAdmin,
-			IsDisabled:                     u.Disabled,
-			EnableMediaPlayback:            true,
-			EnableAudioPlaybackTranscoding: c.EnableTranscoding,
-			EnableVideoPlaybackTranscoding: c.EnableTranscoding,
-			EnablePlaybackRemuxing:           c.EnableTranscoding,
-			EnableContentDownloading:         true,
+			IsAdministrator:                  u.IsAdmin(),
+			IsDisabled:                       u.Disabled,
+			EnableMediaPlayback:              u.AllowsPlay(),
+			EnableAudioPlaybackTranscoding:   allowTranscode,
+			EnableVideoPlaybackTranscoding:   allowTranscode,
+			EnablePlaybackRemuxing:           allowTranscode,
+			EnableContentDownloading:         u.AllowsDownload(),
 			EnableContentDeletion:            u.AllowsDelete(),
 			EnableContentDeletionFromFolders: []any{},
-			EnableAllFolders:                 true,
-			EnabledFolders:                 []any{},
-			BlockedChannels:                []any{},
-			LoginAttemptsBeforeLockout:     c.LoginMaxFailures,
+			EnableAllFolders:                 enableAllFolders,
+			EnabledFolders:                   enabledFolders,
+			BlockedChannels:                  []any{},
+			LoginAttemptsBeforeLockout:       c.LoginMaxFailures,
+			MaxActiveSessions:                u.MaxActiveSessions,
 		},
 	}
 }

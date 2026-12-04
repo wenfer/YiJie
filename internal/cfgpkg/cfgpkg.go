@@ -31,6 +31,7 @@ type ExportSettings struct {
 	MediaDirs               []string `json:"media_dirs,omitempty"`
 	ScrapePrimaryProvider   string   `json:"scrape_primary_provider,omitempty"`
 	ScrapeFallbackEnabled   bool     `json:"scrape_fallback_enabled"`
+	ScrapeProxyURL          string   `json:"scrape_proxy_url,omitempty"`
 	EnableTMDB              bool     `json:"enable_tmdb"`
 	TMDBAPIKey              string   `json:"tmdb_api_key,omitempty"`
 	TMDBBaseURL             string   `json:"tmdb_base_url,omitempty"`
@@ -54,8 +55,10 @@ type ExportSettings struct {
 	AllowedLANHosts         []string `json:"allowed_lan_hosts,omitempty"`
 	LogLevel                string   `json:"log_level"`
 	TelemetryRetention      int      `json:"telemetry_retention_days"`
-	EnableTranscoding       bool     `json:"enable_transcoding"`
-	TranscodeBackend        string   `json:"transcode_backend"`
+	EnableTranscoding            bool     `json:"enable_transcoding"`
+	EnableAdaptiveTranscoding    bool     `json:"enable_adaptive_transcoding"`
+	EnableExperimentalHWBackends bool     `json:"enable_experimental_hw_backends"`
+	TranscodeBackend             string   `json:"transcode_backend"`
 	TranscodeDevice         string   `json:"transcode_device,omitempty"`
 	TranscodeFormat         string   `json:"transcode_format"`
 	TranscodePreset         string   `json:"transcode_preset"`
@@ -63,12 +66,14 @@ type ExportSettings struct {
 	TranscodeThrottleSecs   int      `json:"transcode_throttle_secs"`
 	TranscodeMinFreeMB      int64    `json:"transcode_min_free_mb"`
 	EnablePreviewThumbnails bool     `json:"enable_preview_thumbnails"`
+	EnableQuickConnect      bool     `json:"enable_quick_connect"`
 }
 
 type ExportLibrary struct {
-	Name  string   `json:"name"`
-	Type  string   `json:"type"`
-	Paths []string `json:"paths"`
+	Name             string   `json:"name"`
+	Type             string   `json:"type"`
+	Paths            []string `json:"paths"`
+	ScanIntervalMins int      `json:"scan_interval_mins,omitempty"`
 }
 
 type ExportWatchDir struct {
@@ -103,6 +108,18 @@ type ExportPlugin struct {
 	SafeConfig      map[string]string `json:"safe_config,omitempty"`
 }
 
+type ExportLiveSource struct {
+	Name                string `json:"name"`
+	SourceType          string `json:"source_type"`
+	URL                 string `json:"url,omitempty"`
+	Content             string `json:"content,omitempty"`
+	EPGURL              string `json:"epg_url,omitempty"`
+	UserAgent           string `json:"user_agent,omitempty"`
+	RefreshIntervalMins int    `json:"refresh_interval_mins"`
+	ProxyMode           string `json:"proxy_mode"`
+	Enabled             bool   `json:"enabled"`
+}
+
 // CredentialPrompt instructs an administrator which redacted credentials must be re-entered after import (FR-54).
 type CredentialPrompt struct {
 	Key      string `json:"key"`      // e.g. "system:tmdb_api_key" or "plugin:<id>:<field>"
@@ -114,7 +131,8 @@ type CredentialPrompt struct {
 	Reason   string `json:"reason"`
 }
 
-// ConfigBundle is the sanitized portable V0.3 configuration migration package (FR-54 / SEC-02).
+// ConfigBundle is the portable configuration migration package (FR-54).
+// It retains full settings and plugin credentials for seamless migration while excluding .master.key.
 type ConfigBundle struct {
 	Schema             string             `json:"schema"`
 	SchemaVersion      string             `json:"schema_version"`
@@ -127,6 +145,7 @@ type ConfigBundle struct {
 	WatchDirs          []ExportWatchDir   `json:"watch_dirs"`
 	StrmTasks          []ExportStrmTask   `json:"strm_tasks"`
 	Plugins            []ExportPlugin     `json:"plugins"`
+	LiveSources        []ExportLiveSource `json:"live_sources,omitempty"`
 	PendingCredentials []CredentialPrompt `json:"pending_credentials"`
 }
 
@@ -139,6 +158,7 @@ type PreflightReport struct {
 	WatchDirsCount      int                `json:"watch_dirs_count"`
 	StrmTasksCount      int                `json:"strm_tasks_count"`
 	PluginsCount        int                `json:"plugins_count"`
+	LiveSourcesCount    int                `json:"live_sources_count"`
 	RequiredCredentials []CredentialPrompt `json:"required_credentials"`
 }
 
@@ -153,8 +173,10 @@ type ImportReport struct {
 	LibrariesApplied   int                `json:"libraries_applied"`
 	WatchDirsApplied   int                `json:"watch_dirs_applied"`
 	StrmTasksApplied   int                `json:"strm_tasks_applied"`
+	LiveSourcesApplied int                `json:"live_sources_applied"`
 	PluginsConfigured  int                `json:"plugins_configured"`
 	RemainingPrompts   []CredentialPrompt `json:"remaining_prompts"`
+	RefilledCount      int                `json:"refilled_count"`
 }
 
 type Service struct {
@@ -168,8 +190,8 @@ func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, eve
 	return &Service{db: db, cfg: cfg, plugins: plugins, events: events}
 }
 
-// Export generates a sanitized configuration bundle with checksum and credential refill prompts (FR-54 / SEC-02).
-// It NEVER includes passwords, tokens, Cookies, .master.key, TMDB keys, or signed URLs.
+// Export generates a portable configuration bundle with SHA-256 checksum (FR-54).
+// Full settings and plugin credentials are retained for seamless migration; .master.key is never exported.
 func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	c := s.cfg.Get()
 	b := &ConfigBundle{
@@ -206,9 +228,11 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			TrustedProxies:          append([]string(nil), c.TrustedProxies...),
 			AllowedLANHosts:         append([]string(nil), c.AllowedLANHosts...),
 			LogLevel:                c.LogLevel,
-			TelemetryRetention:      c.TelemetryRetention,
-			EnableTranscoding:       c.EnableTranscoding,
-			TranscodeBackend:        c.TranscodeBackend,
+			TelemetryRetention:           c.TelemetryRetention,
+			EnableTranscoding:            c.EnableTranscoding,
+			EnableAdaptiveTranscoding:    c.EnableAdaptiveTranscoding,
+			EnableExperimentalHWBackends: c.EnableExperimentalHWBackends,
+			TranscodeBackend:             c.TranscodeBackend,
 			TranscodeDevice:         c.TranscodeDevice,
 			TranscodeFormat:         c.TranscodeFormat,
 			TranscodePreset:         c.TranscodePreset,
@@ -216,6 +240,7 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			TranscodeThrottleSecs:   c.TranscodeThrottleSecs,
 			TranscodeMinFreeMB:      c.TranscodeMinFreeMB,
 			EnablePreviewThumbnails: c.EnablePreviewThumbnails,
+			EnableQuickConnect:      c.EnableQuickConnect,
 		},
 		Libraries:          []ExportLibrary{},
 		WatchDirs:          []ExportWatchDir{},
@@ -298,6 +323,22 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		}
 	}
 
+	lsRows, lsErr := s.db.QueryContext(ctx, `
+		SELECT name, source_type, url, content, epg_url, user_agent, refresh_interval_mins, proxy_mode, enabled
+		FROM live_sources ORDER BY created_at ASC
+	`)
+	if lsErr == nil {
+		for lsRows.Next() {
+			var ls ExportLiveSource
+			var en int
+			if lsRows.Scan(&ls.Name, &ls.SourceType, &ls.URL, &ls.Content, &ls.EPGURL, &ls.UserAgent, &ls.RefreshIntervalMins, &ls.ProxyMode, &en) == nil {
+				ls.Enabled = en != 0
+				b.LiveSources = append(b.LiveSources, ls)
+			}
+		}
+		_ = lsRows.Close()
+	}
+
 	sum, err := computeBundleChecksum(*b)
 	if err != nil {
 		return nil, err
@@ -317,6 +358,7 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 		WatchDirsCount:      len(bundle.WatchDirs),
 		StrmTasksCount:      len(bundle.StrmTasks),
 		PluginsCount:        len(bundle.Plugins),
+		LiveSourcesCount:    len(bundle.LiveSources),
 		RequiredCredentials: append([]CredentialPrompt(nil), bundle.PendingCredentials...),
 	}
 	if rep.RequiredCredentials == nil {
@@ -497,6 +539,26 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		rep.StrmTasksApplied++
 	}
 
+	for _, ls := range bundle.LiveSources {
+		lsID := crypto.StableGUID("livesrc", ls.Name+":"+ls.SourceType+":"+ls.URL)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO live_sources(id, name, source_type, url, content, epg_url, user_agent, refresh_interval_mins, proxy_mode, enabled, channel_count, last_sync_at, last_status, last_error, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 'idle', '', ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				url = excluded.url,
+				content = excluded.content,
+				epg_url = excluded.epg_url,
+				user_agent = excluded.user_agent,
+				refresh_interval_mins = excluded.refresh_interval_mins,
+				proxy_mode = excluded.proxy_mode,
+				enabled = excluded.enabled,
+				updated_at = excluded.updated_at
+		`, lsID, ls.Name, ls.SourceType, ls.URL, ls.Content, ls.EPGURL, ls.UserAgent, ls.RefreshIntervalMins, ls.ProxyMode, boolInt(ls.Enabled), now, now); err != nil {
+			return rep, fmt.Errorf("导入直播源 %s 失败: %w", ls.Name, err)
+		}
+		rep.LiveSourcesApplied++
+	}
+
 	if err := tx.Commit(); err != nil {
 		return rep, err
 	}
@@ -574,6 +636,8 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 			c.TelemetryRetention = es.TelemetryRetention
 		}
 		c.EnableTranscoding = es.EnableTranscoding
+		c.EnableAdaptiveTranscoding = es.EnableAdaptiveTranscoding
+		c.EnableExperimentalHWBackends = es.EnableExperimentalHWBackends
 		if es.TranscodeBackend != "" {
 			c.TranscodeBackend = es.TranscodeBackend
 		}
@@ -597,9 +661,11 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 
 		if v := strings.TrimSpace(opts.Refills["system:tmdb_api_key"]); v != "" {
 			c.TMDBAPIKey = v
+			rep.RefilledCount++
 		}
 		if v := strings.TrimSpace(opts.Refills["system:douban_cookie"]); v != "" {
 			c.DoubanCookie = v
+			rep.RefilledCount++
 		}
 		return nil
 	}); err != nil {
@@ -619,6 +685,7 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 			for rk, rv := range opts.Refills {
 				if strings.HasPrefix(rk, prefix) && strings.TrimSpace(rv) != "" {
 					merged[strings.TrimPrefix(rk, prefix)] = strings.TrimSpace(rv)
+					rep.RefilledCount++
 				}
 			}
 			if len(merged) > 0 {

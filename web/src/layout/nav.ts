@@ -9,7 +9,8 @@ import {
   IconUsers,
   IconGear,
   IconMore,
-  IconScrape
+  IconScrape,
+  IconTV
 } from '../components/icons'
 
 /**
@@ -23,11 +24,30 @@ export type NavKey =
   | 'organize'
   | 'scraper'
   | 'strm'
+  | 'livetv'
   | 'plugins'
   | 'playback'
   | 'users'
   | 'settings'
   | 'more'
+
+export interface AdminUserInfo {
+  id: string
+  username: string
+  role?: string
+  role_id?: string
+  role_name?: string
+  permissions?: string[]
+}
+
+export type NavGroup = 'overview' | 'media' | 'automation' | 'system'
+
+export const NAV_GROUPS: Array<{ key: NavGroup; label: string }> = [
+  { key: 'overview', label: '' },
+  { key: 'media', label: '媒体与内容' },
+  { key: 'automation', label: '自动化与扩展' },
+  { key: 'system', label: '系统与权限' }
+]
 
 export interface NavItem {
   key: NavKey
@@ -35,27 +55,40 @@ export interface NavItem {
   /** 移动端底部 Tab 缩写（设计方案 2.2：整理、播放），缺省用 label */
   shortLabel?: string
   title: string
-  icon: (props: { size?: number }) => ReactElement
+  icon: (props: { size?: number; filled?: boolean }) => ReactElement
   tab?: boolean
+  requiredPerm?: string
+  group?: NavGroup
+}
+
+export function hasUserPerm(
+  user: { role?: string; role_id?: string; permissions?: string[] } | null | undefined,
+  perm?: string
+): boolean {
+  if (!perm) return true
+  if (!user) return false
+  if (user.role === 'admin' || user.role_id === 'admin') return true
+  return Array.isArray(user.permissions) && user.permissions.includes(perm)
 }
 
 export const NAV_ITEMS: NavItem[] = [
-  { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true },
-  { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true },
-  { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, tab: true },
-  { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape },
-  { key: 'strm', label: '网盘与 strm', title: '网盘与 strm', icon: IconCloud },
-  { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle },
-  { key: 'playback', label: '播放与转码', shortLabel: '播放', title: '播放与转码', icon: IconPlay, tab: true },
-  { key: 'users', label: '用户与设备', title: '用户与设备', icon: IconUsers },
-  { key: 'settings', label: '系统设置', title: '系统设置', icon: IconGear },
+  { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true, requiredPerm: 'admin.access', group: 'overview' },
+  { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true, requiredPerm: 'admin.libraries', group: 'media' },
+  { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape, requiredPerm: 'admin.libraries', group: 'media' },
+  { key: 'livetv', label: '电视直播', title: '电视直播', icon: IconTV, requiredPerm: 'admin.livetv', group: 'media' },
+  { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, tab: true, requiredPerm: 'admin.organize', group: 'automation' },
+  { key: 'strm', label: '网盘与 strm', title: '网盘与 strm', icon: IconCloud, requiredPerm: 'admin.organize', group: 'automation' },
+  { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle, requiredPerm: 'admin.plugins', group: 'automation' },
+  { key: 'playback', label: '播放与转码', shortLabel: '播放', title: '播放与转码', icon: IconPlay, tab: true, requiredPerm: 'admin.playback', group: 'system' },
+  { key: 'users', label: '用户与设备', title: '用户与设备', icon: IconUsers, requiredPerm: 'admin.users', group: 'system' },
+  { key: 'settings', label: '系统设置', title: '系统设置', icon: IconGear, requiredPerm: 'admin.settings', group: 'system' },
   { key: 'more', label: '更多', title: '更多', icon: IconMore, tab: true }
 ]
 
 /** detail 页归属媒体库（顶部标题回退） */
 export function navMeta(key: NavKey): NavItem {
   if (key === 'detail') {
-    return { key: 'detail', label: '媒体详情', title: '媒体详情', icon: IconLibrary, tab: false }
+    return { key: 'detail', label: '媒体详情', title: '媒体详情', icon: IconLibrary, tab: false, requiredPerm: 'admin.libraries' }
   }
   return NAV_ITEMS.find((it) => it.key === key) || NAV_ITEMS[0]
 }

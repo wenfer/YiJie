@@ -601,3 +601,127 @@ func TestAdminDeleteItemAndUserDeletePermission(t *testing.T) {
 		t.Fatalf("expected OnLibraryItemsRemoved(%q, [%q]), got (%q, %v)", libID, itemID, removedLib, removedIDs)
 	}
 }
+
+func TestAdminCRUDPaginationPasswordAndSelfDeleteGuard(t *testing.T) {
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfgMgr.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	events := telemetry.NewEventStore(database.DB, nil)
+	authSvc := auth.NewService(database.DB, cfgMgr)
+	libSvc := library.NewService(database.DB, cfgMgr, events)
+	orgSvc := organize.NewService(database.DB, cfgMgr, libSvc, events)
+	scrSvc := scraper.NewService(database.DB, cfgMgr, events, nil)
+	pm := pluginmgr.NewManager(database.DB, cfgMgr, events, nil)
+	strmSvc := strm.NewService(database.DB, cfgMgr, pm, libSvc, events)
+	taskMgr := tasks.NewManager()
+
+	srv := NewServer(Deps{
+		DB: database.DB, Cfg: cfgMgr, Auth: authSvc, Lib: libSvc, Org: orgSvc,
+		Scr: scrSvc, Plugins: pm, Strm: strmSvc, Tasks: taskMgr, Events: events,
+	})
+
+	mediaDir1 := filepath.Join(tmp, "movies1")
+	mediaDir2 := filepath.Join(tmp, "movies2")
+	_ = os.MkdirAll(mediaDir1, 0o755)
+	_ = os.MkdirAll(mediaDir2, 0o755)
+	_ = os.WriteFile(filepath.Join(mediaDir1, "Movie.A.2022.mkv"), []byte("video-a"), 0o644)
+	_ = os.WriteFile(filepath.Join(mediaDir1, "Movie.B.2023.mkv"), []byte("video-b"), 0o644)
+
+	// Complete setup as admin
+	setupBody, _ := json.Marshal(map[string]any{
+		"username": "rootadmin", "password": "secret123", "language": "zh-CN", "media_dirs": []string{mediaDir1},
+	})
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/setup/complete", bytes.NewReader(setupBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var setupRes struct {
+		Token string `json:"token"`
+		User  struct {
+			ID string `json:"id"`
+		} `json:"user"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &setupRes)
+
+	// Create + Update library
+	ctx := context.Background()
+	lib, err := libSvc.CreateLibrary(ctx, "电影库", library.TypeMovie, []string{mediaDir1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := libSvc.ScanLibrary(ctx, lib.ID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	updBody, _ := json.Marshal(map[string]any{"name": "新电影库", "paths": []string{mediaDir1, mediaDir2}})
+	updReq := httptest.NewRequest("PUT", "/api/v1/libraries/"+lib.ID, bytes.NewReader(updBody))
+	updReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	updRec := httptest.NewRecorder()
+	srv.ServeHTTP(updRec, updReq)
+	if updRec.Code != http.StatusOK {
+		t.Fatalf("update library failed: %d %s", updRec.Code, updRec.Body.String())
+	}
+	gotLib, _ := libSvc.GetLibrary(ctx, lib.ID)
+	if gotLib.Name != "新电影库" || len(gotLib.Paths) != 2 {
+		t.Fatalf("expected updated library, got %+v", gotLib)
+	}
+
+	// Paged items endpoint
+	pageReq := httptest.NewRequest("GET", "/api/v1/items?paged=1&limit=1&offset=0", nil)
+	pageReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	pageRec := httptest.NewRecorder()
+	srv.ServeHTTP(pageRec, pageReq)
+	if pageRec.Code != http.StatusOK {
+		t.Fatalf("paged items failed: %d %s", pageRec.Code, pageRec.Body.String())
+	}
+	if pageRec.Header().Get("X-Total-Count") != "2" {
+		t.Fatalf("expected X-Total-Count=2, got %q", pageRec.Header().Get("X-Total-Count"))
+	}
+	var pageResp struct {
+		Items  []map[string]any `json:"items"`
+		Total  int              `json:"total"`
+		Limit  int              `json:"limit"`
+		Offset int              `json:"offset"`
+	}
+	if err := json.Unmarshal(pageRec.Body.Bytes(), &pageResp); err != nil {
+		t.Fatal(err)
+	}
+	if pageResp.Total != 2 || len(pageResp.Items) != 1 || pageResp.Limit != 1 {
+		t.Fatalf("unexpected paged items response: %+v", pageResp)
+	}
+
+	// Self-delete & self-disable guard
+	selfDelReq := httptest.NewRequest("DELETE", "/api/v1/users/"+setupRes.User.ID, nil)
+	selfDelReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	selfDelRec := httptest.NewRecorder()
+	srv.ServeHTTP(selfDelRec, selfDelReq)
+	if selfDelRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self-delete, got %d %s", selfDelRec.Code, selfDelRec.Body.String())
+	}
+
+	// Create user + change password
+	member, err := authSvc.CreateUser(ctx, "member_pw", "oldpass", auth.RoleUser)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pwBody, _ := json.Marshal(map[string]any{"password": "newpass99"})
+	pwReq := httptest.NewRequest("POST", "/api/v1/users/"+member.ID+"/password", bytes.NewReader(pwBody))
+	pwReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	pwRec := httptest.NewRecorder()
+	srv.ServeHTTP(pwRec, pwReq)
+	if pwRec.Code != http.StatusOK {
+		t.Fatalf("change password failed: %d %s", pwRec.Code, pwRec.Body.String())
+	}
+	if _, _, err := authSvc.Authenticate(ctx, "member_pw", "newpass99", "jellyfin", auth.ClientInfo{}); err != nil {
+		t.Fatalf("login with new password failed: %v", err)
+	}
+}

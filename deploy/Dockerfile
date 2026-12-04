@@ -17,9 +17,8 @@ ARG GIT_COMMIT=dev
 ARG BUILD_TIME=unknown
 RUN LDFLAGS="-s -w -X yijie/internal/config.AppVersion=${APP_VERSION} -X yijie/internal/config.GitCommit=${GIT_COMMIT} -X yijie/internal/config.BuildTime=${BUILD_TIME}" && \
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/yijie ./cmd/yijie && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/example-plugin ./cmd/example-plugin && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/example-l2-plugin ./cmd/example-l2-plugin && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/openlist-plugin ./cmd/openlist-plugin
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/openlist-plugin ./cmd/openlist-plugin && \
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/pan115-plugin ./cmd/pan115-plugin
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg fontconfig fonts-noto-cjk wget && \
@@ -29,9 +28,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 COPY --from=go-builder /out/yijie /usr/local/bin/yijie
-COPY --from=go-builder /out/example-plugin /usr/local/share/yijie/example-plugin
-COPY --from=go-builder /out/example-l2-plugin /usr/local/share/yijie/example-l2-plugin
 COPY --from=go-builder /out/openlist-plugin /usr/local/share/yijie/openlist-plugin
+COPY --from=go-builder /out/pan115-plugin /usr/local/share/yijie/pan115-plugin
 
 RUN mkdir -p /config /data /media && chown -R yijie:yijie /config /data /app
 

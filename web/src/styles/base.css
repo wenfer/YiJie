@@ -38,7 +38,7 @@ h1, h2, h3, h4 {
 /* 第 8 节标题层级：每页一个 h1（Large Title），卡片标题 h2，卡片内小节 h3 */
 main h1, .page-title, .auth-wrap .card > h1 {
   font-size: var(--text-large-title);
-  line-height: 34px;
+  line-height: 1.25;
   font-weight: 700;
   margin: 4px 0 16px;
   overflow-wrap: anywhere;
@@ -46,14 +46,14 @@ main h1, .page-title, .auth-wrap .card > h1 {
 
 main h2, .card h2 {
   font-size: var(--text-title);
-  line-height: 24px;
+  line-height: 1.35;
   font-weight: 600;
   margin: 0 0 12px;
 }
 
 main h3, .card h3 {
   font-size: var(--text-base);
-  line-height: 22px;
+  line-height: 1.45;
   font-weight: 600;
   margin: 12px 0 8px;
 }
@@ -64,7 +64,7 @@ p {
 }
 
 a {
-  color: var(--primary);
+  color: var(--primary-text);
   text-decoration: none;
 }
 
@@ -134,5 +134,15 @@ a:focus-visible,
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* ---- 降低透明度无障碍适配 ---- */
+@media (prefers-reduced-transparency: reduce) {
+  *,
+  *::before,
+  *::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 }

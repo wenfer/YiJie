@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"yijie/internal/crypto"
@@ -32,10 +33,12 @@ type Config struct {
 	SetupCompleted               bool     `json:"setup_completed"`
 	ListenAddr                   string   `json:"listen_addr"`
 	EnableUDPDiscovery           bool     `json:"enable_udp_discovery"`
+	EnableQuickConnect           bool     `json:"enable_quick_connect"`
 	UDPPort                      int      `json:"udp_port"`
 	MediaDirs                    []string `json:"media_dirs,omitempty"`
 	ScrapePrimaryProvider        string   `json:"scrape_primary_provider"`
 	ScrapeFallbackEnabled        bool     `json:"scrape_fallback_enabled"`
+	ScrapeProxyURL               string   `json:"scrape_proxy_url,omitempty"`
 	EnableTMDB                   bool     `json:"enable_tmdb"`
 	TMDBAPIKey                   string   `json:"tmdb_api_key,omitempty"`
 	TMDBBaseURL                  string   `json:"tmdb_base_url,omitempty"`
@@ -80,6 +83,7 @@ func DefaultConfig() Config {
 		Language:                "zh-CN",
 		ListenAddr:              fmt.Sprintf(":%d", DefaultPort),
 		EnableUDPDiscovery:      true,
+		EnableQuickConnect:      true,
 		UDPPort:                 7359,
 		MediaDirs:               []string{},
 		ScrapePrimaryProvider:   "tmdb",
@@ -195,6 +199,24 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 		return nil, err
 	}
 	m.masterKey = masterKey
+	if strings.HasPrefix(cfg.TMDBAPIKey, "enc:v1:") {
+		pt, dErr := crypto.DecryptAESGCM(m.masterKey, cfg.TMDBAPIKey)
+		if dErr != nil {
+			return nil, fmt.Errorf("decrypt tmdb_api_key: %w", dErr)
+		}
+		cfg.TMDBAPIKey = string(pt)
+	} else if cfg.TMDBAPIKey != "" {
+		needSave = true
+	}
+	if strings.HasPrefix(cfg.DoubanCookie, "enc:v1:") {
+		pt, dErr := crypto.DecryptAESGCM(m.masterKey, cfg.DoubanCookie)
+		if dErr != nil {
+			return nil, fmt.Errorf("decrypt douban_cookie: %w", dErr)
+		}
+		cfg.DoubanCookie = string(pt)
+	} else if cfg.DoubanCookie != "" {
+		needSave = true
+	}
 	if cfg.ServerID == "" {
 		cfg.ServerID = crypto.RandomGUID()
 		needSave = true
@@ -213,7 +235,7 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 	}
 	m.cfg = cfg.clone()
 	if needSave {
-		if err := writeFileAtomic(cfgPath, m.cfg); err != nil {
+		if err := writeFileAtomic(cfgPath, m.cfg, m.masterKey); err != nil {
 			return nil, err
 		}
 	}
@@ -239,7 +261,7 @@ func (m *Manager) Update(fn func(*Config) error) error {
 			next.ServerID = crypto.RandomGUID()
 		}
 	}
-	if err := writeFileAtomic(filepath.Join(m.configDir, "config.json"), next); err != nil {
+	if err := writeFileAtomic(filepath.Join(m.configDir, "config.json"), next, m.masterKey); err != nil {
 		return err
 	}
 	m.cfg = next.clone()
@@ -292,8 +314,25 @@ func loadOrCreateMasterKey(path string, allowCreate bool) ([]byte, error) {
 	return key, nil
 }
 
-func writeFileAtomic(path string, cfg Config) error {
-	data, err := json.MarshalIndent(cfg, "", "  ")
+func writeFileAtomic(path string, cfg Config, masterKey []byte) error {
+	diskCfg := cfg.clone()
+	if len(masterKey) == 32 {
+		if diskCfg.TMDBAPIKey != "" && !strings.HasPrefix(diskCfg.TMDBAPIKey, "enc:v1:") {
+			enc, err := crypto.EncryptAESGCM(masterKey, []byte(diskCfg.TMDBAPIKey))
+			if err != nil {
+				return fmt.Errorf("encrypt tmdb_api_key: %w", err)
+			}
+			diskCfg.TMDBAPIKey = enc
+		}
+		if diskCfg.DoubanCookie != "" && !strings.HasPrefix(diskCfg.DoubanCookie, "enc:v1:") {
+			enc, err := crypto.EncryptAESGCM(masterKey, []byte(diskCfg.DoubanCookie))
+			if err != nil {
+				return fmt.Errorf("encrypt douban_cookie: %w", err)
+			}
+			diskCfg.DoubanCookie = enc
+		}
+	}
+	data, err := json.MarshalIndent(diskCfg, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal config.json: %w", err)
 	}

@@ -547,6 +547,40 @@ func (s *Service) DeleteStrmTask(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *Service) UpdateStrmTask(ctx context.Context, id string, t StrmTask) (*StrmTask, error) {
+	t.Name = strings.TrimSpace(t.Name)
+	t.TargetDir = filepath.Clean(strings.TrimSpace(t.TargetDir))
+	t.CronExpr = strings.TrimSpace(t.CronExpr)
+	if t.Name == "" || t.PluginID == "" {
+		return nil, errors.New("name and plugin_id required")
+	}
+	if err := ValidateCron(t.CronExpr); err != nil {
+		return nil, fmt.Errorf("无效定时表达式: %w", err)
+	}
+	if err := library.ValidateDirAccessible(t.TargetDir, true); err != nil {
+		return nil, err
+	}
+	enVal := 0
+	if t.Enabled {
+		enVal = 1
+	}
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE strm_tasks
+		SET name = ?, plugin_id = ?, remote_path = ?, target_library_id = ?, target_dir = ?, cron_expr = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`, t.Name, t.PluginID, t.RemotePath, t.TargetLibraryID, t.TargetDir, t.CronExpr, enVal, now, id)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, errors.New("strm 任务不存在")
+	}
+	t.ID = id
+	t.UpdatedAt = now
+	return &t, nil
+}
+
 // RunStrmTask fetches directory entries via L1 ListDir (paginated, non-overlapping) and creates virtual strm files without overwriting (FR-31).
 func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 	s.taskMu.Lock()
@@ -857,4 +891,14 @@ func (s *Service) ListDirectLinkCache(ctx context.Context, limit int) ([]DirectL
 		}
 	}
 	return out, rows.Err()
+}
+
+// ClearDirectLinkCache deletes all persisted direct-link cache entries.
+func (s *Service) ClearDirectLinkCache(ctx context.Context) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM direct_link_cache`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
 }

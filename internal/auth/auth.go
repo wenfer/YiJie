@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"regexp"
@@ -17,11 +16,13 @@ import (
 )
 
 var (
-	ErrInvalidCredentials = errors.New("invalid username or password")
-	ErrAccountLocked      = errors.New("account temporarily locked")
-	ErrAccountDisabled    = errors.New("account disabled")
-	ErrUnauthorized       = errors.New("unauthorized")
-	ErrForbidden          = errors.New("forbidden")
+	ErrInvalidCredentials   = errors.New("invalid username or password")
+	ErrAccountLocked        = errors.New("account temporarily locked")
+	ErrAccountDisabled      = errors.New("account disabled")
+	ErrAccountExpired       = errors.New("account expired")
+	ErrSessionLimitExceeded = errors.New("max active sessions exceeded")
+	ErrUnauthorized         = errors.New("unauthorized")
+	ErrForbidden            = errors.New("forbidden")
 )
 
 type Role string
@@ -32,19 +33,95 @@ const (
 )
 
 type User struct {
-	ID           string `json:"id"`
-	Username     string `json:"username"`
-	Role         Role   `json:"role"`
-	Disabled     bool   `json:"disabled"`
-	CanDelete    bool   `json:"can_delete"`
-	TokenVersion int    `json:"token_version"`
-	CreatedAt    string `json:"created_at"`
-	UpdatedAt    string `json:"updated_at"`
+	ID                string   `json:"id"`
+	Username          string   `json:"username"`
+	Role              Role     `json:"role"`
+	RoleID            string   `json:"role_id"`
+	RoleName          string   `json:"role_name"`
+	Permissions       []string `json:"permissions"`
+	Disabled          bool     `json:"disabled"`
+	CanDelete         bool     `json:"can_delete"`
+	AllowAllLibraries bool     `json:"allow_all_libraries"`
+	AllowedLibraryIDs []string `json:"allowed_library_ids"`
+	MaxActiveSessions int      `json:"max_active_sessions"`
+	ExpiresAt         string   `json:"expires_at,omitempty"`
+	Remark            string   `json:"remark,omitempty"`
+	TokenVersion      int      `json:"token_version"`
+	CreatedAt         string   `json:"created_at"`
+	UpdatedAt         string   `json:"updated_at"`
+}
+
+// IsAdmin reports whether the user holds the super-administrator role.
+func (u User) IsAdmin() bool {
+	return u.Role == RoleAdmin || u.RoleID == "admin"
+}
+
+// HasPermission reports whether the user holds the specified RBAC permission.
+func (u User) HasPermission(perm string) bool {
+	if u.IsAdmin() {
+		return true
+	}
+	if perm == PermMediaDelete && u.CanDelete {
+		return true
+	}
+	for _, p := range u.Permissions {
+		if p == perm {
+			return true
+		}
+	}
+	return false
+}
+
+// AllowsAdminPortal reports whether the user may sign in to the Web Admin console.
+func (u User) AllowsAdminPortal() bool {
+	return u.IsAdmin() || u.HasPermission(PermAdminAccess)
 }
 
 // AllowsDelete reports whether the user may delete media items and their folders via client/API.
 func (u User) AllowsDelete() bool {
-	return u.Role == RoleAdmin || u.CanDelete
+	return u.HasPermission(PermMediaDelete)
+}
+
+// AllowsPlay reports whether the user may play media items.
+func (u User) AllowsPlay() bool {
+	return u.HasPermission(PermMediaPlay)
+}
+
+// AllowsTranscode reports whether the user may request server-side HLS transcoding.
+func (u User) AllowsTranscode() bool {
+	return u.HasPermission(PermMediaTranscode)
+}
+
+// AllowsDownload reports whether the user may download media items.
+func (u User) AllowsDownload() bool {
+	return u.HasPermission(PermMediaDownload)
+}
+
+// AllowsLiveTV reports whether the user may access Live TV views and channels.
+func (u User) AllowsLiveTV() bool {
+	return u.HasPermission(PermMediaLiveTV)
+}
+
+// CanAccessLibrary reports whether the user is authorized to browse and play items in libraryID.
+func (u User) CanAccessLibrary(libraryID string) bool {
+	if u.IsAdmin() || u.AllowAllLibraries {
+		return true
+	}
+	for _, id := range u.AllowedLibraryIDs {
+		if id == libraryID {
+			return true
+		}
+	}
+	return false
+}
+
+// IsExpired reports whether the user's expiration timestamp has passed at now.
+func (u User) IsExpired(now time.Time) bool {
+	t, has, err := ParseExpiry(u.ExpiresAt)
+	if err != nil || !has {
+		return false
+	}
+	return !now.UTC().Before(t)
 }
 
 type ClientInfo struct {
@@ -107,38 +184,103 @@ func (s *Service) HasAnyAdmin(ctx context.Context) (bool, error) {
 }
 
 func (s *Service) CreateUser(ctx context.Context, username, password string, role Role) (*User, error) {
-	username = strings.TrimSpace(username)
-	if username == "" || len(password) < 4 {
-		return nil, errors.New("username required and password must be at least 4 characters")
-	}
 	if role != RoleAdmin && role != RoleUser {
 		return nil, errors.New("invalid role")
 	}
-	hash, err := crypto.HashPassword(password)
+	return s.CreateUserWithOptions(ctx, CreateUserInput{
+		Username: username,
+		Password: password,
+		Role:     role,
+		RoleID:   string(role),
+	})
+}
+
+func (s *Service) loadUserAllowedLibraries(ctx context.Context, userID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT library_id FROM user_library_access WHERE user_id = ? ORDER BY created_at ASC`, userID)
+	if err != nil {
+		return []string{}, err
+	}
+	defer rows.Close()
+	out := make([]string, 0)
+	for rows.Next() {
+		var libID string
+		if err := rows.Scan(&libID); err == nil && libID != "" {
+			out = append(out, libID)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) hydrateUserAccess(ctx context.Context, u *User) error {
+	if u.Permissions == nil {
+		u.Permissions = []string{}
+	}
+	if u.IsAdmin() || u.AllowAllLibraries {
+		u.AllowedLibraryIDs = []string{}
+		return nil
+	}
+	libs, err := s.loadUserAllowedLibraries(ctx, u.ID)
+	if err != nil {
+		u.AllowedLibraryIDs = []string{}
+		return err
+	}
+	u.AllowedLibraryIDs = libs
+	return nil
+}
+
+func (s *Service) GetUser(ctx context.Context, userID string) (*User, error) {
+	var (
+		u         User
+		dis       int
+		canDel    int
+		allowAll  int
+		permsJSON string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT u.id, u.username, u.role, u.role_id, COALESCE(r.name, u.role_id), COALESCE(r.permissions_json, '[]'),
+		       u.disabled, u.can_delete, u.allow_all_libraries, u.max_active_sessions, u.expires_at, u.remark,
+		       u.token_version, u.created_at, u.updated_at
+		FROM users u
+		LEFT JOIN roles r ON r.id = u.role_id
+		WHERE u.id = ?
+	`, userID).Scan(
+		&u.ID, &u.Username, &u.Role, &u.RoleID, &u.RoleName, &permsJSON,
+		&dis, &canDel, &allowAll, &u.MaxActiveSessions, &u.ExpiresAt, &u.Remark,
+		&u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
+	)
 	if err != nil {
 		return nil, err
 	}
-	now := s.now().UTC().Format(time.RFC3339Nano)
-	id := crypto.StableGUID("user", strings.ToLower(username))
-	canDel := 0
-	if role == RoleAdmin {
-		canDel = 1
+	u.Disabled = dis != 0
+	u.CanDelete = canDel != 0
+	u.AllowAllLibraries = allowAll != 0
+	u.Permissions = decodePermissionsJSON(permsJSON)
+	_ = s.hydrateUserAccess(ctx, &u)
+	return &u, nil
+}
+
+func (s *Service) enforceSessionLimit(ctx context.Context, u User, client ClientInfo, now time.Time) error {
+	if u.MaxActiveSessions <= 0 {
+		return nil
 	}
-	_, err = s.db.ExecContext(ctx,
-		`INSERT INTO users(id, username, password_hash, role, disabled, can_delete, failed_attempts, token_version, created_at, updated_at) VALUES(?, ?, ?, ?, 0, ?, 0, 1, ?, ?)`,
-		id, username, hash, string(role), canDel, now, now)
+	if devID := strings.TrimSpace(client.DeviceID); devID != "" {
+		_, _ = s.db.ExecContext(ctx,
+			`UPDATE auth_tokens SET revoked = 1 WHERE user_id = ? AND device_id = ? AND revoked = 0`,
+			u.ID, devID,
+		)
+	}
+	var active int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM auth_tokens WHERE user_id = ? AND revoked = 0 AND expires_at > ?`,
+		u.ID, now.UTC().Format(time.RFC3339Nano),
+	).Scan(&active)
 	if err != nil {
-		return nil, fmt.Errorf("insert user: %w", err)
+		return err
 	}
-	return &User{
-		ID:           id,
-		Username:     username,
-		Role:         role,
-		CanDelete:    canDel != 0,
-		TokenVersion: 1,
-		CreatedAt:    now,
-		UpdatedAt:    now,
-	}, nil
+	if active >= u.MaxActiveSessions {
+		return ErrSessionLimitExceeded
+	}
+	return nil
 }
 
 // Authenticate verifies username/password with brute-force lockout protection (SEC-05) and issues a session token.
@@ -156,13 +298,25 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 		passHash       string
 		failedAttempts int
 		canDel         int
+		allowAll       int
+		permsJSON      string
 		lockedUntilRaw sql.NullString
 	)
-	err := s.db.QueryRowContext(ctx,
-		`SELECT id, username, password_hash, role, disabled, can_delete, failed_attempts, locked_until, token_version, created_at, updated_at FROM users WHERE LOWER(username) = LOWER(?)`,
-		username,
-	).Scan(&u.ID, &u.Username, &passHash, &u.Role, &u.Disabled, &canDel, &failedAttempts, &lockedUntilRaw, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT u.id, u.username, u.password_hash, u.role, u.role_id, COALESCE(r.name, u.role_id), COALESCE(r.permissions_json, '[]'),
+		       u.disabled, u.can_delete, u.allow_all_libraries, u.max_active_sessions, u.expires_at, u.remark,
+		       u.failed_attempts, u.locked_until, u.token_version, u.created_at, u.updated_at
+		FROM users u
+		LEFT JOIN roles r ON r.id = u.role_id
+		WHERE LOWER(u.username) = LOWER(?)
+	`, username).Scan(
+		&u.ID, &u.Username, &passHash, &u.Role, &u.RoleID, &u.RoleName, &permsJSON,
+		&u.Disabled, &canDel, &allowAll, &u.MaxActiveSessions, &u.ExpiresAt, &u.Remark,
+		&failedAttempts, &lockedUntilRaw, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
+	)
 	u.CanDelete = canDel != 0
+	u.AllowAllLibraries = allowAll != 0
+	u.Permissions = decodePermissionsJSON(permsJSON)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// Perform dummy bcrypt work? Keep response consistent to avoid username enumeration (SEC-05).
@@ -175,6 +329,9 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 	}
 
 	now := s.now().UTC()
+	if u.IsExpired(now) {
+		return nil, "", ErrAccountExpired
+	}
 	if lockedUntilRaw.Valid && lockedUntilRaw.String != "" {
 		if until, parseErr := time.Parse(time.RFC3339Nano, lockedUntilRaw.String); parseErr == nil && now.Before(until) {
 			return nil, "", ErrAccountLocked
@@ -238,6 +395,11 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 	)
 	s.authMu.Unlock()
 
+	if err := s.enforceSessionLimit(ctx, u, client, now); err != nil {
+		return nil, "", err
+	}
+	_ = s.hydrateUserAccess(ctx, &u)
+
 	rawToken, err := crypto.RandomToken(32)
 	if err != nil {
 		return nil, "", err
@@ -274,6 +436,63 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 	}, rawToken, nil
 }
 
+// IssueSessionForUser issues a new auth token directly for an active user (e.g. QuickConnect authorization).
+func (s *Service) IssueSessionForUser(ctx context.Context, userID, tokenKind string, client ClientInfo) (*AuthSession, string, error) {
+	if strings.TrimSpace(userID) == "" {
+		return nil, "", ErrInvalidCredentials
+	}
+	u, err := s.GetUser(ctx, userID)
+	if err != nil {
+		return nil, "", ErrInvalidCredentials
+	}
+	if u.Disabled {
+		return nil, "", ErrAccountDisabled
+	}
+
+	now := s.now().UTC()
+	if u.IsExpired(now) {
+		return nil, "", ErrAccountExpired
+	}
+	if err := s.enforceSessionLimit(ctx, *u, client, now); err != nil {
+		return nil, "", err
+	}
+	c := s.cfg.Get()
+	rawToken, err := crypto.RandomToken(32)
+	if err != nil {
+		return nil, "", err
+	}
+	ttl := 30 * 24 * time.Hour
+	if tokenKind == "admin" {
+		days := c.AdminSessionDays
+		if days <= 0 {
+			days = 7
+		}
+		ttl = time.Duration(days) * 24 * time.Hour
+	}
+	expiresAt := now.Add(ttl)
+	tokenID := crypto.RandomGUID()
+	nowStr := now.Format(time.RFC3339Nano)
+
+	_, err = s.db.ExecContext(ctx,
+		`INSERT INTO auth_tokens(id, user_id, token_hash, token_kind, client_name, device_name, device_id, client_version, user_agent, remote_ip, token_version, last_active_at, expires_at, revoked, created_at)
+		 VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+		tokenID, u.ID, crypto.HashToken(rawToken), tokenKind,
+		client.ClientName, client.DeviceName, client.DeviceID, client.ClientVersion,
+		client.UserAgent, client.RemoteIP, u.TokenVersion, nowStr, expiresAt.Format(time.RFC3339Nano), nowStr,
+	)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return &AuthSession{
+		TokenID:   tokenID,
+		User:      *u,
+		TokenKind: tokenKind,
+		Client:    client,
+		ExpiresAt: expiresAt,
+	}, rawToken, nil
+}
+
 // ValidateToken validates a raw bearer/Emby token and updates last_active_at.
 func (s *Service) ValidateToken(ctx context.Context, rawToken, remoteIP string) (*AuthSession, error) {
 	if rawToken == "" {
@@ -289,18 +508,25 @@ func (s *Service) ValidateToken(ctx context.Context, rawToken, remoteIP string) 
 		tokVersion    int
 		userDisabled  int
 		userCanDelete int
+		allowAll      int
+		permsJSON     string
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT t.id, t.token_kind, t.client_name, t.device_name, t.device_id, t.client_version, t.user_agent, t.remote_ip, t.last_active_at, t.token_version, t.expires_at, t.revoked,
-		       u.id, u.username, u.role, u.disabled, u.can_delete, u.token_version, u.created_at, u.updated_at
+		       u.id, u.username, u.role, u.role_id, COALESCE(r.name, u.role_id), COALESCE(r.permissions_json, '[]'),
+		       u.disabled, u.can_delete, u.allow_all_libraries, u.max_active_sessions, u.expires_at, u.remark,
+		       u.token_version, u.created_at, u.updated_at
 		FROM auth_tokens t
 		JOIN users u ON u.id = t.user_id
+		LEFT JOIN roles r ON r.id = u.role_id
 		WHERE t.token_hash = ?
 	`, hash).Scan(
 		&sess.TokenID, &sess.TokenKind, &sess.Client.ClientName, &sess.Client.DeviceName,
 		&sess.Client.DeviceID, &sess.Client.ClientVersion, &sess.Client.UserAgent, &prevIP,
 		&lastActiveRaw, &tokVersion, &expiresRaw, &revoked,
-		&sess.User.ID, &sess.User.Username, &sess.User.Role, &userDisabled, &userCanDelete, &sess.User.TokenVersion, &sess.User.CreatedAt, &sess.User.UpdatedAt,
+		&sess.User.ID, &sess.User.Username, &sess.User.Role, &sess.User.RoleID, &sess.User.RoleName, &permsJSON,
+		&userDisabled, &userCanDelete, &allowAll, &sess.User.MaxActiveSessions, &sess.User.ExpiresAt, &sess.User.Remark,
+		&sess.User.TokenVersion, &sess.User.CreatedAt, &sess.User.UpdatedAt,
 	)
 	if err != nil {
 		return nil, ErrUnauthorized
@@ -308,14 +534,17 @@ func (s *Service) ValidateToken(ctx context.Context, rawToken, remoteIP string) 
 	sess.Client.RemoteIP = prevIP
 	sess.User.Disabled = userDisabled != 0
 	sess.User.CanDelete = userCanDelete != 0
-	if revoked != 0 || sess.User.Disabled || tokVersion != sess.User.TokenVersion {
+	sess.User.AllowAllLibraries = allowAll != 0
+	sess.User.Permissions = decodePermissionsJSON(permsJSON)
+	now := s.now().UTC()
+	if revoked != 0 || sess.User.Disabled || sess.User.IsExpired(now) || tokVersion != sess.User.TokenVersion {
 		return nil, ErrUnauthorized
 	}
-	now := s.now().UTC()
 	exp, err := time.Parse(time.RFC3339Nano, expiresRaw)
 	if err != nil || !now.Before(exp) {
 		return nil, ErrUnauthorized
 	}
+	_ = s.hydrateUserAccess(ctx, &sess.User)
 	sess.ExpiresAt = exp
 
 	needUpdate := false
@@ -376,23 +605,61 @@ func (s *Service) ChangePassword(ctx context.Context, userID, newPassword string
 }
 
 func (s *Service) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, username, role, disabled, can_delete, token_version, created_at, updated_at FROM users ORDER BY created_at ASC`)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT u.id, u.username, u.role, u.role_id, COALESCE(r.name, u.role_id), COALESCE(r.permissions_json, '[]'),
+		       u.disabled, u.can_delete, u.allow_all_libraries, u.max_active_sessions, u.expires_at, u.remark,
+		       u.token_version, u.created_at, u.updated_at
+		FROM users u
+		LEFT JOIN roles r ON r.id = u.role_id
+		ORDER BY u.created_at ASC
+	`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []User
+	out := make([]User, 0)
 	for rows.Next() {
 		var u User
-		var dis, canDel int
-		if err := rows.Scan(&u.ID, &u.Username, &u.Role, &dis, &canDel, &u.TokenVersion, &u.CreatedAt, &u.UpdatedAt); err != nil {
+		var dis, canDel, allowAll int
+		var permsJSON string
+		if err := rows.Scan(
+			&u.ID, &u.Username, &u.Role, &u.RoleID, &u.RoleName, &permsJSON,
+			&dis, &canDel, &allowAll, &u.MaxActiveSessions, &u.ExpiresAt, &u.Remark,
+			&u.TokenVersion, &u.CreatedAt, &u.UpdatedAt,
+		); err != nil {
 			return nil, err
 		}
 		u.Disabled = dis != 0
 		u.CanDelete = canDel != 0
+		u.AllowAllLibraries = allowAll != 0
+		u.Permissions = decodePermissionsJSON(permsJSON)
+		u.AllowedLibraryIDs = []string{}
 		out = append(out, u)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// Attach library access map in one query.
+	accessRows, err := s.db.QueryContext(ctx, `SELECT user_id, library_id FROM user_library_access ORDER BY created_at ASC`)
+	if err == nil {
+		defer accessRows.Close()
+		byUser := make(map[string][]string)
+		for accessRows.Next() {
+			var uid, libID string
+			if err := accessRows.Scan(&uid, &libID); err == nil {
+				byUser[uid] = append(byUser[uid], libID)
+			}
+		}
+		for i := range out {
+			if !out[i].IsAdmin() && !out[i].AllowAllLibraries {
+				if libs := byUser[out[i].ID]; len(libs) > 0 {
+					out[i].AllowedLibraryIDs = libs
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 func (s *Service) SetUserCanDelete(ctx context.Context, userID string, allow bool) error {
@@ -412,11 +679,33 @@ func (s *Service) SetUserCanDelete(ctx context.Context, userID string, allow boo
 }
 
 func (s *Service) DeleteUser(ctx context.Context, userID string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
+	cur, err := s.GetUser(ctx, userID)
+	if err == nil && cur.IsAdmin() && !cur.Disabled {
+		otherAdmins, err := s.countEnabledAdminsExcluding(ctx, cur.ID)
+		if err != nil {
+			return err
+		}
+		if otherAdmins == 0 {
+			return errors.New("至少需要保留一个可用的超级管理员账号")
+		}
+	}
+	_, err = s.db.ExecContext(ctx, `DELETE FROM users WHERE id = ?`, userID)
 	return err
 }
 
 func (s *Service) SetUserDisabled(ctx context.Context, userID string, disabled bool) error {
+	if disabled {
+		cur, err := s.GetUser(ctx, userID)
+		if err == nil && cur.IsAdmin() && !cur.Disabled {
+			otherAdmins, err := s.countEnabledAdminsExcluding(ctx, cur.ID)
+			if err != nil {
+				return err
+			}
+			if otherAdmins == 0 {
+				return errors.New("至少需要保留一个可用的超级管理员账号")
+			}
+		}
+	}
 	d := 0
 	if disabled {
 		d = 1

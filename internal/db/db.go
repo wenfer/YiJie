@@ -60,6 +60,9 @@ func Open(dbPath string) (*DB, error) {
 
 // OpenWithBackupDir opens SQLite with WAL mode and runs pending migrations, creating an online consistent backup beforehand when backupDir is provided (FR-55).
 func OpenWithBackupDir(dbPath, backupDir string) (*DB, error) {
+	if _, err := ApplyPendingRestore(dbPath, backupDir); err != nil {
+		return nil, fmt.Errorf("apply pending restore: %w", err)
+	}
 	d, err := openRaw(dbPath)
 	if err != nil {
 		return nil, err
@@ -382,6 +385,88 @@ func RestoreFromBackup(ctx context.Context, backupPath, targetDBPath string) err
 		return err
 	}
 	return nil
+}
+
+const pendingRestoreMarker = ".pending-restore"
+
+// SchedulePendingRestore validates a backup inside backupDir and marks it for automatic atomic swap on next startup.
+func SchedulePendingRestore(backupDir, backupName string) error {
+	if strings.TrimSpace(backupDir) == "" {
+		return fmt.Errorf("备份目录未配置")
+	}
+	name := filepath.Base(strings.TrimSpace(backupName))
+	if name == "" || name == "." || name == ".." || !strings.HasSuffix(strings.ToLower(name), ".db") {
+		return fmt.Errorf("无效的备份文件名: %q", backupName)
+	}
+	fullPath := filepath.Join(backupDir, name)
+	if err := VerifyBackupIntegrity(context.Background(), fullPath); err != nil {
+		return fmt.Errorf("备份完整性校验失败: %w", err)
+	}
+	markerPath := filepath.Join(backupDir, pendingRestoreMarker)
+	tmpMarker := markerPath + ".tmp"
+	if err := os.WriteFile(tmpMarker, []byte(name+"\n"), 0o600); err != nil {
+		return fmt.Errorf("写入恢复标记失败: %w", err)
+	}
+	if err := os.Rename(tmpMarker, markerPath); err != nil {
+		_ = os.Remove(tmpMarker)
+		return fmt.Errorf("提交恢复标记失败: %w", err)
+	}
+	return nil
+}
+
+// ApplyPendingRestore swaps in a scheduled backup database before opening SQLite on startup.
+func ApplyPendingRestore(dbPath, backupDir string) (string, error) {
+	if strings.TrimSpace(backupDir) == "" {
+		return "", nil
+	}
+	markerPath := filepath.Join(backupDir, pendingRestoreMarker)
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", nil
+		}
+		return "", err
+	}
+	name := filepath.Base(strings.TrimSpace(string(raw)))
+	if name == "" || name == "." || name == ".." || !strings.HasSuffix(strings.ToLower(name), ".db") {
+		_ = os.Remove(markerPath)
+		return "", fmt.Errorf("无效的待恢复备份文件名: %q", name)
+	}
+	stagedPath := filepath.Join(backupDir, name)
+	if err := VerifyBackupIntegrity(context.Background(), stagedPath); err != nil {
+		return "", err
+	}
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		ts := time.Now().UTC().Format("20060102-150405")
+		preSwapPath := filepath.Join(backupDir, "pre-swap-"+ts+".db")
+		_ = copyFileSync(dbPath, preSwapPath)
+	}
+	if err := RestoreFromBackup(context.Background(), stagedPath, dbPath); err != nil {
+		return "", err
+	}
+	_ = os.Remove(markerPath)
+	return stagedPath, nil
+}
+
+func copyFileSync(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		return err
+	}
+	return dst.Close()
 }
 
 // ListBackups enumerates SQLite backups inside backupDir sorted newest first.

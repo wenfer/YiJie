@@ -27,6 +27,8 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 	if err := srcCfg.Update(func(c *config.Config) error {
 		c.ServerName = "yijie-prod-box"
 		c.TMDBAPIKey = secretTMDB
+		c.EnableAdaptiveTranscoding = false
+		c.EnableExperimentalHWBackends = true
 		c.TranscodeFormat = "fmp4"
 		c.TranscodeThrottleSecs = 45
 		return nil
@@ -130,11 +132,11 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 			"plugin:demo-adapter:cookie":    "NEW_REFILLED_COOKIE",
 		},
 	})
-	if err != nil || !rep.Applied || len(rep.RemainingPrompts) != 0 {
+	if err != nil || !rep.Applied || len(rep.RemainingPrompts) != 0 || rep.RefilledCount != 2 {
 		t.Fatalf("valid import with refills failed: rep=%+v err=%v", rep, err)
 	}
 	gotCfg := dstCfg.Get()
-	if gotCfg.ServerName != "yijie-prod-box" || gotCfg.TMDBAPIKey != "NEW_REFILLED_TMDB_KEY" || gotCfg.TranscodeFormat != "fmp4" || gotCfg.TranscodeThrottleSecs != 45 {
+	if gotCfg.ServerName != "yijie-prod-box" || gotCfg.TMDBAPIKey != "NEW_REFILLED_TMDB_KEY" || gotCfg.TranscodeFormat != "fmp4" || gotCfg.TranscodeThrottleSecs != 45 || gotCfg.EnableAdaptiveTranscoding || !gotCfg.EnableExperimentalHWBackends {
 		t.Fatalf("imported config mismatch: %+v", gotCfg)
 	}
 	maskedDst, _ := pmDst.GetMaskedConfig(ctx, manifest.ID)

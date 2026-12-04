@@ -24,6 +24,7 @@ import (
 type mediaSourceRow struct {
 	id           string
 	itemID       string
+	libraryID    string
 	filePath     string
 	kind         string
 	strmTarget   string
@@ -41,8 +42,10 @@ type mediaSourceRow struct {
 }
 
 func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID string) []MediaSourceInfo {
+	sess, _ := ctx.Value(sessionContextKey).(*auth.AuthSession)
+	allowTranscode := s.transcode != nil && s.cfg.Get().EnableTranscoding && (sess == nil || sess.User.AllowsTranscode())
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, item_id, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, runtime_ticks, missing
+		SELECT id, item_id, library_id, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, runtime_ticks, missing
 		FROM media_sources
 		WHERE item_id = ? AND missing = 0
 		ORDER BY created_at ASC
@@ -56,7 +59,7 @@ func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID str
 	for rows.Next() {
 		var r mediaSourceRow
 		var miss int
-		if err := rows.Scan(&r.id, &r.itemID, &r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID, &r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks, &miss); err != nil {
+		if err := rows.Scan(&r.id, &r.itemID, &r.libraryID, &r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID, &r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks, &miss); err != nil {
 			continue
 		}
 		if mediaSourceID != "" && r.id != mediaSourceID {
@@ -123,7 +126,7 @@ func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID str
 			Name:                 filepath.Base(r.filePath),
 			IsRemote:             isRemote,
 			RunTimeTicks:         r.runtimeTicks,
-			SupportsTranscoding:  s.transcode != nil && s.cfg.Get().EnableTranscoding,
+			SupportsTranscoding:  allowTranscode,
 			SupportsDirectStream: true,
 			SupportsDirectPlay:   true,
 			MediaStreams:         streams,
@@ -186,6 +189,13 @@ type playbackInfoReq struct {
 func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	itemID := params["itemId"]
 	sess := sessionFromReq(r)
+	if sess != nil && !sess.User.AllowsPlay() {
+		writeJSON(w, http.StatusForbidden, PlaybackInfoResponse{
+			MediaSources: []MediaSourceInfo{},
+			ErrorCode:    "NotAllowed",
+		})
+		return
+	}
 	var req playbackInfoReq
 	if r.Method == http.MethodPost && r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&req)
@@ -252,13 +262,41 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 
 	sources := s.loadMediaSources(r.Context(), itemID, req.MediaSourceId)
 	if len(sources) == 0 {
+		if s.livetv != nil {
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.Enabled {
+				if sess != nil && !sess.User.AllowsLiveTV() {
+					writeJSON(w, http.StatusForbidden, PlaybackInfoResponse{
+						MediaSources: []MediaSourceInfo{},
+						ErrorCode:    "NotAllowed",
+					})
+					return
+				}
+				writeJSON(w, http.StatusOK, PlaybackInfoResponse{
+					MediaSources:  []MediaSourceInfo{s.liveChannelMediaSource(*ch)},
+					PlaySessionId: crypto.RandomGUID(),
+				})
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
+	}
+	if sess != nil {
+		var libID string
+		if qErr := s.db.QueryRowContext(r.Context(), `SELECT library_id FROM media_items WHERE id = ? AND missing = 0`, itemID).Scan(&libID); qErr == nil {
+			if !sess.User.CanAccessLibrary(libID) {
+				writeJSON(w, http.StatusForbidden, PlaybackInfoResponse{
+					MediaSources: []MediaSourceInfo{},
+					ErrorCode:    "NotAllowed",
+				})
+				return
+			}
+		}
 	}
 
 	playSessionID := crypto.RandomGUID()
 	c := s.cfg.Get()
-	transcodingAllowed := s.transcode != nil && c.EnableTranscoding && (req.EnableTranscoding == nil || *req.EnableTranscoding)
+	transcodingAllowed := s.transcode != nil && c.EnableTranscoding && (sess == nil || sess.User.AllowsTranscode()) && (req.EnableTranscoding == nil || *req.EnableTranscoding)
 
 	remoteIP := auth.ExtractRemoteIP(r, c.TrustedProxies)
 	explicitNetSpeed := req.NetworkBandwidthBps
@@ -431,13 +469,39 @@ func (s *Server) handleHLSMasterPlaylist(w http.ResponseWriter, r *http.Request,
 	}
 
 	sess := sessionFromReq(r)
+	if sess != nil && !sess.User.AllowsPlay() {
+		http.Error(w, "forbidden: media playback is disabled for this user", http.StatusForbidden)
+		return
+	}
 	itemID := params["itemId"]
 	q := r.URL.Query()
 	sourceID := strings.TrimSpace(q.Get("MediaSourceId"))
 	src, err := s.pickSource(r.Context(), itemID, sourceID)
 	if err != nil {
+		if s.livetv != nil {
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.Enabled {
+				if sess != nil && !sess.User.AllowsLiveTV() {
+					http.Error(w, "forbidden: live tv access denied", http.StatusForbidden)
+					return
+				}
+				if sErr := s.livetv.StreamChannel(r.Context(), w, r, ch.ID); sErr != nil {
+					http.Error(w, "live channel stream delivery failed", http.StatusBadGateway)
+				}
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
+	}
+	if sess != nil {
+		if !sess.User.AllowsTranscode() {
+			http.Error(w, "forbidden: transcoding is disabled for this user", http.StatusForbidden)
+			return
+		}
+		if !sess.User.CanAccessLibrary(src.libraryID) {
+			http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+			return
+		}
 	}
 
 	maxBitrate, err := strconv.ParseInt(q.Get("MaxStreamingBitrate"), 10, 64)
@@ -530,13 +594,39 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		return
 	}
 	sess := sessionFromReq(r)
+	if sess != nil && !sess.User.AllowsPlay() {
+		http.Error(w, "forbidden: media playback is disabled for this user", http.StatusForbidden)
+		return
+	}
 	itemID := params["itemId"]
 	q := r.URL.Query()
 	sourceID := strings.TrimSpace(q.Get("MediaSourceId"))
 	src, err := s.pickSource(r.Context(), itemID, sourceID)
 	if err != nil {
+		if s.livetv != nil {
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.Enabled {
+				if sess != nil && !sess.User.AllowsLiveTV() {
+					http.Error(w, "forbidden: live tv access denied", http.StatusForbidden)
+					return
+				}
+				if sErr := s.livetv.StreamChannel(r.Context(), w, r, ch.ID); sErr != nil {
+					http.Error(w, "live channel stream delivery failed", http.StatusBadGateway)
+				}
+				return
+			}
+		}
 		http.NotFound(w, r)
 		return
+	}
+	if sess != nil {
+		if !sess.User.AllowsTranscode() {
+			http.Error(w, "forbidden: transcoding is disabled for this user", http.StatusForbidden)
+			return
+		}
+		if !sess.User.CanAccessLibrary(src.libraryID) {
+			http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+			return
+		}
 	}
 
 	inputPath := src.filePath
@@ -731,12 +821,32 @@ func (s *Server) handleVideoStreamWithExt(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
+	if sess != nil && !sess.User.AllowsPlay() {
+		http.Error(w, "forbidden: media playback is disabled for this user", http.StatusForbidden)
+		return
+	}
 	itemID := params["itemId"]
 	sourceID := strings.TrimSpace(r.URL.Query().Get("MediaSourceId"))
 
 	src, err := s.pickSource(r.Context(), itemID, sourceID)
 	if err != nil {
+		if s.livetv != nil {
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.Enabled {
+				if sess != nil && !sess.User.AllowsLiveTV() {
+					http.Error(w, "forbidden: live tv access denied", http.StatusForbidden)
+					return
+				}
+				if sErr := s.livetv.StreamChannel(r.Context(), w, r, ch.ID); sErr != nil {
+					http.Error(w, "live channel stream delivery failed", http.StatusBadGateway)
+				}
+				return
+			}
+		}
 		http.NotFound(w, r)
+		return
+	}
+	if sess != nil && !sess.User.CanAccessLibrary(src.libraryID) {
+		http.Error(w, "forbidden: library access denied", http.StatusForbidden)
 		return
 	}
 
@@ -862,10 +972,19 @@ func (s *Server) handleSubtitleStream(w http.ResponseWriter, r *http.Request, pa
 }
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	sess := sessionFromReq(r)
+	if sess != nil && !sess.User.AllowsDownload() {
+		http.Error(w, "forbidden: content downloading is disabled for this user", http.StatusForbidden)
+		return
+	}
 	itemID := params["itemId"]
 	src, err := s.pickSource(r.Context(), itemID, r.URL.Query().Get("MediaSourceId"))
 	if err != nil {
 		http.NotFound(w, r)
+		return
+	}
+	if sess != nil && !sess.User.CanAccessLibrary(src.libraryID) {
+		http.Error(w, "forbidden: library access denied", http.StatusForbidden)
 		return
 	}
 	if src.kind == "local" {
@@ -889,7 +1008,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 }
 
 func (s *Server) pickSource(ctx context.Context, itemID, sourceID string) (*mediaSourceRow, error) {
-	query := `SELECT id, item_id, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, runtime_ticks, missing
+	query := `SELECT id, item_id, library_id, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, runtime_ticks, missing
 	          FROM media_sources WHERE item_id = ? AND missing = 0`
 	args := []any{itemID}
 	if sourceID != "" {
@@ -900,7 +1019,7 @@ func (s *Server) pickSource(ctx context.Context, itemID, sourceID string) (*medi
 	var r mediaSourceRow
 	var miss int
 	err := s.db.QueryRowContext(ctx, query, args...).Scan(
-		&r.id, &r.itemID, &r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID,
+		&r.id, &r.itemID, &r.libraryID, &r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID,
 		&r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks, &miss,
 	)
 	if err != nil {

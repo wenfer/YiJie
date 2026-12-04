@@ -35,6 +35,7 @@ type Library struct {
 	Type               LibraryType `json:"type"`
 	Paths              []string    `json:"paths"`
 	ScanStatus         string      `json:"scan_status"`
+	ScanIntervalMins   int         `json:"scan_interval_mins"`
 	LastScanAt         string      `json:"last_scan_at,omitempty"`
 	LastScanCheckpoint string      `json:"last_scan_checkpoint,omitempty"`
 	ItemCount          int         `json:"item_count"`
@@ -224,7 +225,7 @@ func (s *Service) CreateLibrary(ctx context.Context, name string, typ LibraryTyp
 
 func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT l.id, l.name, l.type, l.paths_json, l.scan_status, COALESCE(l.last_scan_at,''), COALESCE(l.last_scan_checkpoint,''), l.created_at, l.updated_at,
+		SELECT l.id, l.name, l.type, l.paths_json, l.scan_status, COALESCE(l.scan_interval_mins,0), COALESCE(l.last_scan_at,''), COALESCE(l.last_scan_checkpoint,''), l.created_at, l.updated_at,
 		       (SELECT COUNT(1) FROM media_items m WHERE m.library_id = l.id AND m.missing = 0 AND m.type IN ('Movie','Series','Video'))
 		FROM libraries l
 		ORDER BY l.created_at ASC
@@ -237,7 +238,7 @@ func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
 	for rows.Next() {
 		var lib Library
 		var pathsRaw string
-		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.ScanStatus, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt, &lib.ItemCount); err != nil {
+		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.ScanStatus, &lib.ScanIntervalMins, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt, &lib.ItemCount); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(pathsRaw), &lib.Paths)
@@ -250,9 +251,9 @@ func (s *Service) GetLibrary(ctx context.Context, id string) (*Library, error) {
 	var lib Library
 	var pathsRaw string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, type, paths_json, scan_status, COALESCE(last_scan_at,''), COALESCE(last_scan_checkpoint,''), created_at, updated_at FROM libraries WHERE id = ?`,
+		`SELECT id, name, type, paths_json, scan_status, COALESCE(scan_interval_mins,0), COALESCE(last_scan_at,''), COALESCE(last_scan_checkpoint,''), created_at, updated_at FROM libraries WHERE id = ?`,
 		id,
-	).Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.ScanStatus, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt)
+	).Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.ScanStatus, &lib.ScanIntervalMins, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -261,6 +262,10 @@ func (s *Service) GetLibrary(ctx context.Context, id string) (*Library, error) {
 }
 
 func (s *Service) UpdateLibrary(ctx context.Context, id, name string, paths []string) error {
+	name = strings.TrimSpace(name)
+	if name == "" || len(paths) == 0 {
+		return errors.New("library name and at least one path are required")
+	}
 	cleanPaths := make([]string, 0, len(paths))
 	for _, p := range paths {
 		cp := filepath.Clean(strings.TrimSpace(p))
@@ -271,7 +276,22 @@ func (s *Service) UpdateLibrary(ctx context.Context, id, name string, paths []st
 	}
 	pathsRaw, _ := json.Marshal(cleanPaths)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err := s.db.ExecContext(ctx, `UPDATE libraries SET name = ?, paths_json = ?, updated_at = ? WHERE id = ?`, strings.TrimSpace(name), string(pathsRaw), now, id)
+	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET name = ?, paths_json = ?, updated_at = ? WHERE id = ?`, name, string(pathsRaw), now, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return errors.New("媒体库不存在")
+	}
+	return nil
+}
+
+func (s *Service) SetScanInterval(ctx context.Context, id string, mins int) error {
+	if mins < 0 {
+		mins = 0
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := s.db.ExecContext(ctx, `UPDATE libraries SET scan_interval_mins = ?, updated_at = ? WHERE id = ?`, mins, now, id)
 	return err
 }
 
@@ -611,8 +631,13 @@ func (s *Service) upsertMediaFile(ctx context.Context, exec sqlExec, lib *Librar
 	case TypeSeries:
 		seriesTitle := parsed.Title
 		seriesDir := findSeriesDir(f.rootPath, f.filePath)
+		if (parsed.Ambiguous || seriesTitle == "") && seriesDir != "" {
+			if dirClean := mediautil.CleanMediaTitle(filepath.Base(seriesDir)); dirClean != "" {
+				seriesTitle = dirClean
+			}
+		}
 		seriesID := crypto.StableGUID("series", lib.ID+":"+seriesDir)
-		s.ensureSeriesAndSeason(ctx, exec, lib.ID, seriesID, seriesDir, seriesTitle, parsed.Year, parsed.Season, now, scanCtx)
+		s.ensureSeriesAndSeason(ctx, exec, lib.ID, seriesID, seriesDir, seriesTitle, parsed.Year, parsed.Season, parsed.TMDBID, parsed.IMDBID, now, scanCtx)
 
 		epNum := parsed.Episode
 		seaNum := parsed.Season
@@ -664,6 +689,8 @@ func (s *Service) upsertMediaFile(ctx context.Context, exec sqlExec, lib *Librar
 			typ:          itemType,
 			title:        title,
 			year:         parsed.Year,
+			tmdbID:       parsed.TMDBID,
+			imdbID:       parsed.IMDBID,
 			runtimeTicks: runtimeTicks,
 			nfo:          nfo,
 			nfoPath:      nfoPath,
@@ -716,6 +743,8 @@ type itemParams struct {
 	year          int
 	seasonNumber  int
 	episodeNumber int
+	tmdbID        string
+	imdbID        string
 	runtimeTicks  int64
 	nfo           *mediautil.NFOData
 	nfoPath       string
@@ -727,8 +756,8 @@ type itemParams struct {
 
 func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams) {
 	overview := ""
-	tmdbID := ""
-	imdbID := ""
+	tmdbID := p.tmdbID
+	imdbID := p.imdbID
 	genres := []string{}
 	studios := []string{}
 	tags := []string{}
@@ -739,8 +768,12 @@ func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams)
 
 	if p.nfo != nil {
 		overview = p.nfo.Plot
-		tmdbID = p.nfo.TMDBID
-		imdbID = p.nfo.IMDBID
+		if p.nfo.TMDBID != "" {
+			tmdbID = p.nfo.TMDBID
+		}
+		if p.nfo.IMDBID != "" {
+			imdbID = p.nfo.IMDBID
+		}
 		if len(p.nfo.Genres) > 0 {
 			genres = p.nfo.Genres
 		}
@@ -784,6 +817,8 @@ func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			missing = 0,
+			tmdb_id = CASE WHEN media_items.tmdb_id = '' THEN excluded.tmdb_id ELSE media_items.tmdb_id END,
+			imdb_id = CASE WHEN media_items.imdb_id = '' THEN excluded.imdb_id ELSE media_items.imdb_id END,
 			runtime_ticks = CASE WHEN excluded.runtime_ticks > 0 THEN excluded.runtime_ticks ELSE media_items.runtime_ticks END,
 			poster_path = CASE WHEN media_items.poster_path = '' THEN excluded.poster_path ELSE media_items.poster_path END,
 			backdrop_path = CASE WHEN media_items.backdrop_path = '' THEN excluded.backdrop_path ELSE media_items.backdrop_path END,
@@ -792,7 +827,7 @@ func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams)
 	`, p.id, p.libraryID, p.parentID, p.seriesID, p.seasonID, p.typ, p.title, p.title, p.title, overview, yearArg, premiere, seaArg, epArg, p.runtimeTicks, tmdbID, imdbID, string(genresJSON), string(studiosJSON), string(tagsJSON), officialRating, rating, posterPath, backdropPath, thumbPath, p.nfoPath, scrapeStatus, p.now, p.now)
 }
 
-func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libraryID, seriesID, seriesDir, seriesTitle string, year, seasonNum int, now string, scanCtx *scanWalkContext) {
+func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libraryID, seriesID, seriesDir, seriesTitle string, year, seasonNum int, tmdbID, imdbID, now string, scanCtx *scanWalkContext) {
 	if seasonNum <= 0 {
 		seasonNum = 1
 	}
@@ -831,6 +866,8 @@ func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libra
 			typ:       "Series",
 			title:     seriesTitle,
 			year:      year,
+			tmdbID:    tmdbID,
+			imdbID:    imdbID,
 			nfo:       nfo,
 			nfoPath:   nfoPath,
 			mediaDir:  seriesDir,
@@ -1027,4 +1064,93 @@ func (s *Service) CleanupMissing(ctx context.Context, libraryID string) (int64, 
 	n, _ := res.RowsAffected()
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM media_items WHERE library_id = ? AND missing = 1`, libraryID)
 	return n, nil
+}
+
+// ReprobeItem runs ffprobe on all local media sources belonging to itemID and updates stream metadata.
+func (s *Service) ReprobeItem(ctx context.Context, itemID string) (int, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, file_path, COALESCE(strm_target,'') FROM media_sources WHERE item_id = ? AND kind = 'local' AND missing = 0`,
+		itemID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type srcRow struct {
+		id         string
+		filePath   string
+		strmTarget string
+	}
+	var srcs []srcRow
+	for rows.Next() {
+		var r srcRow
+		if rows.Scan(&r.id, &r.filePath, &r.strmTarget) == nil {
+			srcs = append(srcs, r)
+		}
+	}
+	_ = rows.Close()
+	if len(srcs) == 0 {
+		return 0, errors.New("该条目没有可探测的本地媒体源")
+	}
+
+	ffprobeBin := s.cfg.Get().FFprobePath
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	probed := 0
+	var maxTicks int64
+	for _, src := range srcs {
+		target := src.filePath
+		if src.strmTarget != "" {
+			target = src.strmTarget
+		}
+		if info, pErr := probe.ProbeMedia(ctx, ffprobeBin, target); pErr == nil {
+			_, _ = s.db.ExecContext(ctx, `
+				UPDATE media_sources
+				SET container = ?, video_codec = ?, audio_codec = ?, width = ?, height = ?, bitrate = ?, runtime_ticks = ?, probe_status = 'ok', probe_error = '', updated_at = ?
+				WHERE id = ?
+			`, info.Container, info.VideoCodec, info.AudioCodec, info.Width, info.Height, info.Bitrate, info.RuntimeTicks, now, src.id)
+			if info.RuntimeTicks > maxTicks {
+				maxTicks = info.RuntimeTicks
+			}
+			probed++
+		} else {
+			_, _ = s.db.ExecContext(ctx, `
+				UPDATE media_sources SET probe_status = 'unavailable', probe_error = ?, updated_at = ? WHERE id = ?
+			`, pErr.Error(), now, src.id)
+		}
+	}
+	if maxTicks > 0 {
+		_, _ = s.db.ExecContext(ctx, `UPDATE media_items SET runtime_ticks = ?, updated_at = ? WHERE id = ?`, maxTicks, now, itemID)
+	}
+	return probed, nil
+}
+
+// RunScheduledScans checks libraries with scan_interval_mins > 0 and triggers incremental scans when due.
+func (s *Service) RunScheduledScans(ctx context.Context, now time.Time, onScanned func(libID string, sum *ScanSummary)) int {
+	libs, err := s.ListLibraries(ctx)
+	if err != nil {
+		return 0
+	}
+	ran := 0
+	for _, lib := range libs {
+		if ctx.Err() != nil {
+			break
+		}
+		if lib.ScanIntervalMins <= 0 || lib.ScanStatus == "scanning" {
+			continue
+		}
+		if lib.LastScanAt != "" {
+			if last, pErr := time.Parse(time.RFC3339Nano, lib.LastScanAt); pErr == nil {
+				if now.Sub(last) < time.Duration(lib.ScanIntervalMins)*time.Minute {
+					continue
+				}
+			}
+		}
+		sum, sErr := s.ScanLibrary(ctx, lib.ID, false)
+		if sErr == nil {
+			ran++
+			if onScanned != nil {
+				onScanned(lib.ID, sum)
+			}
+		}
+	}
+	return ran
 }
