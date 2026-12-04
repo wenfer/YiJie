@@ -1,9 +1,10 @@
 services:
   yijie:
-    image: yijie/yijie:0.3.0-rc.1
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
+    image: ghcr.io/wenfer/yijie:latest
+    # 如需从本地源码构建镜像，可取消下方注释并使用 docker compose up -d --build
+    # build:
+    #   context: ..
+    #   dockerfile: deploy/Dockerfile
     container_name: yijie
     restart: unless-stopped
     # DEC-18: 若需客户端使用 UDP 7359 局域网广播自动发现，请改用 network_mode: host 并注释 ports
@@ -12,6 +13,7 @@ services:
       - "8096:8096"
       - "7359:7359/udp"
     environment:
+      - TZ=Asia/Shanghai
       - YIJIE_CONFIG_DIR=/config
       - YIJIE_DATA_DIR=/data
       - YIJIE_LISTEN=:8096
