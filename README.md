@@ -95,6 +95,51 @@ docker run -d \
   ghcr.io/wenfer/yijie:latest
 ```
 
+### 4. Rockchip（RK3588 / RK3568 等）硬件转码部署示例
+
+容器镜像内置 `jellyfin-ffmpeg7`（含 `rkmpp` / `scale_rkrga` 支持），并将运行用户加入 `video`、`render` 组。由于不同主板/内核暴露的设备节点名称略有差异，建议先在宿主机检查存在哪些节点：
+
+```bash
+ls -d /dev/dri /dev/dma_heap /dev/mali0 /dev/rga /dev/mpp_service /dev/iep /dev/mpp-service /dev/vpu_service /dev/vpu-service /dev/hevc_service /dev/hevc-service /dev/rkvdec 2>/dev/null
+```
+
+然后仅将宿主机实际存在的设备加入 `devices`（部分内核版本若设备未自动创建在标准命名下，缺失节点会导致 Docker 启动报错）：
+
+```yaml
+services:
+  yijie:
+    image: ghcr.io/wenfer/yijie:latest
+    container_name: yijie
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      - TZ=Asia/Shanghai
+      - YIJIE_CONFIG_DIR=/config
+      - YIJIE_DATA_DIR=/data
+      - YIJIE_LISTEN=:8096
+    volumes:
+      - ./config:/config
+      - ./data:/data
+      - /path/to/media:/media
+    # 若宿主机 /dev/mpp_service、/dev/rga 等节点权限为 root:root 或非默认 GID，可取消下行注释：
+    # user: "0:0"
+    devices:
+      - "/dev/dri"
+      - "/dev/dma_heap"
+      - "/dev/mali0"
+      - "/dev/rga"
+      - "/dev/mpp_service"
+      - "/dev/iep"
+      - "/dev/mpp-service"
+      - "/dev/vpu_service"
+      - "/dev/vpu-service"
+      - "/dev/hevc_service"
+      - "/dev/hevc-service"
+      - "/dev/rkvdec"
+```
+
+启动后进入 **Web 管理端 → 播放与硬件探测**，打开 **开启实验级硬解后端** 并选择 `rkmpp`（或 `auto`），再点击探测/硬解基准即可验证 RKMPP + RKRGA 管线。
+
 ---
 
 ## 初始化与客户端连接

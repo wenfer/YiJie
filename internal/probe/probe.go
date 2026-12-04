@@ -302,11 +302,35 @@ func hasString(list []string, target string) bool {
 	return false
 }
 
+var (
+	rockchipVPUDeviceNodes = []string{
+		"/dev/mpp_service",
+		"/dev/mpp-service",
+		"/dev/vpu_service",
+		"/dev/vpu-service",
+		"/dev/hevc_service",
+		"/dev/hevc-service",
+		"/dev/rkvdec",
+	}
+	rockchipAuxDeviceNodes = []string{
+		"/dev/rga",
+		"/dev/dma_heap",
+		"/dev/mali0",
+		"/dev/iep",
+		"/dev/dri",
+	}
+)
+
 func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound bool, hdrFilters []string) []BackendStatus {
 	driNode, driErr := findAccessibleDRI()
 	nvidiaNode, nvidiaErr := findAccessibleNode([]string{"/dev/nvidia0", "/dev/nvidiactl"})
-	rkmppNode, rkmppErr := findAccessibleNode([]string{"/dev/mpp_service", "/dev/rga"})
+	rkmppNode, rkmppAux, rkmppErr := detectRockchipNodes()
 	v4l2Node, v4l2Err := findAccessibleNode([]string{"/dev/video10", "/dev/video11", "/dev/video12"})
+
+	rkmppCapNote := "Rockchip ARM64 RKMPP/RKRGA 硬件通路（实验）"
+	if len(rkmppAux) > 0 {
+		rkmppCapNote = fmt.Sprintf("Rockchip ARM64 RKMPP/RKRGA 硬件通路（实验；已检测: %s）", strings.Join(rkmppAux, ", "))
+	}
 
 	ffPath := ""
 	if ffmpegFound {
@@ -347,7 +371,7 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 		checkBackend("QSV", "必选", driErr == nil, driNode, driErr, false, "Intel QSV 实验通道（待真实 QSV TC-HW 基线）"),
 		checkBackend("VAAPI", "必选", driErr == nil, driNode, driErr, false, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
 		checkBackend("NVENC", "必选", nvidiaErr == nil, nvidiaNode, nvidiaErr, false, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
-		checkBackend("RKMPP", "推荐", rkmppErr == nil, rkmppNode, rkmppErr, false, "Rockchip /dev/mpp_service + /dev/rga ARM64 硬件通路（实验）"),
+		checkBackend("RKMPP", "推荐", rkmppErr == nil, rkmppNode, rkmppErr, false, rkmppCapNote),
 		checkBackend("V4L2", "实验", v4l2Err == nil, v4l2Node, v4l2Err, true, "部分加速、官方已弃用（仅实验通道手动启用）"),
 	}
 }
@@ -437,17 +461,31 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 		}
 
 	case "RKMPP":
-		rkArgs := []string{"-v", "error", "-i", samplePath, "-c:v", "h264_rkmpp", "-f", "null", "-"}
+		rkArgs := []string{"-v", "error", "-init_hw_device", "rkmpp=rk", "-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime", "-afbc", "rga", "-i", samplePath, "-vf", "scale_rkrga=format=nv12:afbc=1", "-c:v", "h264_rkmpp", "-f", "null", "-"}
 		if _, _, err := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, rkArgs...); err == nil {
 			st.HEVC10BitHWDecode = true
 			st.H264HWEncode = true
 			st.UsableV02 = true
-			st.HDRToneMapSupported = hasString(hdrFilters, "tonemap")
-			st.Reason = "已通过 1080p HEVC 10-bit RKMPP 实测"
+			st.Reason = "已通过 1080p HEVC 10-bit 全硬件 RKMPP 解码 + RKRGA + H.264 编码实测"
 		} else {
-			st.TestOutputExcerpt = clipExcerpt(err.Error())
-			st.Reason = "RKMPP 实测失败，运行时将使用软解回退"
+			rkEncArgs := []string{"-v", "error", "-init_hw_device", "rkmpp=rk", "-i", samplePath, "-vf", "format=nv12", "-c:v", "h264_rkmpp", "-f", "null", "-"}
+			if _, _, uErr := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, rkEncArgs...); uErr == nil {
+				st.H264HWEncode = true
+				st.UsableV02 = true
+				st.TestOutputExcerpt = clipExcerpt(err.Error())
+				st.Reason = "通过软件解码 + RKMPP 硬编码实测（全硬件 RKMPP+RGA 管线失败，运行时将分级回退）"
+			} else {
+				st.TestOutputExcerpt = clipExcerpt(uErr.Error())
+				st.Reason = "RKMPP 实测失败，运行时将使用软解回退"
+			}
 		}
+		if st.UsableV02 {
+			hevcArgs := []string{"-v", "error", "-init_hw_device", "rkmpp=rk", "-i", samplePath, "-vf", "format=nv12", "-c:v", "hevc_rkmpp", "-f", "null", "-"}
+			if _, _, hErr := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, hevcArgs...); hErr == nil {
+				st.HEVCHWEncode = true
+			}
+		}
+		st.HDRToneMapSupported = hasString(hdrFilters, "tonemap_opencl") || hasString(hdrFilters, "tonemap")
 
 	case "V4L2":
 		v4Args := []string{"-v", "error", "-i", samplePath, "-vf", "format=yuv420p", "-c:v", "h264_v4l2m2m", "-f", "null", "-"}
@@ -488,15 +526,27 @@ func RunHardwareBenchmark(ctx context.Context, ffmpegBin, backend, devicePath, p
 		return res
 	}
 	if res.Backend == "" || res.Backend == "AUTO" {
-		if dri, dErr := findAccessibleDRI(); dErr == nil {
-			res.Backend = "VAAPI"
-			res.DevicePath = dri
-		} else {
-			res.Backend = "SOFTWARE"
+		if runtime.GOARCH == "arm64" {
+			if rkNode, _, rkErr := detectRockchipNodes(); rkErr == nil {
+				res.Backend = "RKMPP"
+				res.DevicePath = rkNode
+			}
+		}
+		if res.Backend == "" || res.Backend == "AUTO" {
+			if dri, dErr := findAccessibleDRI(); dErr == nil {
+				res.Backend = "VAAPI"
+				res.DevicePath = dri
+			} else {
+				res.Backend = "SOFTWARE"
+			}
 		}
 	} else if res.DevicePath == "" && (res.Backend == "VAAPI" || res.Backend == "QSV") {
 		if dri, dErr := findAccessibleDRI(); dErr == nil {
 			res.DevicePath = dri
+		}
+	} else if res.DevicePath == "" && res.Backend == "RKMPP" {
+		if rkNode, _, rkErr := detectRockchipNodes(); rkErr == nil {
+			res.DevicePath = rkNode
 		}
 	}
 
@@ -599,6 +649,35 @@ func RunHardwareBenchmark(ctx context.Context, ffmpegBin, backend, devicePath, p
 			res.EffectiveMode = "sw_fallback"
 			res.Error = clipExcerpt(err.Error())
 			res.Detail = "NVENC 失败，已验证软解回退可用"
+		}
+	case "RKMPP":
+		if w, c, err := runFFmpegTimed(ctx, ffPath, 20*time.Second,
+			"-v", "error", "-init_hw_device", "rkmpp=rk", "-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime", "-afbc", "rga",
+			"-i", samplePath, "-vf", "scale_rkrga=format=nv12:afbc=1", "-c:v", "h264_rkmpp", "-f", "null", "-",
+		); err == nil {
+			res.Success = true
+			res.EffectiveMode = "hw_full"
+			res.HEVC10BitHWDecode = true
+			res.H264HWEncode = true
+			res.HWWallMs = w.Milliseconds()
+			res.HWCPUMs = c.Milliseconds()
+			res.Detail = "RKMPP 全硬件 10-bit 解码 + RKRGA + H.264 编码基准通过"
+		} else if w2, c2, uErr := runFFmpegTimed(ctx, ffPath, 20*time.Second,
+			"-v", "error", "-init_hw_device", "rkmpp=rk",
+			"-i", samplePath, "-vf", "format=nv12", "-c:v", "h264_rkmpp", "-f", "null", "-",
+		); uErr == nil {
+			res.Success = true
+			res.EffectiveMode = "hw_upload"
+			res.H264HWEncode = true
+			res.HWWallMs = w2.Milliseconds()
+			res.HWCPUMs = c2.Milliseconds()
+			res.Error = clipExcerpt(err.Error())
+			res.Detail = "全硬件 RKMPP+RGA 管线失败，已验证软件解码 + RKMPP 硬编码通道可用"
+		} else {
+			res.Success = true
+			res.EffectiveMode = "sw_fallback"
+			res.Error = clipExcerpt(uErr.Error())
+			res.Detail = "RKMPP 失败，已验证软解回退可用"
 		}
 	default:
 		res.Success = true
@@ -715,4 +794,45 @@ func findAccessibleNode(paths []string) (string, error) {
 		return "", fmt.Errorf("无权限访问设备节点（请检查容器设备权限或视频组）")
 	}
 	return "", lastErr
+}
+
+func detectRockchipNodes() (string, []string, error) {
+	return detectRockchipNodesFrom(rockchipVPUDeviceNodes, rockchipAuxDeviceNodes)
+}
+
+func detectRockchipNodesFrom(vpuPaths, auxPaths []string) (primaryNode string, auxPresent []string, err error) {
+	primaryNode, err = findAccessibleNode(vpuPaths)
+	if err != nil {
+		for _, p := range auxPaths {
+			if filepath.Base(p) == "rga" {
+				if node, rgaErr := findAccessibleNode([]string{p}); rgaErr == nil {
+					primaryNode, err = node, nil
+					break
+				}
+			}
+		}
+	}
+	for _, p := range auxPaths {
+		if isNodeOrDirAccessible(p) {
+			auxPresent = append(auxPresent, p)
+		}
+	}
+	return primaryNode, auxPresent, err
+}
+
+func isNodeOrDirAccessible(p string) bool {
+	info, err := os.Stat(p)
+	if err != nil {
+		return false
+	}
+	if info.IsDir() {
+		_, err := os.ReadDir(p)
+		return err == nil
+	}
+	f, err := os.OpenFile(p, os.O_RDONLY, 0)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
 }

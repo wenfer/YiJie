@@ -59,4 +59,22 @@ func TestHardwareMatrixTiersAndExtensionsD50D51D52(t *testing.T) {
 	if got, err := findAccessibleNode([]string{f}); err != nil || got != f {
 		t.Fatalf("expected readable node %s, got %q err=%v", f, got, err)
 	}
+
+	rkRoot := t.TempDir()
+	rkVPU := filepath.Join(rkRoot, "rkvdec")
+	rkDMA := filepath.Join(rkRoot, "dma_heap")
+	rkMali := filepath.Join(rkRoot, "mali0")
+	_ = os.WriteFile(rkVPU, []byte("x"), 0o600)
+	_ = os.MkdirAll(rkDMA, 0o755)
+	_ = os.WriteFile(rkMali, []byte("x"), 0o600)
+	rkPrimary, rkAux, rkErr := detectRockchipNodesFrom(
+		[]string{filepath.Join(rkRoot, "mpp_service"), filepath.Join(rkRoot, "mpp-service"), rkVPU},
+		[]string{filepath.Join(rkRoot, "rga"), rkDMA, rkMali},
+	)
+	if rkErr != nil || rkPrimary != rkVPU {
+		t.Fatalf("expected Rockchip VPU node %s, got %q err=%v", rkVPU, rkPrimary, rkErr)
+	}
+	if len(rkAux) != 2 || rkAux[0] != rkDMA || rkAux[1] != rkMali {
+		t.Fatalf("expected Rockchip aux [%s %s], got %v", rkDMA, rkMali, rkAux)
+	}
 }

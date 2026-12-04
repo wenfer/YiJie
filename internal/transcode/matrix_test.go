@@ -21,8 +21,11 @@ func TestExtendedBackendsAndHDRToneMapFiltersD50D51D52(t *testing.T) {
 	if ladder := buildBackendLadder("v4l2", "", false, true); len(ladder) != 2 || ladder[0] != "v4l2" || ladder[1] != "software" {
 		t.Fatalf("expected enabled experimental v4l2 ladder, got %v", ladder)
 	}
-	if ladder := buildBackendLadder("rkmpp", "", false, true); len(ladder) != 2 || ladder[0] != "rkmpp" || ladder[1] != "software" {
+	if ladder := buildBackendLadder("rkmpp", "", false, true); len(ladder) != 3 || ladder[0] != "rkmpp" || ladder[1] != "rkmpp_upload" || ladder[2] != "software" {
 		t.Fatalf("expected enabled experimental rkmpp ladder, got %v", ladder)
+	}
+	if ladder := buildBackendLadder("rkmpp", "", true, true); len(ladder) != 2 || ladder[0] != "rkmpp_upload" || ladder[1] != "software" {
+		t.Fatalf("expected subtitle burn-in rkmpp ladder [rkmpp_upload software], got %v", ladder)
 	}
 
 	c := config.DefaultConfig()
@@ -35,8 +38,32 @@ func TestExtendedBackendsAndHDRToneMapFiltersD50D51D52(t *testing.T) {
 		t.Fatalf("expected h264_v4l2m2m in v4l2 args: %s", v4Args)
 	}
 	rkArgs := strings.Join(BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{InputPath: "/in.mkv", Format: "ts"}, c, "rkmpp"), " ")
-	if !strings.Contains(rkArgs, "-c:v h264_rkmpp") {
-		t.Fatalf("expected h264_rkmpp in rkmpp args: %s", rkArgs)
+	for _, want := range []string{"-init_hw_device rkmpp=rk", "-hwaccel rkmpp", "-hwaccel_output_format drm_prime", "-afbc rga", "scale_rkrga=format=nv12:afbc=1", "-c:v h264_rkmpp"} {
+		if !strings.Contains(rkArgs, want) {
+			t.Fatalf("expected %q in rkmpp args: %s", want, rkArgs)
+		}
+	}
+	rkScaleArgs := strings.Join(BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{InputPath: "/in.mkv", Format: "ts", TargetWidth: 1280, TargetHeight: 720}, c, "rkmpp"), " ")
+	if !strings.Contains(rkScaleArgs, "scale_rkrga=w=1280:h=720:format=nv12:afbc=1") {
+		t.Fatalf("expected scaled scale_rkrga in rkmpp args: %s", rkScaleArgs)
+	}
+	rkHDRArgs := strings.Join(BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{InputPath: "/hdr.mkv", Format: "ts", DynamicRange: "HDR10"}, c, "rkmpp"), " ")
+	if !strings.Contains(rkHDRArgs, "tonemap=hable") || !strings.Contains(rkHDRArgs, "format=nv12") || !strings.Contains(rkHDRArgs, "-c:v h264_rkmpp") {
+		t.Fatalf("expected tonemap=hable + format=nv12 + h264_rkmpp in rkmpp HDR args: %s", rkHDRArgs)
+	}
+	if strings.Contains(rkHDRArgs, "-hwaccel_output_format drm_prime") {
+		t.Fatalf("expected HDR rkmpp args to omit drm_prime hwaccel output: %s", rkHDRArgs)
+	}
+	rkUploadArgs := strings.Join(BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{InputPath: "/in.mkv", Format: "ts"}, c, "rkmpp_upload"), " ")
+	if !strings.Contains(rkUploadArgs, "-init_hw_device rkmpp=rk") || !strings.Contains(rkUploadArgs, "format=nv12") || !strings.Contains(rkUploadArgs, "-c:v h264_rkmpp") {
+		t.Fatalf("expected rkmpp_upload args: %s", rkUploadArgs)
+	}
+	if strings.Contains(rkUploadArgs, "-hwaccel rkmpp") {
+		t.Fatalf("expected rkmpp_upload to skip hwaccel rkmpp: %s", rkUploadArgs)
+	}
+	rkHEVCArgs := strings.Join(BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{InputPath: "/in.mkv", Format: "fmp4", VideoCodec: "hevc"}, c, "rkmpp"), " ")
+	if !strings.Contains(rkHEVCArgs, "-c:v hevc_rkmpp") {
+		t.Fatalf("expected hevc_rkmpp in rkmpp hevc args: %s", rkHEVCArgs)
 	}
 	av1Args := strings.Join(BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{InputPath: "/in.mkv", Format: "fmp4", VideoCodec: "av1"}, c, "qsv"), " ")
 	if !strings.Contains(av1Args, "-c:v av1_qsv") {

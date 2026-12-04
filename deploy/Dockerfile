@@ -21,10 +21,20 @@ RUN LDFLAGS="-s -w -X yijie/internal/config.AppVersion=${APP_VERSION} -X yijie/i
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/pan115-plugin ./cmd/pan115-plugin
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg fontconfig fonts-noto-cjk wget && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl fontconfig fonts-noto-cjk wget && \
+    mkdir -p /etc/apt/keyrings && \
+    curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key -o /etc/apt/keyrings/jellyfin.asc && \
+    chmod 0644 /etc/apt/keyrings/jellyfin.asc && \
+    printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: trixie\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/jellyfin.asc\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/jellyfin.sources && \
+    apt-get update && apt-get install -y --no-install-recommends jellyfin-ffmpeg7 && \
+    ln -sf /usr/lib/jellyfin-ffmpeg/ffmpeg /usr/local/bin/ffmpeg && \
+    ln -sf /usr/lib/jellyfin-ffmpeg/ffprobe /usr/local/bin/ffprobe && \
     fc-cache -fv && \
     rm -rf /var/lib/apt/lists/* && \
-    groupadd -g 1000 yijie && useradd -u 1000 -g yijie -m -s /usr/sbin/nologin yijie
+    groupadd -g 1000 yijie && useradd -u 1000 -g yijie -m -s /usr/sbin/nologin yijie && \
+    (getent group video >/dev/null || groupadd -r video) && \
+    (getent group render >/dev/null || groupadd -r render) && \
+    usermod -aG video,render yijie
 
 WORKDIR /app
 COPY --from=go-builder /out/yijie /usr/local/bin/yijie

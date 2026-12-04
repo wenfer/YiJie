@@ -801,6 +801,25 @@ func normalizeFormat(reqFmt, defFmt string) string {
 	return "ts"
 }
 
+var rockchipVPUDeviceNodes = []string{
+	"/dev/mpp_service",
+	"/dev/mpp-service",
+	"/dev/vpu_service",
+	"/dev/vpu-service",
+	"/dev/hevc_service",
+	"/dev/hevc-service",
+	"/dev/rkvdec",
+}
+
+func hasRockchipDevice() bool {
+	for _, p := range rockchipVPUDeviceNodes {
+		if _, err := os.Stat(p); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowExperimental bool) []string {
 	switch requested {
 	case "software", "sw", "libx264":
@@ -824,7 +843,10 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowEx
 		if !allowExperimental {
 			return []string{"software"}
 		}
-		return []string{"rkmpp", "software"}
+		if hasSubtitleBurnIn {
+			return []string{"rkmpp_upload", "software"}
+		}
+		return []string{"rkmpp", "rkmpp_upload", "software"}
 	case "v4l2":
 		if !allowExperimental {
 			return []string{"software"}
@@ -835,8 +857,11 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowEx
 			if _, err := os.Stat("/dev/nvidia0"); err == nil {
 				return []string{"nvenc", "software"}
 			}
-			if _, err := os.Stat("/dev/mpp_service"); err == nil && runtime.GOARCH == "arm64" {
-				return []string{"rkmpp", "software"}
+			if runtime.GOARCH == "arm64" && hasRockchipDevice() {
+				if hasSubtitleBurnIn {
+					return []string{"rkmpp_upload", "software"}
+				}
+				return []string{"rkmpp", "rkmpp_upload", "software"}
 			}
 		}
 		if devicePath != "" {
@@ -864,6 +889,7 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	if device == "" {
 		device = "/dev/dri/renderD128"
 	}
+	dynRange := normalizeDynamicRange(req.DynamicRange)
 
 	switch stage {
 	case "vaapi":
@@ -874,6 +900,14 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		args = append(args, "-init_hw_device", "qsv=hw", "-hwaccel", "qsv")
 	case "nvenc":
 		args = append(args, "-hwaccel", "cuda")
+	case "rkmpp":
+		if dynRange == "" {
+			args = append(args, "-init_hw_device", "rkmpp=rk", "-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime", "-afbc", "rga")
+		} else {
+			args = append(args, "-init_hw_device", "rkmpp=rk")
+		}
+	case "rkmpp_upload":
+		args = append(args, "-init_hw_device", "rkmpp=rk")
 	}
 
 	if req.StartTicks > 0 {
@@ -895,7 +929,6 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(req.InputPath), req.SubtitleStreamIndex))
 	}
 
-	dynRange := normalizeDynamicRange(req.DynamicRange)
 	needsScale := req.TargetWidth > 0 && req.TargetHeight > 0 &&
 		(req.SourceWidth <= 0 || req.SourceHeight <= 0 || req.TargetWidth != req.SourceWidth || req.TargetHeight != req.SourceHeight)
 	scaleExpr := ""
@@ -915,6 +948,8 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		filterGraph := fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=yuv420p[v]", req.SubtitleStreamIndex, prefix)
 		if stage == "vaapi_upload" {
 			filterGraph = fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=nv12,hwupload[v]", req.SubtitleStreamIndex, prefix)
+		} else if stage == "rkmpp" || stage == "rkmpp_upload" {
+			filterGraph = fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=nv12[v]", req.SubtitleStreamIndex, prefix)
 		}
 		args = append(args, "-filter_complex", filterGraph, "-map", "[v]", "-map", "0:a:0?")
 	} else {
@@ -938,6 +973,28 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 				vfParts = append(vfParts, scaleExpr)
 			}
 			vfParts = append(vfParts, "format=nv12,hwupload")
+		case "rkmpp":
+			if dynRange != "" || len(vfParts) > 0 {
+				if dynRange != "" {
+					vfParts = append(vfParts, cpuToneMapFilter())
+				}
+				if scaleExpr != "" {
+					vfParts = append(vfParts, scaleExpr)
+				}
+				vfParts = append(vfParts, "format=nv12")
+			} else if needsScale {
+				vfParts = append(vfParts, fmt.Sprintf("scale_rkrga=w=%d:h=%d:format=nv12:afbc=1", req.TargetWidth, req.TargetHeight))
+			} else {
+				vfParts = append(vfParts, "scale_rkrga=format=nv12:afbc=1")
+			}
+		case "rkmpp_upload":
+			if dynRange != "" {
+				vfParts = append(vfParts, cpuToneMapFilter())
+			}
+			if scaleExpr != "" {
+				vfParts = append(vfParts, scaleExpr)
+			}
+			vfParts = append(vfParts, "format=nv12")
 		default:
 			if dynRange != "" {
 				vfParts = append(vfParts, cpuToneMapFilter())
@@ -977,8 +1034,12 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 			args = append(args, "-c:v", "h264_qsv", "-preset", preset)
 		case "nvenc":
 			args = append(args, "-c:v", "h264_nvenc", "-preset", preset)
-		case "rkmpp":
-			args = append(args, "-c:v", "h264_rkmpp")
+		case "rkmpp", "rkmpp_upload":
+			if strings.EqualFold(strings.TrimSpace(req.VideoCodec), "hevc") {
+				args = append(args, "-c:v", "hevc_rkmpp")
+			} else {
+				args = append(args, "-c:v", "h264_rkmpp")
+			}
 		case "v4l2":
 			args = append(args, "-c:v", "h264_v4l2m2m")
 		default:
