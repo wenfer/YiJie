@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
@@ -7,20 +7,56 @@ import type { NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
+import { IconLibrary } from '../components/icons'
 
 interface Props {
   onSelectItem: (id: string) => void
   onNavigate?: (key: NavKey) => void
 }
 
-const PAGE_LIMIT = 50
+type ViewMode = 'libraries' | 'items'
+
+const PAGE_SIZE_OPTIONS = [20, 50, 100]
+
+function libraryCoverUrl(lib: any): string {
+  if (!lib?.id || !lib?.has_cover) return ''
+  const tag = lib.cover_tag ? `&tag=${encodeURIComponent(lib.cover_tag)}` : ''
+  return `/Items/${lib.id}/Images/Primary?maxWidth=720${tag}`
+}
+
+function buildPageList(current: number, total: number): Array<number | 'ellipsis'> {
+  if (total <= 7) {
+    return Array.from({ length: total }, (_, i) => i + 1)
+  }
+  const pages: Array<number | 'ellipsis'> = [1]
+  const start = Math.max(2, current - 1)
+  const end = Math.min(total - 1, current + 1)
+  if (start > 2) pages.push('ellipsis')
+  for (let p = start; p <= end; p++) pages.push(p)
+  if (end < total - 1) pages.push('ellipsis')
+  pages.push(total)
+  return pages
+}
+
+function scanIntervalLabel(mins?: number): string {
+  if (!mins) return '手动扫描'
+  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
+  return `每 ${mins} 分钟`
+}
 
 export default function Libraries({ onSelectItem, onNavigate }: Props) {
+  const [viewMode, setViewMode] = useState<ViewMode>('libraries')
   const [libs, setLibs] = useState<any[]>([])
-  const [items, setItems] = useState<any[]>([])
-  const [totalItems, setTotalItems] = useState(0)
-  const [offset, setOffset] = useState(0)
+  const [libsLoading, setLibsLoading] = useState(true)
   const [needsConfirmCount, setNeedsConfirmCount] = useState(0)
+  const [boundDirs, setBoundDirs] = useState<string[]>([])
+
+  const [items, setItems] = useState<any[]>([])
+  const [itemsLoading, setItemsLoading] = useState(false)
+  const [totalItems, setTotalItems] = useState(0)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [jumpInput, setJumpInput] = useState('')
 
   const [search, setSearch] = useState('')
   const [searchApplied, setSearchApplied] = useState('')
@@ -34,27 +70,59 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
   const [scanIntervalMins, setScanIntervalMins] = useState(0)
   const [libPaths, setLibPaths] = useState<string[]>([])
   const [pathDraft, setPathDraft] = useState('')
+  const [coverFile, setCoverFile] = useState<File | null>(null)
+  const [coverObjectUrl, setCoverObjectUrl] = useState('')
+  const [removeCover, setRemoveCover] = useState(false)
   const [saving, setSaving] = useState(false)
   const [modalErr, setModalErr] = useState('')
+  const coverInputRef = useRef<HTMLInputElement | null>(null)
 
-  const [boundDirs, setBoundDirs] = useState<string[]>([])
   const [pickerOpen, setPickerOpen] = useState(false)
-  const [loading, setLoading] = useState(true)
   const toast = useToast()
   const confirm = useConfirm()
 
-  const load = async (nextOffset = offset, nextSearch = searchApplied) => {
-    setLoading(true)
+  useEffect(() => {
+    if (!coverFile) {
+      setCoverObjectUrl('')
+      return
+    }
+    const url = URL.createObjectURL(coverFile)
+    setCoverObjectUrl(url)
+    return () => URL.revokeObjectURL(url)
+  }, [coverFile])
+
+  const loadLibraries = async (silent = false) => {
+    if (!silent) setLibsLoading(true)
     try {
-      const [l, itRes, nc, sys] = await Promise.all([
+      const [l, nc, sys] = await Promise.all([
         api('/api/v1/libraries'),
-        api(
-          `/api/v1/items?paged=1&limit=${PAGE_LIMIT}&offset=${nextOffset}&library_id=${encodeURIComponent(libFilter)}&missing=${onlyMissing ? '1' : ''}&q=${encodeURIComponent(nextSearch)}`
-        ),
-        api('/api/v1/organize/tasks?status=needs_confirm'),
-        api('/api/v1/system/settings').catch(() => null)
+        api('/api/v1/organize/tasks?status=needs_confirm').catch(() => []),
+        api('/api/v1/system/settings').catch(() => null),
       ])
-      setLibs(l || [])
+      setLibs(Array.isArray(l) ? l : [])
+      setNeedsConfirmCount(Array.isArray(nc) ? nc.length : 0)
+      setBoundDirs(Array.isArray(sys?.media_dirs) ? sys.media_dirs : [])
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      if (!silent) setLibsLoading(false)
+    }
+  }
+
+  const loadItems = async (
+    nextPage = page,
+    nextSize = pageSize,
+    nextLib = libFilter,
+    nextMissing = onlyMissing,
+    nextSearch = searchApplied
+  ) => {
+    setItemsLoading(true)
+    try {
+      const safePage = Math.max(1, nextPage)
+      const off = (safePage - 1) * nextSize
+      const itRes = await api(
+        `/api/v1/items?paged=1&limit=${nextSize}&offset=${off}&library_id=${encodeURIComponent(nextLib)}&missing=${nextMissing ? '1' : ''}&q=${encodeURIComponent(nextSearch)}`
+      )
       if (Array.isArray(itRes)) {
         setItems(itRes)
         setTotalItems(itRes.length)
@@ -62,25 +130,43 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
         setItems(itRes?.items || [])
         setTotalItems(itRes?.total ?? 0)
       }
-      setNeedsConfirmCount(Array.isArray(nc) ? nc.length : 0)
-      setBoundDirs(Array.isArray(sys?.media_dirs) ? sys.media_dirs : [])
     } catch (e: any) {
       toast.err(e.message)
     } finally {
-      setLoading(false)
+      setItemsLoading(false)
     }
   }
 
   useEffect(() => {
-    setOffset(0)
-    load(0, searchApplied)
-  }, [libFilter, onlyMissing, searchApplied])
+    loadLibraries()
+  }, [])
+
+  useEffect(() => {
+    if (viewMode !== 'items') return
+    loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+  }, [viewMode])
 
   useEffect(() => {
     if (!libs.some((l) => l.scan_status === 'scanning')) return
-    const timer = setTimeout(() => load(offset, searchApplied), 1000)
+    const timer = setTimeout(() => {
+      loadLibraries(true)
+      if (viewMode === 'items') {
+        loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+      }
+    }, 1000)
     return () => clearTimeout(timer)
-  }, [libs])
+  }, [libs, viewMode])
+
+  const openLibraryItems = (libraryId = '') => {
+    setLibFilter(libraryId)
+    setPage(1)
+    setJumpInput('')
+    if (viewMode === 'items') {
+      loadItems(1, pageSize, libraryId, onlyMissing, searchApplied)
+    } else {
+      setViewMode('items')
+    }
+  }
 
   const addPath = (raw: string) => {
     const clean = raw.trim()
@@ -92,6 +178,12 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     setLibPaths((prev) => prev.filter((p) => p !== target))
   }
 
+  const resetCoverDraft = () => {
+    setCoverFile(null)
+    setRemoveCover(false)
+    if (coverInputRef.current) coverInputRef.current.value = ''
+  }
+
   const openCreateModal = () => {
     setEditingLib(null)
     setLibName('')
@@ -99,6 +191,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     setScanIntervalMins(0)
     setLibPaths([])
     setPathDraft('')
+    resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
   }
@@ -110,8 +203,22 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     setScanIntervalMins(Number(lib.scan_interval_mins || 0))
     setLibPaths(Array.isArray(lib.paths) ? [...lib.paths] : [])
     setPathDraft('')
+    resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
+  }
+
+  const onSelectCoverFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const f = e.target.files?.[0]
+    if (!f) return
+    if (f.size > 10 * 1024 * 1024) {
+      setModalErr('封面图片大小不能超过 10MB')
+      e.target.value = ''
+      return
+    }
+    setModalErr('')
+    setCoverFile(f)
+    setRemoveCover(false)
   }
 
   const saveLib = async (e: React.FormEvent) => {
@@ -127,21 +234,35 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     setSaving(true)
     setModalErr('')
     try {
+      let targetId = editingLib?.id || ''
       if (editingLib) {
         await api(`/api/v1/libraries/${editingLib.id}`, {
           method: 'PUT',
           body: JSON.stringify({ name: libName.trim(), paths, scan_interval_mins: scanIntervalMins })
         })
-        toast.ok('媒体库已更新')
       } else {
-        await api('/api/v1/libraries', {
+        const created = await api('/api/v1/libraries', {
           method: 'POST',
           body: JSON.stringify({ name: libName.trim(), type: libType, paths, scan_interval_mins: scanIntervalMins })
         })
-        toast.ok('媒体库创建成功')
+        targetId = created?.id || ''
       }
+
+      if (targetId && coverFile) {
+        const fd = new FormData()
+        fd.append('file', coverFile)
+        await api(`/api/v1/libraries/${targetId}/cover`, { method: 'POST', body: fd })
+      } else if (editingLib && removeCover && editingLib.has_cover) {
+        await api(`/api/v1/libraries/${editingLib.id}/cover`, { method: 'DELETE' })
+      }
+
+      toast.ok(editingLib ? '媒体库已更新' : '媒体库创建成功')
       setModalOpen(false)
-      load(offset, searchApplied)
+      resetCoverDraft()
+      await loadLibraries(true)
+      if (viewMode === 'items') {
+        loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+      }
     } catch (e: any) {
       setModalErr(e.message)
     } finally {
@@ -153,7 +274,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     try {
       await api(`/api/v1/libraries/${id}/scan`, { method: 'POST' })
       toast.ok('已触发增量扫描')
-      setTimeout(() => load(offset, searchApplied), 800)
+      setTimeout(() => loadLibraries(true), 600)
     } catch (e: any) { toast.err(e.message) }
   }
 
@@ -168,14 +289,17 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     try {
       const res = await api(`/api/v1/libraries/${id}/cleanup-missing`, { method: 'POST' })
       toast.ok(`已清理 ${res.removed} 条缺失记录`)
-      load(offset, searchApplied)
+      loadLibraries(true)
+      if (viewMode === 'items') {
+        loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+      }
     } catch (e: any) { toast.err(e.message) }
   }
 
   const deleteLib = async (l: any) => {
     const ok = await confirm({
       title: `删除媒体库「${l.name}」`,
-      message: '仅移除媒体库索引记录，不会删除磁盘上的媒体文件。',
+      message: '仅移除媒体库索引记录与封面，不会删除磁盘上的媒体文件。',
       confirmLabel: '删除媒体库',
       destructive: true
     })
@@ -183,21 +307,63 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     try {
       await api(`/api/v1/libraries/${l.id}`, { method: 'DELETE' })
       toast.ok(`已删除媒体库「${l.name}」`)
-      load(0, searchApplied)
+      const nextLib = libFilter === l.id ? '' : libFilter
+      if (nextLib !== libFilter) setLibFilter(nextLib)
+      loadLibraries(true)
+      if (viewMode === 'items') {
+        setPage(1)
+        loadItems(1, pageSize, nextLib, onlyMissing, searchApplied)
+      }
     } catch (e: any) { toast.err(e.message) }
   }
 
-  const currentPage = Math.floor(offset / PAGE_LIMIT) + 1
-  const totalPages = Math.max(1, Math.ceil(totalItems / PAGE_LIMIT))
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize))
+  const safePage = Math.min(page, totalPages)
+  const pageNumbers = useMemo(() => buildPageList(safePage, totalPages), [safePage, totalPages])
+  const startIdx = totalItems === 0 ? 0 : (safePage - 1) * pageSize + 1
+  const endIdx = Math.min(totalItems, safePage * pageSize)
+  const activeLib = useMemo(() => libs.find((l) => l.id === libFilter) || null, [libs, libFilter])
+
+  const goToPage = (targetPage: number) => {
+    const clamped = Math.min(Math.max(1, targetPage), totalPages)
+    setPage(clamped)
+    setJumpInput('')
+    loadItems(clamped, pageSize, libFilter, onlyMissing, searchApplied)
+  }
+
+  const modalPreviewUrl = coverObjectUrl || (!removeCover ? libraryCoverUrl(editingLib) : '')
+  const hasModalCover = Boolean(modalPreviewUrl)
 
   return (
     <div>
       <div className="page-header">
         <div>
           <h1 style={{ margin: 0 }}>媒体库</h1>
-          <p className="page-subtitle">管理媒体库目录、触发扫描与批量刮削，并浏览媒体条目。</p>
+          <p className="page-subtitle">优先展示已配置的媒体库与封面，点击卡片可快速浏览并分页检索媒体条目。</p>
         </div>
-        <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
+        <div className="row">
+          <div className="segmented-inline" role="tablist" aria-label="视图切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'libraries'}
+              className={viewMode === 'libraries' ? 'active' : ''}
+              onClick={() => setViewMode('libraries')}
+            >
+              媒体库 ({libs.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={viewMode === 'items'}
+              className={viewMode === 'items' ? 'active' : ''}
+              onClick={() => openLibraryItems(libFilter)}
+            >
+              媒体列表
+            </button>
+          </div>
+          <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
+        </div>
       </div>
 
       {needsConfirmCount > 0 && (
@@ -209,167 +375,340 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
         </div>
       )}
 
-      <div className="card">
-        <div className="card-header">
-          <h2>已配置媒体库</h2>
-          <span className="tag">{libs.length} 个</span>
-        </div>
-        {libs.length === 0 ? (
-          <div className="empty-state">
-            暂无媒体库，点击右上角「+ 新建媒体库」开始添加。
+      {viewMode === 'libraries' ? (
+        libsLoading ? (
+          <div className="card" role="status" aria-label="加载中">
+            <Skeleton style={{ width: '90%' }} />
+            <Skeleton style={{ width: '82%' }} />
+            <Skeleton style={{ width: '88%' }} />
+          </div>
+        ) : libs.length === 0 ? (
+          <div className="card">
+            <div className="empty-state">
+              <div>暂无媒体库，先添加一个电影或剧集目录开始扫描与刮削。</div>
+              <div className="empty-state-actions">
+                <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
+              </div>
+            </div>
           </div>
         ) : (
-          <div className="table-scroll">
-            <table>
-              <thead><tr><th>名称</th><th>类型</th><th>目录路径</th><th>自动扫描</th><th>条目数</th><th>扫描状态</th><th>操作</th></tr></thead>
-              <tbody>
-                {libs.map((l) => (
-                  <tr key={l.id}>
-                    <td data-label="名称"><strong>{l.name}</strong></td>
-                    <td data-label="类型"><span className="tag">{mediaTypeLabel(l.type)}</span></td>
-                    <td data-label="目录路径">
-                      {(l.paths || []).length > 0 ? (
-                        <ul className="path-list-compact">
-                          {(l.paths || []).map((p: string) => (
-                            <li key={p}><code>{p}</code></li>
-                          ))}
-                        </ul>
-                      ) : (
-                        <span className="muted">-</span>
-                      )}
-                    </td>
-                    <td data-label="自动扫描">
-                      <span className="tag">
-                        {!l.scan_interval_mins ? '手动' : l.scan_interval_mins >= 60 && l.scan_interval_mins % 60 === 0 ? `每 ${l.scan_interval_mins / 60} 小时` : `每 ${l.scan_interval_mins} 分钟`}
-                      </span>
-                    </td>
-                    <td data-label="条目数">{l.item_count}</td>
-                    <td data-label="扫描状态">
+          <div className="library-card-grid">
+            {libs.map((l) => {
+              const coverSrc = libraryCoverUrl(l)
+              return (
+                <article key={l.id} className="library-card">
+                  <button
+                    type="button"
+                    className="library-cover"
+                    onClick={() => openLibraryItems(l.id)}
+                    aria-label={`进入媒体库 ${l.name} 查看媒体列表`}
+                  >
+                    {coverSrc ? (
+                      <img src={coverSrc} alt={`${l.name} 封面`} loading="lazy" />
+                    ) : (
+                      <div className="library-cover-placeholder">
+                        <IconLibrary size={30} />
+                        <span>{mediaTypeLabel(l.type)} · 点击查看媒体</span>
+                      </div>
+                    )}
+                    <span className="library-cover-count">{l.item_count} 条媒体</span>
+                  </button>
+
+                  <div className="library-card-body">
+                    <div className="library-card-head">
+                      <button
+                        type="button"
+                        className="library-card-title-btn"
+                        onClick={() => openLibraryItems(l.id)}
+                      >
+                        {l.name}
+                      </button>
                       <span className={`tag ${l.scan_status === 'scanning' ? 'warn' : 'ok'}`}>
                         {scanStatusLabel(l.scan_status)}
                       </span>
-                    </td>
-                    <td data-label="操作" className="row">
+                    </div>
+
+                    <div className="library-card-meta">
+                      <span className="tag">{mediaTypeLabel(l.type)}</span>
+                      <span className="tag">{scanIntervalLabel(l.scan_interval_mins)}</span>
+                      {l.has_cover && <span className="tag ok">已设封面</span>}
+                    </div>
+
+                    {(l.paths || []).length > 0 && (
+                      <ul className="path-list-compact">
+                        {(l.paths || []).map((p: string) => (
+                          <li key={p}><code>{p}</code></li>
+                        ))}
+                      </ul>
+                    )}
+
+                    <div className="library-card-actions">
+                      <button type="button" className="tinted" onClick={() => openLibraryItems(l.id)}>查看媒体</button>
                       <button type="button" onClick={() => scanLib(l.id)}>扫描</button>
                       <button type="button" onClick={() => scrapeLib(l.id)}>刮削</button>
                       <button type="button" onClick={() => openEditModal(l)}>编辑</button>
                       <button type="button" onClick={() => cleanupMissing(l.id)}>清理缺失</button>
                       <button type="button" className="danger" onClick={() => deleteLib(l)}>删除</button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </div>
+                  </div>
+                </article>
+              )
+            })}
           </div>
-        )}
-      </div>
-
-      <div className="card">
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 12 }}>
-          <h2 style={{ margin: 0 }}>媒体条目 <span className="muted" style={{ fontSize: 13, fontWeight: 400 }}>({totalItems})</span></h2>
-          <form
-            className="row"
-            onSubmit={(e) => {
-              e.preventDefault()
-              setOffset(0)
-              setSearchApplied(search.trim())
-            }}
-          >
-            <select value={libFilter} onChange={(e) => setLibFilter(e.target.value)} style={{ width: 150 }}>
-              <option value="">全部媒体库</option>
-              {libs.map(l => <option key={l.id} value={l.id}>{l.name}</option>)}
-            </select>
-            <input
-              placeholder="按标题搜索..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              style={{ width: 200 }}
-            />
-            <button type="submit">搜索</button>
-            <label className="row" style={{ gap: 4 }}>
-              <input
-                type="checkbox"
-                checked={onlyMissing}
-                onChange={(e) => setOnlyMissing(e.target.checked)}
-                style={{ width: 'auto' }}
-              />
-              仅看缺失
-            </label>
-          </form>
-        </div>
-
-        {loading ? (
-          <div role="status" aria-label="加载中">
-            <Skeleton style={{ width: '90%' }} />
-            <Skeleton style={{ width: '82%' }} />
-            <Skeleton style={{ width: '88%' }} />
-          </div>
-        ) : items.length === 0 ? (
-          <div className="empty-state">没有匹配的媒体条目</div>
-        ) : (
-          <>
-            <div className="table-scroll">
-              <table>
-                <thead><tr><th>标题</th><th>类型</th><th>年份</th><th>刮削状态</th><th>状态</th><th>操作</th></tr></thead>
-                <tbody>
-                  {items.map((it) => (
-                    <tr key={it.id}>
-                      <td data-label="标题"><strong>{it.title}</strong></td>
-                      <td data-label="类型">{mediaTypeLabel(it.type)}</td>
-                      <td data-label="年份">{it.year || '-'}</td>
-                      <td data-label="刮削状态">
-                        <span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
-                          {scrapeStatusLabel(it.scrape_status)}
-                        </span>
-                      </td>
-                      <td data-label="状态">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
-                      <td data-label="操作"><button type="button" onClick={() => onSelectItem(it.id)}>详情与编辑</button></td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+        )
+      ) : (
+        <div className="card">
+          <div className="card-header">
+            <div className="row">
+              <button type="button" onClick={() => setViewMode('libraries')}>← 返回媒体库</button>
+              <h2 style={{ margin: 0 }}>
+                {activeLib ? `媒体库「${activeLib.name}」` : '全部媒体条目'}
+              </h2>
+              <span className="tag">{totalItems} 条</span>
             </div>
-
-            {totalItems > PAGE_LIMIT && (
-              <div className="row" style={{ justifyContent: 'space-between', marginTop: 12 }}>
-                <span className="muted" style={{ fontSize: 12 }}>
-                  第 {currentPage} / {totalPages} 页（共 {totalItems} 条）
-                </span>
-                <div className="row" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    disabled={offset === 0}
-                    onClick={() => {
-                      const prev = Math.max(0, offset - PAGE_LIMIT)
-                      setOffset(prev)
-                      load(prev, searchApplied)
-                    }}
-                  >
-                    上一页
-                  </button>
-                  <button
-                    type="button"
-                    disabled={offset + PAGE_LIMIT >= totalItems}
-                    onClick={() => {
-                      const next = offset + PAGE_LIMIT
-                      setOffset(next)
-                      load(next, searchApplied)
-                    }}
-                  >
-                    下一页
-                  </button>
-                </div>
+            {activeLib && (
+              <div className="row">
+                <button type="button" onClick={() => scanLib(activeLib.id)}>扫描</button>
+                <button type="button" onClick={() => scrapeLib(activeLib.id)}>刮削</button>
+                <button type="button" onClick={() => openEditModal(activeLib)}>编辑媒体库</button>
               </div>
             )}
-          </>
-        )}
-      </div>
+          </div>
+
+          <form
+            className="row"
+            style={{ justifyContent: 'space-between', marginBottom: 14 }}
+            onSubmit={(e) => {
+              e.preventDefault()
+              const nextQ = search.trim()
+              setSearchApplied(nextQ)
+              setPage(1)
+              loadItems(1, pageSize, libFilter, onlyMissing, nextQ)
+            }}
+          >
+            <div className="row">
+              <select
+                aria-label="筛选媒体库"
+                value={libFilter}
+                onChange={(e) => {
+                  const nextLib = e.target.value
+                  setLibFilter(nextLib)
+                  setPage(1)
+                  loadItems(1, pageSize, nextLib, onlyMissing, searchApplied)
+                }}
+                style={{ width: 170 }}
+              >
+                <option value="">全部媒体库</option>
+                {libs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select>
+              <input
+                placeholder="按标题搜索..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                style={{ width: 220 }}
+              />
+              <button type="submit">搜索</button>
+              {(libFilter || searchApplied || onlyMissing) && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLibFilter('')
+                    setSearch('')
+                    setSearchApplied('')
+                    setOnlyMissing(false)
+                    setPage(1)
+                    loadItems(1, pageSize, '', false, '')
+                  }}
+                >
+                  重置
+                </button>
+              )}
+              <label className="row" style={{ gap: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={onlyMissing}
+                  onChange={(e) => {
+                    const nextMissing = e.target.checked
+                    setOnlyMissing(nextMissing)
+                    setPage(1)
+                    loadItems(1, pageSize, libFilter, nextMissing, searchApplied)
+                  }}
+                  style={{ width: 'auto' }}
+                />
+                仅看缺失
+              </label>
+            </div>
+            <label className="row" style={{ gap: 6, fontSize: 'var(--text-xs)', color: 'var(--text-secondary)' }}>
+              每页
+              <select
+                aria-label="每页显示数量"
+                value={pageSize}
+                onChange={(e) => {
+                  const nextSize = parseInt(e.target.value, 10) || 20
+                  setPageSize(nextSize)
+                  setPage(1)
+                  loadItems(1, nextSize, libFilter, onlyMissing, searchApplied)
+                }}
+                style={{ width: 88 }}
+              >
+                {PAGE_SIZE_OPTIONS.map((sz) => (
+                  <option key={sz} value={sz}>{sz} 条</option>
+                ))}
+              </select>
+            </label>
+          </form>
+
+          {itemsLoading ? (
+            <div role="status" aria-label="加载中">
+              <Skeleton style={{ width: '90%' }} />
+              <Skeleton style={{ width: '82%' }} />
+              <Skeleton style={{ width: '88%' }} />
+            </div>
+          ) : items.length === 0 ? (
+            <div className="empty-state">
+              <div>没有匹配的媒体条目</div>
+              <div className="empty-state-actions">
+                <button type="button" onClick={() => setViewMode('libraries')}>返回媒体库列表</button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>标题</th>
+                      <th>类型</th>
+                      <th>年份</th>
+                      <th>刮削状态</th>
+                      <th>状态</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((it) => (
+                      <tr key={it.id}>
+                        <td data-label="标题">
+                          <div className="media-row-title">
+                            {it.has_poster && (
+                              <img
+                                src={`/Items/${it.id}/Images/Primary?maxWidth=120`}
+                                alt=""
+                                loading="lazy"
+                                className="media-mini-poster"
+                              />
+                            )}
+                            <strong>{it.title}</strong>
+                          </div>
+                        </td>
+                        <td data-label="类型">{mediaTypeLabel(it.type)}</td>
+                        <td data-label="年份">{it.year || '-'}</td>
+                        <td data-label="刮削状态">
+                          <span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
+                            {scrapeStatusLabel(it.scrape_status)}
+                          </span>
+                        </td>
+                        <td data-label="状态">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
+                        <td data-label="操作">
+                          <button type="button" className="tinted" onClick={() => onSelectItem(it.id)}>详情与编辑</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+
+              {totalItems > 0 && (
+                <div className="pagination-bar">
+                  <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                    显示第 {startIdx}–{endIdx} 条，共 {totalItems} 条（第 {safePage} / {totalPages} 页）
+                  </span>
+                  <div className="pagination-pages">
+                    <button
+                      type="button"
+                      className="pagination-page-btn"
+                      disabled={safePage <= 1}
+                      onClick={() => goToPage(1)}
+                    >
+                      首页
+                    </button>
+                    <button
+                      type="button"
+                      className="pagination-page-btn"
+                      disabled={safePage <= 1}
+                      onClick={() => goToPage(safePage - 1)}
+                    >
+                      上一页
+                    </button>
+                    {pageNumbers.map((token, idx) =>
+                      token === 'ellipsis' ? (
+                        <span key={`e-${idx}`} className="pagination-ellipsis">…</span>
+                      ) : (
+                        <button
+                          key={token}
+                          type="button"
+                          className={`pagination-page-btn${token === safePage ? ' active' : ''}`}
+                          aria-current={token === safePage ? 'page' : undefined}
+                          onClick={() => goToPage(token)}
+                        >
+                          {token}
+                        </button>
+                      )
+                    )}
+                    <button
+                      type="button"
+                      className="pagination-page-btn"
+                      disabled={safePage >= totalPages}
+                      onClick={() => goToPage(safePage + 1)}
+                    >
+                      下一页
+                    </button>
+                    <button
+                      type="button"
+                      className="pagination-page-btn"
+                      disabled={safePage >= totalPages}
+                      onClick={() => goToPage(totalPages)}
+                    >
+                      末页
+                    </button>
+                    {totalPages > 1 && (
+                      <form
+                        className="pagination-jump"
+                        onSubmit={(e) => {
+                          e.preventDefault()
+                          const parsed = parseInt(jumpInput, 10)
+                          if (!Number.isNaN(parsed) && parsed >= 1) {
+                            goToPage(parsed)
+                          }
+                        }}
+                      >
+                        <span>跳至</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={totalPages}
+                          value={jumpInput}
+                          onChange={(e) => setJumpInput(e.target.value)}
+                          placeholder={String(safePage)}
+                          aria-label="跳转页码"
+                        />
+                        <span>页</span>
+                        <button type="submit">跳转</button>
+                      </form>
+                    )}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
       <Modal
         open={modalOpen}
         title={editingLib ? '编辑媒体库' : '新建媒体库'}
         width="min(600px, 100%)"
-        dismissOnBackdrop={libName.trim() === '' && libPaths.length === 0 && !editingLib}
+        dismissOnBackdrop={libName.trim() === '' && libPaths.length === 0 && !coverFile && !removeCover && !editingLib}
         onClose={() => setModalOpen(false)}
       >
         {modalErr && <div className="alert err" style={{ marginBottom: 0 }}>{modalErr}</div>}
@@ -407,6 +746,51 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
                     {opt.label}
                   </button>
                 ))}
+              </div>
+            </div>
+          </div>
+
+          <div>
+            <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
+              媒体库封面
+            </span>
+            <div className="library-cover-editor">
+              <div className="library-cover-preview">
+                {hasModalCover ? (
+                  <img src={modalPreviewUrl} alt="媒体库封面预览" />
+                ) : (
+                  <span>未设置封面</span>
+                )}
+              </div>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 200px' }}>
+                <div className="row">
+                  <input
+                    ref={coverInputRef}
+                    type="file"
+                    accept="image/jpeg,image/png,image/webp,image/gif"
+                    onChange={onSelectCoverFile}
+                    style={{ display: 'none' }}
+                  />
+                  <button type="button" onClick={() => coverInputRef.current?.click()}>
+                    {hasModalCover ? '更换封面' : '选择封面图片'}
+                  </button>
+                  {hasModalCover && (
+                    <button
+                      type="button"
+                      className="danger"
+                      onClick={() => {
+                        setCoverFile(null)
+                        setRemoveCover(true)
+                        if (coverInputRef.current) coverInputRef.current.value = ''
+                      }}
+                    >
+                      移除封面
+                    </button>
+                  )}
+                </div>
+                <span className="field-hint">
+                  支持 JPG / PNG / WebP / GIF（最大 10MB），推荐 16:9 横图；保存后同步用于 Jellyfin 客户端媒体库封面。
+                </span>
               </div>
             </div>
           </div>

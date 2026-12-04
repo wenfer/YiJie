@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,6 +35,9 @@ type Library struct {
 	Name               string      `json:"name"`
 	Type               LibraryType `json:"type"`
 	Paths              []string    `json:"paths"`
+	CoverPath          string      `json:"cover_path,omitempty"`
+	HasCover           bool        `json:"has_cover"`
+	CoverTag           string      `json:"cover_tag,omitempty"`
 	ScanStatus         string      `json:"scan_status"`
 	ScanIntervalMins   int         `json:"scan_interval_mins"`
 	LastScanAt         string      `json:"last_scan_at,omitempty"`
@@ -41,6 +45,13 @@ type Library struct {
 	ItemCount          int         `json:"item_count"`
 	CreatedAt          string      `json:"created_at"`
 	UpdatedAt          string      `json:"updated_at"`
+}
+
+func buildLibraryCoverTag(coverPath, updatedAt string) string {
+	if strings.TrimSpace(coverPath) == "" {
+		return ""
+	}
+	return crypto.StableGUID("libcover", coverPath+":"+updatedAt)[:12]
 }
 
 type MediaItem struct {
@@ -225,7 +236,7 @@ func (s *Service) CreateLibrary(ctx context.Context, name string, typ LibraryTyp
 
 func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT l.id, l.name, l.type, l.paths_json, l.scan_status, COALESCE(l.scan_interval_mins,0), COALESCE(l.last_scan_at,''), COALESCE(l.last_scan_checkpoint,''), l.created_at, l.updated_at,
+		SELECT l.id, l.name, l.type, l.paths_json, COALESCE(l.cover_path,''), l.scan_status, COALESCE(l.scan_interval_mins,0), COALESCE(l.last_scan_at,''), COALESCE(l.last_scan_checkpoint,''), l.created_at, l.updated_at,
 		       (SELECT COUNT(1) FROM media_items m WHERE m.library_id = l.id AND m.missing = 0 AND m.type IN ('Movie','Series','Video'))
 		FROM libraries l
 		ORDER BY l.created_at ASC
@@ -238,10 +249,13 @@ func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
 	for rows.Next() {
 		var lib Library
 		var pathsRaw string
-		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.ScanStatus, &lib.ScanIntervalMins, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt, &lib.ItemCount); err != nil {
+		if err := rows.Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.CoverPath, &lib.ScanStatus, &lib.ScanIntervalMins, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt, &lib.ItemCount); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(pathsRaw), &lib.Paths)
+		lib.CoverPath = strings.TrimSpace(lib.CoverPath)
+		lib.HasCover = lib.CoverPath != ""
+		lib.CoverTag = buildLibraryCoverTag(lib.CoverPath, lib.UpdatedAt)
 		out = append(out, lib)
 	}
 	return out, rows.Err()
@@ -251,13 +265,16 @@ func (s *Service) GetLibrary(ctx context.Context, id string) (*Library, error) {
 	var lib Library
 	var pathsRaw string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT id, name, type, paths_json, scan_status, COALESCE(scan_interval_mins,0), COALESCE(last_scan_at,''), COALESCE(last_scan_checkpoint,''), created_at, updated_at FROM libraries WHERE id = ?`,
+		`SELECT id, name, type, paths_json, COALESCE(cover_path,''), scan_status, COALESCE(scan_interval_mins,0), COALESCE(last_scan_at,''), COALESCE(last_scan_checkpoint,''), created_at, updated_at FROM libraries WHERE id = ?`,
 		id,
-	).Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.ScanStatus, &lib.ScanIntervalMins, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt)
+	).Scan(&lib.ID, &lib.Name, &lib.Type, &pathsRaw, &lib.CoverPath, &lib.ScanStatus, &lib.ScanIntervalMins, &lib.LastScanAt, &lib.LastScanCheckpoint, &lib.CreatedAt, &lib.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(pathsRaw), &lib.Paths)
+	lib.CoverPath = strings.TrimSpace(lib.CoverPath)
+	lib.HasCover = lib.CoverPath != ""
+	lib.CoverTag = buildLibraryCoverTag(lib.CoverPath, lib.UpdatedAt)
 	return &lib, nil
 }
 
@@ -295,9 +312,93 @@ func (s *Service) SetScanInterval(ctx context.Context, id string, mins int) erro
 	return err
 }
 
-func (s *Service) DeleteLibrary(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM libraries WHERE id = ?`, id)
+func (s *Service) SaveLibraryCover(ctx context.Context, id string, data []byte) (string, error) {
+	if _, err := s.GetLibrary(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("媒体库不存在")
+		}
+		return "", err
+	}
+	if len(data) == 0 {
+		return "", errors.New("封面图片不能为空")
+	}
+	if len(data) > 10<<20 {
+		return "", errors.New("封面图片不能超过 10MB")
+	}
+	ext := ""
+	switch http.DetectContentType(data) {
+	case "image/jpeg":
+		ext = ".jpg"
+	case "image/png":
+		ext = ".png"
+	case "image/webp":
+		ext = ".webp"
+	case "image/gif":
+		ext = ".gif"
+	default:
+		return "", errors.New("仅支持 JPG / PNG / WebP / GIF 格式图片")
+	}
+	if s.cfg == nil {
+		return "", errors.New("config manager unavailable")
+	}
+	dir := s.cfg.LibraryCoversDir()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return "", fmt.Errorf("create library covers dir: %w", err)
+	}
+	dstPath := filepath.Join(dir, id+ext)
+	tmpPath := dstPath + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o644); err != nil {
+		return "", fmt.Errorf("write cover tmp: %w", err)
+	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", fmt.Errorf("save cover file: %w", err)
+	}
+	return s.SetLibraryCover(ctx, id, dstPath)
+}
+
+func (s *Service) SetLibraryCover(ctx context.Context, id, coverPath string) (string, error) {
+	var oldCover string
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(cover_path,'') FROM libraries WHERE id = ?`, id).Scan(&oldCover); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("媒体库不存在")
+		}
+		return "", err
+	}
+	coverPath = strings.TrimSpace(coverPath)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `UPDATE libraries SET cover_path = ?, updated_at = ? WHERE id = ?`, coverPath, now, id); err != nil {
+		return "", err
+	}
+	s.removeManagedCoverFile(oldCover, coverPath)
+	return buildLibraryCoverTag(coverPath, now), nil
+}
+
+func (s *Service) ClearLibraryCover(ctx context.Context, id string) error {
+	_, err := s.SetLibraryCover(ctx, id, "")
 	return err
+}
+
+func (s *Service) removeManagedCoverFile(oldCover, keepCover string) {
+	oldCover = strings.TrimSpace(oldCover)
+	if oldCover == "" || oldCover == strings.TrimSpace(keepCover) || s.cfg == nil {
+		return
+	}
+	coversDir := filepath.Clean(s.cfg.LibraryCoversDir())
+	cleanOld := filepath.Clean(oldCover)
+	if strings.HasPrefix(cleanOld, coversDir+string(os.PathSeparator)) {
+		_ = os.Remove(cleanOld)
+	}
+}
+
+func (s *Service) DeleteLibrary(ctx context.Context, id string) error {
+	var oldCover string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(cover_path,'') FROM libraries WHERE id = ?`, id).Scan(&oldCover)
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM libraries WHERE id = ?`, id); err != nil {
+		return err
+	}
+	s.removeManagedCoverFile(oldCover, "")
+	return nil
 }
 
 type scannedFile struct {

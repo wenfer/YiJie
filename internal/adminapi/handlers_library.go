@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -80,6 +81,64 @@ func (s *Server) handleDeleteLibrary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleUploadLibraryCover(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少媒体库 ID")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 11<<20)
+	if err := r.ParseMultipartForm(10 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, "封面图片解析失败或超过 10MB 限制")
+		return
+	}
+	file, _, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "请上传名为 file 的图片文件")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, (10<<20)+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "读取图片数据失败")
+		return
+	}
+	tag, err := s.lib.SaveLibraryCover(r.Context(), id, data)
+	if err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"has_cover": true,
+		"cover_tag": tag,
+	})
+}
+
+func (s *Server) handleDeleteLibraryCover(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少媒体库 ID")
+		return
+	}
+	if err := s.lib.ClearLibraryCover(r.Context(), id); err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":        true,
+		"has_cover": false,
+	})
 }
 
 func (s *Server) handleScrapeLibrary(w http.ResponseWriter, r *http.Request) {
@@ -191,6 +250,10 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 		if v, err := strconv.Atoi(rawOff); err == nil && v >= 0 {
 			offset = v
 		}
+	} else if rawPage := strings.TrimSpace(q.Get("page")); rawPage != "" {
+		if p, err := strconv.Atoi(rawPage); err == nil && p >= 1 {
+			offset = (p - 1) * limit
+		}
 	}
 
 	where := []string{"1=1"}
@@ -251,11 +314,18 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Total-Count", strconv.Itoa(total))
 	if paged {
+		totalPages := (total + limit - 1) / limit
+		if totalPages < 1 {
+			totalPages = 1
+		}
+		page := (offset / limit) + 1
 		writeJSON(w, http.StatusOK, map[string]any{
-			"items":  out,
-			"total":  total,
-			"limit":  limit,
-			"offset": offset,
+			"items":       out,
+			"total":       total,
+			"limit":       limit,
+			"offset":      offset,
+			"page":        page,
+			"total_pages": totalPages,
 		})
 		return
 	}

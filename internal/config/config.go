@@ -274,8 +274,9 @@ func (m *Manager) DBPath() string        { return filepath.Join(m.dataDir, "yiji
 func (m *Manager) LogsDir() string       { return filepath.Join(m.dataDir, "logs") }
 func (m *Manager) BackupsDir() string    { return filepath.Join(m.dataDir, "backups") }
 func (m *Manager) PluginsDir() string    { return filepath.Join(m.dataDir, "plugins") }
-func (m *Manager) TranscodeDir() string  { return filepath.Join(m.dataDir, "transcode") }
-func (m *Manager) ThumbnailsDir() string { return filepath.Join(m.dataDir, "thumbnails") }
+func (m *Manager) TranscodeDir() string     { return filepath.Join(m.dataDir, "transcode") }
+func (m *Manager) ThumbnailsDir() string    { return filepath.Join(m.dataDir, "thumbnails") }
+func (m *Manager) LibraryCoversDir() string { return filepath.Join(m.dataDir, "library-covers") }
 
 func (m *Manager) MasterKey() []byte {
 	m.mu.RLock()

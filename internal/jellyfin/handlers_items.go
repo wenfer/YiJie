@@ -44,7 +44,7 @@ func userLibraryFilterSQL(u auth.User, col string) (string, []any) {
 func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	c := s.cfg.Get()
 	sess := sessionFromReq(r)
-	rows, err := s.db.QueryContext(r.Context(), `SELECT id, name, type, created_at FROM libraries ORDER BY created_at ASC`)
+	rows, err := s.db.QueryContext(r.Context(), `SELECT id, name, type, COALESCE(cover_path,''), created_at, updated_at FROM libraries ORDER BY created_at ASC`)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -53,8 +53,8 @@ func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[s
 
 	items := make([]BaseItemDto, 0)
 	for rows.Next() {
-		var id, name, typ, createdAt string
-		if err := rows.Scan(&id, &name, &typ, &createdAt); err != nil {
+		var id, name, typ, coverPath, createdAt, updatedAt string
+		if err := rows.Scan(&id, &name, &typ, &coverPath, &createdAt, &updatedAt); err != nil {
 			continue
 		}
 		if sess != nil && !sess.User.CanAccessLibrary(id) {
@@ -67,17 +67,21 @@ func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[s
 		case "other":
 			collType = "homevideos"
 		}
+		imgTags := map[string]string{}
+		if strings.TrimSpace(coverPath) != "" {
+			imgTags["Primary"] = crypto.StableGUID("libcover", coverPath+":"+updatedAt)[:12]
+		}
 		items = append(items, BaseItemDto{
-			Name:           name,
-			ServerId:       c.ServerID,
-			Id:             id,
-			DateCreated:    createdAt,
-			PlayAccess:     "Full",
-			IsFolder:       true,
-			Type:           "CollectionFolder",
-			CollectionType: collType,
-			LocationType:   "FileSystem",
-			ImageTags:      map[string]string{},
+			Name:              name,
+			ServerId:          c.ServerID,
+			Id:                id,
+			DateCreated:       createdAt,
+			PlayAccess:        "Full",
+			IsFolder:          true,
+			Type:              "CollectionFolder",
+			CollectionType:    collType,
+			LocationType:      "FileSystem",
+			ImageTags:         imgTags,
 			BackdropImageTags: []string{},
 		})
 	}
@@ -773,10 +777,18 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request, params 
 	imgType := strings.ToLower(params["imageType"])
 
 	var poster, backdrop, thumb, seriesID string
+	var filePath string
 	err := s.db.QueryRowContext(r.Context(), `SELECT poster_path, backdrop_path, thumb_path, COALESCE(series_id,'') FROM media_items WHERE id = ?`, itemID).
 		Scan(&poster, &backdrop, &thumb, &seriesID)
 	if err != nil {
-		if s.livetv != nil {
+		var libCover string
+		if libErr := s.db.QueryRowContext(r.Context(), `SELECT COALESCE(cover_path,'') FROM libraries WHERE id = ?`, itemID).Scan(&libCover); libErr == nil && libCover != "" {
+			switch imgType {
+			case "primary", "thumb", "backdrop":
+				filePath = libCover
+			}
+		}
+		if filePath == "" && s.livetv != nil {
 			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.LogoURL != "" {
 				lowerLogo := strings.ToLower(ch.LogoURL)
 				if strings.HasPrefix(lowerLogo, "http://") || strings.HasPrefix(lowerLogo, "https://") {
@@ -785,23 +797,24 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request, params 
 				}
 			}
 		}
-		http.NotFound(w, r)
-		return
-	}
-
-	var filePath string
-	switch imgType {
-	case "primary":
-		filePath = poster
 		if filePath == "" {
-			filePath = thumb
+			http.NotFound(w, r)
+			return
 		}
-	case "backdrop":
-		filePath = backdrop
-	case "thumb":
-		filePath = thumb
-		if filePath == "" {
+	} else {
+		switch imgType {
+		case "primary":
 			filePath = poster
+			if filePath == "" {
+				filePath = thumb
+			}
+		case "backdrop":
+			filePath = backdrop
+		case "thumb":
+			filePath = thumb
+			if filePath == "" {
+				filePath = poster
+			}
 		}
 	}
 	// Fallback to parent series poster/backdrop for seasons/episodes if missing.
