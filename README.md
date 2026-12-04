@@ -122,8 +122,6 @@ services:
       - ./config:/config
       - ./data:/data
       - /path/to/media:/media
-    # 若宿主机 /dev/mpp_service、/dev/rga 等节点权限为 root:root 或非默认 GID，可取消下行注释：
-    # user: "0:0"
     devices:
       - "/dev/dri"
       - "/dev/dma_heap"
@@ -161,6 +159,7 @@ services:
 | `YIJIE_DATA_DIR` | `./data` / `/data` | SQLite 数据库、缓存、缩略图与备份目录 |
 | `YIJIE_LISTEN` | `:8096` / `:8096` | HTTP / WebSocket 监听地址 |
 | `TZ` | `UTC` | 容器时区（推荐 `Asia/Shanghai`） |
+| `PUID` / `PGID` | 未设置（默认 `root`） | 可选；设置后启动时自动 `chown` 配置与数据目录并降权为指定 UID/GID 运行 |
 
 ### CLI 子命令
 

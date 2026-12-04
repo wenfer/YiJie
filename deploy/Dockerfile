@@ -40,8 +40,10 @@ WORKDIR /app
 COPY --from=go-builder /out/yijie /usr/local/bin/yijie
 COPY --from=go-builder /out/openlist-plugin /usr/local/share/yijie/openlist-plugin
 COPY --from=go-builder /out/pan115-plugin /usr/local/share/yijie/pan115-plugin
+COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN mkdir -p /config /data /media && chown -R yijie:yijie /config /data /app
+RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh && \
+    mkdir -p /config /data /media && chown -R yijie:yijie /config /data /app
 
 ENV YIJIE_CONFIG_DIR=/config \
     YIJIE_DATA_DIR=/data \
@@ -51,8 +53,7 @@ EXPOSE 8096 7359/udp
 VOLUME ["/config", "/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD wget -qO- http://127.0.0.1:8096/System/Ping >/dev/null || exit 1
+  CMD PORT="${YIJIE_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${PORT:-8096}/System/Ping" >/dev/null || exit 1
 
-USER yijie
-ENTRYPOINT ["/usr/local/bin/yijie"]
+ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]

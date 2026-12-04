@@ -29,7 +29,7 @@ services:
     # devices:
     #   - /dev/dri:/dev/dri
     # Optional for Rockchip (RK3588 / RK3568 etc.) RKMPP + RKRGA hardware transcoding:
-    # (按宿主机实际存在的设备节点映射；若访问 VPU/RGA/DMA-Heap 设备受限，建议同时开启 privileged: true，并按需启用 group_add 或 user: "0:0")
+    # (按宿主机实际存在的设备节点映射；若访问 VPU/RGA/DMA-Heap 设备受限，建议保持 privileged: true；如需降权运行，可在 environment 中配置 PUID/PGID)
     # privileged: true
     # group_add:
     #   - "video"
