@@ -14,20 +14,20 @@
 .main {
   flex: 1;
   min-width: 0;
-  padding: 16px 16px calc(var(--tabbar-h) + 24px); /* 移动端为底部 Tab 留空间 */
+  padding: 12px 12px calc(var(--tabbar-h) + 18px); /* 移动端为底部 Tab 留空间 */
   max-width: 100%;
   overflow-x: auto;
 }
 
 @media (min-width: 992px) {
   .main {
-    padding: 24px 32px 48px;
+    padding: 16px 22px 28px;
   }
 }
 
 @media (min-width: 1440px) {
   .main {
-    padding: 28px 40px 56px;
+    padding: 18px 26px 32px;
     max-width: var(--content-max);
     margin: 0 auto;
   }

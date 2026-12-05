@@ -6,6 +6,7 @@ import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
 
 export default function StrmPage() {
+  const [tab, setTab] = useState<'tasks' | 'cache'>('tasks')
   const [tasks, setTasks] = useState<any[]>([])
   const [cache, setCache] = useState<any[]>([])
   const [plugins, setPlugins] = useState<any[]>([])
@@ -140,29 +141,30 @@ export default function StrmPage() {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>网盘与 strm</h1>
-          <p className="page-subtitle">通过存储插件将远端网盘目录生成为本地 .strm 文件，并查看直链缓存。</p>
+      <div className="page-header has-tabs">
+        <h1 style={{ margin: 0 }}>网盘与 strm</h1>
+        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="网盘视图">
+          <button type="button" role="tab" aria-selected={tab === 'tasks'} className={tab === 'tasks' ? 'active' : ''} onClick={() => setTab('tasks')}>
+            同步任务 ({tasks.length})
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'cache'} className={tab === 'cache' ? 'active' : ''} onClick={() => setTab('cache')}>
+            直链缓存 ({cache.length})
+          </button>
         </div>
-        <div className="row" style={{ flexShrink: 0 }}>
+        <div className="page-header-actions">
           <button type="button" onClick={load}>刷新</button>
           <button type="button" className="primary" onClick={openCreateModal}>+ 新建任务</button>
         </div>
       </div>
 
+      {tab === 'tasks' && (
       <div className="card">
         <div className="card-header">
           <h2>strm 任务列表</h2>
           <span className="tag">{tasks.length} 个</span>
         </div>
         {tasks.length === 0 ? (
-          <div className="empty-state">
-            暂无 strm 同步任务，可将网盘目录映射为本地 .strm 媒体文件。
-            <div className="empty-state-actions">
-              <button type="button" className="primary" onClick={openCreateModal}>+ 新建任务</button>
-            </div>
-          </div>
+          <div className="empty-state">暂无同步任务</div>
         ) : (
           <div className="table-scroll">
             <table>
@@ -206,7 +208,9 @@ export default function StrmPage() {
           </div>
         )}
       </div>
+      )}
 
+      {tab === 'cache' && (
       <div className="card">
         <div className="card-header">
           <div className="row" style={{ gap: 8 }}>
@@ -246,6 +250,7 @@ export default function StrmPage() {
           </div>
         )}
       </div>
+      )}
 
       <Modal
         open={modalOpen}

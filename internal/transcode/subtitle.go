@@ -35,7 +35,12 @@ func ConvertSubtitleFile(path, sourceCodec, targetFormat string) ([]byte, string
 		}
 		converted := vttToSRT(content)
 		return []byte(converted), "application/x-subrip; charset=utf-8", nil
+	case "ass", "ssa":
+		return []byte(content), "text/plain; charset=utf-8", nil
 	default:
+		if src == "ass" || src == "ssa" {
+			return []byte(content), "text/plain; charset=utf-8", nil
+		}
 		if src == "vtt" {
 			return []byte(content), "text/vtt; charset=utf-8", nil
 		}

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import Modal from './Modal'
+import { IconLibrary } from './icons'
 
 interface DirEntry {
   name: string
@@ -84,7 +85,7 @@ export default function DirPickerModal({
     <Modal
       open={open}
       title={title}
-      subtitle={isPlugin ? `浏览云端目录（插件：${pluginId}）` : '浏览并选择服务器上的目录路径'}
+      subtitle={isPlugin ? `插件：${pluginId}` : undefined}
       onClose={onClose}
     >
       {!isPlugin && (
@@ -186,8 +187,9 @@ export default function DirPickerModal({
                 className="dir-picker-item"
                 onClick={() => loadDir(item.path)}
               >
-                <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  📁 {item.name}
+                <span className="row" style={{ gap: 6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  <IconLibrary size={14} />
+                  <span>{item.name}</span>
                 </span>
                 <span className="muted" style={{ fontSize: 12, flexShrink: 0 }}>
                   进入 ›

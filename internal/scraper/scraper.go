@@ -509,6 +509,7 @@ func (s *Service) ScrapeItemWithProvider(ctx context.Context, itemID, externalID
 	} else {
 		newTMDB = detail.ExternalID
 	}
+	detail.Rating = normalizeRating(detail.Rating)
 	_, err = s.db.ExecContext(ctx, `
 		UPDATE media_items
 		SET title = ?,
@@ -1288,10 +1289,20 @@ func (p *TMDBProvider) Search(ctx context.Context, query string, year int, media
 			Overview:      r.Overview,
 			Year:          yr,
 			PosterURL:     poster,
-			Rating:        r.VoteAverage,
+			Rating:        normalizeRating(r.VoteAverage),
 		})
 	}
 	return out, nil
+}
+
+func normalizeRating(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	if v > 10 {
+		v = 10
+	}
+	return math.Round(v*10) / 10
 }
 
 func (p *TMDBProvider) FetchDetail(ctx context.Context, externalID, mediaType string, season, episode int, lang string) (*MetadataDetail, error) {
@@ -1391,7 +1402,7 @@ func (p *TMDBProvider) FetchDetail(ctx context.Context, externalID, mediaType st
 		Overview:      raw.Overview,
 		Year:          yr,
 		PremiereDate:  date,
-		Rating:        raw.VoteAverage,
+		Rating:        normalizeRating(raw.VoteAverage),
 	}
 	for _, g := range raw.Genres {
 		d.Genres = append(d.Genres, g.Name)

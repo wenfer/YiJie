@@ -81,6 +81,7 @@ export default function LiveTVPage() {
   const toast = useToast()
   const confirm = useConfirm()
 
+  const [liveTab, setLiveTab] = useState<'channels' | 'sources'>('channels')
   const [sources, setSources] = useState<LiveSource[]>([])
   const [channels, setChannels] = useState<LiveChannel[]>([])
   const [groups, setGroups] = useState<string[]>([])
@@ -455,18 +456,24 @@ export default function LiveTVPage() {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>电视直播</h1>
-          <p className="page-subtitle">导入 M3U / TXT 直播源并自动拉取电视频道列表，在 Jellyfin 客户端实时观看。</p>
+      <div className="page-header has-tabs">
+        <h1 style={{ margin: 0 }}>电视直播</h1>
+        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="电视直播视图">
+          <button type="button" role="tab" aria-selected={liveTab === 'channels'} className={liveTab === 'channels' ? 'active' : ''} onClick={() => setLiveTab('channels')}>
+            电视频道 ({totalChannels})
+          </button>
+          <button type="button" role="tab" aria-selected={liveTab === 'sources'} className={liveTab === 'sources' ? 'active' : ''} onClick={() => setLiveTab('sources')}>
+            直播源 ({sources.length})
+          </button>
         </div>
-        <div className="row" style={{ flexShrink: 0 }}>
+        <div className="page-header-actions">
           <button type="button" onClick={exportM3U}>导出 M3U</button>
           <button type="button" onClick={reloadAll}>刷新</button>
           <button type="button" className="primary" onClick={openCreateSource}>+ 导入直播源</button>
         </div>
       </div>
 
+      {liveTab === 'sources' && (
       <div className="card">
         <div className="card-header">
           <div className="row" style={{ gap: 8 }}>
@@ -475,12 +482,7 @@ export default function LiveTVPage() {
           </div>
         </div>
         {sources.length === 0 ? (
-          <div className="empty-state">
-            尚未导入任何直播源，可添加 M3U 订阅链接或导入 TXT 频道列表。
-            <div className="empty-state-actions">
-              <button type="button" className="primary" onClick={openCreateSource}>+ 导入直播源</button>
-            </div>
-          </div>
+          <div className="empty-state">暂无直播源</div>
         ) : (
           <div className="table-scroll">
             <table>
@@ -538,7 +540,9 @@ export default function LiveTVPage() {
           </div>
         )}
       </div>
+      )}
 
+      {liveTab === 'channels' && (
       <div className="card">
         <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
           <div className="row" style={{ gap: 8 }}>
@@ -560,6 +564,7 @@ export default function LiveTVPage() {
                 setPage(0)
               }}
               aria-label="按直播源筛选"
+              style={{ width: 148 }}
             >
               <option value="">全部直播源</option>
               {sources.map((s) => (
@@ -573,6 +578,7 @@ export default function LiveTVPage() {
                 setPage(0)
               }}
               aria-label="按分组筛选"
+              style={{ width: 128 }}
             >
               <option value="">全部分组</option>
               {groups.map((g) => (
@@ -586,7 +592,7 @@ export default function LiveTVPage() {
               placeholder="搜索频道名称 / 台号"
               style={{ width: 180 }}
             />
-            <label className="row" style={{ gap: 6, fontSize: 13, cursor: 'pointer' }}>
+            <label className="row" style={{ gap: 6, fontSize: 13, cursor: 'pointer', whiteSpace: 'nowrap' }}>
               <input
                 type="checkbox"
                 checked={onlyEnabled}
@@ -603,7 +609,7 @@ export default function LiveTVPage() {
         {loadingChannels && channels.length === 0 ? (
           <div className="empty-state">加载频道中...</div>
         ) : channels.length === 0 ? (
-          <div className="empty-state">暂无匹配的电视频道，请先导入直播源并拉取频道列表。</div>
+          <div className="empty-state">暂无频道</div>
         ) : (
           <>
             <div className="table-scroll">
@@ -703,6 +709,7 @@ export default function LiveTVPage() {
           </>
         )}
       </div>
+      )}
 
       <Modal
         open={sourceModalOpen}
@@ -823,7 +830,7 @@ export default function LiveTVPage() {
 
           <div className="settings-fields-2col">
             <label>
-              EPG 节目单地址（可选，自动从 M3U 头提取）
+              EPG 节目单地址
               <input
                 value={srcEpgUrl}
                 onChange={(e) => setSrcEpgUrl(e.target.value)}
@@ -831,11 +838,11 @@ export default function LiveTVPage() {
               />
             </label>
             <label>
-              自定义 User-Agent（可选）
+              自定义 User-Agent
               <input
                 value={srcUserAgent}
                 onChange={(e) => setSrcUserAgent(e.target.value)}
-                placeholder="留空则使用默认播放器 UA"
+                placeholder="留空使用默认 UA"
               />
             </label>
           </div>

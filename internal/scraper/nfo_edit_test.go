@@ -2,6 +2,7 @@ package scraper
 
 import (
 	"context"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -125,5 +126,25 @@ func TestEditMetadataFullNFOAndPreview(t *testing.T) {
 	}
 	if got := scr.ListItemActors(ctx, itemID); len(got) != 0 {
 		t.Fatalf("expected 0 actors after clearing, got %+v", got)
+	}
+}
+
+func TestNormalizeRating(t *testing.T) {
+	cases := []struct {
+		in   float64
+		want float64
+	}{
+		{7.812, 7.8},
+		{7.856, 7.9},
+		{0, 0},
+		{-1.5, 0},
+		{12.345, 10},
+		{math.NaN(), 0},
+		{math.Inf(1), 0},
+	}
+	for _, tc := range cases {
+		if got := normalizeRating(tc.in); got != tc.want {
+			t.Fatalf("normalizeRating(%v) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }

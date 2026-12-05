@@ -167,7 +167,7 @@ export default function SetupWizard({ onDone }: Props) {
 
             <details style={{ marginTop: 14, paddingTop: 10, borderTop: '1px solid var(--glass-hairline)' }}>
               <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-                从已有配置包迁移（可选）
+                从已有配置包迁移
               </summary>
               <div style={{ marginTop: 10 }}>
                 <input type="file" accept=".json,application/json" onChange={loadSetupBundleFile} style={{ marginBottom: 8 }} />

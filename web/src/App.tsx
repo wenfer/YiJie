@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from 'react'
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react'
 import { api } from './lib/api'
 import { ToastProvider, useToast } from './hooks/useToast'
 import { ConfirmProvider } from './hooks/useConfirm'
@@ -8,6 +8,18 @@ import BottomTabs from './layout/BottomTabs'
 import MorePage from './layout/MorePage'
 import { buildLocationPath, hasUserPerm, navMeta, parseLocationPath, type AdminUserInfo, type NavKey } from './layout/nav'
 import { SkeletonCard } from './components/Skeleton'
+import type { LibrariesBrowseState } from './pages/Libraries'
+
+const DEFAULT_LIBRARIES_BROWSE_STATE: LibrariesBrowseState = {
+  viewMode: 'libraries',
+  libFilter: '',
+  page: 1,
+  pageSize: 24,
+  search: '',
+  searchApplied: '',
+  onlyMissing: false,
+  itemsDisplayMode: 'poster'
+}
 
 /* ---- 页面全部懒加载（React.lazy + 代码分割，chunk 失效自动刷新恢复） ---- */
 function lazyWithRetry<T extends React.ComponentType<any>>(
@@ -147,6 +159,8 @@ function Shell() {
   const [currentUser, setCurrentUser] = useState<AdminUserInfo | null>(null)
   const [nav, setNav] = useState<NavKey>(initialRoute.nav)
   const [detailItemId, setDetailItemId] = useState(initialRoute.itemId)
+  const librariesBrowseRef = useRef<LibrariesBrowseState>(DEFAULT_LIBRARIES_BROWSE_STATE)
+  const [librariesResetNonce, setLibrariesResetNonce] = useState(0)
   const scrolled = useScrolled()
   const toast = useToast()
 
@@ -201,6 +215,10 @@ function Shell() {
 
   const navigate = useCallback((key: NavKey, nextItemId = '') => {
     const targetItemId = key === 'detail' ? nextItemId : ''
+    if (key === 'libraries') {
+      librariesBrowseRef.current = { ...librariesBrowseRef.current, viewMode: 'libraries' }
+      setLibrariesResetNonce((n) => n + 1)
+    }
     setNav(key)
     setDetailItemId(targetItemId)
     const targetPath = buildLocationPath(key, targetItemId)
@@ -209,6 +227,28 @@ function Shell() {
     }
     // 切换页面回到顶部，符合移动端页面切换直觉
     window.scrollTo({ top: 0 })
+  }, [])
+
+  const backFromDetail = useCallback((libraryId?: string) => {
+    if (librariesBrowseRef.current.viewMode !== 'items') {
+      librariesBrowseRef.current = {
+        ...librariesBrowseRef.current,
+        viewMode: 'items',
+        libFilter: libraryId || librariesBrowseRef.current.libFilter,
+        page: 1
+      }
+    }
+    setNav('libraries')
+    setDetailItemId('')
+    const targetPath = buildLocationPath('libraries')
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, '', targetPath)
+    }
+    window.scrollTo({ top: 0 })
+  }, [])
+
+  const handleBrowseStateChange = useCallback((state: LibrariesBrowseState) => {
+    librariesBrowseRef.current = state
   }, [])
 
   const doLogout = async () => {
@@ -279,10 +319,13 @@ function Shell() {
                     navigate('detail', id)
                   }}
                   onNavigate={navigate}
+                  initialBrowseState={librariesBrowseRef.current}
+                  resetNonce={librariesResetNonce}
+                  onBrowseStateChange={handleBrowseStateChange}
                 />
               )}
               {nav === 'detail' && (
-                <MediaDetail itemId={detailItemId} onBack={() => navigate('libraries')} />
+                <MediaDetail itemId={detailItemId} onBack={backFromDetail} />
               )}
               {nav === 'organize' && <WatchOrganize />}
               {nav === 'scraper' && <ScraperConfig />}

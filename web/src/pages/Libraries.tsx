@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
@@ -9,9 +9,23 @@ import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
 import { IconLibrary } from '../components/icons'
 
+export interface LibrariesBrowseState {
+  viewMode: 'libraries' | 'items'
+  libFilter: string
+  page: number
+  pageSize: number
+  search: string
+  searchApplied: string
+  onlyMissing: boolean
+  itemsDisplayMode: 'poster' | 'table'
+}
+
 interface Props {
   onSelectItem: (id: string) => void
   onNavigate?: (key: NavKey) => void
+  initialBrowseState?: Partial<LibrariesBrowseState>
+  onBrowseStateChange?: (state: LibrariesBrowseState) => void
+  resetNonce?: number
 }
 
 type ViewMode = 'libraries' | 'items'
@@ -45,25 +59,25 @@ function scanIntervalLabel(mins?: number): string {
   return `每 ${mins} 分钟`
 }
 
-export default function Libraries({ onSelectItem, onNavigate }: Props) {
-  const [viewMode, setViewMode] = useState<ViewMode>('libraries')
+export default function Libraries({ onSelectItem, onNavigate, initialBrowseState, onBrowseStateChange, resetNonce }: Props) {
+  const [viewMode, setViewMode] = useState<ViewMode>(initialBrowseState?.viewMode || 'libraries')
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
   const [needsConfirmCount, setNeedsConfirmCount] = useState(0)
   const [boundDirs, setBoundDirs] = useState<string[]>([])
 
   const [items, setItems] = useState<any[]>([])
-  const [itemsDisplayMode, setItemsDisplayMode] = useState<ItemsDisplayMode>('poster')
+  const [itemsDisplayMode, setItemsDisplayMode] = useState<ItemsDisplayMode>(initialBrowseState?.itemsDisplayMode || 'poster')
   const [itemsLoading, setItemsLoading] = useState(false)
   const [totalItems, setTotalItems] = useState(0)
-  const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(24)
+  const [page, setPage] = useState(initialBrowseState?.page || 1)
+  const [pageSize, setPageSize] = useState(initialBrowseState?.pageSize || 24)
   const [jumpInput, setJumpInput] = useState('')
 
-  const [search, setSearch] = useState('')
-  const [searchApplied, setSearchApplied] = useState('')
-  const [onlyMissing, setOnlyMissing] = useState(false)
-  const [libFilter, setLibFilter] = useState('')
+  const [search, setSearch] = useState(initialBrowseState?.search || '')
+  const [searchApplied, setSearchApplied] = useState(initialBrowseState?.searchApplied || '')
+  const [onlyMissing, setOnlyMissing] = useState(Boolean(initialBrowseState?.onlyMissing))
+  const [libFilter, setLibFilter] = useState(initialBrowseState?.libFilter || '')
 
   const [modalOpen, setModalOpen] = useState(false)
   const [editingLib, setEditingLib] = useState<any>(null)
@@ -80,6 +94,11 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
   const coverInputRef = useRef<HTMLInputElement | null>(null)
 
   const [pickerOpen, setPickerOpen] = useState(false)
+  const [scrapeSubmitting, setScrapeSubmitting] = useState<Record<string, boolean>>({})
+  const [scrapeTasks, setScrapeTasks] = useState<Record<string, { message: string }>>({})
+  const prevScrapingIdsRef = useRef<string[]>([])
+  const browseParamsRef = useRef({ viewMode, page, pageSize, libFilter, onlyMissing, searchApplied })
+  browseParamsRef.current = { viewMode, page, pageSize, libFilter, onlyMissing, searchApplied }
   const toast = useToast()
   const confirm = useConfirm()
 
@@ -140,8 +159,65 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
   }
 
   useEffect(() => {
-    loadLibraries()
+    if (!resetNonce) return
+    setViewMode('libraries')
+  }, [resetNonce])
+
+  useEffect(() => {
+    onBrowseStateChange?.({
+      viewMode,
+      libFilter,
+      page,
+      pageSize,
+      search,
+      searchApplied,
+      onlyMissing,
+      itemsDisplayMode
+    })
+  }, [viewMode, libFilter, page, pageSize, search, searchApplied, onlyMissing, itemsDisplayMode, onBrowseStateChange])
+
+  const refreshScrapeTasks = useCallback(async () => {
+    const list = await api('/api/v1/system/tasks').catch(() => null)
+    if (!Array.isArray(list)) return
+    const next: Record<string, { message: string }> = {}
+    for (const t of list) {
+      if (
+        t &&
+        t.kind === 'library_scrape' &&
+        t.status === 'running' &&
+        typeof t.key === 'string' &&
+        t.key.startsWith('scrape:')
+      ) {
+        const libId = t.key.slice('scrape:'.length)
+        next[libId] = { message: t.message || '正在批量刮削...' }
+      }
+    }
+    const nextIds = Object.keys(next)
+    const finished = prevScrapingIdsRef.current.some((id) => !next[id])
+    prevScrapingIdsRef.current = nextIds
+    setScrapeTasks(next)
+    if (finished) {
+      const cur = browseParamsRef.current
+      loadLibraries(true)
+      if (cur.viewMode === 'items') {
+        loadItems(cur.page, cur.pageSize, cur.libFilter, cur.onlyMissing, cur.searchApplied)
+      }
+      toast.ok('全库批量刮削已完成')
+    }
   }, [])
+
+  useEffect(() => {
+    loadLibraries()
+    refreshScrapeTasks()
+  }, [refreshScrapeTasks])
+
+  useEffect(() => {
+    if (Object.keys(scrapeTasks).length === 0) return
+    const timer = setInterval(() => {
+      refreshScrapeTasks()
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [scrapeTasks, refreshScrapeTasks])
 
   useEffect(() => {
     if (viewMode !== 'items') return
@@ -280,11 +356,29 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
     } catch (e: any) { toast.err(e.message) }
   }
 
+  const isLibScraping = (id: string) => Boolean(scrapeSubmitting[id] || scrapeTasks[id])
+
   const scrapeLib = async (id: string) => {
+    if (isLibScraping(id)) return
+    setScrapeSubmitting((prev) => ({ ...prev, [id]: true }))
     try {
       await api(`/api/v1/libraries/${id}/scrape`, { method: 'POST' })
+      setScrapeTasks((prev) => ({ ...prev, [id]: { message: '正在准备批量刮削...' } }))
+      if (!prevScrapingIdsRef.current.includes(id)) {
+        prevScrapingIdsRef.current = [...prevScrapingIdsRef.current, id]
+      }
       toast.ok('已提交全库批量刮削任务')
-    } catch (e: any) { toast.err(e.message) }
+      refreshScrapeTasks()
+    } catch (e: any) {
+      toast.err(e.message)
+      refreshScrapeTasks()
+    } finally {
+      setScrapeSubmitting((prev) => {
+        const next = { ...prev }
+        delete next[id]
+        return next
+      })
+    }
   }
 
   const cleanupMissing = async (id: string) => {
@@ -338,32 +432,29 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>媒体库</h1>
-          <p className="page-subtitle">优先展示已配置的媒体库与封面，点击卡片可快速浏览并分页检索媒体条目。</p>
+      <div className="page-header has-tabs">
+        <h1 style={{ margin: 0 }}>媒体库</h1>
+        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="视图切换">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'libraries'}
+            className={viewMode === 'libraries' ? 'active' : ''}
+            onClick={() => setViewMode('libraries')}
+          >
+            媒体库 ({libs.length})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={viewMode === 'items'}
+            className={viewMode === 'items' ? 'active' : ''}
+            onClick={() => openLibraryItems(libFilter)}
+          >
+            媒体列表
+          </button>
         </div>
-        <div className="row">
-          <div className="segmented-inline" role="tablist" aria-label="视图切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'libraries'}
-              className={viewMode === 'libraries' ? 'active' : ''}
-              onClick={() => setViewMode('libraries')}
-            >
-              媒体库 ({libs.length})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'items'}
-              className={viewMode === 'items' ? 'active' : ''}
-              onClick={() => openLibraryItems(libFilter)}
-            >
-              媒体列表
-            </button>
-          </div>
+        <div className="page-header-actions">
           <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
         </div>
       </div>
@@ -386,12 +477,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
           </div>
         ) : libs.length === 0 ? (
           <div className="card">
-            <div className="empty-state">
-              <div>暂无媒体库，先添加一个电影或剧集目录开始扫描与刮削。</div>
-              <div className="empty-state-actions">
-                <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
-              </div>
-            </div>
+            <div className="empty-state">暂无媒体库</div>
           </div>
         ) : (
           <div className="library-card-grid">
@@ -410,7 +496,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
                     ) : (
                       <div className="library-cover-placeholder">
                         <IconLibrary size={30} />
-                        <span>{mediaTypeLabel(l.type)} · 点击查看媒体</span>
+                        <span>{mediaTypeLabel(l.type)}</span>
                       </div>
                     )}
                     <span className="library-cover-count">{l.item_count} 条媒体</span>
@@ -444,10 +530,21 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
                       </ul>
                     )}
 
+                    {isLibScraping(l.id) && (
+                      <div className="loading-banner loading-banner-compact" role="status" aria-live="polite">
+                        <span className="spinner spinner-sm" aria-hidden="true" />
+                        <span>{scrapeTasks[l.id]?.message || '正在提交刮削任务...'}</span>
+                      </div>
+                    )}
+
                     <div className="library-card-actions">
-                      <button type="button" className="tinted" onClick={() => openLibraryItems(l.id)}>查看媒体</button>
                       <button type="button" onClick={() => scanLib(l.id)}>扫描</button>
-                      <button type="button" onClick={() => scrapeLib(l.id)}>刮削</button>
+                      <button type="button" disabled={isLibScraping(l.id)} onClick={() => scrapeLib(l.id)}>
+                        <span className="btn-content">
+                          {isLibScraping(l.id) && <span className="spinner spinner-sm" aria-hidden="true" />}
+                          {isLibScraping(l.id) ? '刮削中...' : '刮削'}
+                        </span>
+                      </button>
                       <button type="button" onClick={() => openEditModal(l)}>编辑</button>
                       <button type="button" onClick={() => cleanupMissing(l.id)}>清理缺失</button>
                       <button type="button" className="danger" onClick={() => deleteLib(l)}>删除</button>
@@ -462,9 +559,8 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
         <div className="card">
           <div className="card-header">
             <div className="row">
-              <button type="button" onClick={() => setViewMode('libraries')}>← 返回媒体库</button>
               <h2 style={{ margin: 0 }}>
-                {activeLib ? `媒体库「${activeLib.name}」` : '全部媒体条目'}
+                {activeLib ? `媒体库「${activeLib.name}」` : '全部媒体'}
               </h2>
               <span className="tag">{totalItems} 条</span>
             </div>
@@ -492,12 +588,24 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
               {activeLib && (
                 <>
                   <button type="button" onClick={() => scanLib(activeLib.id)}>扫描</button>
-                  <button type="button" onClick={() => scrapeLib(activeLib.id)}>刮削</button>
+                  <button type="button" disabled={isLibScraping(activeLib.id)} onClick={() => scrapeLib(activeLib.id)}>
+                    <span className="btn-content">
+                      {isLibScraping(activeLib.id) && <span className="spinner spinner-sm" aria-hidden="true" />}
+                      {isLibScraping(activeLib.id) ? '刮削中...' : '刮削'}
+                    </span>
+                  </button>
                   <button type="button" onClick={() => openEditModal(activeLib)}>编辑媒体库</button>
                 </>
               )}
             </div>
           </div>
+
+          {activeLib && isLibScraping(activeLib.id) && (
+            <div className="loading-banner" role="status" aria-live="polite">
+              <span className="spinner" aria-hidden="true" />
+              <span>媒体库「{activeLib.name}」{scrapeTasks[activeLib.id]?.message || '正在提交刮削任务...'}</span>
+            </div>
+          )}
 
           <form
             className="row"
@@ -863,7 +971,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
                   )}
                 </div>
                 <span className="field-hint">
-                  支持 JPG / PNG / WebP / GIF（最大 10MB），推荐 16:9 横图；保存后同步用于 Jellyfin 客户端媒体库封面。
+                  JPG / PNG / WebP / GIF，最大 10MB，建议 16:9
                 </span>
               </div>
             </div>
@@ -956,7 +1064,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
                 {libPaths.map((p) => (
                   <li key={p} className="path-list-item">
                     <div className="path-list-main">
-                      <span aria-hidden="true">📁</span>
+                      <IconLibrary size={14} />
                       <code>{p}</code>
                     </div>
                     <button

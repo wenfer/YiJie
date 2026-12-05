@@ -7,6 +7,7 @@ import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
 
 export default function WatchOrganize() {
+  const [tab, setTab] = useState<'tasks' | 'dirs'>('tasks')
   const [dirs, setDirs] = useState<any[]>([])
   const [libs, setLibs] = useState<any[]>([])
   const [tasks, setTasks] = useState<any[]>([])
@@ -153,6 +154,7 @@ export default function WatchOrganize() {
     try {
       const p = await api(`/api/v1/watch-dirs/${id}/preview`)
       setPreviews(p || [])
+      setTab('dirs')
       toast.ok(`预览完成，发现 ${(p || []).length} 个待整理文件`)
     } catch (e: any) { toast.err(e.message) }
   }
@@ -212,17 +214,24 @@ export default function WatchOrganize() {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>监控与整理</h1>
-          <p className="page-subtitle">自动识别下载目录媒体文件并归类入库，支持预览与单条回滚。</p>
+      <div className="page-header has-tabs">
+        <h1 style={{ margin: 0 }}>监控与整理</h1>
+        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="监控与整理视图">
+          <button type="button" role="tab" aria-selected={tab === 'tasks'} className={tab === 'tasks' ? 'active' : ''} onClick={() => setTab('tasks')}>
+            整理任务 ({tasks.length})
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'dirs'} className={tab === 'dirs' ? 'active' : ''} onClick={() => setTab('dirs')}>
+            监控目录 ({dirs.length})
+          </button>
         </div>
-        <div className="row" style={{ flexShrink: 0 }}>
+        <div className="page-header-actions">
           <button type="button" onClick={pollNow}>立即检查</button>
           <button type="button" className="primary" onClick={openCreateModal}>+ 新增监控目录</button>
         </div>
       </div>
 
+      {tab === 'dirs' && (
+      <>
       <div className="card">
         <div className="card-header">
           <div>
@@ -235,7 +244,7 @@ export default function WatchOrganize() {
           <span className="tag">{dirs.length} 个</span>
         </div>
         {dirs.length === 0 ? (
-          <div className="empty-state">暂无监控目录，点击右上角「+ 新增监控目录」开始配置。</div>
+          <div className="empty-state">暂无监控目录</div>
         ) : (
           <div className="table-scroll">
             <table>
@@ -321,7 +330,10 @@ export default function WatchOrganize() {
           </div>
         </div>
       )}
+      </>
+      )}
 
+      {tab === 'tasks' && (
       <div className="card">
         <div className="card-header">
           <div className="row" style={{ gap: 10 }}>
@@ -402,6 +414,7 @@ export default function WatchOrganize() {
           </div>
         )}
       </div>
+      )}
 
       <Modal
         open={modalOpen}
@@ -437,12 +450,12 @@ export default function WatchOrganize() {
           </label>
 
           <label>
-            指定输出目录（可选）
+            输出目录
             <div className="input-action-row">
               <input
                 value={targetRoot}
                 onChange={(e) => setTargetRoot(e.target.value)}
-                placeholder="留空则按媒体库配置自动归类"
+                placeholder="留空按媒体库配置归类"
               />
               {targetRoot && (
                 <button type="button" onClick={() => setTargetRoot('')}>清空</button>

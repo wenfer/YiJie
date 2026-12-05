@@ -189,6 +189,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/items/{id}/scrape", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeItem))
 	s.mux.HandleFunc("GET /api/v1/items/{id}/thumbnails", s.requirePerm(auth.PermAdminLibraries, s.handleListItemThumbnails))
 	s.mux.HandleFunc("POST /api/v1/items/{id}/thumbnails", s.requirePerm(auth.PermAdminLibraries, s.handleGenerateItemThumbnails))
+	s.mux.HandleFunc("GET /api/v1/items/{id}/subtitles/search", s.requirePerm(auth.PermAdminLibraries, s.handleSearchItemSubtitles))
+	s.mux.HandleFunc("POST /api/v1/items/{id}/subtitles/download", s.requirePerm(auth.PermAdminLibraries, s.handleDownloadItemSubtitle))
+	s.mux.HandleFunc("DELETE /api/v1/items/{id}/subtitles/{subId}", s.requirePerm(auth.PermAdminLibraries, s.handleDeleteItemSubtitle))
 	s.mux.HandleFunc("GET /api/v1/scrape/search", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeSearch))
 	s.mux.HandleFunc("POST /api/v1/scrape/test", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeTest))
 

@@ -128,7 +128,6 @@ export default function ScraperConfig() {
       <div className="page-header">
         <div>
           <h1 style={{ margin: 0 }}>刮削配置</h1>
-          <p className="page-subtitle">配置元数据源优先级、TMDB 与豆瓣凭据及连通性测试。</p>
         </div>
       </div>
 
@@ -161,13 +160,13 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  网络代理（可选）
+                  网络代理
                   <input
                     value={proxyUrl}
                     onChange={(e) => setProxyUrl(e.target.value)}
                     placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
                   />
-                  <span className="field-hint">支持 HTTP / SOCKS5 代理，留空则直连或沿用环境变量</span>
+                  <span className="field-hint">支持 HTTP / SOCKS5，留空直连</span>
                 </label>
 
                 <label className="toggle-card">
@@ -189,20 +188,10 @@ export default function ScraperConfig() {
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <h3 className="config-group-title">TMDB</h3>
                 <span className={`tag ${hasTmdbKey ? 'ok' : 'warn'}`}>
-                  {hasTmdbKey ? '已配置 Key' : '未配置 Key'}
+                  {hasTmdbKey ? '已填写' : '未填写'}
                 </span>
               </div>
               <div className="config-fields">
-                <label>
-                  网络代理（可选）
-                  <input
-                    value={proxyUrl}
-                    onChange={(e) => setProxyUrl(e.target.value)}
-                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-                  />
-                  <span className="field-hint">支持 HTTP / SOCKS5 代理，留空则直连或沿用环境变量</span>
-                </label>
-
                 <label className="toggle-card">
                   <div>
                     <div className="toggle-card-title">启用 TMDB</div>
@@ -226,7 +215,7 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  API 代理地址（可选）
+                  API 代理地址
                   <input
                     value={tmdbBaseUrl}
                     onChange={(e) => setTmdbBaseUrl(e.target.value)}
@@ -235,7 +224,7 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  图片 CDN 地址（可选）
+                  图片 CDN 地址
                   <input
                     value={tmdbImgBaseUrl}
                     onChange={(e) => setTmdbImgBaseUrl(e.target.value)}
@@ -249,20 +238,10 @@ export default function ScraperConfig() {
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                 <h3 className="config-group-title">豆瓣（Douban）</h3>
                 <span className={`tag ${enableDouban ? 'ok' : 'warn'}`}>
-                  {hasDoubanCookie ? '已配置 Cookie' : (enableDouban ? '免密就绪' : '已停用')}
+                  {hasDoubanCookie ? '已设 Cookie' : (enableDouban ? '可用' : '已停用')}
                 </span>
               </div>
               <div className="config-fields">
-                <label>
-                  网络代理（可选）
-                  <input
-                    value={proxyUrl}
-                    onChange={(e) => setProxyUrl(e.target.value)}
-                    placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-                  />
-                  <span className="field-hint">支持 HTTP / SOCKS5 代理，留空则直连或沿用环境变量</span>
-                </label>
-
                 <label className="toggle-card">
                   <div>
                     <div className="toggle-card-title">启用豆瓣刮削</div>
@@ -276,7 +255,7 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  Cookie（可选）
+                  Cookie
                   <input
                     type="password"
                     value={doubanCookie}
@@ -287,7 +266,7 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  接口地址（可选）
+                  接口地址
                   <input
                     value={doubanBaseUrl}
                     onChange={(e) => setDoubanBaseUrl(e.target.value)}
@@ -307,14 +286,23 @@ export default function ScraperConfig() {
                 style={{ width: 160 }}
               />
               <button type="button" onClick={() => testSource('tmdb')} disabled={testing !== ''}>
-                {testing === 'tmdb' ? '测试中...' : '测试 TMDB'}
+                <span className="btn-content">
+                  {testing === 'tmdb' && <span className="spinner" aria-hidden="true" />}
+                  {testing === 'tmdb' ? '测试中...' : '测试 TMDB'}
+                </span>
               </button>
               <button type="button" onClick={() => testSource('douban')} disabled={testing !== ''}>
-                {testing === 'douban' ? '测试中...' : '测试豆瓣'}
+                <span className="btn-content">
+                  {testing === 'douban' && <span className="spinner" aria-hidden="true" />}
+                  {testing === 'douban' ? '测试中...' : '测试豆瓣'}
+                </span>
               </button>
             </div>
             <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中...' : '保存配置'}
+              <span className="btn-content">
+                {saving && <span className="spinner" aria-hidden="true" />}
+                {saving ? '保存中...' : '保存配置'}
+              </span>
             </button>
           </div>
         </form>

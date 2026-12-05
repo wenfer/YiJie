@@ -398,7 +398,6 @@ export default function PluginsPage() {
       <div className="page-header">
         <div>
           <h1 style={{ margin: 0 }}>插件管理</h1>
-          <p className="page-subtitle">安装、配置并启停沙箱隔离存储或扩展插件。</p>
         </div>
         <div className="row" style={{ flexShrink: 0, gap: 8 }}>
           {sandboxInfo && (
@@ -451,9 +450,7 @@ export default function PluginsPage() {
           </span>
         </div>
         {plugins.length === 0 ? (
-          <div className="empty-state">
-            暂无已安装插件，点击右上角「+ 安装插件」上传 `.tar.gz` 或 `.zip` 插件包。
-          </div>
+          <div className="empty-state">暂无插件</div>
         ) : (
           <div className="table-scroll">
             <table>
@@ -585,7 +582,7 @@ export default function PluginsPage() {
                   <input value={l2TargetDir} onChange={(e) => setL2TargetDir(e.target.value)} placeholder="保存目录（如 /downloads）" />
                   <button type="button" onClick={() => setL2PickerOpen(true)}>浏览</button>
                 </div>
-                <input value={l2Filename} onChange={(e) => setL2Filename(e.target.value)} placeholder="保存文件名（可选）" style={{ maxWidth: 180 }} />
+                <input value={l2Filename} onChange={(e) => setL2Filename(e.target.value)} placeholder="保存文件名" style={{ maxWidth: 180 }} />
                 <button type="submit" className="primary">插件搜索</button>
               </form>
             )}

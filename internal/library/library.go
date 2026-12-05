@@ -146,6 +146,8 @@ var videoExtensions = map[string]bool{
 var subtitleExtensions = map[string]string{
 	".srt": "srt",
 	".vtt": "vtt",
+	".ass": "ass",
+	".ssa": "ssa",
 }
 
 // Service manages media libraries, scanning, items, sources, and subtitles (D04).
@@ -1053,6 +1055,11 @@ func discoverSidecarImages(dir, mediaPath, typ string, scanCtx *scanWalkContext)
 	backdrop = pick(stem+"-fanart", "fanart", "backdrop")
 	thumb = pick(stem+"-thumb", "thumb")
 	return poster, backdrop, thumb
+}
+
+// SyncSourceSubtitles rescans sidecar subtitles beside a media source and updates external_subtitles.
+func (s *Service) SyncSourceSubtitles(ctx context.Context, itemID, sourceID, mediaPath string) {
+	s.syncExternalSubtitles(ctx, s.db, sourceID, itemID, mediaPath, true, nil)
 }
 
 func (s *Service) syncExternalSubtitles(ctx context.Context, exec sqlExec, sourceID, itemID, mediaPath string, existed bool, scanCtx *scanWalkContext) {

@@ -116,11 +116,11 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         api<LibraryItem[]>('/api/v1/libraries'),
         api<any[]>('/api/v1/devices')
       ])
-      setUsers(u || [])
-      setRoles(r || [])
-      setPermissions(p || [])
-      setLibraries(l || [])
-      setDevices(d || [])
+      setUsers(Array.isArray(u) ? u : [])
+      setRoles(Array.isArray(r) ? r : [])
+      setPermissions(Array.isArray(p) ? p : [])
+      setLibraries(Array.isArray(l) ? l : [])
+      setDevices(Array.isArray(d) ? d : [])
       if (!qcUserId && Array.isArray(u)) {
         const active = u.find((it) => !it.disabled && !isUserExpired(it))
         if (active) setQcUserId(active.id)
@@ -446,23 +446,9 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>用户与设备</h1>
-          <p className="page-subtitle">多用户角色权限（RBAC）、媒体库授权范围、有效期与设备会话管控。</p>
-        </div>
-        <div className="row" style={{ flexShrink: 0, gap: 8 }}>
-          <button type="button" onClick={load}>刷新</button>
-          {tab === 'roles' ? (
-            <button type="button" className="primary" onClick={() => openCreateRoleModal()}>+ 新建角色</button>
-          ) : (
-            <button type="button" className="primary" onClick={openCreateUserModal}>+ 新增用户</button>
-          )}
-        </div>
-      </div>
-
-      <div className="row" style={{ justifyContent: 'space-between', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
-        <div className="segmented-inline" role="tablist" aria-label="用户管理视图切换">
+      <div className="page-header has-tabs">
+        <h1 style={{ margin: 0 }}>用户与设备</h1>
+        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="用户管理视图切换">
           <button type="button" role="tab" aria-selected={tab === 'users'} className={tab === 'users' ? 'active' : ''} onClick={() => setTab('users')}>
             用户管理 ({users.length})
           </button>
@@ -472,6 +458,14 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
           <button type="button" role="tab" aria-selected={tab === 'devices'} className={tab === 'devices' ? 'active' : ''} onClick={() => setTab('devices')}>
             设备与会话 ({devices.length})
           </button>
+        </div>
+        <div className="page-header-actions">
+          <button type="button" onClick={load}>刷新</button>
+          {tab === 'roles' ? (
+            <button type="button" className="primary" onClick={() => openCreateRoleModal()}>+ 新建角色</button>
+          ) : (
+            <button type="button" className="primary" onClick={openCreateUserModal}>+ 新增用户</button>
+          )}
         </div>
       </div>
 
@@ -591,10 +585,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
       {tab === 'roles' && (
         <div className="card">
           <div className="card-header">
-            <div>
-              <h2 style={{ margin: 0 }}>角色与权限矩阵</h2>
-              <div className="muted" style={{ fontSize: 12 }}>内置角色不可删除；可按需新建或复制自定义角色精细分配后台与观影权限。</div>
-            </div>
+            <h2 style={{ margin: 0 }}>角色与权限矩阵</h2>
             <span className="tag">{roles.length} 个角色</span>
           </div>
           <div className="table-scroll">
@@ -760,7 +751,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             </label>
             {editingUser ? (
               <label>
-                备注说明（可选）
+                备注
                 <input
                   value={uRemark}
                   onChange={(e) => setURemark(e.target.value)}
@@ -783,7 +774,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
           {!editingUser && (
             <label>
-              备注说明（可选）
+              备注
               <input
                 value={uRemark}
                 onChange={(e) => setURemark(e.target.value)}

@@ -49,9 +49,9 @@
   --text-xs: 0.75rem;
   --text-sm: 0.875rem;
   --text-base: 0.9375rem;
-  --text-title: 1.0625rem;
-  --text-large-title: 1.75rem;
-  --text-stat: 2rem;
+  --text-title: 0.95rem;
+  --text-large-title: 1.35rem;
+  --text-stat: 1.5rem;
   --text-hero: 3rem;
 
   /* ---- 阴影 ---- */

@@ -5,6 +5,7 @@ import { taskStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 
 export default function SettingsPage() {
+  const [tab, setTab] = useState<'general' | 'backup' | 'ops'>('general')
   const [settings, setSettings] = useState<any>(null)
   const [serverName, setServerName] = useState('YiJie')
   const [logLevel, setLogLevel] = useState('info')
@@ -250,13 +251,22 @@ export default function SettingsPage() {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>系统设置</h1>
-          <p className="page-subtitle">基础服务、媒体目录、备份迁移与运维日志。</p>
+      <div className="page-header has-tabs">
+        <h1 style={{ margin: 0 }}>系统设置</h1>
+        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="系统设置模块">
+          <button type="button" role="tab" aria-selected={tab === 'general'} className={tab === 'general' ? 'active' : ''} onClick={() => setTab('general')}>
+            基础设置
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'backup'} className={tab === 'backup' ? 'active' : ''} onClick={() => setTab('backup')}>
+            备份与迁移
+          </button>
+          <button type="button" role="tab" aria-selected={tab === 'ops'} className={tab === 'ops' ? 'active' : ''} onClick={() => setTab('ops')}>
+            任务与日志
+          </button>
         </div>
       </div>
 
+      {tab === 'general' && (
       <div className="card">
         <div className="card-header">
           <h2>基础服务与媒体目录</h2>
@@ -375,7 +385,9 @@ export default function SettingsPage() {
           onClose={() => setDirPickerOpen(false)}
         />
       </div>
+      )}
 
+      {tab === 'backup' && (
       <div className="card" data-testid="config-bundle-card">
         <div className="card-header">
           <div>
@@ -530,7 +542,9 @@ export default function SettingsPage() {
           </div>
         </details>
       </div>
+      )}
 
+      {tab === 'ops' && (
       <div className="settings-ops-grid">
         <div className="card">
           <div className="card-header">
@@ -573,6 +587,7 @@ export default function SettingsPage() {
           <div className="log-box" style={{ flex: 1 }}>{logs.length ? logs.join('\n') : '暂无日志'}</div>
         </div>
       </div>
+      )}
     </div>
   )
 }

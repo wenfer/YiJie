@@ -7,7 +7,7 @@ import { IconLibrary } from '../components/icons'
 
 interface Props {
   itemId: string
-  onBack: () => void
+  onBack: (libraryId?: string) => void
 }
 
 interface ActorDraft {
@@ -31,6 +31,50 @@ function splitTagInput(raw: string): string[] {
 
 function joinTagInput(arr?: string[]): string {
   return Array.isArray(arr) ? arr.join(', ') : ''
+}
+
+function normalizeRatingNumber(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined) return null
+  const text = typeof raw === 'number' ? String(raw) : raw.trim()
+  if (text === '') return null
+  const n = typeof raw === 'number' ? raw : parseFloat(text)
+  if (!Number.isFinite(n)) return null
+  const clamped = Math.min(10, Math.max(0, n))
+  return Math.round(clamped * 10) / 10
+}
+
+function formatRatingInput(raw: string | number | null | undefined, treatZeroAsEmpty = false): string {
+  const n = normalizeRatingNumber(raw)
+  if (n === null || (treatZeroAsEmpty && n === 0)) return ''
+  return String(n)
+}
+
+function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return '-'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
+}
+
+function baseNameOfPath(p?: string): string {
+  if (!p) return ''
+  const parts = p.split(/[/\\]/)
+  return parts[parts.length - 1] || p
+}
+
+function deriveSearchStem(sourcePath?: string, kind?: string, fallbackTitle?: string): string {
+  if (kind === 'local' && sourcePath) {
+    const base = baseNameOfPath(sourcePath)
+    const dot = base.lastIndexOf('.')
+    if (dot > 0) return base.slice(0, dot)
+    if (base) return base
+  }
+  return fallbackTitle || ''
 }
 
 function escapeXml(raw: string): string {
@@ -80,8 +124,9 @@ function buildLiveNFOXml(params: {
   if (params.runtimeMinutes && parseInt(params.runtimeMinutes, 10) > 0) {
     pushTag('runtime', String(parseInt(params.runtimeMinutes, 10)))
   }
-  if (params.communityRating && parseFloat(params.communityRating) > 0) {
-    pushTag('rating', String(parseFloat(params.communityRating)))
+  const normalizedRating = normalizeRatingNumber(params.communityRating)
+  if (normalizedRating !== null && normalizedRating > 0) {
+    pushTag('rating', String(normalizedRating))
   }
   pushTag('mpaa', params.officialRating)
   pushTag('tmdbid', params.tmdbId)
@@ -132,10 +177,32 @@ export default function MediaDetail({ itemId, onBack }: Props) {
   const [writeNFO, setWriteNFO] = useState(true)
   const [saving, setSaving] = useState(false)
 
-  const [nfoTab, setNfoTab] = useState<'live' | 'disk'>('live')
+  const [nfoModalOpen, setNfoModalOpen] = useState(false)
+  const [nfoModalTab, setNfoModalTab] = useState<'edit' | 'live' | 'disk'>('edit')
+  const [scrapeModalOpen, setScrapeModalOpen] = useState(false)
   const [searchQ, setSearchQ] = useState('')
   const [searchProvider, setSearchProvider] = useState('auto')
   const [cands, setCands] = useState<any[]>([])
+  const [searching, setSearching] = useState(false)
+  const [hasSearched, setHasSearched] = useState(false)
+  const [scrapingKey, setScrapingKey] = useState('')
+
+  const [subModalOpen, setSubModalOpen] = useState(false)
+  const [subQuery, setSubQuery] = useState('')
+  const [subProvider, setSubProvider] = useState('auto')
+  const [subLang, setSubLang] = useState('zh')
+  const [subSourceId, setSubSourceId] = useState('')
+  const [subResults, setSubResults] = useState<any[]>([])
+  const [subWarnings, setSubWarnings] = useState<string[]>([])
+  const [subHasLocal, setSubHasLocal] = useState(false)
+  const [subSearching, setSubSearching] = useState(false)
+  const [subHasSearched, setSubHasSearched] = useState(false)
+  const [subDownloadingKey, setSubDownloadingKey] = useState('')
+  const [subMatchedUrls, setSubMatchedUrls] = useState<Record<string, boolean>>({})
+  const [subDeletingId, setSubDeletingId] = useState('')
+
+  const [probing, setProbing] = useState(false)
+  const [thumbGenerating, setThumbGenerating] = useState<'preview' | 'chapter' | ''>('')
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleteFolder, setDeleteFolder] = useState(false)
   const [deleting, setDeleting] = useState(false)
@@ -151,7 +218,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     setYear(d.year ? String(d.year) : '')
     setPremiereDate(d.premiere_date || '')
     setRuntimeMinutes(d.runtime_minutes ? String(d.runtime_minutes) : '')
-    setCommunityRating(d.community_rating ? String(d.community_rating) : '')
+    setCommunityRating(formatRatingInput(d.community_rating, true))
     setOfficialRating(d.official_rating || '')
     setSeasonNum(d.season_number ? String(d.season_number) : '')
     setEpisodeNum(d.episode_number ? String(d.episode_number) : '')
@@ -176,13 +243,32 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     setErr('')
   }
 
-  const load = () => {
-    api(`/api/v1/items/${itemId}`)
-      .then(applyItemState)
-      .catch((e) => setErr(e.message))
+  const load = async () => {
+    try {
+      const d = await api(`/api/v1/items/${itemId}`)
+      applyItemState(d)
+    } catch (e: any) {
+      setErr(e.message)
+    }
   }
 
-  useEffect(() => { load() }, [itemId])
+  useEffect(() => {
+    setCands([])
+    setHasSearched(false)
+    setSearching(false)
+    setScrapingKey('')
+    setSubResults([])
+    setSubWarnings([])
+    setSubHasSearched(false)
+    setSubSearching(false)
+    setSubDownloadingKey('')
+    setSubMatchedUrls({})
+    setSubDeletingId('')
+    setNfoModalOpen(false)
+    setScrapeModalOpen(false)
+    setSubModalOpen(false)
+    load()
+  }, [itemId])
 
   const parsedGenres = useMemo(() => splitTagInput(genresText), [genresText])
   const parsedStudios = useMemo(() => splitTagInput(studiosText), [studiosText])
@@ -241,7 +327,11 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     try {
       const parsedYear = year.trim() === '' ? 0 : parseInt(year.trim(), 10)
       const parsedRuntime = runtimeMinutes.trim() === '' ? 0 : parseInt(runtimeMinutes.trim(), 10)
-      const parsedRating = communityRating.trim() === '' ? 0 : parseFloat(communityRating.trim())
+      const normalizedRating = normalizeRatingNumber(communityRating)
+      const formattedRating = normalizedRating === null || normalizedRating === 0 ? '' : String(normalizedRating)
+      if (formattedRating !== communityRating) {
+        setCommunityRating(formattedRating)
+      }
       const payload: Record<string, any> = {
         title,
         original_title: originalTitle,
@@ -250,7 +340,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
         year: Number.isNaN(parsedYear) ? 0 : parsedYear,
         premiere_date: premiereDate,
         runtime_minutes: Number.isNaN(parsedRuntime) ? 0 : parsedRuntime,
-        community_rating: Number.isNaN(parsedRating) ? 0 : parsedRating,
+        community_rating: normalizedRating ?? 0,
         official_rating: officialRating,
         tmdb_id: tmdbId,
         douban_id: doubanId,
@@ -304,46 +394,171 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     }
   }
 
+  const isScraping = scrapingKey !== ''
+  const scrapeBusy = searching || isScraping
+
   const doSearch = async () => {
+    const q = searchQ.trim()
+    if (!q) {
+      toast.err('请输入搜索关键词')
+      return
+    }
+    if (scrapeBusy) return
+    setSearching(true)
+    setHasSearched(true)
     try {
       const mtype = item?.type === 'Series' || item?.type === 'Episode' ? 'tv' : 'movie'
-      const res = await api(`/api/v1/scrape/search?q=${encodeURIComponent(searchQ)}&type=${mtype}&provider=${encodeURIComponent(searchProvider)}`)
+      const res = await api(`/api/v1/scrape/search?q=${encodeURIComponent(q)}&type=${mtype}&provider=${encodeURIComponent(searchProvider)}`)
       setCands(res || [])
-    } catch (e: any) { toast.err(e.message) }
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setSearching(false)
+    }
   }
 
   const bindAndScrape = async (externalId: string, provider = '') => {
+    if (scrapeBusy) return
+    const key = externalId ? `${provider || 'auto'}:${externalId}` : 'current'
+    setScrapingKey(key)
     try {
       await api(`/api/v1/items/${itemId}/scrape`, {
         method: 'POST',
         body: JSON.stringify({ external_id: externalId, provider, force_remote: true, overwrite_locked: false })
       })
       toast.ok('已重新刮削并更新元数据')
-      load()
-    } catch (e: any) { toast.err(e.message) }
+      await load()
+      setScrapeModalOpen(false)
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setScrapingKey('')
+    }
   }
 
-  const generateThumbnails = async (kind: string) => {
+  const subBusy = subSearching || subDownloadingKey !== ''
+
+  const searchSubtitles = async (
+    qOverride?: string,
+    srcOverride?: string,
+    provOverride?: string,
+    langOverride?: string
+  ) => {
+    if (subBusy) return
+    const q = (qOverride !== undefined ? qOverride : subQuery).trim()
+    const prov = provOverride ?? subProvider
+    const lang = langOverride ?? subLang
+    const srcId = srcOverride !== undefined ? srcOverride : subSourceId
+    setSubSearching(true)
+    setSubHasSearched(true)
+    try {
+      const qs = new URLSearchParams({
+        q,
+        provider: prov,
+        lang,
+      })
+      if (srcId) qs.set('source_id', srcId)
+      const res = await api(`/api/v1/items/${itemId}/subtitles/search?${qs.toString()}`)
+      setSubResults(Array.isArray(res?.results) ? res.results : [])
+      setSubWarnings(Array.isArray(res?.warnings) ? res.warnings : [])
+      setSubHasLocal(Boolean(res?.has_local_file))
+      if (typeof res?.query === 'string' && res.query && !q) {
+        setSubQuery(res.query)
+      }
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setSubSearching(false)
+    }
+  }
+
+  const openSubModal = () => {
+    const sources: any[] = Array.isArray(item?.sources) ? item.sources : []
+    const primary = sources.find((s) => s.kind === 'local') || sources[0]
+    const defaultQ = deriveSearchStem(primary?.file_path, primary?.kind, item?.title)
+    const defaultSrcId = primary?.id || ''
+    setSubQuery(defaultQ)
+    setSubSourceId(defaultSrcId)
+    setSubWarnings([])
+    setSubResults([])
+    setSubMatchedUrls({})
+    setSubModalOpen(true)
+    searchSubtitles(defaultQ, defaultSrcId, subProvider, subLang)
+  }
+
+  const downloadSubtitle = async (cand: any) => {
+    if (subBusy || !cand?.url) return
+    const key = cand.id || cand.url
+    setSubDownloadingKey(key)
+    try {
+      const res = await api(`/api/v1/items/${itemId}/subtitles/download`, {
+        method: 'POST',
+        body: JSON.stringify({
+          url: cand.url,
+          ext: cand.ext,
+          language: cand.language || 'zh',
+          source_id: subSourceId,
+        }),
+      })
+      setSubMatchedUrls((prev) => ({ ...prev, [cand.url]: true }))
+      toast.ok(`已匹配保存字幕：${res?.file_name || cand.name}`)
+      await load()
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setSubDownloadingKey('')
+    }
+  }
+
+  const deleteSubtitle = async (sub: any) => {
+    if (!sub?.id || subDeletingId) return
+    setSubDeletingId(sub.id)
+    try {
+      await api(`/api/v1/items/${itemId}/subtitles/${encodeURIComponent(sub.id)}`, {
+        method: 'DELETE',
+      })
+      toast.ok('已删除外挂字幕')
+      await load()
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setSubDeletingId('')
+    }
+  }
+
+  const generateThumbnails = async (kind: 'preview' | 'chapter') => {
+    if (thumbGenerating) return
+    setThumbGenerating(kind)
     try {
       const list = await api(`/api/v1/items/${itemId}/thumbnails`, {
         method: 'POST',
         body: JSON.stringify({ kind, interval_sec: kind === 'chapter' ? 300 : 10 })
       })
       toast.ok(`已生成 ${Array.isArray(list) ? list.length : 0} 张${kind === 'chapter' ? '章节' : '预览'}缩略图`)
-      load()
-    } catch (e: any) { toast.err(e.message) }
+      await load()
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setThumbGenerating('')
+    }
   }
 
   const reprobeItem = async () => {
+    if (probing) return
+    setProbing(true)
     try {
       const res = await api(`/api/v1/items/${itemId}/probe`, { method: 'POST' })
       toast.ok(`已完成媒体流探测（${res.probed ?? 0} 个源）`)
-      load()
-    } catch (e: any) { toast.err(e.message) }
+      await load()
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setProbing(false)
+    }
   }
 
   const copyXml = async () => {
-    const content = nfoTab === 'disk' ? (item?.nfo_disk_xml || '') : liveNFOXml
+    const content = nfoModalTab === 'disk' ? (item?.nfo_disk_xml || '') : liveNFOXml
     if (!content) {
       toast.err('当前无可供复制的 XML 内容')
       return
@@ -364,7 +579,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
       })
       toast.ok('已删除媒体条目')
       setDeleteOpen(false)
-      onBack()
+      onBack(item?.library_id || '')
     } catch (e: any) {
       toast.err(e.message)
       setDeleting(false)
@@ -375,34 +590,49 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
   const showSeason = item.type !== 'Movie' && item.type !== 'Video'
   const showEpisode = item.type === 'Episode'
-  const displayedXml = nfoTab === 'disk' ? item.nfo_disk_xml : liveNFOXml
+  const displayedXml = nfoModalTab === 'disk' ? item.nfo_disk_xml : liveNFOXml
+  const itemActors: any[] = Array.isArray(item.actors) ? item.actors : []
+  const previewThumbs = (item.thumbnails || []).filter((t: any) => t.kind === 'preview').length
+  const chapterThumbs = (item.thumbnails || []).filter((t: any) => t.kind === 'chapter').length
+  const pageBgUrl = item.has_backdrop
+    ? `/Items/${encodeURIComponent(itemId)}/Images/Backdrop?maxWidth=1600`
+    : item.has_poster
+      ? `/Items/${encodeURIComponent(itemId)}/Images/Primary?maxWidth=720`
+      : ''
+  const isPosterFallback = !item.has_backdrop && Boolean(item.has_poster)
 
   return (
-    <div>
-      <div className="page-header">
-        <div className="row">
-          <button type="button" onClick={onBack}>← 返回媒体列表</button>
-          <h1 style={{ margin: 0 }}>{item.title}</h1>
+    <div className={`media-detail-page${pageBgUrl ? ' has-page-backdrop' : ''}`}>
+      {pageBgUrl && (
+        <div className="media-detail-page-bg" aria-hidden="true">
+          <div
+            className={`media-detail-page-bg-img${isPosterFallback ? ' is-poster-fallback' : ''}`}
+            style={{ backgroundImage: `url(${pageBgUrl})` }}
+          />
+          <div className="media-detail-page-bg-scrim" />
         </div>
-        <button
-          type="button"
-          className="danger"
-          onClick={() => {
-            setDeleteFolder(false)
-            setDeleteOpen(true)
-          }}
-        >
-          删除媒体
-        </button>
+      )}
+
+      <div className="media-detail-content">
+      <div className="page-header">
+        <button type="button" onClick={() => onBack(item.library_id || '')}>← 返回媒体列表</button>
+        <div className="toolbar-compact">
+          <button type="button" onClick={() => setScrapeModalOpen(true)}>重新刮削</button>
+          <button type="button" onClick={() => { setNfoModalTab('edit'); setNfoModalOpen(true) }}>编辑 NFO</button>
+          <button
+            type="button"
+            className="danger"
+            onClick={() => {
+              setDeleteFolder(false)
+              setDeleteOpen(true)
+            }}
+          >
+            删除媒体
+          </button>
+        </div>
       </div>
 
       <div className="card media-detail-hero">
-        {item.has_backdrop && (
-          <div
-            className="media-detail-backdrop"
-            style={{ backgroundImage: `url(/Items/${encodeURIComponent(itemId)}/Images/Backdrop?maxWidth=1280)` }}
-          />
-        )}
         <div className="media-detail-hero-inner">
           {item.has_poster ? (
             <img
@@ -417,307 +647,517 @@ export default function MediaDetail({ itemId, onBack }: Props) {
             </div>
           )}
 
-          <div style={{ flex: 1, minWidth: 240, display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div>
-              <h2 style={{ margin: 0 }}>{item.title}</h2>
-              {item.original_title && item.original_title !== item.title && (
-                <div className="muted" style={{ marginTop: 2 }}>{item.original_title}</div>
+          <div className="media-detail-main">
+            <div className="media-detail-titlebar">
+              <div style={{ minWidth: 0 }}>
+                <h1 style={{ margin: 0 }}>{item.title}</h1>
+                {item.original_title && item.original_title !== item.title && (
+                  <div className="muted" style={{ marginTop: 2, fontSize: 'var(--text-xs)' }}>{item.original_title}</div>
+                )}
+              </div>
+              <div className="tag-group">
+                {item.scrape_status !== 'completed' && (
+                  <span className={`tag ${item.scrape_status === 'failed' ? 'err' : 'warn'}`}>
+                    {scrapeStatusLabel(item.scrape_status)}
+                  </span>
+                )}
+                {!item.nfo_exists && <span className="tag warn">无 NFO</span>}
+              </div>
+            </div>
+
+            <div className="media-meta-strip">
+              <span className="tag">{mediaTypeLabel(item.type)}</span>
+              {item.year ? <span>{item.year}</span> : null}
+              {item.premiere_date ? <><span className="media-meta-dot">·</span><span>上映 {item.premiere_date}</span></> : null}
+              {item.runtime_minutes ? <><span className="media-meta-dot">·</span><span>{item.runtime_minutes} 分钟</span></> : null}
+              {item.official_rating ? <><span className="media-meta-dot">·</span><span>分级 {item.official_rating}</span></> : null}
+              {showSeason && item.season_number ? <><span className="media-meta-dot">·</span><span>第 {item.season_number} 季</span></> : null}
+              {showEpisode && item.episode_number ? <><span className="media-meta-dot">·</span><span>第 {item.episode_number} 集</span></> : null}
+              {item.community_rating ? <span className="tag ok">★ {Number(item.community_rating).toFixed(1)}</span> : null}
+            </div>
+
+            <p className="media-detail-plot">
+              {item.overview || <span className="muted">暂无简介</span>}
+            </p>
+
+            <div className="media-info-grid">
+              <div className="media-info-item">
+                <span className="media-info-label">类型 / 流派</span>
+                <span className="media-info-val">
+                  {Array.isArray(item.genres) && item.genres.length > 0 ? item.genres.join(' · ') : '-'}
+                </span>
+              </div>
+
+              <div className="media-info-item">
+                <span className="media-info-label">制片厂 / 发行商</span>
+                <span className="media-info-val">
+                  {Array.isArray(item.studios) && item.studios.length > 0 ? item.studios.join(' · ') : '-'}
+                </span>
+              </div>
+
+              <div className="media-info-item">
+                <span className="media-info-label">外部标识</span>
+                <div className="tag-group">
+                  {item.tmdb_id && <span className="tag">TMDB: <code>{item.tmdb_id}</code></span>}
+                  {item.douban_id && <span className="tag ok">豆瓣: <code>{item.douban_id}</code></span>}
+                  {item.imdb_id && <span className="tag">IMDB: <code>{item.imdb_id}</code></span>}
+                  {!item.tmdb_id && !item.douban_id && !item.imdb_id && <span className="media-info-val muted">未绑定</span>}
+                </div>
+              </div>
+
+              <div className="media-info-item">
+                <span className="media-info-label">自定义标签</span>
+                <span className="media-info-val">
+                  {Array.isArray(item.tags) && item.tags.length > 0 ? item.tags.join(' · ') : '-'}
+                </span>
+              </div>
+
+              {item.sort_title && item.sort_title !== item.title && (
+                <div className="media-info-item">
+                  <span className="media-info-label">排序标题</span>
+                  <span className="media-info-val">{item.sort_title}</span>
+                </div>
+              )}
+
+              {lockedFields.length > 0 && (
+                <div className="media-info-item">
+                  <span className="media-info-label">锁定字段</span>
+                  <span className="media-info-val"><span className="tag warn">已锁 {lockedFields.length} 项</span></span>
+                </div>
+              )}
+
+              {itemActors.length > 0 && (
+                <div className="media-info-item media-info-wide">
+                  <span className="media-info-label">主要演职员（共 {itemActors.length} 人）</span>
+                  <span className="media-info-val">
+                    {itemActors.slice(0, 10).map((a: any) => (a.character ? `${a.name} (${a.character})` : a.name)).join('、')}
+                    {itemActors.length > 10 ? ` 等 ${itemActors.length} 人` : ''}
+                  </span>
+                </div>
+              )}
+
+              {(item.nfo_path || item.nfo_target_path) && (
+                <div className="media-info-item media-info-wide">
+                  <span className="media-info-label">NFO 目标路径</span>
+                  <span className="media-info-val"><code>{item.nfo_path || item.nfo_target_path}</code></span>
+                </div>
               )}
             </div>
-
-            <div className="tag-group">
-              <span className="tag">{mediaTypeLabel(item.type)}</span>
-              {item.year ? <span className="tag">{item.year}</span> : null}
-              {item.runtime_minutes ? <span className="tag">{item.runtime_minutes} 分钟</span> : null}
-              {item.community_rating ? <span className="tag ok">★ {Number(item.community_rating).toFixed(1)}</span> : null}
-              {item.official_rating ? <span className="tag">{item.official_rating}</span> : null}
-              <span className={`tag ${item.scrape_status === 'completed' ? 'ok' : item.scrape_status === 'failed' ? 'err' : 'warn'}`}>
-                {scrapeStatusLabel(item.scrape_status)}
-              </span>
-            </div>
-
-            {Array.isArray(item.genres) && item.genres.length > 0 && (
-              <div className="tag-group">
-                {item.genres.map((g: string) => (
-                  <span key={g} className="tag">{g}</span>
-                ))}
-              </div>
-            )}
-
-            <div className="tag-group">
-              {item.tmdb_id && <span className="tag">TMDB: <code>{item.tmdb_id}</code></span>}
-              {item.douban_id && <span className="tag ok">豆瓣: <code>{item.douban_id}</code></span>}
-              {item.imdb_id && <span className="tag">IMDB: <code>{item.imdb_id}</code></span>}
-              <span className={`tag ${item.nfo_exists ? 'ok' : 'warn'}`}>
-                NFO: {item.nfo_exists ? '已落盘' : '未生成'}
-              </span>
-            </div>
-
-            {item.overview && (
-              <p style={{ margin: 0, color: 'var(--text-secondary)', fontSize: 'var(--text-sm)', lineHeight: 1.6 }}>
-                {item.overview}
-              </p>
-            )}
           </div>
         </div>
       </div>
 
       <div className="card">
         <div className="card-header">
-          <div>
-            <h2>编辑 NFO 元信息</h2>
-            <p className="page-subtitle">支持修改全部 Kodi/Jellyfin NFO 字段并同步落盘为 `.nfo` 文件。</p>
+          <div className="row">
+            <h2 style={{ margin: 0 }}>媒体文件与探测信息</h2>
+            <span className="tag">{(item.sources || []).length} 个源</span>
           </div>
-          {lockedFields.length > 0 && (
-            <div className="row" style={{ gap: 6 }}>
-              <span className="tag warn">已锁定 {lockedFields.length} 项</span>
-              <button type="button" onClick={clearLockedFields}>清空锁定</button>
+          <button type="button" disabled={probing} onClick={reprobeItem}>
+            <span className="btn-content">
+              {probing && <span className="spinner" aria-hidden="true" />}
+              {probing ? '探测中...' : '重新探测媒体流'}
+            </span>
+          </button>
+        </div>
+        <div className="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th className="col-nowrap">类型</th>
+                <th className="col-path">路径</th>
+                <th className="col-nowrap">容器 / 编码</th>
+                <th className="col-nowrap">分辨率</th>
+                <th className="col-nowrap">大小</th>
+                <th className="col-nowrap">探测状态</th>
+              </tr>
+            </thead>
+            <tbody>
+              {(item.sources || []).map((s: any) => (
+                <tr key={s.id}>
+                  <td data-label="类型" className="col-nowrap">{s.kind}</td>
+                  <td data-label="路径" className="col-path"><code>{s.file_path}</code></td>
+                  <td data-label="容器 / 编码" className="col-nowrap">{s.container} / {s.video_codec || '-'} / {s.audio_codec || '-'}</td>
+                  <td data-label="分辨率" className="col-nowrap">{s.width ? `${s.width}x${s.height}` : '-'}</td>
+                  <td data-label="大小" className="col-nowrap">{formatBytes(s.size_bytes)}</td>
+                  <td data-label="探测状态" className="col-nowrap"><span className="tag">{s.probe_status}</span></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div className="media-aux-grid">
+        <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card-header">
+            <div className="row">
+              <h2 style={{ margin: 0 }}>外挂字幕</h2>
+              <span className="tag">{(item.subtitles || []).length} 个</span>
+            </div>
+            <button type="button" className="tinted" onClick={openSubModal}>搜索匹配字幕</button>
+          </div>
+          {(item.subtitles || []).length === 0 ? (
+            <div className="empty-state" style={{ padding: '18px 12px' }}>
+              暂无外挂字幕
+            </div>
+          ) : (
+            <div className="media-sub-list">
+              {(item.subtitles || []).map((sub: any) => (
+                <div key={sub.id} className="media-sub-item">
+                  <div className="media-sub-item-info">
+                    <div className="media-sub-filename" title={sub.file_path}>{baseNameOfPath(sub.file_path) || sub.title}</div>
+                    <div className="tag-group">
+                      <span className="tag ok">{sub.language || 'und'}</span>
+                      <span className="tag">{String(sub.codec || '').toUpperCase()}</span>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="danger"
+                    style={{ minHeight: 34, padding: '4px 10px' }}
+                    disabled={subDeletingId !== ''}
+                    onClick={() => deleteSubtitle(sub)}
+                  >
+                    <span className="btn-content">
+                      {subDeletingId === sub.id && <span className="spinner spinner-sm" aria-hidden="true" />}
+                      {subDeletingId === sub.id ? '删除中' : '删除'}
+                    </span>
+                  </button>
+                </div>
+              ))}
             </div>
           )}
         </div>
 
-        <form onSubmit={saveEdit} className="config-fields" style={{ gap: 16 }}>
-          <div>
-            <div className="nfo-section-title">基础信息</div>
-            <div className="form-grid">
-              <label>
-                标题 *
-                <input value={title} onChange={(e) => setTitle(e.target.value)} required />
-              </label>
-              <label>
-                原标题 (originaltitle)
-                <input value={originalTitle} onChange={(e) => setOriginalTitle(e.target.value)} placeholder="如 Inception" />
-              </label>
-              <label>
-                排序标题 (sorttitle)
-                <input value={sortTitle} onChange={(e) => setSortTitle(e.target.value)} placeholder="留空默认与标题相同" />
-              </label>
-              <label>
-                年份 (year)
-                <input type="number" value={year} onChange={(e) => setYear(e.target.value)} placeholder="如 2010" />
-              </label>
-              <label>
-                首播/上映日期 (premiered)
-                <input value={premiereDate} onChange={(e) => setPremiereDate(e.target.value)} placeholder="YYYY-MM-DD" />
-              </label>
-              <label>
-                时长 / 分钟 (runtime)
-                <input type="number" min={0} value={runtimeMinutes} onChange={(e) => setRuntimeMinutes(e.target.value)} placeholder="如 148" />
-              </label>
-              <label>
-                评分 0–10 (rating)
-                <input type="number" step="0.1" min={0} max={10} value={communityRating} onChange={(e) => setCommunityRating(e.target.value)} placeholder="如 8.8" />
-              </label>
-              <label>
-                分级 (mpaa)
-                <input value={officialRating} onChange={(e) => setOfficialRating(e.target.value)} placeholder="如 PG-13 / TV-MA" />
-              </label>
-              {showSeason && (
-                <label>
-                  季号 (season)
-                  <input type="number" min={0} value={seasonNum} onChange={(e) => setSeasonNum(e.target.value)} placeholder="可选" />
-                </label>
-              )}
-              {showEpisode && (
-                <label>
-                  集号 (episode)
-                  <input type="number" min={0} value={episodeNum} onChange={(e) => setEpisodeNum(e.target.value)} placeholder="可选" />
-                </label>
-              )}
-            </div>
-            <div style={{ marginTop: 12 }}>
-              <label>
-                剧情简介 (plot)
-                <textarea rows={4} value={overview} onChange={(e) => setOverview(e.target.value)} />
-              </label>
+        <div className="card" style={{ marginBottom: 0 }}>
+          <div className="card-header">
+            <div className="row">
+              <h2 style={{ margin: 0 }}>预览与章节缩略图</h2>
+              <span className="tag">{(item.thumbnails || []).length} 张</span>
             </div>
           </div>
-
-          <div>
-            <div className="nfo-section-title">外部标识与分类标签</div>
-            <div className="form-grid">
-              <label>
-                TMDB ID (tmdbid)
-                <input value={tmdbId} onChange={(e) => setTmdbId(e.target.value)} placeholder="如 27205" />
-              </label>
-              <label>
-                豆瓣 ID (doubanid)
-                <input value={doubanId} onChange={(e) => setDoubanId(e.target.value)} placeholder="如 3541415" />
-              </label>
-              <label>
-                IMDB ID (imdbid)
-                <input value={imdbId} onChange={(e) => setImdbId(e.target.value)} placeholder="如 tt1375666" />
-              </label>
-              <label>
-                类型 / 流派 (genre)
-                <input value={genresText} onChange={(e) => setGenresText(e.target.value)} placeholder="逗号分隔，如：科幻, 动作, 悬疑" />
-              </label>
-              <label>
-                制片厂 / 发行商 (studio)
-                <input value={studiosText} onChange={(e) => setStudiosText(e.target.value)} placeholder="逗号分隔，如：Warner Bros." />
-              </label>
-              <label>
-                自定义标签 (tag)
-                <input value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="逗号分隔，如：4K, Dolby Vision" />
-              </label>
+          <div className="media-info-grid" style={{ borderTop: 'none', paddingTop: 0, marginBottom: 12 }}>
+            <div className="media-info-item">
+              <span className="media-info-label">进度预览图</span>
+              <span className="media-info-val"><strong>{previewThumbs}</strong> 张</span>
             </div>
-            {(parsedGenres.length > 0 || parsedStudios.length > 0 || parsedTags.length > 0) && (
-              <div className="tag-group" style={{ marginTop: 8 }}>
-                {parsedGenres.map((g) => <span key={`g-${g}`} className="tag">类型: {g}</span>)}
-                {parsedStudios.map((s) => <span key={`s-${s}`} className="tag">制片: {s}</span>)}
-                {parsedTags.map((t) => <span key={`t-${t}`} className="tag ok">标签: {t}</span>)}
-              </div>
-            )}
+            <div className="media-info-item">
+              <span className="media-info-label">章节缩略图</span>
+              <span className="media-info-val"><strong>{chapterThumbs}</strong> 张</span>
+            </div>
           </div>
-
-          <div>
-            <div className="card-header" style={{ marginBottom: 8 }}>
-              <div className="nfo-section-title" style={{ margin: 0 }}>演职员表 (actor · {actors.length})</div>
-              <button
-                type="button"
-                onClick={() =>
-                  setActors((prev) => [...prev, { name: '', character: '', thumb: '', order: prev.length }])
-                }
-              >
-                + 添加演员
-              </button>
-            </div>
-            {actors.length === 0 ? (
-              <div className="empty-state" style={{ padding: 14 }}>暂无演职员记录，可点击右侧「+ 添加演员」手动录入。</div>
-            ) : (
-              <div className="nfo-actor-list">
-                {actors.map((act, idx) => (
-                  <div key={idx} className="nfo-actor-row">
-                    <input
-                      placeholder="姓名 (name)"
-                      value={act.name}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setActors((prev) => prev.map((x, i) => (i === idx ? { ...x, name: val } : x)))
-                      }}
-                    />
-                    <input
-                      placeholder="饰演角色 (role)"
-                      value={act.character}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setActors((prev) => prev.map((x, i) => (i === idx ? { ...x, character: val } : x)))
-                      }}
-                    />
-                    <input
-                      placeholder="头像 URL (thumb，可选)"
-                      value={act.thumb}
-                      onChange={(e) => {
-                        const val = e.target.value
-                        setActors((prev) => prev.map((x, i) => (i === idx ? { ...x, thumb: val } : x)))
-                      }}
-                    />
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => setActors((prev) => prev.filter((_, i) => i !== idx))}
-                    >
-                      移除
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="row" style={{ justifyContent: 'space-between', paddingTop: 10, borderTop: '1px solid var(--glass-hairline)' }}>
-            <div className="row" style={{ gap: 16 }}>
-              <label className="row" style={{ gap: 6 }}>
-                <input type="checkbox" checked={lockEdited} onChange={(e) => setLockEdited(e.target.checked)} style={{ width: 'auto' }} />
-                锁定本次修改字段（自动重刮时不覆盖）
-              </label>
-              <label className="row" style={{ gap: 6 }}>
-                <input type="checkbox" checked={writeNFO} onChange={(e) => setWriteNFO(e.target.checked)} style={{ width: 'auto' }} />
-                保存后同步写入 `.nfo` 文件
-              </label>
-            </div>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中...' : '保存 NFO 元信息'}
+          <div className="row" style={{ gap: 8 }}>
+            <button type="button" disabled={thumbGenerating !== ''} onClick={() => generateThumbnails('preview')}>
+              <span className="btn-content">
+                {thumbGenerating === 'preview' && <span className="spinner" aria-hidden="true" />}
+                {thumbGenerating === 'preview' ? '生成中...' : '生成预览图'}
+              </span>
+            </button>
+            <button type="button" disabled={thumbGenerating !== ''} onClick={() => generateThumbnails('chapter')}>
+              <span className="btn-content">
+                {thumbGenerating === 'chapter' && <span className="spinner" aria-hidden="true" />}
+                {thumbGenerating === 'chapter' ? '生成中...' : '生成章节图'}
+              </span>
             </button>
           </div>
-        </form>
+        </div>
+      </div>
       </div>
 
-      <div className="card">
-        <div className="card-header">
-          <div className="row">
-            <h2 style={{ margin: 0 }}>NFO XML 预览</h2>
-            <span className="tag">&lt;{item.nfo_root || 'movie'}&gt;</span>
-            <span className={`tag ${item.nfo_exists ? 'ok' : 'warn'}`}>
-              {item.nfo_exists ? '磁盘已存在' : '尚未落盘'}
-            </span>
+      <Modal
+        open={nfoModalOpen}
+        title="编辑 NFO"
+        width="min(920px, 100%)"
+        onClose={() => setNfoModalOpen(false)}
+      >
+        <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
+          <div className="segmented-inline" role="tablist" aria-label="NFO 模式切换">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={nfoModalTab === 'edit'}
+              className={nfoModalTab === 'edit' ? 'active' : ''}
+              onClick={() => setNfoModalTab('edit')}
+            >
+              编辑
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={nfoModalTab === 'live'}
+              className={nfoModalTab === 'live' ? 'active' : ''}
+              onClick={() => setNfoModalTab('live')}
+            >
+              XML 预览
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={nfoModalTab === 'disk'}
+              className={nfoModalTab === 'disk' ? 'active' : ''}
+              onClick={() => setNfoModalTab('disk')}
+            >
+              磁盘 NFO
+            </button>
           </div>
-          <div className="row">
-            <div className="segmented-inline" role="tablist" aria-label="NFO 预览模式">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={nfoTab === 'live'}
-                className={nfoTab === 'live' ? 'active' : ''}
-                onClick={() => setNfoTab('live')}
-              >
-                编辑实时预览
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={nfoTab === 'disk'}
-                className={nfoTab === 'disk' ? 'active' : ''}
-                onClick={() => setNfoTab('disk')}
-              >
-                磁盘当前 NFO
-              </button>
+          <div className="row" style={{ gap: 8 }}>
+            {lockedFields.length > 0 && (
+              <button type="button" onClick={clearLockedFields}>清空锁定 ({lockedFields.length})</button>
+            )}
+            {nfoModalTab !== 'edit' && (
+              <button type="button" onClick={copyXml}>复制 XML</button>
+            )}
+          </div>
+        </div>
+
+        {nfoModalTab === 'edit' ? (
+          <form onSubmit={saveEdit} className="config-fields" style={{ gap: 14 }}>
+            <div>
+              <div className="nfo-section-title">基础信息</div>
+              <div className="nfo-form-grid">
+                <label>
+                  标题 *
+                  <input value={title} onChange={(e) => setTitle(e.target.value)} required />
+                </label>
+                <label>
+                  原标题
+                  <input value={originalTitle} onChange={(e) => setOriginalTitle(e.target.value)} placeholder="如 Inception" />
+                </label>
+                <label>
+                  排序标题
+                  <input value={sortTitle} onChange={(e) => setSortTitle(e.target.value)} placeholder="留空默认与标题相同" />
+                </label>
+                <label>
+                  年份
+                  <input type="number" value={year} onChange={(e) => setYear(e.target.value)} placeholder="如 2010" />
+                </label>
+                <label>
+                  首播 / 上映日期
+                  <input value={premiereDate} onChange={(e) => setPremiereDate(e.target.value)} placeholder="YYYY-MM-DD" />
+                </label>
+                <label>
+                  时长（分钟）
+                  <input type="number" min={0} value={runtimeMinutes} onChange={(e) => setRuntimeMinutes(e.target.value)} placeholder="如 148" />
+                </label>
+                <label>
+                  评分
+                  <input
+                    type="number"
+                    step="any"
+                    min={0}
+                    max={10}
+                    value={communityRating}
+                    onChange={(e) => setCommunityRating(e.target.value)}
+                    onBlur={() => setCommunityRating((prev) => formatRatingInput(prev, false))}
+                    placeholder="0–10，如 8.8"
+                  />
+                </label>
+                <label>
+                  分级
+                  <input value={officialRating} onChange={(e) => setOfficialRating(e.target.value)} placeholder="如 PG-13 / TV-MA" />
+                </label>
+                {showSeason && (
+                  <label>
+                    季号
+                    <input type="number" min={0} value={seasonNum} onChange={(e) => setSeasonNum(e.target.value)} />
+                  </label>
+                )}
+                {showEpisode && (
+                  <label>
+                    集号
+                    <input type="number" min={0} value={episodeNum} onChange={(e) => setEpisodeNum(e.target.value)} />
+                  </label>
+                )}
+              </div>
+              <div style={{ marginTop: 10 }}>
+                <label style={{ fontSize: 'var(--text-xs)' }}>
+                  剧情简介
+                  <textarea rows={3} value={overview} onChange={(e) => setOverview(e.target.value)} />
+                </label>
+              </div>
             </div>
-            <button type="button" onClick={copyXml}>复制 XML</button>
-          </div>
-        </div>
 
-        {(item.nfo_path || item.nfo_target_path) && (
-          <div className="muted" style={{ fontSize: 'var(--text-xs)', marginBottom: 10 }}>
-            文件路径：<code>{item.nfo_path || item.nfo_target_path}</code>
-          </div>
-        )}
+            <div>
+              <div className="nfo-section-title">外部标识与分类</div>
+              <div className="nfo-form-grid">
+                <label>
+                  TMDB ID
+                  <input value={tmdbId} onChange={(e) => setTmdbId(e.target.value)} placeholder="如 27205" />
+                </label>
+                <label>
+                  豆瓣 ID
+                  <input value={doubanId} onChange={(e) => setDoubanId(e.target.value)} placeholder="如 3541415" />
+                </label>
+                <label>
+                  IMDB ID
+                  <input value={imdbId} onChange={(e) => setImdbId(e.target.value)} placeholder="如 tt1375666" />
+                </label>
+                <label>
+                  类型
+                  <input value={genresText} onChange={(e) => setGenresText(e.target.value)} placeholder="逗号分隔，如：科幻, 动作" />
+                </label>
+                <label>
+                  制片厂
+                  <input value={studiosText} onChange={(e) => setStudiosText(e.target.value)} placeholder="逗号分隔，如：Warner Bros." />
+                </label>
+                <label>
+                  标签
+                  <input value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="逗号分隔，如：4K, HDR" />
+                </label>
+              </div>
+            </div>
 
-        {nfoTab === 'disk' && !item.nfo_exists ? (
-          <div className="empty-state">
-            磁盘尚未存在 `.nfo` 文件；点击上方「保存 NFO 元信息」（勾选同步写入）或执行刮削后将生成到目标目录。
-          </div>
+            <div>
+              <div className="card-header" style={{ marginBottom: 8 }}>
+                <div className="nfo-section-title" style={{ margin: 0 }}>演职员 · {actors.length}</div>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setActors((prev) => [...prev, { name: '', character: '', thumb: '', order: prev.length }])
+                  }
+                >
+                  + 添加演员
+                </button>
+              </div>
+              {actors.length === 0 ? (
+                <div className="empty-state" style={{ padding: 12 }}>暂无演职员</div>
+              ) : (
+                <div className="nfo-actor-list">
+                  {actors.map((act, idx) => (
+                    <div key={idx} className="nfo-actor-row">
+                      <input
+                        placeholder="姓名"
+                        value={act.name}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          setActors((prev) => prev.map((x, i) => (i === idx ? { ...x, name: val } : x)))
+                        }}
+                      />
+                      <input
+                        placeholder="角色"
+                        value={act.character}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          setActors((prev) => prev.map((x, i) => (i === idx ? { ...x, character: val } : x)))
+                        }}
+                      />
+                      <input
+                        placeholder="头像 URL"
+                        value={act.thumb}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          setActors((prev) => prev.map((x, i) => (i === idx ? { ...x, thumb: val } : x)))
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => setActors((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        移除
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10, paddingTop: 10, borderTop: '1px solid var(--glass-hairline)' }}>
+              <div className="row" style={{ flexWrap: 'wrap', gap: 14, fontSize: 'var(--text-xs)' }}>
+                <label className="row" style={{ gap: 6 }}>
+                  <input type="checkbox" checked={lockEdited} onChange={(e) => setLockEdited(e.target.checked)} style={{ width: 'auto' }} />
+                  锁定已改字段
+                </label>
+                <label className="row" style={{ gap: 6 }}>
+                  <input type="checkbox" checked={writeNFO} onChange={(e) => setWriteNFO(e.target.checked)} style={{ width: 'auto' }} />
+                  写入 `.nfo` 文件
+                </label>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                <button type="button" onClick={() => setNfoModalOpen(false)}>关闭</button>
+                <button type="submit" className="primary" disabled={saving}>
+                  <span className="btn-content">
+                    {saving && <span className="spinner" aria-hidden="true" />}
+                    {saving ? '保存中...' : '保存'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </form>
         ) : (
-          <pre className="nfo-xml-box">{displayedXml || ''}</pre>
-        )}
-      </div>
-
-      <div className="card">
-        <div className="card-header">
-          <h2>重新匹配与刮削</h2>
-          <div className="tag-group">
-            {item.tmdb_id && <span className="tag">TMDB: <code>{item.tmdb_id}</code></span>}
-            {item.douban_id && <span className="tag ok">豆瓣: <code>{item.douban_id}</code></span>}
+          <div>
+            {(item.nfo_path || item.nfo_target_path) && (
+              <div className="muted" style={{ fontSize: 'var(--text-xs)', marginBottom: 8 }}>
+                路径：<code>{item.nfo_path || item.nfo_target_path}</code>
+              </div>
+            )}
+            {nfoModalTab === 'disk' && !item.nfo_exists ? (
+              <div className="empty-state">
+                暂无 NFO 文件，保存元信息或刮削后生成。
+              </div>
+            ) : (
+              <pre className="nfo-xml-box">{displayedXml || ''}</pre>
+            )}
           </div>
-        </div>
+        )}
+      </Modal>
+
+      <Modal
+        open={scrapeModalOpen}
+        title="重新刮削"
+        width="min(820px, 100%)"
+        dismissOnBackdrop={!scrapeBusy}
+        onClose={() => {
+          if (!scrapeBusy) setScrapeModalOpen(false)
+        }}
+      >
         <form
           className="row"
-          style={{ marginBottom: 10 }}
+          style={{ flexWrap: 'wrap', gap: 8 }}
           onSubmit={(e) => {
             e.preventDefault()
             doSearch()
           }}
         >
-          <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} style={{ maxWidth: 320 }} />
-          <select value={searchProvider} onChange={(e) => setSearchProvider(e.target.value)} style={{ maxWidth: 160 }}>
-            <option value="auto">全部已启用源</option>
-            <option value="tmdb">仅搜 TMDB</option>
-            <option value="douban">仅搜豆瓣</option>
+          <input value={searchQ} onChange={(e) => setSearchQ(e.target.value)} disabled={scrapeBusy} placeholder="输入片名或关键词" style={{ flex: '1 1 200px', minWidth: 160 }} />
+          <select value={searchProvider} onChange={(e) => setSearchProvider(e.target.value)} disabled={scrapeBusy} style={{ width: 150 }}>
+            <option value="auto">全部源</option>
+            <option value="tmdb">TMDB</option>
+            <option value="douban">豆瓣</option>
           </select>
-          <button type="submit">搜索匹配</button>
-          <button type="button" onClick={() => bindAndScrape('')}>按当前信息重刮</button>
+          <button type="submit" className="primary" disabled={scrapeBusy}>
+            <span className="btn-content">
+              {searching && <span className="spinner" aria-hidden="true" />}
+              {searching ? '搜索中...' : '搜索匹配'}
+            </span>
+          </button>
+          <button type="button" disabled={scrapeBusy} onClick={() => bindAndScrape('')}>
+            <span className="btn-content">
+              {scrapingKey === 'current' && <span className="spinner" aria-hidden="true" />}
+              {scrapingKey === 'current' ? '刮削中...' : '按当前信息重刮'}
+            </span>
+          </button>
         </form>
-        {cands.length > 0 && (
+
+        {searching ? (
+          <div className="loading-banner" role="status" aria-live="polite">
+            <span className="spinner" aria-hidden="true" />
+            <span>搜索中...</span>
+            <span className="loading-banner-sub">{searchProvider === 'tmdb' ? 'TMDB' : searchProvider === 'douban' ? '豆瓣' : '全部源'}</span>
+          </div>
+        ) : isScraping ? (
+          <div className="loading-banner" role="status" aria-live="polite">
+            <span className="spinner" aria-hidden="true" />
+            <span>刮削中...</span>
+          </div>
+        ) : null}
+
+        {hasSearched && !searching && cands.length === 0 ? (
+          <div className="empty-state" style={{ padding: '18px 12px' }}>
+            无匹配结果
+          </div>
+        ) : cands.length > 0 && (
           <div className="table-scroll">
             <table>
               <thead>
@@ -730,74 +1170,163 @@ export default function MediaDetail({ itemId, onBack }: Props) {
                 </tr>
               </thead>
               <tbody>
-                {cands.map((c) => (
-                  <tr key={`${c.provider || 'tmdb'}-${c.external_id}`}>
-                    <td data-label="来源" className="col-nowrap"><span className={`tag ${c.provider === 'douban' ? 'ok' : ''}`}>{c.provider === 'douban' ? '豆瓣' : 'TMDB'}</span></td>
-                    <td data-label="标题" className="col-wide">{c.title}{c.original_title ? <span className="muted">（{c.original_title}）</span> : null}</td>
-                    <td data-label="年份" className="col-nowrap">{c.year || '-'}</td>
-                    <td data-label="外部 ID" className="col-nowrap"><code>{c.external_id}</code></td>
-                    <td data-label="操作" className="col-actions">
-                      <div className="table-actions">
-                        <button type="button" className="tinted" onClick={() => bindAndScrape(c.external_id, c.provider || '')}>绑定并重刮</button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                {cands.map((c) => {
+                  const rowKey = `${c.provider || 'auto'}:${c.external_id}`
+                  const rowScraping = scrapingKey === rowKey
+                  return (
+                    <tr key={`${c.provider || 'tmdb'}-${c.external_id}`}>
+                      <td data-label="来源" className="col-nowrap"><span className={`tag ${c.provider === 'douban' ? 'ok' : ''}`}>{c.provider === 'douban' ? '豆瓣' : 'TMDB'}</span></td>
+                      <td data-label="标题" className="col-wide">{c.title}{c.original_title ? <span className="muted">（{c.original_title}）</span> : null}</td>
+                      <td data-label="年份" className="col-nowrap">{c.year || '-'}</td>
+                      <td data-label="外部 ID" className="col-nowrap"><code>{c.external_id}</code></td>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          <button type="button" className="tinted" disabled={scrapeBusy} onClick={() => bindAndScrape(c.external_id, c.provider || '')}>
+                            <span className="btn-content">
+                              {rowScraping && <span className="spinner" aria-hidden="true" />}
+                              {rowScraping ? '刮削中...' : '绑定并重刮'}
+                            </span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
               </tbody>
             </table>
           </div>
         )}
-      </div>
+      </Modal>
 
-      <div className="card">
-        <div className="card-header">
-          <h2 style={{ margin: 0 }}>媒体文件与探测信息</h2>
-          <button type="button" onClick={reprobeItem}>重新探测媒体流</button>
-        </div>
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th className="col-nowrap">类型</th>
-                <th className="col-path">路径</th>
-                <th className="col-nowrap">容器 / 编码</th>
-                <th className="col-nowrap">分辨率</th>
-                <th className="col-nowrap">探测状态</th>
-              </tr>
-            </thead>
-            <tbody>
+      <Modal
+        open={subModalOpen}
+        title="搜索匹配字幕"
+        width="min(860px, 100%)"
+        dismissOnBackdrop={!subBusy}
+        onClose={() => {
+          if (!subBusy) setSubModalOpen(false)
+        }}
+      >
+        <form
+          className="row"
+          style={{ flexWrap: 'wrap', gap: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault()
+            searchSubtitles()
+          }}
+        >
+          <input
+            value={subQuery}
+            onChange={(e) => setSubQuery(e.target.value)}
+            disabled={subBusy}
+            placeholder="输入片名、发布组文件名或关键词"
+            style={{ flex: '1 1 200px', minWidth: 160 }}
+          />
+          <select value={subProvider} onChange={(e) => setSubProvider(e.target.value)} disabled={subBusy} style={{ width: 130 }}>
+            <option value="auto">全部字幕源</option>
+            <option value="xunlei">迅雷字幕</option>
+            <option value="shooter">射手哈希</option>
+          </select>
+          <select value={subLang} onChange={(e) => setSubLang(e.target.value)} disabled={subBusy} style={{ width: 118 }}>
+            <option value="zh">中文优先</option>
+            <option value="all">全部语言</option>
+            <option value="en">英文优先</option>
+          </select>
+          {(item.sources || []).length > 1 && (
+            <select value={subSourceId} onChange={(e) => setSubSourceId(e.target.value)} disabled={subBusy} style={{ maxWidth: 190 }}>
               {(item.sources || []).map((s: any) => (
-                <tr key={s.id}>
-                  <td data-label="类型" className="col-nowrap">{s.kind}</td>
-                  <td data-label="路径" className="col-path"><code>{s.file_path}</code></td>
-                  <td data-label="容器 / 编码" className="col-nowrap">{s.container} / {s.video_codec || '-'} / {s.audio_codec || '-'}</td>
-                  <td data-label="分辨率" className="col-nowrap">{s.width ? `${s.width}x${s.height}` : '-'}</td>
-                  <td data-label="探测状态" className="col-nowrap"><span className="tag">{s.probe_status}</span></td>
-                </tr>
+                <option key={s.id} value={s.id}>{baseNameOfPath(s.file_path)}</option>
               ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+            </select>
+          )}
+          <button type="submit" className="primary" disabled={subBusy}>
+            <span className="btn-content">
+              {subSearching && <span className="spinner" aria-hidden="true" />}
+              {subSearching ? '搜索中...' : '搜索字幕'}
+            </span>
+          </button>
+        </form>
 
-      <div className="card">
-        <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
-          <h2 style={{ margin: 0 }}>外挂字幕与缩略图</h2>
-          <div className="row">
-            <button type="button" onClick={() => generateThumbnails('preview')}>生成预览图</button>
-            <button type="button" onClick={() => generateThumbnails('chapter')}>生成章节图</button>
+        {subSearching ? (
+          <div className="loading-banner" role="status" aria-live="polite">
+            <span className="spinner" aria-hidden="true" />
+            <span>搜索字幕中...</span>
           </div>
-        </div>
-        <p style={{ margin: '4px 0 8px' }}>
-          已缓存外挂字幕：<strong>{(item.subtitles || []).length}</strong> 个
-          {(item.subtitles || []).map((sub: any) => (
-            <span key={sub.id} className="tag" style={{ marginLeft: 6 }}>{sub.language} ({sub.codec})</span>
-          ))}
-        </p>
-        <p style={{ margin: '4px 0 0' }}>
-          已缓存预览/章节图：<strong>{(item.thumbnails || []).length}</strong> 张
-        </p>
-      </div>
+        ) : subDownloadingKey !== '' ? (
+          <div className="loading-banner" role="status" aria-live="polite">
+            <span className="spinner" aria-hidden="true" />
+            <span>下载字幕中...</span>
+          </div>
+        ) : null}
+
+        {subWarnings.length > 0 && (
+          <div className="alert warn" style={{ margin: 0, fontSize: 'var(--text-xs)' }}>
+            {subWarnings.join('；')}
+          </div>
+        )}
+
+        {subHasSearched && !subSearching && subResults.length === 0 ? (
+          <div className="empty-state" style={{ padding: '18px 12px' }}>
+            无匹配字幕
+          </div>
+        ) : subResults.length > 0 && (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th className="col-nowrap">来源 / 匹配</th>
+                  <th className="col-wide">字幕名称</th>
+                  <th className="col-nowrap">语言 / 格式</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {subResults.map((c) => {
+                  const rowKey = c.id || c.url
+                  const downloading = subDownloadingKey === rowKey
+                  const matched = Boolean(subMatchedUrls[c.url])
+                  return (
+                    <tr key={rowKey}>
+                      <td data-label="来源 / 匹配" className="col-nowrap">
+                        <div className="tag-group">
+                          <span className={`tag ${c.provider === 'shooter' ? 'ok' : ''}`}>
+                            {c.provider === 'shooter' ? '射手' : '迅雷'}
+                          </span>
+                          <span className={`tag ${c.match_type === 'hash' ? 'ok' : ''}`}>
+                            {c.match_type === 'hash' ? '哈希精确' : '片名'}
+                          </span>
+                        </div>
+                      </td>
+                      <td data-label="字幕名称" className="col-wide">{c.name}</td>
+                      <td data-label="语言 / 格式" className="col-nowrap">
+                        <div className="tag-group">
+                          <span className="tag">{c.language === 'zh' ? '中文' : c.language === 'en' ? '英文' : '未标注'}</span>
+                          <span className="tag">{String(c.ext || '').toUpperCase()}</span>
+                        </div>
+                      </td>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          <button
+                            type="button"
+                            className={matched ? 'ok' : 'tinted'}
+                            disabled={subBusy}
+                            onClick={() => downloadSubtitle(c)}
+                          >
+                            <span className="btn-content">
+                              {downloading && <span className="spinner" aria-hidden="true" />}
+                              {downloading ? '下载中...' : matched ? '已匹配' : '下载匹配'}
+                            </span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Modal>
 
       <Modal
         open={deleteOpen}
