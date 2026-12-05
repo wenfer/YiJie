@@ -159,16 +159,25 @@ export default function Dashboard() {
         ) : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>用户</th><th>条目</th><th>客户端 / 设备</th><th>IP</th><th>方式</th><th>最近活跃</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-nowrap">用户</th>
+                  <th className="col-title">条目</th>
+                  <th className="col-title">客户端 / 设备</th>
+                  <th className="col-nowrap">IP</th>
+                  <th className="col-nowrap">方式</th>
+                  <th className="col-nowrap">最近活跃</th>
+                </tr>
+              </thead>
               <tbody>
                 {active_sessions.map((s: any) => (
                   <tr key={s.play_session_id}>
-                    <td data-label="用户">{s.username}</td>
-                    <td data-label="条目">{s.title}</td>
-                    <td data-label="客户端 / 设备">{s.client_name} / {s.device_name}</td>
-                    <td data-label="IP">{s.remote_ip}</td>
-                    <td data-label="方式">{s.play_method}</td>
-                    <td data-label="最近活跃">{s.last_activity_at}</td>
+                    <td data-label="用户" className="col-nowrap">{s.username}</td>
+                    <td data-label="条目" className="col-title">{s.title}</td>
+                    <td data-label="客户端 / 设备" className="col-title">{s.client_name} / {s.device_name}</td>
+                    <td data-label="IP" className="col-nowrap">{s.remote_ip}</td>
+                    <td data-label="方式" className="col-nowrap">{s.play_method}</td>
+                    <td data-label="最近活跃" className="col-nowrap">{s.last_activity_at}</td>
                   </tr>
                 ))}
               </tbody>
@@ -184,18 +193,25 @@ export default function Dashboard() {
         ) : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>标题</th><th>方式</th><th>状态</th><th>目标路径</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-title">标题</th>
+                  <th className="col-nowrap">方式</th>
+                  <th className="col-nowrap">状态</th>
+                  <th className="col-path">目标路径</th>
+                </tr>
+              </thead>
               <tbody>
                 {recent_organizes.map((t: any) => (
                   <tr key={t.id}>
-                    <td data-label="标题">{t.parsed_title}</td>
-                    <td data-label="方式">{organizeModeLabel(t.actual_mode || t.planned_mode)}</td>
-                    <td data-label="状态">
+                    <td data-label="标题" className="col-title">{t.parsed_title}</td>
+                    <td data-label="方式" className="col-nowrap">{organizeModeLabel(t.actual_mode || t.planned_mode)}</td>
+                    <td data-label="状态" className="col-nowrap">
                       <span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>
                         {organizeStatusLabel(t.status)}
                       </span>
                     </td>
-                    <td data-label="目标路径"><code>{t.target_path}</code></td>
+                    <td data-label="目标路径" className="col-path"><code>{t.target_path}</code></td>
                   </tr>
                 ))}
               </tbody>

@@ -290,23 +290,23 @@ export default function SetupWizard({ onDone }: Props) {
                   <table>
                     <thead>
                       <tr>
-                        <th className="nowrap-col">后端</th>
-                        <th className="nowrap-col">设备节点</th>
-                        <th className="nowrap-col">状态</th>
-                        <th>说明</th>
+                        <th className="col-nowrap">后端</th>
+                        <th className="col-nowrap">设备节点</th>
+                        <th className="col-nowrap">状态</th>
+                        <th className="col-wide">说明</th>
                       </tr>
                     </thead>
                     <tbody>
                       {(probe.hardware_results || []).map((h: any) => (
                         <tr key={h.backend}>
-                          <td data-label="后端" className="nowrap-col"><strong>{h.backend}</strong></td>
-                          <td data-label="设备节点" className="nowrap-col"><code>{h.device_path || '-'}</code></td>
-                          <td data-label="状态" className="nowrap-col">
-                            <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`} style={{ whiteSpace: 'nowrap' }}>
+                          <td data-label="后端" className="col-nowrap"><strong>{h.backend}</strong></td>
+                          <td data-label="设备节点" className="col-nowrap"><code>{h.device_path || '-'}</code></td>
+                          <td data-label="状态" className="col-nowrap">
+                            <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
                               {h.usable_v02 ? '实测可用' : h.detected ? '检测到节点（未就绪）' : '未可用'}
                             </span>
                           </td>
-                          <td data-label="说明" style={{ minWidth: 280 }}>
+                          <td data-label="说明" className="col-wide">
                             <div>{h.reason}</div>
                             {h.test_output_excerpt && (
                               <details style={{ marginTop: 4 }}>

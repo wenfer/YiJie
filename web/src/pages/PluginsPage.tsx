@@ -459,12 +459,12 @@ export default function PluginsPage() {
             <table>
               <thead>
                 <tr>
-                  <th>插件</th>
-                  <th>版本 / 契约</th>
-                  <th>能力</th>
-                  <th>调用统计</th>
-                  <th>状态</th>
-                  <th>操作</th>
+                  <th className="col-title">插件</th>
+                  <th className="col-nowrap">版本 / 契约</th>
+                  <th className="col-tags">能力</th>
+                  <th className="col-nowrap">调用统计</th>
+                  <th className="col-text">状态</th>
+                  <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -472,19 +472,19 @@ export default function PluginsPage() {
                   const ps = statsMap.get(p.id)
                   return (
                     <tr key={p.id}>
-                      <td data-label="插件">
+                      <td data-label="插件" className="col-title">
                         <div><strong>{p.name}</strong></div>
                         <div className="muted" style={{ fontSize: 12 }}><code>{p.id}</code></div>
                       </td>
-                      <td data-label="版本 / 契约">{p.version} / v{p.contract_version}</td>
-                      <td data-label="能力">
+                      <td data-label="版本 / 契约" className="col-nowrap">{p.version} / v{p.contract_version}</td>
+                      <td data-label="能力" className="col-tags">
                         <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                           {(p.capabilities || []).map((c: string) => (
                             <span key={c} className="tag">{c}</span>
                           ))}
                         </div>
                       </td>
-                      <td data-label="调用统计">
+                      <td data-label="调用统计" className="col-nowrap">
                         {ps ? (
                           <span className="muted" style={{ fontSize: 12 }}>
                             {ps.calls} 次{ps.errors > 0 ? `（失败 ${ps.errors}）` : ''} · {ps.avg_latency_ms}ms
@@ -493,7 +493,7 @@ export default function PluginsPage() {
                           <span className="muted" style={{ fontSize: 12 }}>—</span>
                         )}
                       </td>
-                      <td data-label="状态">
+                      <td data-label="状态" className="col-text">
                         <span className={`tag ${p.status === 'running' ? 'ok' : p.status === 'error' || p.status === 'disabled' ? 'err' : 'warn'}`}>
                           {pluginStatusLabel(p.status)}
                         </span>
@@ -501,8 +501,8 @@ export default function PluginsPage() {
                           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{p.last_error}</div>
                         )}
                       </td>
-                      <td data-label="操作">
-                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
                           <button type="button" onClick={() => inspectPlugin(p)}>配置与详情</button>
                           {p.status === 'running' ? (
                             <button
@@ -592,23 +592,33 @@ export default function PluginsPage() {
             {l2Results.length > 0 && (
               <div className="table-scroll">
                 <table style={{ marginBottom: 12 }}>
-                  <thead><tr><th>标题</th><th>资源标识</th><th>大小</th><th>附加信息</th><th>操作</th></tr></thead>
+                  <thead>
+                    <tr>
+                      <th className="col-title">标题</th>
+                      <th className="col-path">资源标识</th>
+                      <th className="col-nowrap">大小</th>
+                      <th className="col-text">附加信息</th>
+                      <th className="col-actions">操作</th>
+                    </tr>
+                  </thead>
                   <tbody>
                     {l2Results.map((it: any) => {
                       const resId = it.resource_id || it.resource || it.id
                       return (
                         <tr key={resId}>
-                          <td data-label="标题">{it.title}</td>
-                          <td data-label="资源标识"><code>{resId}</code></td>
-                          <td data-label="大小">{it.size_bytes ? formatBytes(it.size_bytes) : '-'}</td>
-                          <td data-label="附加信息">{it.extra || it.source || '-'}</td>
-                          <td data-label="操作" className="row">
-                            {hasCap(activeL2, 'L2.AddOffline') && (
-                              <button type="button" onClick={() => runL2Action('offline', resId)}>添加离线任务</button>
-                            )}
-                            {hasCap(activeL2, 'L2.Download') && (
-                              <button type="button" onClick={() => runL2Action('download', resId)}>下载到本地</button>
-                            )}
+                          <td data-label="标题" className="col-title">{it.title}</td>
+                          <td data-label="资源标识" className="col-path"><code>{resId}</code></td>
+                          <td data-label="大小" className="col-nowrap">{it.size_bytes ? formatBytes(it.size_bytes) : '-'}</td>
+                          <td data-label="附加信息" className="col-text">{it.extra || it.source || '-'}</td>
+                          <td data-label="操作" className="col-actions">
+                            <div className="table-actions">
+                              {hasCap(activeL2, 'L2.AddOffline') && (
+                                <button type="button" onClick={() => runL2Action('offline', resId)}>添加离线任务</button>
+                              )}
+                              {hasCap(activeL2, 'L2.Download') && (
+                                <button type="button" onClick={() => runL2Action('download', resId)}>下载到本地</button>
+                              )}
+                            </div>
                           </td>
                         </tr>
                       )

@@ -286,7 +286,8 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 	queryArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.QueryContext(r.Context(), `
 		SELECT id, library_id, type, title, original_title, overview, COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
-		       runtime_ticks, tmdb_id, poster_path, scrape_status, scrape_error, missing, created_at, updated_at
+		       runtime_ticks, tmdb_id, poster_path, scrape_status, scrape_error, missing,
+		       COALESCE(community_rating,0), COALESCE(official_rating,''), COALESCE(genres_json,'[]'), created_at, updated_at
 		FROM media_items
 		WHERE `+whereSQL+`
 		ORDER BY created_at DESC LIMIT ? OFFSET ?
@@ -299,15 +300,22 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, lid, ityp, title, orig, overview, tmdbID, poster, scStat, scErr, cat, uat string
+		var id, lid, ityp, title, orig, overview, tmdbID, poster, scStat, scErr, officialRating, genresJSON, cat, uat string
 		var year, sea, ep, miss int
 		var ticks int64
-		if rows.Scan(&id, &lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &poster, &scStat, &scErr, &miss, &cat, &uat) == nil {
+		var commRating float64
+		if rows.Scan(&id, &lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &poster, &scStat, &scErr, &miss, &commRating, &officialRating, &genresJSON, &cat, &uat) == nil {
+			var genres []string
+			_ = json.Unmarshal([]byte(genresJSON), &genres)
+			if genres == nil {
+				genres = []string{}
+			}
 			out = append(out, map[string]any{
 				"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig,
 				"overview": overview, "year": year, "season_number": sea, "episode_number": ep,
 				"runtime_ticks": ticks, "tmdb_id": tmdbID, "has_poster": poster != "",
 				"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
+				"community_rating": commRating, "official_rating": officialRating, "genres": genres,
 				"created_at": cat, "updated_at": uat,
 			})
 		}
@@ -335,23 +343,55 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var (
-		lid, ityp, title, orig, overview, tmdbID, doubanID, imdbID, genresJSON, lockedJSON, nfoPath, poster, backdrop, scStat, scErr, cat, uat string
-		year, sea, ep, miss                                                                                                                   int
-		ticks                                                                                                                                 int64
+		lid, ityp, title, orig, sortTitle, overview, premiereDate, tmdbID, doubanID, imdbID, genresJSON, studiosJSON, tagsJSON, officialRating, lockedJSON, nfoPath, poster, backdrop, scStat, scErr, cat, uat string
+		year, sea, ep, miss                                                                                                                                                                                      int
+		ticks                                                                                                                                                                                                    int64
+		commRating                                                                                                                                                                                               float64
 	)
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT library_id, type, title, original_title, overview, COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
-		       runtime_ticks, tmdb_id, COALESCE(douban_id,''), imdb_id, genres_json, locked_fields_json, nfo_path, poster_path, COALESCE(backdrop_path,''), scrape_status, scrape_error, missing, created_at, updated_at
+		SELECT library_id, type, title, original_title, sort_title, overview, COALESCE(premiere_date,''), COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
+		       runtime_ticks, tmdb_id, COALESCE(douban_id,''), imdb_id, genres_json, studios_json, tags_json, official_rating, COALESCE(community_rating,0),
+		       locked_fields_json, nfo_path, poster_path, COALESCE(backdrop_path,''), scrape_status, scrape_error, missing, created_at, updated_at
 		FROM media_items WHERE id = ?
-	`, id).Scan(&lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &doubanID, &imdbID, &genresJSON, &lockedJSON, &nfoPath, &poster, &backdrop, &scStat, &scErr, &miss, &cat, &uat)
+	`, id).Scan(&lid, &ityp, &title, &orig, &sortTitle, &overview, &premiereDate, &year, &sea, &ep, &ticks, &tmdbID, &doubanID, &imdbID, &genresJSON, &studiosJSON, &tagsJSON, &officialRating, &commRating, &lockedJSON, &nfoPath, &poster, &backdrop, &scStat, &scErr, &miss, &cat, &uat)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "条目不存在")
 		return
 	}
 
-	var genres, locked []string
+	var genres, studios, tags, locked []string
 	_ = json.Unmarshal([]byte(genresJSON), &genres)
+	_ = json.Unmarshal([]byte(studiosJSON), &studios)
+	_ = json.Unmarshal([]byte(tagsJSON), &tags)
 	_ = json.Unmarshal([]byte(lockedJSON), &locked)
+	if genres == nil {
+		genres = []string{}
+	}
+	if studios == nil {
+		studios = []string{}
+	}
+	if tags == nil {
+		tags = []string{}
+	}
+	if locked == nil {
+		locked = []string{}
+	}
+
+	actors := []scraper.Actor{}
+	if s.scr != nil {
+		actors = s.scr.ListItemActors(r.Context(), id)
+	}
+	var nfoRoot, nfoTargetPath, nfoPreviewXML, nfoDiskXML string
+	var nfoExists bool
+	if s.scr != nil {
+		if snap, sErr := s.scr.BuildItemNFO(r.Context(), id); sErr == nil && snap != nil {
+			nfoRoot = snap.RootElement
+			nfoTargetPath = snap.TargetPath
+			nfoExists = snap.ExistsOnDisk
+			nfoPreviewXML = snap.PreviewXML
+			nfoDiskXML = snap.DiskXML
+		}
+	}
 
 	sources := []map[string]any{}
 	sRows, err := s.db.QueryContext(r.Context(), `
@@ -396,10 +436,16 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig,
-		"overview": overview, "year": year, "season_number": sea, "episode_number": ep,
-		"runtime_ticks": ticks, "tmdb_id": tmdbID, "douban_id": doubanID, "imdb_id": imdbID, "genres": genres,
-		"locked_fields": locked, "nfo_path": nfoPath, "has_poster": poster != "", "has_backdrop": backdrop != "",
+		"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig, "sort_title": sortTitle,
+		"overview": overview, "premiere_date": premiereDate, "year": year, "season_number": sea, "episode_number": ep,
+		"runtime_ticks": ticks, "runtime_minutes": int(ticks / (60 * 10_000_000)),
+		"community_rating": commRating, "official_rating": officialRating,
+		"tmdb_id": tmdbID, "douban_id": doubanID, "imdb_id": imdbID,
+		"genres": genres, "studios": studios, "tags": tags, "actors": actors,
+		"locked_fields": locked, "nfo_path": nfoPath, "nfo_root": nfoRoot,
+		"nfo_target_path": nfoTargetPath, "nfo_exists": nfoExists,
+		"nfo_preview_xml": nfoPreviewXML, "nfo_disk_xml": nfoDiskXML,
+		"has_poster": poster != "", "has_backdrop": backdrop != "",
 		"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
 		"sources": sources, "subtitles": subtitles, "thumbnails": thumbsList, "created_at": cat, "updated_at": uat,
 	})

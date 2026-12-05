@@ -166,26 +166,38 @@ export default function StrmPage() {
         ) : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>名称</th><th>插件</th><th>远端目录</th><th>目标目录</th><th>定时规则</th><th>最近状态</th><th>操作</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-title">名称</th>
+                  <th className="col-nowrap">插件</th>
+                  <th className="col-path">远端目录</th>
+                  <th className="col-path">目标目录</th>
+                  <th className="col-nowrap">定时规则</th>
+                  <th className="col-nowrap">最近状态</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
               <tbody>
                 {tasks.map(t => (
                   <tr key={t.id}>
-                    <td data-label="名称"><strong>{t.name}</strong></td>
-                    <td data-label="插件">{t.plugin_id}</td>
-                    <td data-label="远端目录"><code>{t.remote_path}</code></td>
-                    <td data-label="目标目录"><code>{t.target_dir}</code></td>
-                    <td data-label="定时规则"><code>{t.cron_expr || '仅手动'}</code></td>
-                    <td data-label="最近状态">{t.last_status || '未运行'} {t.last_generated_count ? `(${t.last_generated_count})` : ''}</td>
-                    <td data-label="操作" className="row">
-                      <button type="button" className="tinted" onClick={async () => {
-                        try {
-                          const r = await api(`/api/v1/strm/tasks/${t.id}/run`, { method: 'POST' })
-                          toast.ok(`生成 ${r.generated} 个 strm 文件`)
-                          load()
-                        } catch (e: any) { toast.err(e.message) }
-                      }}>立即生成</button>
-                      <button type="button" onClick={() => openEditModal(t)}>编辑</button>
-                      <button type="button" className="danger" onClick={() => deleteTask(t)}>删除</button>
+                    <td data-label="名称" className="col-title"><strong>{t.name}</strong></td>
+                    <td data-label="插件" className="col-nowrap">{t.plugin_id}</td>
+                    <td data-label="远端目录" className="col-path"><code>{t.remote_path}</code></td>
+                    <td data-label="目标目录" className="col-path"><code>{t.target_dir}</code></td>
+                    <td data-label="定时规则" className="col-nowrap"><code>{t.cron_expr || '仅手动'}</code></td>
+                    <td data-label="最近状态" className="col-nowrap">{t.last_status || '未运行'} {t.last_generated_count ? `(${t.last_generated_count})` : ''}</td>
+                    <td data-label="操作" className="col-actions">
+                      <div className="table-actions">
+                        <button type="button" className="tinted" onClick={async () => {
+                          try {
+                            const r = await api(`/api/v1/strm/tasks/${t.id}/run`, { method: 'POST' })
+                            toast.ok(`生成 ${r.generated} 个 strm 文件`)
+                            load()
+                          } catch (e: any) { toast.err(e.message) }
+                        }}>立即生成</button>
+                        <button type="button" onClick={() => openEditModal(t)}>编辑</button>
+                        <button type="button" className="danger" onClick={() => deleteTask(t)}>删除</button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -208,16 +220,25 @@ export default function StrmPage() {
         {cache.length === 0 ? <div className="empty-state">暂无缓存记录</div> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>插件</th><th>文件 ID</th><th>投递模式</th><th>直链地址</th><th>状态</th><th>过期时间</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-nowrap">插件</th>
+                  <th className="col-path">文件 ID</th>
+                  <th className="col-nowrap">投递模式</th>
+                  <th className="col-url">直链地址</th>
+                  <th className="col-nowrap">状态</th>
+                  <th className="col-nowrap">过期时间</th>
+                </tr>
+              </thead>
               <tbody>
                 {cache.map(c => (
                   <tr key={c.cache_key}>
-                    <td data-label="插件">{c.plugin_id}</td>
-                    <td data-label="文件 ID"><code>{c.file_id}</code></td>
-                    <td data-label="投递模式">{c.mode}</td>
-                    <td data-label="直链地址"><code>{c.url_masked || '-'}</code></td>
-                    <td data-label="状态"><span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>{c.status === 'valid' ? '有效' : '失效'}</span></td>
-                    <td data-label="过期时间">{c.expires_at}</td>
+                    <td data-label="插件" className="col-nowrap">{c.plugin_id}</td>
+                    <td data-label="文件 ID" className="col-path"><code>{c.file_id}</code></td>
+                    <td data-label="投递模式" className="col-nowrap">{c.mode}</td>
+                    <td data-label="直链地址" className="col-url"><code className="cell-ellipsis" title={c.url_masked || ''}>{c.url_masked || '-'}</code></td>
+                    <td data-label="状态" className="col-nowrap"><span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>{c.status === 'valid' ? '有效' : '失效'}</span></td>
+                    <td data-label="过期时间" className="col-nowrap">{c.expires_at}</td>
                   </tr>
                 ))}
               </tbody>

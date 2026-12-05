@@ -239,15 +239,24 @@ export default function WatchOrganize() {
         ) : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>名称</th><th>源路径</th><th>目标目录</th><th>方式</th><th>状态</th><th>操作</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-title">名称</th>
+                  <th className="col-path">源路径</th>
+                  <th className="col-path">目标目录</th>
+                  <th className="col-nowrap">方式</th>
+                  <th className="col-nowrap">状态</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
               <tbody>
                 {dirs.map((d) => {
                   const matchedLib = d.target_root_path ? findLibraryForPath(d.target_root_path) : null
                   return (
                     <tr key={d.id}>
-                      <td data-label="名称"><strong>{d.name}</strong></td>
-                      <td data-label="源路径"><code>{d.source_path}</code></td>
-                      <td data-label="目标目录">
+                      <td data-label="名称" className="col-title"><strong>{d.name}</strong></td>
+                      <td data-label="源路径" className="col-path"><code>{d.source_path}</code></td>
+                      <td data-label="目标目录" className="col-path">
                         {d.target_root_path ? (
                           <div className="tag-group">
                             <code>{d.target_root_path}</code>
@@ -257,14 +266,16 @@ export default function WatchOrganize() {
                           <span className="tag ok">自动归类</span>
                         )}
                       </td>
-                      <td data-label="方式">{organizeModeLabel(d.mode)}</td>
-                      <td data-label="状态">
+                      <td data-label="方式" className="col-nowrap">{organizeModeLabel(d.mode)}</td>
+                      <td data-label="状态" className="col-nowrap">
                         <span className={`tag ${d.status === 'active' ? 'ok' : 'err'}`}>{watchStatusLabel(d.status)}</span>
                       </td>
-                      <td data-label="操作" className="row">
-                        <button type="button" onClick={() => previewDir(d.id)}>预览</button>
-                        <button type="button" onClick={() => openEditModal(d)}>编辑</button>
-                        <button type="button" className="danger" onClick={() => deleteDir(d)}>删除</button>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          <button type="button" onClick={() => previewDir(d.id)}>预览</button>
+                          <button type="button" onClick={() => openEditModal(d)}>编辑</button>
+                          <button type="button" className="danger" onClick={() => deleteDir(d)}>删除</button>
+                        </div>
                       </td>
                     </tr>
                   )
@@ -283,17 +294,25 @@ export default function WatchOrganize() {
           </div>
           <div className="table-scroll">
             <table>
-              <thead><tr><th>源文件</th><th>识别结果</th><th>归属媒体库</th><th>目标路径</th><th>状态</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-path">源文件</th>
+                  <th className="col-title">识别结果</th>
+                  <th className="col-nowrap">归属媒体库</th>
+                  <th className="col-path">目标路径</th>
+                  <th className="col-nowrap">状态</th>
+                </tr>
+              </thead>
               <tbody>
                 {previews.map((p, idx) => {
                   const libName = p.target_library_name || findLibraryForPath(p.target_path)?.name || ''
                   return (
                     <tr key={idx}>
-                      <td data-label="源文件"><code>{p.source_path}</code></td>
-                      <td data-label="识别结果">{p.parsed_title} {p.parsed_year ? `(${p.parsed_year})` : ''}</td>
-                      <td data-label="归属媒体库">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">未关联</span>}</td>
-                      <td data-label="目标路径"><code>{p.target_path || '-'}</code></td>
-                      <td data-label="状态">{p.conflict ? <span className="tag warn">冲突跳过</span> : p.needs_confirm ? <span className="tag warn">待确认</span> : p.target_path ? <span className="tag ok">可执行</span> : <span className="tag err">{p.reason || '不可用'}</span>}</td>
+                      <td data-label="源文件" className="col-path"><code>{p.source_path}</code></td>
+                      <td data-label="识别结果" className="col-title">{p.parsed_title} {p.parsed_year ? `(${p.parsed_year})` : ''}</td>
+                      <td data-label="归属媒体库" className="col-nowrap">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">未关联</span>}</td>
+                      <td data-label="目标路径" className="col-path"><code>{p.target_path || '-'}</code></td>
+                      <td data-label="状态" className="col-nowrap">{p.conflict ? <span className="tag warn">冲突跳过</span> : p.needs_confirm ? <span className="tag warn">待确认</span> : p.target_path ? <span className="tag ok">可执行</span> : <span className="tag err tag-wrap">{p.reason || '不可用'}</span>}</td>
                     </tr>
                   )
                 })}
@@ -332,37 +351,48 @@ export default function WatchOrganize() {
         {tasks.length === 0 ? <div className="empty-state">暂无整理任务</div> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>标题</th><th>归属媒体库</th><th>方式</th><th>目标路径</th><th>状态</th><th>操作</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-title">标题</th>
+                  <th className="col-nowrap">归属媒体库</th>
+                  <th className="col-nowrap">方式</th>
+                  <th className="col-path">目标路径</th>
+                  <th className="col-text">状态</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
               <tbody>
                 {tasks.map((t) => {
                   const libName = t.target_library_name || findLibraryForPath(t.target_path)?.name || ''
                   return (
                     <tr key={t.id}>
-                      <td data-label="标题">{t.parsed_title}</td>
-                      <td data-label="归属媒体库">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">-</span>}</td>
-                      <td data-label="方式">{organizeModeLabel(t.actual_mode || t.planned_mode)}</td>
-                      <td data-label="目标路径"><code>{t.target_path || '-'}</code></td>
-                      <td data-label="状态">
+                      <td data-label="标题" className="col-title">{t.parsed_title}</td>
+                      <td data-label="归属媒体库" className="col-nowrap">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">-</span>}</td>
+                      <td data-label="方式" className="col-nowrap">{organizeModeLabel(t.actual_mode || t.planned_mode)}</td>
+                      <td data-label="目标路径" className="col-path"><code>{t.target_path || '-'}</code></td>
+                      <td data-label="状态" className="col-text">
                         <span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>
                           {organizeStatusLabel(t.status)}
                         </span>
                         {t.reason ? <span className="muted" style={{ marginLeft: 6, fontSize: 12 }}>{t.reason}</span> : null}
                       </td>
-                      <td data-label="操作" className="row">
-                        {t.status === 'needs_confirm' && (
-                          <button type="button" onClick={() => { setConfirmTask(t); setConfirmTitle(t.parsed_title); setConfirmYear(t.parsed_year ? String(t.parsed_year) : ''); setConfirmType(t.parsed_type === 'Episode' ? 'Episode' : 'Movie') }}>
-                            指定条目
-                          </button>
-                        )}
-                        {(t.status === 'pending' || t.status === 'failed') && (
-                          <button type="button" className="tinted" onClick={() => runAction(t.id, 'execute')}>执行</button>
-                        )}
-                        {t.status === 'completed' && t.actual_mode !== 'copy' && (
-                          <button type="button" className="danger" onClick={() => runAction(t.id, 'rollback')}>回滚</button>
-                        )}
-                        {t.status === 'completed' && t.actual_mode === 'copy' && (
-                          <span className="muted" style={{ fontSize: 12 }}>复制不可回滚</span>
-                        )}
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          {t.status === 'needs_confirm' && (
+                            <button type="button" onClick={() => { setConfirmTask(t); setConfirmTitle(t.parsed_title); setConfirmYear(t.parsed_year ? String(t.parsed_year) : ''); setConfirmType(t.parsed_type === 'Episode' ? 'Episode' : 'Movie') }}>
+                              指定条目
+                            </button>
+                          )}
+                          {(t.status === 'pending' || t.status === 'failed') && (
+                            <button type="button" className="tinted" onClick={() => runAction(t.id, 'execute')}>执行</button>
+                          )}
+                          {t.status === 'completed' && t.actual_mode !== 'copy' && (
+                            <button type="button" className="danger" onClick={() => runAction(t.id, 'rollback')}>回滚</button>
+                          )}
+                          {t.status === 'completed' && t.actual_mode === 'copy' && (
+                            <span className="muted" style={{ fontSize: 12 }}>复制不可回滚</span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   )

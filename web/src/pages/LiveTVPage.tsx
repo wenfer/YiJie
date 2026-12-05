@@ -486,19 +486,19 @@ export default function LiveTVPage() {
             <table>
               <thead>
                 <tr>
-                  <th>名称</th>
-                  <th>导入方式</th>
-                  <th>频道数</th>
-                  <th>自动拉取</th>
-                  <th>播放模式</th>
-                  <th>状态</th>
-                  <th>操作</th>
+                  <th className="col-title">名称</th>
+                  <th className="col-nowrap">导入方式</th>
+                  <th className="col-nowrap">频道数</th>
+                  <th className="col-nowrap">自动拉取</th>
+                  <th className="col-nowrap">播放模式</th>
+                  <th className="col-nowrap">状态</th>
+                  <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {sources.map((src) => (
                   <tr key={src.id}>
-                    <td data-label="名称">
+                    <td data-label="名称" className="col-title">
                       <strong>{src.name}</strong>
                       {!src.enabled && <span className="tag" style={{ marginLeft: 6 }}>已停用</span>}
                       {src.last_error && (
@@ -507,27 +507,29 @@ export default function LiveTVPage() {
                         </div>
                       )}
                     </td>
-                    <td data-label="导入方式">{SOURCE_TYPE_LABELS[src.source_type] || src.source_type}</td>
-                    <td data-label="频道数">{src.channel_count}</td>
-                    <td data-label="自动拉取">{src.source_type === 'inline' ? '文本源' : formatRefreshLabel(src.refresh_interval_mins)}</td>
-                    <td data-label="播放模式">{src.proxy_mode === 'proxy' ? '服务端代理' : '302 重定向'}</td>
-                    <td data-label="状态">
+                    <td data-label="导入方式" className="col-nowrap">{SOURCE_TYPE_LABELS[src.source_type] || src.source_type}</td>
+                    <td data-label="频道数" className="col-nowrap">{src.channel_count}</td>
+                    <td data-label="自动拉取" className="col-nowrap">{src.source_type === 'inline' ? '文本源' : formatRefreshLabel(src.refresh_interval_mins)}</td>
+                    <td data-label="播放模式" className="col-nowrap">{src.proxy_mode === 'proxy' ? '服务端代理' : '302 重定向'}</td>
+                    <td data-label="状态" className="col-nowrap">
                       {formatSyncBadge(src, syncingId === src.id)}
                       {src.last_sync_at && (
                         <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{src.last_sync_at}</div>
                       )}
                     </td>
-                    <td data-label="操作" className="row">
-                      <button
-                        type="button"
-                        className="tinted"
-                        disabled={syncingId === src.id}
-                        onClick={() => syncSource(src)}
-                      >
-                        {syncingId === src.id ? '拉取中...' : '拉取频道'}
-                      </button>
-                      <button type="button" onClick={() => openEditSource(src)}>编辑</button>
-                      <button type="button" className="danger" onClick={() => deleteSource(src)}>删除</button>
+                    <td data-label="操作" className="col-actions">
+                      <div className="table-actions">
+                        <button
+                          type="button"
+                          className="tinted"
+                          disabled={syncingId === src.id}
+                          onClick={() => syncSource(src)}
+                        >
+                          {syncingId === src.id ? '拉取中...' : '拉取频道'}
+                        </button>
+                        <button type="button" onClick={() => openEditSource(src)}>编辑</button>
+                        <button type="button" className="danger" onClick={() => deleteSource(src)}>删除</button>
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -608,7 +610,7 @@ export default function LiveTVPage() {
               <table>
                 <thead>
                   <tr>
-                    <th style={{ width: 34 }}>
+                    <th className="col-check">
                       <input
                         type="checkbox"
                         checked={allSelectedOnPage}
@@ -616,20 +618,20 @@ export default function LiveTVPage() {
                         aria-label="全选本页频道"
                       />
                     </th>
-                    <th style={{ width: 64 }}>台号</th>
-                    <th style={{ width: 52 }}>台标</th>
-                    <th>频道名称</th>
-                    <th>分组</th>
-                    <th>所属源</th>
-                    <th>播放地址</th>
-                    <th style={{ width: 70 }}>启用</th>
-                    <th>操作</th>
+                    <th className="col-nowrap">台号</th>
+                    <th className="col-nowrap">台标</th>
+                    <th className="col-title">频道名称</th>
+                    <th className="col-nowrap">分组</th>
+                    <th className="col-nowrap">所属源</th>
+                    <th className="col-url">播放地址</th>
+                    <th className="col-nowrap">启用</th>
+                    <th className="col-actions">操作</th>
                   </tr>
                 </thead>
                 <tbody>
                   {channels.map((ch) => (
                     <tr key={ch.id}>
-                      <td data-label="选择">
+                      <td data-label="选择" className="col-check">
                         <input
                           type="checkbox"
                           checked={selectedIds.has(ch.id)}
@@ -637,8 +639,8 @@ export default function LiveTVPage() {
                           aria-label={`选择 ${ch.name}`}
                         />
                       </td>
-                      <td data-label="台号">{ch.channel_number || '-'}</td>
-                      <td data-label="台标">
+                      <td data-label="台号" className="col-nowrap">{ch.channel_number || '-'}</td>
+                      <td data-label="台标" className="col-nowrap">
                         {ch.logo_url ? (
                           <img
                             src={ch.logo_url}
@@ -652,13 +654,13 @@ export default function LiveTVPage() {
                           <span style={{ color: 'var(--muted)', fontSize: 12 }}>-</span>
                         )}
                       </td>
-                      <td data-label="频道名称"><strong>{ch.name}</strong></td>
-                      <td data-label="分组"><span className="tag">{ch.group_title || '默认分组'}</span></td>
-                      <td data-label="所属源">{ch.source_name || '-'}</td>
-                      <td data-label="播放地址" style={{ maxWidth: 260, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        <code title={ch.stream_url}>{ch.stream_url}</code>
+                      <td data-label="频道名称" className="col-title"><strong>{ch.name}</strong></td>
+                      <td data-label="分组" className="col-nowrap"><span className="tag">{ch.group_title || '默认分组'}</span></td>
+                      <td data-label="所属源" className="col-nowrap">{ch.source_name || '-'}</td>
+                      <td data-label="播放地址" className="col-url">
+                        <code className="cell-ellipsis" title={ch.stream_url}>{ch.stream_url}</code>
                       </td>
-                      <td data-label="启用">
+                      <td data-label="启用" className="col-nowrap">
                         <input
                           type="checkbox"
                           className="switch-input"
@@ -667,9 +669,11 @@ export default function LiveTVPage() {
                           aria-label={`启用 ${ch.name}`}
                         />
                       </td>
-                      <td data-label="操作" className="row">
-                        <button type="button" onClick={() => openEditChannel(ch)}>编辑</button>
-                        <button type="button" className="danger" onClick={() => deleteChannel(ch)}>删除</button>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          <button type="button" onClick={() => openEditChannel(ch)}>编辑</button>
+                          <button type="button" className="danger" onClick={() => deleteChannel(ch)}>删除</button>
+                        </div>
                       </td>
                     </tr>
                   ))}

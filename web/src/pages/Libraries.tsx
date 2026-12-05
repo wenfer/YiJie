@@ -15,8 +15,9 @@ interface Props {
 }
 
 type ViewMode = 'libraries' | 'items'
+type ItemsDisplayMode = 'poster' | 'table'
 
-const PAGE_SIZE_OPTIONS = [20, 50, 100]
+const PAGE_SIZE_OPTIONS = [24, 48, 96]
 
 function libraryCoverUrl(lib: any): string {
   if (!lib?.id || !lib?.has_cover) return ''
@@ -52,10 +53,11 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
   const [boundDirs, setBoundDirs] = useState<string[]>([])
 
   const [items, setItems] = useState<any[]>([])
+  const [itemsDisplayMode, setItemsDisplayMode] = useState<ItemsDisplayMode>('poster')
   const [itemsLoading, setItemsLoading] = useState(false)
   const [totalItems, setTotalItems] = useState(0)
   const [page, setPage] = useState(1)
-  const [pageSize, setPageSize] = useState(20)
+  const [pageSize, setPageSize] = useState(24)
   const [jumpInput, setJumpInput] = useState('')
 
   const [search, setSearch] = useState('')
@@ -466,13 +468,35 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
               </h2>
               <span className="tag">{totalItems} 条</span>
             </div>
-            {activeLib && (
-              <div className="row">
-                <button type="button" onClick={() => scanLib(activeLib.id)}>扫描</button>
-                <button type="button" onClick={() => scrapeLib(activeLib.id)}>刮削</button>
-                <button type="button" onClick={() => openEditModal(activeLib)}>编辑媒体库</button>
+            <div className="row">
+              <div className="segmented-inline" role="tablist" aria-label="媒体展示形式">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={itemsDisplayMode === 'poster'}
+                  className={itemsDisplayMode === 'poster' ? 'active' : ''}
+                  onClick={() => setItemsDisplayMode('poster')}
+                >
+                  海报墙
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={itemsDisplayMode === 'table'}
+                  className={itemsDisplayMode === 'table' ? 'active' : ''}
+                  onClick={() => setItemsDisplayMode('table')}
+                >
+                  列表
+                </button>
               </div>
-            )}
+              {activeLib && (
+                <>
+                  <button type="button" onClick={() => scanLib(activeLib.id)}>扫描</button>
+                  <button type="button" onClick={() => scrapeLib(activeLib.id)}>刮削</button>
+                  <button type="button" onClick={() => openEditModal(activeLib)}>编辑媒体库</button>
+                </>
+              )}
+            </div>
           </div>
 
           <form
@@ -544,7 +568,7 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
                 aria-label="每页显示数量"
                 value={pageSize}
                 onChange={(e) => {
-                  const nextSize = parseInt(e.target.value, 10) || 20
+                  const nextSize = parseInt(e.target.value, 10) || 24
                   setPageSize(nextSize)
                   setPage(1)
                   loadItems(1, nextSize, libFilter, onlyMissing, searchApplied)
@@ -573,50 +597,100 @@ export default function Libraries({ onSelectItem, onNavigate }: Props) {
             </div>
           ) : (
             <>
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>标题</th>
-                      <th>类型</th>
-                      <th>年份</th>
-                      <th>刮削状态</th>
-                      <th>状态</th>
-                      <th>操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {items.map((it) => (
-                      <tr key={it.id}>
-                        <td data-label="标题">
-                          <div className="media-row-title">
-                            {it.has_poster && (
-                              <img
-                                src={`/Items/${it.id}/Images/Primary?maxWidth=120`}
-                                alt=""
-                                loading="lazy"
-                                className="media-mini-poster"
-                              />
-                            )}
-                            <strong>{it.title}</strong>
+              {itemsDisplayMode === 'poster' ? (
+                <div className="poster-wall-grid">
+                  {items.map((it) => {
+                    const posterSrc = it.has_poster
+                      ? `/Items/${it.id}/Images/Primary?maxWidth=360&t=${encodeURIComponent(it.updated_at || '')}`
+                      : ''
+                    const firstGenre = Array.isArray(it.genres) && it.genres.length > 0 ? it.genres[0] : ''
+                    const subParts = [it.year || '', mediaTypeLabel(it.type), firstGenre].filter(Boolean)
+                    return (
+                      <button
+                        key={it.id}
+                        type="button"
+                        className="poster-card"
+                        onClick={() => onSelectItem(it.id)}
+                        aria-label={`查看 ${it.title} 详情`}
+                      >
+                        <div className="poster-card-art">
+                          {posterSrc ? (
+                            <img src={posterSrc} alt={it.title} loading="lazy" />
+                          ) : (
+                            <div className="poster-card-placeholder">
+                              <IconLibrary size={28} />
+                              <span>{it.title}</span>
+                            </div>
+                          )}
+                          <div className="poster-card-badges">
+                            {it.missing ? (
+                              <span className="tag err">缺失</span>
+                            ) : it.scrape_status !== 'completed' ? (
+                              <span className={`tag ${it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
+                                {scrapeStatusLabel(it.scrape_status)}
+                              </span>
+                            ) : null}
                           </div>
-                        </td>
-                        <td data-label="类型">{mediaTypeLabel(it.type)}</td>
-                        <td data-label="年份">{it.year || '-'}</td>
-                        <td data-label="刮削状态">
-                          <span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
-                            {scrapeStatusLabel(it.scrape_status)}
-                          </span>
-                        </td>
-                        <td data-label="状态">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
-                        <td data-label="操作">
-                          <button type="button" className="tinted" onClick={() => onSelectItem(it.id)}>详情与编辑</button>
-                        </td>
+                          {Number(it.community_rating) > 0 && (
+                            <span className="poster-card-rating">★ {Number(it.community_rating).toFixed(1)}</span>
+                          )}
+                        </div>
+                        <div className="poster-card-info">
+                          <div className="poster-card-title">{it.title}</div>
+                          <div className="poster-card-sub">{subParts.join(' · ') || '-'}</div>
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : (
+                <div className="table-scroll">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th className="col-wide">标题</th>
+                        <th className="col-nowrap">类型</th>
+                        <th className="col-nowrap">年份</th>
+                        <th className="col-nowrap">刮削状态</th>
+                        <th className="col-nowrap">状态</th>
+                        <th className="col-actions">操作</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                    </thead>
+                    <tbody>
+                      {items.map((it) => (
+                        <tr key={it.id}>
+                          <td data-label="标题" className="col-wide">
+                            <div className="media-row-title">
+                              {it.has_poster && (
+                                <img
+                                  src={`/Items/${it.id}/Images/Primary?maxWidth=120`}
+                                  alt=""
+                                  loading="lazy"
+                                  className="media-mini-poster"
+                                />
+                              )}
+                              <strong>{it.title}</strong>
+                            </div>
+                          </td>
+                          <td data-label="类型" className="col-nowrap">{mediaTypeLabel(it.type)}</td>
+                          <td data-label="年份" className="col-nowrap">{it.year || '-'}</td>
+                          <td data-label="刮削状态" className="col-nowrap">
+                            <span className={`tag ${it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
+                              {scrapeStatusLabel(it.scrape_status)}
+                            </span>
+                          </td>
+                          <td data-label="状态" className="col-nowrap">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
+                          <td data-label="操作" className="col-actions">
+                            <div className="table-actions">
+                              <button type="button" className="tinted" onClick={() => onSelectItem(it.id)}>详情与编辑</button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
 
               {totalItems > 0 && (
                 <div className="pagination-bar">

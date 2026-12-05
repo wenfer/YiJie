@@ -63,6 +63,7 @@ type MetadataDetail struct {
 type Actor struct {
 	Name      string `json:"name"`
 	Character string `json:"character,omitempty"`
+	Thumb     string `json:"thumb,omitempty"`
 	Order     int    `json:"order,omitempty"`
 }
 
@@ -75,14 +76,36 @@ type Provider interface {
 }
 
 type EditableMetadata struct {
-	Title         *string  `json:"title,omitempty"`
-	OriginalTitle *string  `json:"original_title,omitempty"`
-	Overview      *string  `json:"overview,omitempty"`
-	Year          *int     `json:"year,omitempty"`
-	SeasonNumber  *int     `json:"season_number,omitempty"`
-	EpisodeNumber *int     `json:"episode_number,omitempty"`
-	Genres        []string `json:"genres,omitempty"`
-	LockEdited    bool     `json:"lock_edited"`
+	Title           *string   `json:"title,omitempty"`
+	OriginalTitle   *string   `json:"original_title,omitempty"`
+	SortTitle       *string   `json:"sort_title,omitempty"`
+	Overview        *string   `json:"overview,omitempty"`
+	Year            *int      `json:"year,omitempty"`
+	PremiereDate    *string   `json:"premiere_date,omitempty"`
+	RuntimeMinutes  *int      `json:"runtime_minutes,omitempty"`
+	CommunityRating *float64  `json:"community_rating,omitempty"`
+	OfficialRating  *string   `json:"official_rating,omitempty"`
+	TMDBID          *string   `json:"tmdb_id,omitempty"`
+	DoubanID        *string   `json:"douban_id,omitempty"`
+	IMDBID          *string   `json:"imdb_id,omitempty"`
+	SeasonNumber    *int      `json:"season_number,omitempty"`
+	EpisodeNumber   *int      `json:"episode_number,omitempty"`
+	Genres          *[]string `json:"genres,omitempty"`
+	Studios         *[]string `json:"studios,omitempty"`
+	Tags            *[]string `json:"tags,omitempty"`
+	Actors          *[]Actor  `json:"actors,omitempty"`
+	LockedFields    *[]string `json:"locked_fields,omitempty"`
+	LockEdited      bool      `json:"lock_edited"`
+	WriteNFO        *bool     `json:"write_nfo,omitempty"`
+}
+
+type ItemNFOSnapshot struct {
+	RootElement  string            `json:"nfo_root"`
+	TargetPath   string            `json:"nfo_target_path,omitempty"`
+	ExistsOnDisk bool              `json:"nfo_exists"`
+	PreviewXML   string            `json:"nfo_preview_xml"`
+	DiskXML      string            `json:"nfo_disk_xml,omitempty"`
+	Data         mediautil.NFOData `json:"nfo_data"`
 }
 
 // Service handles NFO-first automatic scraping, retry/backoff, manual rematch, direct editing, and NFO/image disk writes (D06).
@@ -520,10 +543,16 @@ func (s *Service) ScrapeItemWithProvider(ctx context.Context, itemID, externalID
 	return nil
 }
 
-// EditMetadata updates user-edited metadata directly with validation and optional field locking (FR-11).
+// EditMetadata updates user-edited metadata directly with validation, optional field locking, and NFO sync (FR-11/FR-12).
 func (s *Service) EditMetadata(ctx context.Context, itemID string, edit EditableMetadata) error {
-	if edit.Year != nil && (*edit.Year < 1880 || *edit.Year > 2100) {
+	if edit.Year != nil && *edit.Year != 0 && (*edit.Year < 1880 || *edit.Year > 2100) {
 		return errors.New("无效年份：必须在 1880-2100 之间")
+	}
+	if edit.CommunityRating != nil && (*edit.CommunityRating < 0 || *edit.CommunityRating > 10) {
+		return errors.New("无效评分：必须在 0-10 之间")
+	}
+	if edit.RuntimeMinutes != nil && *edit.RuntimeMinutes < 0 {
+		return errors.New("无效时长：不能小于 0")
 	}
 	if edit.SeasonNumber != nil && *edit.SeasonNumber < 0 {
 		return errors.New("无效季号：不能小于 0")
@@ -539,8 +568,14 @@ func (s *Service) EditMetadata(ctx context.Context, itemID string, edit Editable
 	var locked []string
 	_ = json.Unmarshal([]byte(lockedRaw), &locked)
 	lockSet := make(map[string]bool)
-	for _, f := range locked {
-		lockSet[f] = true
+	if edit.LockedFields != nil {
+		for _, f := range mediautil.CleanStringList(*edit.LockedFields) {
+			lockSet[f] = true
+		}
+	} else {
+		for _, f := range locked {
+			lockSet[f] = true
+		}
 	}
 
 	sets := []string{}
@@ -550,8 +585,12 @@ func (s *Service) EditMetadata(ctx context.Context, itemID string, edit Editable
 		if t == "" {
 			return errors.New("标题不能为空")
 		}
-		sets = append(sets, "title = ?", "sort_title = ?")
-		args = append(args, t, t)
+		sets = append(sets, "title = ?")
+		args = append(args, t)
+		if edit.SortTitle == nil {
+			sets = append(sets, "sort_title = ?")
+			args = append(args, t)
+		}
 		if edit.LockEdited {
 			lockSet["title"] = true
 		}
@@ -563,6 +602,13 @@ func (s *Service) EditMetadata(ctx context.Context, itemID string, edit Editable
 			lockSet["original_title"] = true
 		}
 	}
+	if edit.SortTitle != nil {
+		sets = append(sets, "sort_title = ?")
+		args = append(args, strings.TrimSpace(*edit.SortTitle))
+		if edit.LockEdited {
+			lockSet["sort_title"] = true
+		}
+	}
 	if edit.Overview != nil {
 		sets = append(sets, "overview = ?")
 		args = append(args, strings.TrimSpace(*edit.Overview))
@@ -571,37 +617,263 @@ func (s *Service) EditMetadata(ctx context.Context, itemID string, edit Editable
 		}
 	}
 	if edit.Year != nil {
-		sets = append(sets, "year = ?")
-		args = append(args, *edit.Year)
+		if *edit.Year == 0 {
+			sets = append(sets, "year = NULL")
+		} else {
+			sets = append(sets, "year = ?")
+			args = append(args, *edit.Year)
+		}
 		if edit.LockEdited {
 			lockSet["year"] = true
+		}
+	}
+	if edit.PremiereDate != nil {
+		sets = append(sets, "premiere_date = ?")
+		args = append(args, strings.TrimSpace(*edit.PremiereDate))
+		if edit.LockEdited {
+			lockSet["premiere_date"] = true
+		}
+	}
+	if edit.RuntimeMinutes != nil {
+		ticks := int64(*edit.RuntimeMinutes) * 60 * 10_000_000
+		sets = append(sets, "runtime_ticks = ?")
+		args = append(args, ticks)
+		if edit.LockEdited {
+			lockSet["runtime_minutes"] = true
+		}
+	}
+	if edit.CommunityRating != nil {
+		sets = append(sets, "community_rating = ?")
+		args = append(args, math.Round(*edit.CommunityRating*10)/10)
+		if edit.LockEdited {
+			lockSet["community_rating"] = true
+		}
+	}
+	if edit.OfficialRating != nil {
+		sets = append(sets, "official_rating = ?")
+		args = append(args, strings.TrimSpace(*edit.OfficialRating))
+		if edit.LockEdited {
+			lockSet["official_rating"] = true
+		}
+	}
+	if edit.TMDBID != nil {
+		sets = append(sets, "tmdb_id = ?")
+		args = append(args, strings.TrimSpace(*edit.TMDBID))
+		if edit.LockEdited {
+			lockSet["tmdb_id"] = true
+		}
+	}
+	if edit.DoubanID != nil {
+		sets = append(sets, "douban_id = ?")
+		args = append(args, strings.TrimSpace(*edit.DoubanID))
+		if edit.LockEdited {
+			lockSet["douban_id"] = true
+		}
+	}
+	if edit.IMDBID != nil {
+		sets = append(sets, "imdb_id = ?")
+		args = append(args, strings.TrimSpace(*edit.IMDBID))
+		if edit.LockEdited {
+			lockSet["imdb_id"] = true
 		}
 	}
 	if edit.SeasonNumber != nil {
 		sets = append(sets, "season_number = ?")
 		args = append(args, *edit.SeasonNumber)
+		if edit.LockEdited {
+			lockSet["season_number"] = true
+		}
 	}
 	if edit.EpisodeNumber != nil {
 		sets = append(sets, "episode_number = ?")
 		args = append(args, *edit.EpisodeNumber)
+		if edit.LockEdited {
+			lockSet["episode_number"] = true
+		}
 	}
 	if edit.Genres != nil {
-		gJSON, _ := json.Marshal(edit.Genres)
+		cleaned := mediautil.CleanStringList(*edit.Genres)
+		if cleaned == nil {
+			cleaned = []string{}
+		}
+		gJSON, _ := json.Marshal(cleaned)
 		sets = append(sets, "genres_json = ?")
 		args = append(args, string(gJSON))
+		if edit.LockEdited {
+			lockSet["genres"] = true
+		}
+	}
+	if edit.Studios != nil {
+		cleaned := mediautil.CleanStringList(*edit.Studios)
+		if cleaned == nil {
+			cleaned = []string{}
+		}
+		sJSON, _ := json.Marshal(cleaned)
+		sets = append(sets, "studios_json = ?")
+		args = append(args, string(sJSON))
+		if edit.LockEdited {
+			lockSet["studios"] = true
+		}
+	}
+	if edit.Tags != nil {
+		cleaned := mediautil.CleanStringList(*edit.Tags)
+		if cleaned == nil {
+			cleaned = []string{}
+		}
+		tJSON, _ := json.Marshal(cleaned)
+		sets = append(sets, "tags_json = ?")
+		args = append(args, string(tJSON))
+		if edit.LockEdited {
+			lockSet["tags"] = true
+		}
+	}
+	if edit.Actors != nil {
+		s.replaceActors(ctx, itemID, *edit.Actors)
+		if edit.LockEdited {
+			lockSet["actors"] = true
+		}
 	}
 
 	newLocked := make([]string, 0, len(lockSet))
 	for k := range lockSet {
 		newLocked = append(newLocked, k)
 	}
+	sort.Strings(newLocked)
 	lJSON, _ := json.Marshal(newLocked)
 	sets = append(sets, "locked_fields_json = ?", "updated_at = ?")
 	args = append(args, string(lJSON), time.Now().UTC().Format(time.RFC3339Nano), itemID)
 
 	q := "UPDATE media_items SET " + strings.Join(sets, ", ") + " WHERE id = ?"
-	_, err := s.db.ExecContext(ctx, q, args...)
-	return err
+	if _, err := s.db.ExecContext(ctx, q, args...); err != nil {
+		return err
+	}
+
+	if edit.WriteNFO == nil || *edit.WriteNFO {
+		if snap, err := s.BuildItemNFO(ctx, itemID); err == nil && snap != nil && snap.TargetPath != "" {
+			if fi, statErr := os.Stat(filepath.Dir(snap.TargetPath)); statErr == nil && fi.IsDir() {
+				if wErr := mediautil.WriteNFO(snap.TargetPath, snap.RootElement, snap.Data); wErr == nil {
+					_, _ = s.db.ExecContext(ctx, `UPDATE media_items SET nfo_path = ? WHERE id = ? AND COALESCE(nfo_path,'') = ''`, snap.TargetPath, itemID)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// BuildItemNFO builds the current Kodi/Jellyfin NFO snapshot and reads any existing on-disk NFO XML.
+func (s *Service) BuildItemNFO(ctx context.Context, itemID string) (*ItemNFOSnapshot, error) {
+	var (
+		ityp, title, orig, sortTitle, overview, premiered, tmdbID, doubanID, imdbID string
+		genresJSON, studiosJSON, tagsJSON, officialRating, nfoPath                  string
+		year, sea, ep                                                               int
+		ticks                                                                       int64
+		rating                                                                      float64
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT type, title, original_title, sort_title, overview,
+		       COALESCE(year,0), COALESCE(premiere_date,''), COALESCE(season_number,0), COALESCE(episode_number,0),
+		       runtime_ticks, tmdb_id, COALESCE(douban_id,''), imdb_id,
+		       genres_json, studios_json, tags_json, official_rating, COALESCE(community_rating,0), COALESCE(nfo_path,'')
+		FROM media_items WHERE id = ?
+	`, itemID).Scan(
+		&ityp, &title, &orig, &sortTitle, &overview,
+		&year, &premiered, &sea, &ep,
+		&ticks, &tmdbID, &doubanID, &imdbID,
+		&genresJSON, &studiosJSON, &tagsJSON, &officialRating, &rating, &nfoPath,
+	)
+	if err != nil {
+		return nil, err
+	}
+
+	var genres, studios, tags []string
+	_ = json.Unmarshal([]byte(genresJSON), &genres)
+	_ = json.Unmarshal([]byte(studiosJSON), &studios)
+	_ = json.Unmarshal([]byte(tagsJSON), &tags)
+
+	actors := s.ListItemActors(ctx, itemID)
+	nfoActors := make([]mediautil.NFOActor, 0, len(actors))
+	for _, a := range actors {
+		nfoActors = append(nfoActors, mediautil.NFOActor{
+			Name:  a.Name,
+			Role:  a.Character,
+			Thumb: a.Thumb,
+			Order: a.Order,
+		})
+	}
+
+	rootElem := "movie"
+	if ityp == "Series" {
+		rootElem = "tvshow"
+	} else if ityp == "Episode" {
+		rootElem = "episodedetails"
+	}
+
+	targetPath := strings.TrimSpace(nfoPath)
+	if targetPath == "" {
+		targetPath = s.resolveNFOTargetPath(ctx, itemID, ityp)
+	}
+
+	data := mediautil.NFOData{
+		Title:         title,
+		OriginalTitle: orig,
+		SortTitle:     sortTitle,
+		Plot:          overview,
+		Year:          year,
+		Premiered:     premiered,
+		Runtime:       int(ticks / (60 * 10_000_000)),
+		Rating:        rating,
+		MPAA:          officialRating,
+		TMDBID:        tmdbID,
+		DoubanID:      doubanID,
+		IMDBID:        imdbID,
+		Genres:        mediautil.CleanStringList(genres),
+		Studios:       mediautil.CleanStringList(studios),
+		Tags:          mediautil.CleanStringList(tags),
+		Season:        sea,
+		Episode:       ep,
+		Actors:        nfoActors,
+	}
+	xmlBytes, err := mediautil.MarshalNFO(rootElem, data)
+	if err != nil {
+		return nil, err
+	}
+
+	snap := &ItemNFOSnapshot{
+		RootElement: rootElem,
+		TargetPath:  targetPath,
+		PreviewXML:  string(xmlBytes),
+		Data:        data,
+	}
+	if targetPath != "" {
+		if raw, rErr := os.ReadFile(targetPath); rErr == nil {
+			snap.ExistsOnDisk = true
+			snap.DiskXML = string(raw)
+		}
+	}
+	return snap, nil
+}
+
+// ListItemActors returns ordered actors linked to an item.
+func (s *Service) ListItemActors(ctx context.Context, itemID string) []Actor {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT p.name, ip.character_name, COALESCE(p.image_path,''), ip.sort_order
+		FROM item_persons ip
+		JOIN persons p ON p.id = ip.person_id
+		WHERE ip.item_id = ?
+		ORDER BY ip.sort_order ASC, p.name ASC
+	`, itemID)
+	if err != nil {
+		return []Actor{}
+	}
+	defer rows.Close()
+	out := make([]Actor, 0)
+	for rows.Next() {
+		var a Actor
+		if rows.Scan(&a.Name, &a.Character, &a.Thumb, &a.Order) == nil {
+			out = append(out, a)
+		}
+	}
+	return out
 }
 
 func (s *Service) handleInvalidKey(ctx context.Context, itemID string, err error) {
@@ -617,19 +889,32 @@ func (s *Service) syncActors(ctx context.Context, itemID string, actors []Actor)
 	if len(actors) == 0 {
 		return
 	}
+	s.replaceActors(ctx, itemID, actors)
+}
+
+func (s *Service) replaceActors(ctx context.Context, itemID string, actors []Actor) {
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM item_persons WHERE item_id = ?`, itemID)
-	for _, a := range actors {
-		if strings.TrimSpace(a.Name) == "" {
+	for i, a := range actors {
+		name := strings.TrimSpace(a.Name)
+		if name == "" {
 			continue
 		}
-		pid := crypto.StableGUID("person", a.Name+":Actor")
-		_, _ = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO persons(id, name, role_type) VALUES(?, ?, 'Actor')`, pid, a.Name)
-		_, _ = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO item_persons(item_id, person_id, character_name, role, sort_order) VALUES(?, ?, ?, 'Actor', ?)`, pid, itemID, a.Character, a.Order)
+		thumb := strings.TrimSpace(a.Thumb)
+		pid := crypto.StableGUID("person", name+":Actor")
+		_, _ = s.db.ExecContext(ctx, `INSERT OR IGNORE INTO persons(id, name, role_type, image_path) VALUES(?, ?, 'Actor', ?)`, pid, name, thumb)
+		if thumb != "" {
+			_, _ = s.db.ExecContext(ctx, `UPDATE persons SET image_path = ? WHERE id = ? AND COALESCE(image_path,'') = ''`, thumb, pid)
+		}
+		order := a.Order
+		if order == 0 {
+			order = i
+		}
+		_, _ = s.db.ExecContext(ctx, `INSERT OR REPLACE INTO item_persons(item_id, person_id, character_name, role, sort_order) VALUES(?, ?, ?, 'Actor', ?)`, itemID, pid, strings.TrimSpace(a.Character), order)
 	}
 }
 
-func (s *Service) persistToDisk(ctx context.Context, imgProv Provider, itemID, itemType string, d *MetadataDetail) error {
-	var filePath, dir, stem string
+func (s *Service) resolveMediaItemDir(ctx context.Context, itemID, itemType string) (dir, stem string) {
+	var filePath string
 	err := s.db.QueryRowContext(ctx, `SELECT file_path FROM media_sources WHERE item_id = ? AND missing = 0 LIMIT 1`, itemID).Scan(&filePath)
 	if err != nil {
 		if itemType == "Series" {
@@ -642,18 +927,34 @@ func (s *Service) persistToDisk(ctx context.Context, imgProv Provider, itemID, i
 				epDir := filepath.Dir(epFile)
 				baseLower := strings.ToLower(filepath.Base(epDir))
 				if strings.HasPrefix(baseLower, "season") || (strings.HasPrefix(baseLower, "s") && len(baseLower) <= 4) {
-					dir = filepath.Dir(epDir)
-				} else {
-					dir = epDir
+					return filepath.Dir(epDir), ""
 				}
+				return epDir, ""
 			}
 		}
-		if dir == "" {
-			return nil
-		}
-	} else {
-		dir = filepath.Dir(filePath)
-		stem = strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+		return "", ""
+	}
+	return filepath.Dir(filePath), strings.TrimSuffix(filepath.Base(filePath), filepath.Ext(filePath))
+}
+
+func (s *Service) resolveNFOTargetPath(ctx context.Context, itemID, itemType string) string {
+	dir, stem := s.resolveMediaItemDir(ctx, itemID, itemType)
+	if dir == "" {
+		return ""
+	}
+	if itemType == "Series" {
+		return filepath.Join(dir, "tvshow.nfo")
+	}
+	if stem == "" {
+		return ""
+	}
+	return filepath.Join(dir, stem+".nfo")
+}
+
+func (s *Service) persistToDisk(ctx context.Context, imgProv Provider, itemID, itemType string, d *MetadataDetail) error {
+	dir, stem := s.resolveMediaItemDir(ctx, itemID, itemType)
+	if dir == "" {
+		return nil
 	}
 
 	nfoTarget := filepath.Join(dir, stem+".nfo")

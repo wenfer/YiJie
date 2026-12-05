@@ -405,24 +405,24 @@ export default function PlaybackProbe() {
             <table>
               <thead>
                 <tr>
-                  <th className="nowrap-col">后端</th>
-                  <th className="nowrap-col">分级</th>
-                  <th className="nowrap-col">设备节点</th>
-                  <th className="nowrap-col">设备检测</th>
-                  <th>实测能力</th>
-                  <th>诊断说明</th>
+                  <th className="col-nowrap">后端</th>
+                  <th className="col-nowrap">分级</th>
+                  <th className="col-nowrap">设备节点</th>
+                  <th className="col-nowrap">设备检测</th>
+                  <th className="col-tags">实测能力</th>
+                  <th className="col-wide">诊断说明</th>
                 </tr>
               </thead>
               <tbody>
                 {hwResults.map((h: any) => (
                   <tr key={h.backend}>
-                    <td data-label="后端">
+                    <td data-label="后端" className="col-nowrap">
                       <div className="tag-group">
                         <strong>{h.backend}</strong>
                         {h.deprecated && <span className="tag warn">已弃用</span>}
                       </div>
                     </td>
-                    <td data-label="分级" className="nowrap-col">
+                    <td data-label="分级" className="col-nowrap">
                       <div className="badge-stack">
                         <span className={`tag ${h.tier === 'verified' ? 'ok' : 'warn'}`}>
                           {h.tier_label || (h.tier === 'verified' ? '已验证' : '实验')}
@@ -432,13 +432,13 @@ export default function PlaybackProbe() {
                         </span>
                       </div>
                     </td>
-                    <td data-label="设备节点" className="nowrap-col"><code>{h.device_path || '-'}</code></td>
-                    <td data-label="设备检测" className="nowrap-col">
+                    <td data-label="设备节点" className="col-nowrap"><code>{h.device_path || '-'}</code></td>
+                    <td data-label="设备检测" className="col-nowrap">
                       <span className={`tag ${h.detected ? 'ok' : 'warn'}`}>
                         {h.detected ? '已检测' : '未可用'}
                       </span>
                     </td>
-                    <td data-label="实测能力" style={{ minWidth: 180 }}>
+                    <td data-label="实测能力" className="col-tags">
                       <div className="tag-group">
                         <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
                           {h.usable_v02 ? (h.hevc10bit_hw_decode ? '全硬解可用' : '硬编可用') : '软解回退'}
@@ -447,7 +447,7 @@ export default function PlaybackProbe() {
                         {h.hdr_tonemap_supported && <span className="tag">ToneMap</span>}
                       </div>
                     </td>
-                    <td data-label="诊断说明" style={{ minWidth: 260 }}>
+                    <td data-label="诊断说明" className="col-wide">
                       <div>{h.capability_note ? `${h.capability_note}；` : ''}{h.reason}</div>
                       {h.test_output_excerpt && (
                         <details style={{ marginTop: 6 }}>
@@ -472,21 +472,36 @@ export default function PlaybackProbe() {
         {sessions.length === 0 ? <div className="empty-state">当前无活跃或历史转码会话</div> : (
           <div className="table-scroll">
             <table>
-              <thead><tr><th>会话 ID</th><th>格式</th><th>分辨率 / 码率</th><th>请求/实际后端</th><th>回退原因</th><th>节流缓冲</th><th>状态</th><th>操作</th></tr></thead>
+              <thead>
+                <tr>
+                  <th className="col-nowrap">会话 ID</th>
+                  <th className="col-nowrap">格式</th>
+                  <th className="col-nowrap">分辨率 / 码率</th>
+                  <th className="col-nowrap">请求/实际后端</th>
+                  <th className="col-text">回退原因</th>
+                  <th className="col-nowrap">节流缓冲</th>
+                  <th className="col-nowrap">状态</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
               <tbody>
                 {sessions.map((s: any) => {
                   const resLabel = s.target_width && s.target_height ? `${s.target_width}×${s.target_height}` : '原画'
                   const brMbps = s.bitrate ? `${(s.bitrate / 1_000_000).toFixed(2)} Mbps` : '-'
                   return (
                     <tr key={s.id}>
-                      <td data-label="会话 ID"><code>{String(s.id || '').slice(0, 12)}</code></td>
-                      <td data-label="格式">{s.format}</td>
-                      <td data-label="分辨率 / 码率">{resLabel} · {brMbps}</td>
-                      <td data-label="请求/实际后端">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
-                      <td data-label="回退原因">{s.fallback_reason || '-'}</td>
-                      <td data-label="节流缓冲">{s.throttle_secs ? `${s.buffered_ahead_sec || 0}s / ${s.throttle_secs}s (${s.throttle_count || 0}次)` : '-'}</td>
-                      <td data-label="状态"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : s.status === 'running' ? '运行中' : s.status}</span></td>
-                      <td data-label="操作">{s.status === 'running' ? <button type="button" className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}</td>
+                      <td data-label="会话 ID" className="col-nowrap"><code>{String(s.id || '').slice(0, 12)}</code></td>
+                      <td data-label="格式" className="col-nowrap">{s.format}</td>
+                      <td data-label="分辨率 / 码率" className="col-nowrap">{resLabel} · {brMbps}</td>
+                      <td data-label="请求/实际后端" className="col-nowrap">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
+                      <td data-label="回退原因" className="col-text">{s.fallback_reason || '-'}</td>
+                      <td data-label="节流缓冲" className="col-nowrap">{s.throttle_secs ? `${s.buffered_ahead_sec || 0}s / ${s.throttle_secs}s (${s.throttle_count || 0}次)` : '-'}</td>
+                      <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : s.status === 'running' ? '运行中' : s.status}</span></td>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          {s.status === 'running' ? <button type="button" className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}
+                        </div>
+                      </td>
                     </tr>
                   )
                 })}

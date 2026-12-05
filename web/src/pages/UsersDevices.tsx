@@ -485,12 +485,12 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             <table>
               <thead>
                 <tr>
-                  <th>用户名</th>
-                  <th>角色</th>
-                  <th>媒体库授权</th>
-                  <th>能力与限制</th>
-                  <th>状态</th>
-                  <th>操作</th>
+                  <th className="col-title">用户名</th>
+                  <th className="col-nowrap">角色</th>
+                  <th className="col-text">媒体库授权</th>
+                  <th className="col-tags">能力与限制</th>
+                  <th className="col-nowrap">状态</th>
+                  <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
@@ -504,19 +504,19 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
                   return (
                     <tr key={u.id}>
-                      <td data-label="用户名">
+                      <td data-label="用户名" className="col-title">
                         <div className="row" style={{ gap: 6 }}>
                           <strong>{u.username}</strong>
                           {u.id === currentUserId && <span className="tag ok">当前账号</span>}
                         </div>
                         {u.remark && <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{u.remark}</div>}
                       </td>
-                      <td data-label="角色">
+                      <td data-label="角色" className="col-nowrap">
                         <span className={`tag ${isAdminUser ? 'ok' : ''}`}>
                           {u.role_name || userRoleLabel(u.role_id || u.role)}
                         </span>
                       </td>
-                      <td data-label="媒体库授权">
+                      <td data-label="媒体库授权" className="col-text">
                         {allowsAllLibs ? (
                           <span className="tag ok">全部媒体库</span>
                         ) : allowedNames.length === 0 ? (
@@ -530,7 +530,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                           </div>
                         )}
                       </td>
-                      <td data-label="能力与限制">
+                      <td data-label="能力与限制" className="col-tags">
                         <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                           {isAdminUser ? (
                             <span className="tag ok">全权限</span>
@@ -548,7 +548,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                           {u.expires_at && <span className="tag">到期 {toDateInputValue(u.expires_at)}</span>}
                         </div>
                       </td>
-                      <td data-label="状态">
+                      <td data-label="状态" className="col-nowrap">
                         {u.disabled ? (
                           <span className="tag err">已禁用</span>
                         ) : expired ? (
@@ -557,25 +557,27 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                           <span className="tag ok">正常</span>
                         )}
                       </td>
-                      <td data-label="操作" className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-                        <button type="button" className="tinted" onClick={() => openEditUserModal(u)}>授权配置</button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPwUser(u)
-                            setNewPassword('')
-                            setPwErr('')
-                          }}
-                        >
-                          改密
-                        </button>
-                        <button type="button" disabled={u.id === currentUserId} onClick={() => toggleDisableUser(u)}>
-                          {u.disabled ? '启用' : '禁用'}
-                        </button>
-                        <button type="button" onClick={() => revokeUserSessions(u)}>踢下线</button>
-                        <button type="button" className="danger" disabled={u.id === currentUserId} onClick={() => deleteUser(u)}>
-                          删除
-                        </button>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions wrap-compact">
+                          <button type="button" className="tinted" onClick={() => openEditUserModal(u)}>授权配置</button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPwUser(u)
+                              setNewPassword('')
+                              setPwErr('')
+                            }}
+                          >
+                            改密
+                          </button>
+                          <button type="button" disabled={u.id === currentUserId} onClick={() => toggleDisableUser(u)}>
+                            {u.disabled ? '启用' : '禁用'}
+                          </button>
+                          <button type="button" onClick={() => revokeUserSessions(u)}>踢下线</button>
+                          <button type="button" className="danger" disabled={u.id === currentUserId} onClick={() => deleteUser(u)}>
+                            删除
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   )
@@ -599,25 +601,25 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             <table>
               <thead>
                 <tr>
-                  <th>角色名称</th>
-                  <th>类型</th>
-                  <th>成员数</th>
-                  <th>权限明细</th>
-                  <th>操作</th>
+                  <th className="col-title">角色名称</th>
+                  <th className="col-nowrap">类型</th>
+                  <th className="col-nowrap">成员数</th>
+                  <th className="col-wide">权限明细</th>
+                  <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
                 {roles.map((r) => (
                   <tr key={r.id}>
-                    <td data-label="角色名称">
+                    <td data-label="角色名称" className="col-title">
                       <strong>{r.name}</strong>
                       {r.description && <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{r.description}</div>}
                     </td>
-                    <td data-label="类型">
+                    <td data-label="类型" className="col-nowrap">
                       <span className={`tag ${r.is_system ? 'ok' : ''}`}>{r.is_system ? '系统内置' : '自定义'}</span>
                     </td>
-                    <td data-label="成员数">{r.user_count} 人</td>
-                    <td data-label="权限明细">
+                    <td data-label="成员数" className="col-nowrap">{r.user_count} 人</td>
+                    <td data-label="权限明细" className="col-wide">
                       <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                         {(r.permissions || []).map((k) => {
                           const def = permMap.get(k)
@@ -630,16 +632,18 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                         {(!r.permissions || r.permissions.length === 0) && <span className="muted">无任何权限</span>}
                       </div>
                     </td>
-                    <td data-label="操作" className="row" style={{ gap: 6 }}>
-                      <button type="button" className="tinted" onClick={() => openEditRoleModal(r)}>
-                        {r.id === 'admin' ? '查看权限' : '编辑权限'}
-                      </button>
-                      <button type="button" onClick={() => openCreateRoleModal(r)}>复制</button>
-                      {!r.is_system && (
-                        <button type="button" className="danger" disabled={r.user_count > 0} onClick={() => deleteRole(r)}>
-                          删除
+                    <td data-label="操作" className="col-actions">
+                      <div className="table-actions">
+                        <button type="button" className="tinted" onClick={() => openEditRoleModal(r)}>
+                          {r.id === 'admin' ? '查看权限' : '编辑权限'}
                         </button>
-                      )}
+                        <button type="button" onClick={() => openCreateRoleModal(r)}>复制</button>
+                        {!r.is_system && (
+                          <button type="button" className="danger" disabled={r.user_count > 0} onClick={() => deleteRole(r)}>
+                            删除
+                          </button>
+                        )}
+                      </div>
                     </td>
                   </tr>
                 ))}
@@ -702,24 +706,26 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                 <table>
                   <thead>
                     <tr>
-                      <th>用户</th>
-                      <th>客户端</th>
-                      <th>设备</th>
-                      <th>IP</th>
-                      <th>最近活跃</th>
-                      <th>操作</th>
+                      <th className="col-nowrap">用户</th>
+                      <th className="col-title">客户端</th>
+                      <th className="col-title">设备</th>
+                      <th className="col-nowrap">IP</th>
+                      <th className="col-nowrap">最近活跃</th>
+                      <th className="col-actions">操作</th>
                     </tr>
                   </thead>
                   <tbody>
                     {filteredDevices.map((d) => (
                       <tr key={d.id}>
-                        <td data-label="用户">{d.username}</td>
-                        <td data-label="客户端">{d.client_name || d.token_kind} {d.client_version}</td>
-                        <td data-label="设备">{d.device_name || '-'}</td>
-                        <td data-label="IP">{d.remote_ip || '-'}</td>
-                        <td data-label="最近活跃">{d.last_active_at}</td>
-                        <td data-label="操作">
-                          <button type="button" className="danger" onClick={() => revokeDevice(d)}>强制下线</button>
+                        <td data-label="用户" className="col-nowrap">{d.username}</td>
+                        <td data-label="客户端" className="col-title">{d.client_name || d.token_kind} {d.client_version}</td>
+                        <td data-label="设备" className="col-title">{d.device_name || '-'}</td>
+                        <td data-label="IP" className="col-nowrap">{d.remote_ip || '-'}</td>
+                        <td data-label="最近活跃" className="col-nowrap">{d.last_active_at}</td>
+                        <td data-label="操作" className="col-actions">
+                          <div className="table-actions">
+                            <button type="button" className="danger" onClick={() => revokeDevice(d)}>强制下线</button>
+                          </div>
                         </td>
                       </tr>
                     ))}

@@ -499,15 +499,27 @@ export default function SettingsPage() {
               {backups.length === 0 ? <div className="empty-state" style={{ padding: '16px' }}>暂无本地数据库快照</div> : (
                 <div className="table-scroll">
                   <table>
-                    <thead><tr><th>文件名</th><th>大小</th><th>完整性</th><th>修改时间</th><th>操作</th></tr></thead>
+                    <thead>
+                      <tr>
+                        <th className="col-path">文件名</th>
+                        <th className="col-nowrap">大小</th>
+                        <th className="col-nowrap">完整性</th>
+                        <th className="col-nowrap">修改时间</th>
+                        <th className="col-actions">操作</th>
+                      </tr>
+                    </thead>
                     <tbody>
                       {backups.map((b: any) => (
                         <tr key={b.name}>
-                          <td data-label="文件名"><code>{b.name}</code></td>
-                          <td data-label="大小">{(b.size_bytes / 1024).toFixed(1)} KB</td>
-                          <td data-label="完整性"><span className={`tag ${b.integrity_ok ? 'ok' : 'err'}`}>{b.integrity_ok ? '正常' : b.error || '异常'}</span></td>
-                          <td data-label="修改时间">{b.modified_at}</td>
-                          <td data-label="操作"><button type="button" onClick={() => verifyRestoreBackup(b.name)}>标记重启恢复</button></td>
+                          <td data-label="文件名" className="col-path"><code>{b.name}</code></td>
+                          <td data-label="大小" className="col-nowrap">{(b.size_bytes / 1024).toFixed(1)} KB</td>
+                          <td data-label="完整性" className="col-nowrap"><span className={`tag ${b.integrity_ok ? 'ok' : 'err tag-wrap'}`}>{b.integrity_ok ? '正常' : b.error || '异常'}</span></td>
+                          <td data-label="修改时间" className="col-nowrap">{b.modified_at}</td>
+                          <td data-label="操作" className="col-actions">
+                            <div className="table-actions">
+                              <button type="button" onClick={() => verifyRestoreBackup(b.name)}>标记重启恢复</button>
+                            </div>
+                          </td>
                         </tr>
                       ))}
                     </tbody>
@@ -528,15 +540,23 @@ export default function SettingsPage() {
           {tasksList.length === 0 ? <div className="empty-state">暂无后台任务</div> : (
             <div className="table-scroll">
               <table>
-                <thead><tr><th>类型</th><th>Key</th><th>状态</th><th>消息</th><th>开始时间</th></tr></thead>
+                <thead>
+                  <tr>
+                    <th className="col-nowrap">类型</th>
+                    <th className="col-path">Key</th>
+                    <th className="col-nowrap">状态</th>
+                    <th className="col-text">消息</th>
+                    <th className="col-nowrap">开始时间</th>
+                  </tr>
+                </thead>
                 <tbody>
                   {tasksList.map((t: any) => (
                     <tr key={t.id}>
-                      <td data-label="类型">{t.kind}</td>
-                      <td data-label="Key"><code>{t.key}</code></td>
-                      <td data-label="状态"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{taskStatusLabel(t.status)}</span></td>
-                      <td data-label="消息">{t.error || t.message || '-'}</td>
-                      <td data-label="开始时间">{t.started_at}</td>
+                      <td data-label="类型" className="col-nowrap">{t.kind}</td>
+                      <td data-label="Key" className="col-path"><code>{t.key}</code></td>
+                      <td data-label="状态" className="col-nowrap"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{taskStatusLabel(t.status)}</span></td>
+                      <td data-label="消息" className="col-text">{t.error || t.message || '-'}</td>
+                      <td data-label="开始时间" className="col-nowrap">{t.started_at}</td>
                     </tr>
                   ))}
                 </tbody>
