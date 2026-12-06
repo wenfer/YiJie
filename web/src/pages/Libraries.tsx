@@ -97,6 +97,8 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   const [scrapeSubmitting, setScrapeSubmitting] = useState<Record<string, boolean>>({})
   const [scrapeTasks, setScrapeTasks] = useState<Record<string, { message: string }>>({})
   const prevScrapingIdsRef = useRef<string[]>([])
+  const scanPollBusyRef = useRef(false)
+  const libsSnapshotRef = useRef<any[]>([])
   const browseParamsRef = useRef({ viewMode, page, pageSize, libFilter, onlyMissing, searchApplied })
   browseParamsRef.current = { viewMode, page, pageSize, libFilter, onlyMissing, searchApplied }
   const toast = useToast()
@@ -112,19 +114,24 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
     return () => URL.revokeObjectURL(url)
   }, [coverFile])
 
+  const loadAuxMeta = async () => {
+    const [nc, sys] = await Promise.all([
+      api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null),
+      api('/api/v1/system/settings').catch(() => null),
+    ])
+    if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
+    if (Array.isArray(sys?.media_dirs)) setBoundDirs(sys.media_dirs)
+  }
+
   const loadLibraries = async (silent = false) => {
     if (!silent) setLibsLoading(true)
     try {
-      const [l, nc, sys] = await Promise.all([
-        api('/api/v1/libraries'),
-        api('/api/v1/organize/tasks?status=needs_confirm').catch(() => []),
-        api('/api/v1/system/settings').catch(() => null),
-      ])
-      setLibs(Array.isArray(l) ? l : [])
-      setNeedsConfirmCount(Array.isArray(nc) ? nc.length : 0)
-      setBoundDirs(Array.isArray(sys?.media_dirs) ? sys.media_dirs : [])
+      const l = await api('/api/v1/libraries')
+      const next = Array.isArray(l) ? l : []
+      libsSnapshotRef.current = next
+      setLibs(next)
     } catch (e: any) {
-      toast.err(e.message)
+      if (!silent) toast.err(e.message)
     } finally {
       if (!silent) setLibsLoading(false)
     }
@@ -135,9 +142,10 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
     nextSize = pageSize,
     nextLib = libFilter,
     nextMissing = onlyMissing,
-    nextSearch = searchApplied
+    nextSearch = searchApplied,
+    silent = false
   ) => {
-    setItemsLoading(true)
+    if (!silent) setItemsLoading(true)
     try {
       const safePage = Math.max(1, nextPage)
       const off = (safePage - 1) * nextSize
@@ -152,9 +160,9 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
         setTotalItems(itRes?.total ?? 0)
       }
     } catch (e: any) {
-      toast.err(e.message)
+      if (!silent) toast.err(e.message)
     } finally {
-      setItemsLoading(false)
+      if (!silent) setItemsLoading(false)
     }
   }
 
@@ -200,7 +208,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
       const cur = browseParamsRef.current
       loadLibraries(true)
       if (cur.viewMode === 'items') {
-        loadItems(cur.page, cur.pageSize, cur.libFilter, cur.onlyMissing, cur.searchApplied)
+        loadItems(cur.page, cur.pageSize, cur.libFilter, cur.onlyMissing, cur.searchApplied, true)
       }
       toast.ok('全库批量刮削已完成')
     }
@@ -208,16 +216,20 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
 
   useEffect(() => {
     loadLibraries()
+    loadAuxMeta()
     refreshScrapeTasks()
   }, [refreshScrapeTasks])
 
+  const hasRunningScrape = Object.keys(scrapeTasks).length > 0
+  const hasScanningLib = libs.some((l) => l.scan_status === 'scanning')
+
   useEffect(() => {
-    if (Object.keys(scrapeTasks).length === 0) return
+    if (!hasRunningScrape) return
     const timer = setInterval(() => {
       refreshScrapeTasks()
     }, 1500)
     return () => clearInterval(timer)
-  }, [scrapeTasks, refreshScrapeTasks])
+  }, [hasRunningScrape, refreshScrapeTasks])
 
   useEffect(() => {
     if (viewMode !== 'items') return
@@ -225,15 +237,61 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   }, [viewMode])
 
   useEffect(() => {
-    if (!libs.some((l) => l.scan_status === 'scanning')) return
-    const timer = setTimeout(() => {
-      loadLibraries(true)
-      if (viewMode === 'items') {
-        loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+    if (!hasScanningLib) return
+    const timer = setInterval(async () => {
+      if (scanPollBusyRef.current) return
+      scanPollBusyRef.current = true
+      try {
+        const l = await api('/api/v1/libraries')
+        const next = Array.isArray(l) ? l : []
+        const prevMap = new Map(libsSnapshotRef.current.map((item) => [item.id, item]))
+        let changed = next.length !== libsSnapshotRef.current.length
+        let countsChanged = next.length !== libsSnapshotRef.current.length
+        let scanFinished = false
+        for (const item of next) {
+          const prev = prevMap.get(item.id)
+          if (!prev) {
+            changed = true
+            countsChanged = true
+            continue
+          }
+          if (prev.scan_status === 'scanning' && item.scan_status !== 'scanning') {
+            scanFinished = true
+          }
+          if (prev.item_count !== item.item_count) {
+            countsChanged = true
+          }
+          if (
+            prev.scan_status !== item.scan_status ||
+            prev.item_count !== item.item_count ||
+            prev.name !== item.name ||
+            prev.cover_tag !== item.cover_tag
+          ) {
+            changed = true
+          }
+        }
+        libsSnapshotRef.current = next
+        if (changed) setLibs(next)
+
+        const cur = browseParamsRef.current
+        if (cur.viewMode === 'items' && (countsChanged || scanFinished)) {
+          loadItems(cur.page, cur.pageSize, cur.libFilter, cur.onlyMissing, cur.searchApplied, true)
+        }
+        if (scanFinished) {
+          api('/api/v1/organize/tasks?status=needs_confirm')
+            .then((nc) => {
+              if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
+            })
+            .catch(() => {})
+        }
+      } catch {
+        // silent background poll
+      } finally {
+        scanPollBusyRef.current = false
       }
-    }, 1000)
-    return () => clearTimeout(timer)
-  }, [libs, viewMode])
+    }, 2500)
+    return () => clearInterval(timer)
+  }, [hasScanningLib])
 
   const openLibraryItems = (libraryId = '') => {
     setLibFilter(libraryId)
@@ -387,7 +445,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
       toast.ok(`已清理 ${res.removed} 条缺失记录`)
       loadLibraries(true)
       if (viewMode === 'items') {
-        loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+        loadItems(page, pageSize, libFilter, onlyMissing, searchApplied, true)
       }
     } catch (e: any) { toast.err(e.message) }
   }
@@ -690,7 +748,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
             </label>
           </form>
 
-          {itemsLoading ? (
+          {itemsLoading && items.length === 0 ? (
             <div role="status" aria-label="加载中">
               <Skeleton style={{ width: '90%' }} />
               <Skeleton style={{ width: '82%' }} />
@@ -706,7 +764,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
           ) : (
             <>
               {itemsDisplayMode === 'poster' ? (
-                <div className="poster-wall-grid">
+                <div className="poster-wall-grid" style={{ opacity: itemsLoading ? 0.65 : 1, transition: 'opacity 0.15s ease' }}>
                   {items.map((it) => {
                     const posterSrc = it.has_poster
                       ? `/Items/${it.id}/Images/Primary?maxWidth=360&t=${encodeURIComponent(it.updated_at || '')}`
@@ -752,7 +810,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                   })}
                 </div>
               ) : (
-                <div className="table-scroll">
+                <div className="table-scroll" style={{ opacity: itemsLoading ? 0.65 : 1, transition: 'opacity 0.15s ease' }}>
                   <table>
                     <thead>
                       <tr>
@@ -998,6 +1056,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault()
+                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
                       addPath(pathDraft)
                       setPathDraft('')
                     }

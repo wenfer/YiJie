@@ -158,6 +158,10 @@ type Service struct {
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *Service {
+	if db != nil {
+		// Reset stale 'scanning' status left by an interrupted process restart.
+		_, _ = db.Exec(`UPDATE libraries SET scan_status = 'idle' WHERE scan_status = 'scanning'`)
+	}
 	return &Service{db: db, cfg: cfg, events: events}
 }
 

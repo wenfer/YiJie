@@ -79,21 +79,27 @@ a:hover {
 /* ---- 滚动条（macOS 风格细滚动条） ---- */
 * {
   scrollbar-width: thin;
-  scrollbar-color: rgba(60, 60, 67, 0.25) transparent;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
-*::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
-}
+@supports not (scrollbar-color: auto) {
+  * {
+    scrollbar-width: auto;
+  }
 
-*::-webkit-scrollbar-thumb {
-  background: rgba(60, 60, 67, 0.25);
-  border-radius: 9999px;
-}
+  *::-webkit-scrollbar {
+    width: 8px;
+    height: 8px;
+  }
 
-*::-webkit-scrollbar-track {
-  background: transparent;
+  *::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
 }
 
 /* ---- 8. 无障碍：焦点环在毛玻璃上必须可见 ---- */

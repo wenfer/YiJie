@@ -746,6 +746,8 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                 value={uName}
                 onChange={(e) => setUName(e.target.value)}
                 disabled={Boolean(editingUser)}
+                spellCheck={false}
+                autoComplete="off"
                 required
               />
             </label>
@@ -763,6 +765,8 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                 初始密码（至少 4 位）
                 <input
                   type="password"
+                  name="new-password"
+                  autoComplete="new-password"
                   value={uPassword}
                   onChange={(e) => setUPassword(e.target.value)}
                   minLength={4}
@@ -1017,6 +1021,8 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                 新密码（至少 4 位）
                 <input
                   type="password"
+                  name="new-password"
+                  autoComplete="new-password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   minLength={4}
