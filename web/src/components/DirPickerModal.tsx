@@ -144,7 +144,7 @@ export default function DirPickerModal({
           </button>
         </div>
 
-        <div className="row" style={{ justifyContent: isPlugin ? 'flex-end' : 'space-between' }}>
+        <div className="row" style={{ justifyContent: isPlugin ? 'flex-end' : 'flex-start' }}>
           {!isPlugin && (
             <label className="row" style={{ gap: 6, fontSize: 12, cursor: 'pointer' }}>
               <input
@@ -157,12 +157,9 @@ export default function DirPickerModal({
                 }}
                 style={{ width: 'auto', minHeight: 'auto' }}
               />
-              显示隐藏目录（以 . 开头）
+              显示隐藏目录
             </label>
           )}
-          <span className="muted" style={{ fontSize: 12 }}>
-            共 {entries.length} 个子目录
-          </span>
         </div>
 
         {err && (
@@ -178,7 +175,7 @@ export default function DirPickerModal({
             </div>
           ) : entries.length === 0 ? (
             <div style={{ padding: 16, color: 'var(--text-secondary)', fontSize: 13 }}>
-              当前目录下无子目录，可直接点击下方「选择此目录」。
+              无子目录
             </div>
           ) : (
             entries.map((item) => (
@@ -193,7 +190,7 @@ export default function DirPickerModal({
                   <span>{item.name}</span>
                 </span>
                 <span className="muted" style={{ fontSize: 12, flexShrink: 0 }}>
-                  进入 ›
+                  ›
                 </span>
               </button>
             ))

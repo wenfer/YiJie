@@ -28,9 +28,7 @@ function isSupportedPluginArchive(filename: string): boolean {
 
 export default function PluginsPage() {
   const [plugins, setPlugins] = useState<any[]>([])
-  const [pluginStats, setPluginStats] = useState<any>({ installed_count: 0, running_count: 0, total_calls: 0, total_errors: 0, plugins: [] })
   const [sandboxInfo, setSandboxInfo] = useState<any>(null)
-  const [sandboxOpen, setSandboxOpen] = useState(false)
 
   const [installOpen, setInstallOpen] = useState(false)
   const [installMode, setInstallMode] = useState<'upload' | 'path'>('upload')
@@ -66,28 +64,16 @@ export default function PluginsPage() {
   const [qrLoading, setQrLoading] = useState(false)
   const [qrErr, setQrErr] = useState('')
 
-  // L2 扩展调试状态
-  const [l2PluginId, setL2PluginId] = useState('')
-  const [l2Keyword, setL2Keyword] = useState('')
-  const [l2TargetDir, setL2TargetDir] = useState('')
-  const [l2Filename, setL2Filename] = useState('')
-  const [l2PickerOpen, setL2PickerOpen] = useState(false)
-  const [l2Results, setL2Results] = useState<any[]>([])
-  const [l2TaskId, setL2TaskId] = useState('')
-  const [l2TaskInfo, setL2TaskInfo] = useState<any>(null)
-
   const toast = useToast()
   const confirm = useConfirm()
 
   const load = async () => {
     try {
-      const [list, st, sb] = await Promise.all([
+      const [list, sb] = await Promise.all([
         api('/api/v1/plugins'),
-        api('/api/v1/plugins/stats').catch(() => null),
         api('/api/v1/plugins/sandbox').catch(() => null)
       ])
       setPlugins(list || [])
-      if (st) setPluginStats(st)
       if (sb) setSandboxInfo(sb)
     } catch (e: any) { toast.err(e.message) }
   }
@@ -157,15 +143,6 @@ export default function PluginsPage() {
       window.clearInterval(timer)
     }
   }, [qrFieldKey, qrSessionId, qrState, selected?.id])
-
-  const l2Plugins = plugins.filter((p) => p.status === 'running' && (p.capabilities || []).some((c: string) => String(c).startsWith('L2.')))
-  const activeL2 = l2Plugins.find((p) => p.id === l2PluginId) || l2Plugins[0] || null
-  const hasCap = (p: any, cap: string) => Boolean(p && (p.capabilities || []).includes(cap))
-
-  const statsMap = new Map<string, any>()
-  for (const s of pluginStats.plugins || []) {
-    statsMap.set(s.plugin_id, s)
-  }
 
   const openInstallModal = () => {
     setInstallErr('')
@@ -322,63 +299,6 @@ export default function PluginsPage() {
     }
   }
 
-  const runL2Search = async (e: React.FormEvent) => {
-    e.preventDefault()
-    if (!activeL2) return
-    try {
-      const r = await api(`/api/v1/plugins/${activeL2.id}/l2/search`, {
-        method: 'POST',
-        body: JSON.stringify({ keyword: l2Keyword.trim(), media_type: 'movie' })
-      })
-      setL2Results(r?.items || [])
-      load()
-    } catch (e: any) { toast.err(e.message) }
-  }
-
-  const runL2Action = async (kind: 'offline' | 'download', resource: string) => {
-    if (!activeL2) return
-    if (!l2TargetDir.trim()) {
-      toast.err('请先指定下载/离线保存目录')
-      return
-    }
-    try {
-      const r = await api(`/api/v1/plugins/${activeL2.id}/l2/${kind}`, {
-        method: 'POST',
-        body: JSON.stringify({
-          resource,
-          target_dir: l2TargetDir.trim(),
-          filename: l2Filename.trim() || undefined
-        })
-      })
-      if (r?.task_id) {
-        setL2TaskId(r.task_id)
-        const st = await api(`/api/v1/plugins/${activeL2.id}/l2/tasks/${encodeURIComponent(r.task_id)}`)
-        setL2TaskInfo(st)
-      }
-      toast.ok(r?.message || `已提交 ${kind} 任务`)
-      load()
-    } catch (e: any) { toast.err(e.message) }
-  }
-
-  const queryL2Task = async (tid?: string) => {
-    const id = tid || l2TaskId
-    if (!activeL2 || !id) return
-    try {
-      const st = await api(`/api/v1/plugins/${activeL2.id}/l2/tasks/${encodeURIComponent(id)}`)
-      setL2TaskInfo(st)
-      load()
-    } catch (e: any) { toast.err(e.message) }
-  }
-
-  const sandboxBadgeClass = !sandboxInfo || sandboxInfo.level === 'strict' ? '' : sandboxInfo.level === 'partial' ? 'warn' : 'err'
-  const sandboxBadgeText = !sandboxInfo
-    ? '沙箱状态检测中'
-    : sandboxInfo.level === 'strict'
-      ? '沙箱隔离 5/5'
-      : sandboxInfo.level === 'partial'
-        ? '沙箱部分降级'
-        : '沙箱未隔离'
-
   const isPan115Selected = Boolean(selected && String(selected.id || '').toLowerCase().includes('115'))
 
   return (
@@ -388,54 +308,14 @@ export default function PluginsPage() {
           <h1 style={{ margin: 0 }}>插件管理</h1>
         </div>
         <div className="row" style={{ flexShrink: 0, gap: 8 }}>
-          {sandboxInfo && (
-            <button
-              type="button"
-              className={`sandbox-pill ${sandboxBadgeClass}`}
-              onClick={() => setSandboxOpen((v) => !v)}
-              title="查看宿主 Linux 沙箱隔离详情"
-            >
-              <span className="sandbox-pill-dot" aria-hidden="true" />
-              {sandboxBadgeText}
-            </button>
-          )}
           <button type="button" onClick={load}>刷新</button>
           <button type="button" className="primary" onClick={openInstallModal}>+ 安装插件</button>
         </div>
       </div>
 
-      {sandboxOpen && sandboxInfo && (
-        <div className="card" data-testid="sandbox-status-card">
-          <div className="card-header">
-            <div>
-              <h2>宿主沙箱隔离详情</h2>
-              <span className="muted" style={{ fontSize: 12 }}>
-                内核 <code>{sandboxInfo.kernel_version}</code>（{sandboxInfo.arch}）· Landlock <code>v{sandboxInfo.landlock_abi || 0}</code> · cgroup v2 {sandboxInfo.cgroup_v2_writable ? '可写' : '回退 prlimit'}
-              </span>
-            </div>
-            <button type="button" onClick={() => setSandboxOpen(false)}>收起</button>
-          </div>
-          <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
-            {[sandboxInfo.process_isolation, sandboxInfo.resource_limit, sandboxInfo.landlock, sandboxInfo.seccomp, sandboxInfo.network_ns].filter(Boolean).map((layer: any) => (
-              <span key={layer.name} className={`tag ${layer.available ? 'ok' : 'err'}`} title={layer.detail}>
-                {layer.name}: {layer.available ? (layer.mode || '可用') : '缺失'}
-              </span>
-            ))}
-          </div>
-          {(sandboxInfo.recommendations || []).length > 0 && (
-            <div className="muted" style={{ fontSize: 12, marginTop: 8 }}>
-              建议：{sandboxInfo.recommendations.join('；')}
-            </div>
-          )}
-        </div>
-      )}
-
       <div className="card">
         <div className="card-header">
           <h2>已安装插件</h2>
-          <span className="tag">
-            运行中 {pluginStats.running_count || 0} / 已安装 {plugins.length} · 调用 {pluginStats.total_calls || 0}
-          </span>
         </div>
         {plugins.length === 0 ? (
           <div className="empty-state">暂无插件</div>
@@ -445,38 +325,26 @@ export default function PluginsPage() {
               <thead>
                 <tr>
                   <th className="col-title">插件</th>
-                  <th className="col-nowrap">版本 / 契约</th>
+                  <th className="col-nowrap">版本</th>
                   <th className="col-tags">能力</th>
-                  <th className="col-nowrap">调用统计</th>
                   <th className="col-text">状态</th>
                   <th className="col-actions">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {plugins.map((p) => {
-                  const ps = statsMap.get(p.id)
-                  return (
+                {plugins.map((p) => (
                     <tr key={p.id}>
                       <td data-label="插件" className="col-title">
                         <div><strong>{p.name}</strong></div>
                         <div className="muted" style={{ fontSize: 12 }}><code>{p.id}</code></div>
                       </td>
-                      <td data-label="版本 / 契约" className="col-nowrap">{p.version} / v{p.contract_version}</td>
+                      <td data-label="版本" className="col-nowrap">{p.version}</td>
                       <td data-label="能力" className="col-tags">
                         <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                           {(p.capabilities || []).map((c: string) => (
                             <span key={c} className="tag">{c}</span>
                           ))}
                         </div>
-                      </td>
-                      <td data-label="调用统计" className="col-nowrap">
-                        {ps ? (
-                          <span className="muted" style={{ fontSize: 12 }}>
-                            {ps.calls} 次{ps.errors > 0 ? `（失败 ${ps.errors}）` : ''} · {ps.avg_latency_ms}ms
-                          </span>
-                        ) : (
-                          <span className="muted" style={{ fontSize: 12 }}>—</span>
-                        )}
                       </td>
                       <td data-label="状态" className="col-text">
                         <span className={`tag ${p.status === 'running' ? 'ok' : p.status === 'error' || p.status === 'disabled' ? 'err' : 'warn'}`}>
@@ -539,93 +407,12 @@ export default function PluginsPage() {
                         </div>
                       </td>
                     </tr>
-                  )
-                })}
+                ))}
               </tbody>
             </table>
           </div>
         )}
       </div>
-
-      {activeL2 && (
-        <details className="card" data-testid="l2-panel">
-          <summary style={{ cursor: 'pointer', fontWeight: 600 }}>
-            L2 扩展能力调试（{activeL2.name}）
-          </summary>
-          <div style={{ marginTop: 14 }}>
-            <div className="card-header">
-              <div className="row" style={{ gap: 8 }}>
-                <span className="tag">{activeL2.name} · v{activeL2.contract_version}</span>
-              </div>
-              {l2Plugins.length > 1 && (
-                <select value={activeL2.id} onChange={(e) => setL2PluginId(e.target.value)} style={{ maxWidth: 240 }}>
-                  {l2Plugins.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.id})</option>)}
-                </select>
-              )}
-            </div>
-            {hasCap(activeL2, 'L2.Search') && (
-              <form onSubmit={runL2Search} className="row" style={{ marginBottom: 12 }}>
-                <input value={l2Keyword} onChange={(e) => setL2Keyword(e.target.value)} placeholder="搜索关键字" style={{ maxWidth: 220 }} required />
-                <div className="input-action-row" style={{ marginTop: 0, maxWidth: 320 }}>
-                  <input value={l2TargetDir} onChange={(e) => setL2TargetDir(e.target.value)} placeholder="保存目录（如 /downloads）" />
-                  <button type="button" onClick={() => setL2PickerOpen(true)}>浏览</button>
-                </div>
-                <input value={l2Filename} onChange={(e) => setL2Filename(e.target.value)} placeholder="保存文件名" style={{ maxWidth: 180 }} />
-                <button type="submit" className="primary">插件搜索</button>
-              </form>
-            )}
-            {l2Results.length > 0 && (
-              <div className="table-scroll">
-                <table style={{ marginBottom: 12 }}>
-                  <thead>
-                    <tr>
-                      <th className="col-title">标题</th>
-                      <th className="col-path">资源标识</th>
-                      <th className="col-nowrap">大小</th>
-                      <th className="col-text">附加信息</th>
-                      <th className="col-actions">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {l2Results.map((it: any) => {
-                      const resId = it.resource_id || it.resource || it.id
-                      return (
-                        <tr key={resId}>
-                          <td data-label="标题" className="col-title">{it.title}</td>
-                          <td data-label="资源标识" className="col-path"><code>{resId}</code></td>
-                          <td data-label="大小" className="col-nowrap">{it.size_bytes ? formatBytes(it.size_bytes) : '-'}</td>
-                          <td data-label="附加信息" className="col-text">{it.extra || it.source || '-'}</td>
-                          <td data-label="操作" className="col-actions">
-                            <div className="table-actions">
-                              {hasCap(activeL2, 'L2.AddOffline') && (
-                                <button type="button" onClick={() => runL2Action('offline', resId)}>添加离线任务</button>
-                              )}
-                              {hasCap(activeL2, 'L2.Download') && (
-                                <button type="button" onClick={() => runL2Action('download', resId)}>下载到本地</button>
-                              )}
-                            </div>
-                          </td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-            {hasCap(activeL2, 'L2.TaskStatus') && l2TaskId && (
-              <div className="row" style={{ gap: 12 }}>
-                <span>最近任务：<code>{l2TaskId}</code></span>
-                <button type="button" onClick={() => queryL2Task()}>查询进度</button>
-                {l2TaskInfo && (
-                  <span className={`tag ${(l2TaskInfo.state || l2TaskInfo.status) === 'completed' ? 'ok' : (l2TaskInfo.state || l2TaskInfo.status) === 'failed' ? 'err' : 'warn'}`}>
-                    {l2TaskInfo.state || l2TaskInfo.status} ({l2TaskInfo.progress_pct}%) - {l2TaskInfo.message}
-                  </span>
-                )}
-              </div>
-            )}
-          </div>
-        </details>
-      )}
 
       <Modal
         open={installOpen}
@@ -653,7 +440,7 @@ export default function PluginsPage() {
               accept=".tar.gz,.tgz,.zip"
               file={installFile}
               title="点击选择或拖拽插件包到此处"
-              subtitle="支持 .tar.gz / .tgz / .zip（最大 256 MB）"
+              subtitle=".tar.gz / .tgz / .zip，最大 256 MB"
               formatSize={formatBytes}
               onFileSelect={onSelectInstallFile}
             />
@@ -683,7 +470,7 @@ export default function PluginsPage() {
       <Modal
         open={Boolean(enableTarget)}
         title={enableTarget ? `启用插件：${enableTarget.name}` : '启用插件'}
-        subtitle={enableTarget ? `${enableTarget.id} · ${enableTarget.version} / v${enableTarget.contract_version}` : undefined}
+        subtitle={enableTarget ? `${enableTarget.id} · ${enableTarget.version}` : undefined}
         width="min(560px, 100%)"
         onClose={() => setEnableTarget(null)}
       >
@@ -720,7 +507,7 @@ export default function PluginsPage() {
                   onChange={(e) => setRiskConfirm(e.target.checked)}
                   style={{ width: 'auto' }}
                 />
-                <span>我已核对以上权限声明，并知悉第三方插件风险由使用者自负</span>
+                <span>确认授权以上权限并承担插件风险</span>
               </label>
 
               {sandboxInfo && sandboxInfo.level !== 'strict' && (
@@ -732,7 +519,7 @@ export default function PluginsPage() {
                     style={{ width: 'auto' }}
                   />
                   <span>
-                    宿主缺失 {(sandboxInfo.missing_layers || []).join('、')}，确认在降级沙箱下运行并记录审计日志
+                    当前环境隔离受限，确认继续运行
                   </span>
                 </label>
               )}
@@ -760,7 +547,7 @@ export default function PluginsPage() {
       <Modal
         open={Boolean(selected)}
         title={selected?.name || '插件配置与详情'}
-        subtitle={selected ? `${selected.id} · ${selected.version} / v${selected.contract_version} · 域名白名单：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
+        subtitle={selected ? `${selected.id} · ${selected.version} · 域名白名单：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
         width="min(660px, 100%)"
         onClose={() => setSelected(null)}
       >
@@ -788,7 +575,7 @@ export default function PluginsPage() {
               <form onSubmit={savePluginConfig} className="config-fields">
                 {selected.status !== 'running' && (selected.config_schema || []).some((f: any) => f.type === 'remote_dir' || f.auth_method === 'qrcode') && (
                   <div className="row" style={{ justifyContent: 'space-between', padding: '8px 12px', borderRadius: 8, background: 'var(--surface-subtle)', border: '1px solid var(--glass-hairline)' }}>
-                    <span className="muted" style={{ fontSize: 12 }}>插件未运行，启用后即可扫码或浏览云端目录</span>
+                    <span className="muted" style={{ fontSize: 12 }}>插件未运行</span>
                     <button
                       type="button"
                       className="primary"
@@ -800,7 +587,7 @@ export default function PluginsPage() {
                         setDegradedConfirm(false)
                       }}
                     >
-                      去启用
+                      启用
                     </button>
                   </div>
                 )}
@@ -923,7 +710,6 @@ export default function PluginsPage() {
                     accept=".tar.gz,.tgz,.zip"
                     file={upgradeFile}
                     title="点击或拖拽选择新版本插件包"
-                    subtitle="升级失败自动回滚至原版本"
                     formatSize={formatBytes}
                     onFileSelect={(f) => {
                       if (f && !isSupportedPluginArchive(f.name)) {
@@ -959,8 +745,7 @@ export default function PluginsPage() {
             {detailTab === 'logs' && (
               <div className="config-fields">
                 <div className="log-box">{logs.length ? logs.join('\n') : '暂无运行日志'}</div>
-                <div className="modal-footer">
-                  <span className="muted" style={{ fontSize: 12 }}>共 {logs.length} 条记录</span>
+                <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
                   <button type="button" onClick={refreshLogs}>刷新日志</button>
                 </div>
               </div>
@@ -1013,8 +798,7 @@ export default function PluginsPage() {
               </span>
             </div>
 
-            <div className="modal-footer">
-              <span className="muted" style={{ fontSize: 12 }}>每 2 秒自动检测</span>
+            <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
               <button type="button" onClick={() => startQRLogin(qrFieldKey)}>刷新二维码</button>
             </div>
           </>
@@ -1051,15 +835,6 @@ export default function PluginsPage() {
           onClose={() => setCfgLocalDirKey('')}
         />
       )}
-
-      <DirPickerModal
-        open={l2PickerOpen}
-        initialPath={l2TargetDir}
-        mode="system"
-        title="选择下载保存目录"
-        onSelect={(dir) => setL2TargetDir(dir)}
-        onClose={() => setL2PickerOpen(false)}
-      />
     </div>
   )
 }

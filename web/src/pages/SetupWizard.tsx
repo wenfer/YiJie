@@ -187,7 +187,7 @@ export default function SetupWizard({ onDone }: Props) {
                           type="password"
                           value={bundleRefills[pc.key] || ''}
                           onChange={(e) => setBundleRefills({ ...bundleRefills, [pc.key]: e.target.value })}
-                          placeholder="留空则沿用包内值"
+                          placeholder="未随备份导出，留空将不配置"
                         />
                       </label>
                     ))}
@@ -215,7 +215,6 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 2 && (
           <div>
-            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>可选：绑定媒体目录（留空可跳过，稍后在系统设置中添加）。</p>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {mediaDirs.map((dir, idx) => (
                 <div key={idx} className="row" style={{ alignItems: 'flex-end', gap: 8 }}>
@@ -265,7 +264,6 @@ export default function SetupWizard({ onDone }: Props) {
                 + 添加目录
               </button>
             </div>
-            {dirChecked && <div className="tag ok" style={{ marginTop: 8 }}>目录校验通过</div>}
             <div className="row" style={{ marginTop: 16, justifyContent: 'space-between' }}>
               <button onClick={() => setStep(1)}>上一步</button>
               <button className="primary" onClick={validateDir}>校验并下一步</button>
@@ -275,16 +273,14 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 3 && (
           <div>
-            <p style={{ color: 'var(--text-secondary)', marginTop: 0 }}>检测媒体工具链与硬件解码能力，硬解不可用时将自动回退软解或直放。</p>
             {probing ? (
               <p>正在探测设备与 ffprobe...</p>
             ) : probe ? (
               <div>
                 <div className="row" style={{ marginBottom: 10 }}>
                   <span className={`tag ${probe.ffprobe_found ? 'ok' : 'warn'}`}>
-                    ffprobe: {probe.ffprobe_found ? '已就绪' : '未找到（跳过时长探测）'}
+                    {probe.ffprobe_found ? 'ffprobe：已就绪' : 'ffprobe：未找到'}
                   </span>
-                  <span className="tag">{probe.os}/{probe.arch}</span>
                 </div>
                 <div className="table-scroll">
                   <table>
@@ -345,7 +341,6 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 4 && (
           <div>
-            <p>确认以下初始化配置。客户端请使用 <strong>Jellyfin</strong> 服务器类型连接：</p>
             <div className="inset-panel">
               <div>服务器地址：<code>{window.location.origin}</code></div>
               <div>管理员账号：<code>{username}</code></div>

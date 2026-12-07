@@ -310,10 +310,7 @@ export default function SettingsPage() {
 
             <section className="config-group">
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <div>
-                  <h3 className="config-group-title">媒体目录白名单</h3>
-                  <p className="config-group-desc">每行一个绝对路径</p>
-                </div>
+                <h3 className="config-group-title">媒体目录白名单</h3>
                 <button type="button" onClick={() => setDirPickerOpen(true)} style={{ flexShrink: 0 }}>
                   浏览添加
                 </button>
@@ -398,7 +395,7 @@ export default function SettingsPage() {
           <div>
             <h2>备份与迁移</h2>
             <div className="muted" style={{ fontSize: 12 }}>
-              统一备份包包含数据库快照及已保存的 API 密钥与插件凭据（不含 <code>.master.key</code>），请妥善保管。
+              备份包不包含已保存的密钥与凭据，恢复后需重新填写。
             </div>
           </div>
           <button type="button" className="primary" onClick={exportUnifiedBackup}>导出统一备份包 (.tar.gz)</button>
@@ -434,20 +431,20 @@ export default function SettingsPage() {
           {unifiedPreflight && (
             <div className={`alert ${unifiedPreflight.valid ? 'ok' : 'err'}`} style={{ marginBottom: 0 }}>
               <strong>预检：{unifiedPreflight.valid ? '通过' : '已拦截'}</strong>
-              ｜数据库完整性：{unifiedPreflight.db_integrity_ok ? '正常' : '异常'}｜Schema v{unifiedPreflight.manifest?.schema_version}
+              ｜数据库完整性：{unifiedPreflight.db_integrity_ok ? '正常' : '异常'}
             </div>
           )}
 
           {unifiedRestoreRep && (
             <div className="alert ok" style={{ marginBottom: 0 }}>
-              {unifiedRestoreRep.message}（恢复前快照：<code>{unifiedRestoreRep.pre_restore_backup_path}</code>；暂存库：<code>{unifiedRestoreRep.staged_db_path}</code>）
+              {unifiedRestoreRep.message}
             </div>
           )}
         </div>
 
         <details style={{ marginTop: 14 }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-            高级选项：JSON 配置迁移与本地数据库快照
+            高级选项
           </summary>
 
           <div className="config-fields" style={{ marginTop: 14, gap: 16 }}>
@@ -489,7 +486,7 @@ export default function SettingsPage() {
                             type="password"
                             value={refills[pc.key] || ''}
                             onChange={(e) => setRefills({ ...refills, [pc.key]: e.target.value })}
-                            placeholder={pc.hint || '留空则沿用包内值'}
+                            placeholder={pc.hint || '未随备份导出，留空将不配置'}
                           />
                         </label>
                       ))}
@@ -562,7 +559,6 @@ export default function SettingsPage() {
                 <thead>
                   <tr>
                     <th className="col-nowrap">类型</th>
-                    <th className="col-path">Key</th>
                     <th className="col-nowrap">状态</th>
                     <th className="col-text">消息</th>
                     <th className="col-nowrap">开始时间</th>
@@ -572,7 +568,6 @@ export default function SettingsPage() {
                   {tasksList.map((t: any) => (
                     <tr key={t.id}>
                       <td data-label="类型" className="col-nowrap">{t.kind}</td>
-                      <td data-label="Key" className="col-path"><code>{t.key}</code></td>
                       <td data-label="状态" className="col-nowrap"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{taskStatusLabel(t.status)}</span></td>
                       <td data-label="消息" className="col-text">{t.error || t.message || '-'}</td>
                       <td data-label="开始时间" className="col-nowrap">{t.started_at}</td>
@@ -587,7 +582,6 @@ export default function SettingsPage() {
         <div className="card">
           <div className="card-header">
             <h2>运行日志</h2>
-            <span className="tag">{logs.length} 行</span>
           </div>
           <div className="log-box" style={{ flex: 1 }}>{logs.length ? logs.join('\n') : '暂无日志'}</div>
         </div>

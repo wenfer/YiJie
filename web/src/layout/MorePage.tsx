@@ -17,7 +17,7 @@ export default function MorePage({ currentUser, onNavigate, onLogout }: MorePage
       <h1 className="page-title" style={{ marginBottom: 4 }}>更多</h1>
       {currentUser && (
         <div className="muted" style={{ fontSize: 13, marginBottom: 10 }}>
-          当前账号：<strong>{currentUser.username}</strong>（{currentUser.role_name || userRoleLabel(currentUser.role_id || currentUser.role)}）
+          <strong>{currentUser.username}</strong> · {currentUser.role_name || userRoleLabel(currentUser.role_id || currentUser.role)}
         </div>
       )}
       {visibleItems.length > 0 && (
@@ -42,9 +42,6 @@ export default function MorePage({ currentUser, onNavigate, onLogout }: MorePage
           退出登录
         </button>
       </div>
-      <p className="muted" style={{ textAlign: 'center', marginTop: 8 }}>
-        YiJie 管理端 · Web 仅做管理与配置，播放请使用客户端
-      </p>
     </div>
   )
 }

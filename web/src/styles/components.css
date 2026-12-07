@@ -1611,35 +1611,6 @@ table td .tag.tag-wrap {
   color: var(--text-secondary);
 }
 
-.sandbox-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-height: 34px;
-  padding: 0 12px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-hairline);
-  background: var(--surface);
-  color: var(--text-secondary);
-  font-size: var(--text-xs);
-  font-weight: 600;
-}
-
-.sandbox-pill-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok);
-}
-
-.sandbox-pill.warn .sandbox-pill-dot {
-  background: var(--warn);
-}
-
-.sandbox-pill.err .sandbox-pill-dot {
-  background: var(--danger);
-}
-
 .plugin-perm-list {
   display: flex;
   flex-direction: column;

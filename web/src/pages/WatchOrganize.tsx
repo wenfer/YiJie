@@ -5,6 +5,7 @@ import { useConfirm } from '../hooks/useConfirm'
 import { organizeModeLabel, organizeStatusLabel, watchStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
+import SegmentedControl from '../components/SegmentedControl'
 import LoadingButton from '../components/LoadingButton'
 
 export default function WatchOrganize() {
@@ -219,14 +220,16 @@ export default function WatchOrganize() {
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>监控与整理</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="监控与整理视图">
-          <button type="button" role="tab" aria-selected={tab === 'tasks'} className={tab === 'tasks' ? 'active' : ''} onClick={() => setTab('tasks')}>
-            整理任务 ({tasks.length})
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'dirs'} className={tab === 'dirs' ? 'active' : ''} onClick={() => setTab('dirs')}>
-            监控目录 ({dirs.length})
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'tasks', label: `整理任务 (${tasks.length})` },
+            { value: 'dirs', label: `监控目录 (${dirs.length})` }
+          ]}
+          value={tab}
+          onChange={setTab}
+          ariaLabel="监控与整理视图"
+        />
         <div className="page-header-actions">
           <button type="button" onClick={pollNow}>立即检查</button>
           <button type="button" className="primary" onClick={openCreateModal}>+ 新增监控目录</button>
@@ -244,7 +247,6 @@ export default function WatchOrganize() {
               {' · '}剧集 → {seriesLib ? <code>{seriesLib.paths[0]}</code> : <span className="tag warn">未配置剧集库</span>}
             </div>
           </div>
-          <span className="tag">{dirs.length} 个</span>
         </div>
         {dirs.length === 0 ? (
           <div className="empty-state">暂无监控目录</div>
@@ -301,7 +303,7 @@ export default function WatchOrganize() {
       {previews.length > 0 && (
         <div className="card">
           <div className="card-header">
-            <h2>预览结果（只读）</h2>
+            <h2>预览结果</h2>
             <button type="button" onClick={() => setPreviews([])}>收起</button>
           </div>
           <div className="table-scroll">
@@ -339,10 +341,7 @@ export default function WatchOrganize() {
       {tab === 'tasks' && (
       <div className="card">
         <div className="card-header">
-          <div className="row" style={{ gap: 10 }}>
-            <h2 style={{ margin: 0 }}>整理任务</h2>
-            <span className="tag">{tasks.length} 条</span>
-          </div>
+          <h2 style={{ margin: 0 }}>整理任务</h2>
           <div className="row" style={{ gap: 8 }}>
             <select
               value={taskStatusFilter}
@@ -405,7 +404,7 @@ export default function WatchOrganize() {
                             <button type="button" className="danger" onClick={() => runAction(t.id, 'rollback')}>回滚</button>
                           )}
                           {t.status === 'completed' && t.actual_mode === 'copy' && (
-                            <span className="muted" style={{ fontSize: 12 }}>复制不可回滚</span>
+                            <span className="muted">-</span>
                           )}
                         </div>
                       </td>
@@ -471,24 +470,18 @@ export default function WatchOrganize() {
             <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
               整理方式
             </span>
-            <div className="segmented-full" role="radiogroup" aria-label="整理方式">
-              {[
+            <SegmentedControl
+              variant="radio"
+              size="full"
+              options={[
                 { value: 'hardlink', label: '硬链接' },
                 { value: 'move', label: '移动' },
-                { value: 'copy', label: '复制' },
-              ].map((opt) => (
-                <button
-                  key={opt.value}
-                  type="button"
-                  role="radio"
-                  aria-checked={mode === opt.value}
-                  className={mode === opt.value ? 'active' : ''}
-                  onClick={() => setMode(opt.value)}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
+                { value: 'copy', label: '复制' }
+              ]}
+              value={mode}
+              onChange={setMode}
+              ariaLabel="整理方式"
+            />
           </div>
 
           <div className="settings-fields-2col">
@@ -525,7 +518,7 @@ export default function WatchOrganize() {
 
       <Modal
         open={Boolean(confirmTask)}
-        title="人工确认识别"
+        title="确认媒体信息"
         width="min(540px, 100%)"
         onClose={() => setConfirmTask(null)}
       >
@@ -540,23 +533,17 @@ export default function WatchOrganize() {
                 <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
                   片源类型
                 </span>
-                <div className="segmented-full" role="radiogroup" aria-label="片源类型">
-                  {[
+                <SegmentedControl
+                  variant="radio"
+                  size="full"
+                  options={[
                     { value: 'Movie', label: '电影' },
-                    { value: 'Episode', label: '剧集' },
-                  ].map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={confirmType === opt.value}
-                      className={confirmType === opt.value ? 'active' : ''}
-                      onClick={() => setConfirmType(opt.value)}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
+                    { value: 'Episode', label: '剧集' }
+                  ]}
+                  value={confirmType}
+                  onChange={setConfirmType}
+                  ariaLabel="片源类型"
+                />
               </div>
 
               <div className="settings-fields-2col">

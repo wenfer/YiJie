@@ -2,6 +2,14 @@ import React, { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
+import SegmentedControl from '../components/SegmentedControl'
+import { SkeletonCard } from '../components/Skeleton'
+
+function effectiveModeLabel(mode?: string): string {
+  if (mode === 'hw_full') return '全硬件'
+  if (mode === 'hw_upload') return '硬件编码'
+  return '软解'
+}
 
 function parseNonNegInt(raw: string, fallback: number): number {
   const n = parseInt(raw, 10)
@@ -87,7 +95,7 @@ export default function PlaybackProbe() {
         body: JSON.stringify({ backend, device_path: devicePath, preset }),
       })
       setBench(r)
-      toast.ok(`硬解实测完成（${r.backend} / ${r.effective_mode}）`)
+      toast.ok(`硬件转码测试完成（${r.backend} / ${effectiveModeLabel(r.effective_mode)}）`)
     } catch (e: any) {
       toast.err(e.message)
     } finally {
@@ -144,14 +152,16 @@ export default function PlaybackProbe() {
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>播放与转码</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="播放与转码视图">
-          <button type="button" role="tab" aria-selected={tab === 'live'} className={tab === 'live' ? 'active' : ''} onClick={() => setTab('live')}>
-            实时会话与硬件
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'config'} className={tab === 'config' ? 'active' : ''} onClick={() => setTab('config')}>
-            转码参数配置
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'live', label: '实时会话与硬件' },
+            { value: 'config', label: '转码参数配置' }
+          ]}
+          value={tab}
+          onChange={setTab}
+          ariaLabel="播放与转码视图"
+        />
         <div className="page-header-actions">
           <button type="button" onClick={() => loadAll(true)} disabled={loading}>
             {loading ? '探测中...' : '重新探测'}
@@ -206,8 +216,6 @@ export default function PlaybackProbe() {
                       <th className="col-nowrap">格式</th>
                       <th className="col-nowrap">分辨率 / 码率</th>
                       <th className="col-nowrap">请求/实际后端</th>
-                      <th className="col-text">回退原因</th>
-                      <th className="col-nowrap">节流缓冲</th>
                       <th className="col-nowrap">状态</th>
                       <th className="col-actions">操作</th>
                     </tr>
@@ -222,8 +230,6 @@ export default function PlaybackProbe() {
                           <td data-label="格式" className="col-nowrap">{s.format}</td>
                           <td data-label="分辨率 / 码率" className="col-nowrap">{resLabel} · {brMbps}</td>
                           <td data-label="请求/实际后端" className="col-nowrap">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
-                          <td data-label="回退原因" className="col-text">{s.fallback_reason || '-'}</td>
-                          <td data-label="节流缓冲" className="col-nowrap">{s.throttle_secs ? `${s.buffered_ahead_sec || 0}s / ${s.throttle_secs}s (${s.throttle_count || 0}次)` : '-'}</td>
                           <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : s.status === 'running' ? '运行中' : s.status}</span></td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
@@ -242,7 +248,7 @@ export default function PlaybackProbe() {
           {bench && (
             <div className="card">
               <div className="card-header">
-                <h2>1080p HEVC 10-bit 基准测试报告</h2>
+                <h2>硬件转码测试</h2>
                 <button type="button" onClick={() => setBench(null)}>收起</button>
               </div>
               <div className="bench-grid">
@@ -254,7 +260,7 @@ export default function PlaybackProbe() {
                   <div className="bench-metric-label">实际路径</div>
                   <div className="bench-metric-val">
                     <span className={`tag ${bench.effective_mode === 'hw_full' || bench.effective_mode === 'hw_upload' ? 'ok' : 'warn'}`}>
-                      {bench.effective_mode}
+                      {effectiveModeLabel(bench.effective_mode)}
                     </span>
                   </div>
                 </div>
@@ -283,21 +289,17 @@ export default function PlaybackProbe() {
           )}
 
           {loading || !probe ? (
-            <div className="card">正在探测硬件与转码环境...</div>
+            <SkeletonCard />
           ) : (
             <div className="card">
               <div className="card-header">
-                <h2>硬件加速后端探测明细</h2>
-                <span className={`tag ${usableBackends.length > 0 ? 'ok' : 'warn'}`}>
-                  可用 {usableBackends.length} / {hwResults.length} 项
-                </span>
+                <h2>硬件加速后端</h2>
               </div>
               <div className="table-scroll">
                 <table>
                   <thead>
                     <tr>
                       <th className="col-nowrap">后端</th>
-                      <th className="col-nowrap">分级</th>
                       <th className="col-nowrap">设备节点</th>
                       <th className="col-nowrap">设备检测</th>
                       <th className="col-tags">实测能力</th>
@@ -313,16 +315,6 @@ export default function PlaybackProbe() {
                             {h.deprecated && <span className="tag warn">已弃用</span>}
                           </div>
                         </td>
-                        <td data-label="分级" className="col-nowrap">
-                          <div className="badge-stack">
-                            <span className={`tag ${h.tier === 'verified' ? 'ok' : 'warn'}`}>
-                              {h.tier_label || (h.tier === 'verified' ? '已验证' : '实验')}
-                            </span>
-                            <span className="muted" style={{ fontSize: 12 }}>
-                              {h.requirement}
-                            </span>
-                          </div>
-                        </td>
                         <td data-label="设备节点" className="col-nowrap"><code>{h.device_path || '-'}</code></td>
                         <td data-label="设备检测" className="col-nowrap">
                           <span className={`tag ${h.detected ? 'ok' : 'warn'}`}>
@@ -335,7 +327,7 @@ export default function PlaybackProbe() {
                               {h.usable_v02 ? (h.hevc10bit_hw_decode ? '全硬解可用' : '硬编可用') : '软解回退'}
                             </span>
                             {h.av1_hw_encode && <span className="tag ok">AV1</span>}
-                            {h.hdr_tonemap_supported && <span className="tag">ToneMap</span>}
+                            {h.hdr_tonemap_supported && <span className="tag">HDR 映射</span>}
                           </div>
                         </td>
                         <td data-label="诊断说明" className="col-wide">
@@ -370,8 +362,7 @@ export default function PlaybackProbe() {
                 <div className="config-fields">
                   <label className="toggle-card">
                     <div>
-                      <div className="toggle-card-title">启用按需 HLS 转码</div>
-                      <div className="toggle-card-desc">关闭后仅允许客户端直放</div>
+                      <div className="toggle-card-title">按需转码</div>
                     </div>
                     <input
                       type="checkbox"
@@ -383,13 +374,13 @@ export default function PlaybackProbe() {
                   <label>
                     优先加速后端
                     <select value={backend} onChange={(e) => setBackend(e.target.value)}>
-                      <option value="auto">auto（优先 VAAPI 并自动回退）</option>
-                      <option value="vaapi">vaapi（已验证）</option>
-                      <option value="qsv" disabled={!enableExperimentalHW}>qsv（实验）</option>
-                      <option value="nvenc" disabled={!enableExperimentalHW}>nvenc（实验）</option>
-                      <option value="rkmpp" disabled={!enableExperimentalHW}>rkmpp（实验）</option>
-                      <option value="v4l2" disabled={!enableExperimentalHW}>v4l2（实验 · 已弃用）</option>
-                      <option value="software">software（纯软解）</option>
+                      <option value="auto">自动</option>
+                      <option value="vaapi">VAAPI</option>
+                      <option value="qsv" disabled={!enableExperimentalHW}>Intel QSV</option>
+                      <option value="nvenc" disabled={!enableExperimentalHW}>NVIDIA NVENC</option>
+                      <option value="rkmpp" disabled={!enableExperimentalHW}>Rockchip MPP</option>
+                      <option value="v4l2" disabled={!enableExperimentalHW}>V4L2</option>
+                      <option value="software">软解</option>
                     </select>
                   </label>
                   <label>
@@ -402,8 +393,7 @@ export default function PlaybackProbe() {
                   </label>
                   <label className="toggle-card">
                     <div>
-                      <div className="toggle-card-title">开启实验级硬解后端</div>
-                      <div className="toggle-card-desc">允许选用 QSV / NVENC / RKMPP / V4L2</div>
+                      <div className="toggle-card-title">允许其他硬件加速后端</div>
                     </div>
                     <input
                       type="checkbox"
@@ -426,7 +416,6 @@ export default function PlaybackProbe() {
                       <option value="ts">MPEG-TS (.ts)</option>
                       <option value="fmp4">fMP4 (init.mp4 + .m4s)</option>
                     </select>
-                    <span className="field-hint">TS 兼容性最佳；fMP4 适合 HEVC / AV1</span>
                   </label>
                   <label>
                     编码预设（Preset）
@@ -441,7 +430,6 @@ export default function PlaybackProbe() {
                   <label className="toggle-card">
                     <div>
                       <div className="toggle-card-title">自适应码率（ABR）</div>
-                      <div className="toggle-card-desc">按带宽自动切换清晰度</div>
                     </div>
                     <input
                       type="checkbox"
@@ -465,7 +453,6 @@ export default function PlaybackProbe() {
                   <label>
                     节流缓冲（秒）
                     <input type="number" min={5} value={throttleSecs} onChange={(e) => setThrottleSecs(e.target.value)} />
-                    <span className="field-hint">超前播放进度达到该时长后暂停预转码</span>
                   </label>
                   <label>
                     低磁盘暂停阈值（MB）

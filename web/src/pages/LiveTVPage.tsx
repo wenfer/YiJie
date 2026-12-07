@@ -496,10 +496,7 @@ export default function LiveTVPage() {
       {liveTab === 'sources' && (
       <div className="card">
         <div className="card-header">
-          <div className="row" style={{ gap: 8 }}>
-            <h2 style={{ margin: 0 }}>直播源列表</h2>
-            <span className="tag">{sources.length} 个</span>
-          </div>
+          <h2 style={{ margin: 0 }}>直播源列表</h2>
         </div>
         {sources.length === 0 ? (
           <div className="empty-state">暂无直播源</div>
@@ -565,10 +562,7 @@ export default function LiveTVPage() {
       {liveTab === 'channels' && (
       <div className="card">
         <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
-          <div className="row" style={{ gap: 8 }}>
-            <h2 style={{ margin: 0 }}>电视频道列表</h2>
-            <span className="tag">{totalChannels} 个频道</span>
-          </div>
+          <h2 style={{ margin: 0 }}>电视频道列表</h2>
           <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
             {selectedIds.size > 0 && (
               <>
@@ -757,7 +751,7 @@ export default function LiveTVPage() {
 
           {srcType === 'url' && (
             <label>
-              订阅地址（支持 M3U / M3U8 / TXT）
+              订阅地址
               <input
                 value={srcUrl}
                 onChange={(e) => setSrcUrl(e.target.value)}
@@ -826,8 +820,8 @@ export default function LiveTVPage() {
                 value={srcProxyMode}
                 onChange={(e) => setSrcProxyMode(e.target.value as 'redirect' | 'proxy')}
               >
-                <option value="redirect">302 重定向直连（推荐）</option>
-                <option value="proxy">服务端代理转发</option>
+                <option value="redirect">302 重定向</option>
+                <option value="proxy">服务端代理</option>
               </select>
             </label>
           </div>
@@ -927,7 +921,7 @@ export default function LiveTVPage() {
             </label>
 
             <label className="toggle-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px' }}>
-              <span>在 Jellyfin 客户端显示该频道</span>
+              <span>启用该频道</span>
               <input
                 type="checkbox"
                 className="switch-input"

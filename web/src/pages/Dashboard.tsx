@@ -43,8 +43,7 @@ export default function Dashboard() {
     )
   }
 
-  const { stats, metrics, plugin_stats, active_sessions, recent_organizes, alerts } = data
-  const pStats = plugin_stats || { installed_count: 0, running_count: 0, total_calls: 0, total_errors: 0 }
+  const { stats, active_sessions, recent_organizes, alerts } = data
   const pendingCount = (stats.missing || 0) + (stats.needs_confirm || 0) + (alerts?.length || 0) + (stats.plugin_alerts || 0)
 
   return (
@@ -60,7 +59,6 @@ export default function Dashboard() {
         <div className="stat-box">
           <div className="stat-label">电影</div>
           <div className="stat-val">{stats.movies}</div>
-          <div className="stat-sub">电影总数</div>
         </div>
         <div className="stat-box">
           <div className="stat-label">剧集</div>
@@ -70,7 +68,6 @@ export default function Dashboard() {
         <div className="stat-box">
           <div className="stat-label">活跃播放</div>
           <div className="stat-val">{active_sessions.length}</div>
-          <div className="stat-sub">当前播放</div>
         </div>
         <div className="stat-box">
           <div className="stat-label">待处理事项</div>
@@ -79,27 +76,6 @@ export default function Dashboard() {
             缺失 {stats.missing} · 待确认 {stats.needs_confirm} · 告警 {alerts.length + (stats.plugin_alerts || 0)}
           </div>
         </div>
-      </div>
-
-      <div className="summary-strip" aria-label="系统运行状态">
-        <span className="summary-strip-item">
-          转码 <strong>{metrics.transcode_status === 'enabled_v02' ? '按需转码' : '仅直放'}</strong>
-          <span>· 活跃 {metrics.active_transcodes || 0} / 回退 {metrics.transcode_fallbacks || 0}</span>
-        </span>
-        <span className="summary-strip-item">
-          整理成功率 <strong>{metrics.organize_success_rate.toFixed(0)}%</strong>
-        </span>
-        <span className="summary-strip-item">
-          刮削完整率 <strong>{metrics.scrape_complete_rate.toFixed(0)}%</strong>
-        </span>
-        <span className="summary-strip-item">
-          首帧耗时 <strong>{metrics.first_byte_p50_ms} ms</strong>
-        </span>
-        <span className="summary-strip-item">
-          插件 运行 <strong>{pStats.running_count ?? 0}/{pStats.installed_count ?? 0}</strong>
-          {(stats.plugin_alerts || 0) > 0 && <span className="tag warn">告警 {stats.plugin_alerts}</span>}
-          {(pStats.total_errors ?? 0) > 0 && <span className="tag err">失败 {pStats.total_errors}</span>}
-        </span>
       </div>
 
       {alerts.length > 0 && (

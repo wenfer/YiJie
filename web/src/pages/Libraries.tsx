@@ -482,8 +482,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
 
   const deleteLib = async (l: any) => {
     const ok = await confirm({
-      title: `删除媒体库「${l.name}」`,
-      message: '仅移除媒体库索引记录与封面，不会删除磁盘上的媒体文件。',
+      title: `确认删除媒体库「${l.name}」？`,
       confirmLabel: '删除媒体库',
       destructive: true
     })
@@ -538,9 +537,9 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
 
       {needsConfirmCount > 0 && (
         <div className="alert warn row" style={{ justifyContent: 'space-between' }}>
-          <span>有 <strong>{needsConfirmCount}</strong> 条待确认的自动整理任务，确认后即可入库。</span>
+          <span><strong>{needsConfirmCount}</strong> 条整理任务待确认</span>
           {onNavigate && (
-            <button type="button" onClick={() => onNavigate('organize')}>前往处理</button>
+            <button type="button" onClick={() => onNavigate('organize')}>去处理</button>
           )}
         </div>
       )}
@@ -588,15 +587,16 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                       >
                         {l.name}
                       </button>
-                      <span className={`tag ${l.scan_status === 'scanning' ? 'warn' : 'ok'}`}>
-                        {scanStatusLabel(l.scan_status)}
-                      </span>
+                      {(l.scan_status === 'scanning' || l.scan_status === 'failed') && (
+                        <span className={`tag ${l.scan_status === 'scanning' ? 'warn' : 'err'}`}>
+                          {scanStatusLabel(l.scan_status)}
+                        </span>
+                      )}
                     </div>
 
                     <div className="library-card-meta">
                       <span className="tag">{mediaTypeLabel(l.type)}</span>
                       <span className="tag">{scanIntervalLabel(l.scan_interval_mins)}</span>
-                      {l.has_cover && <span className="tag ok">已设封面</span>}
                     </div>
 
                     {(l.paths || []).length > 0 && (
@@ -635,33 +635,19 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
       ) : (
         <div className="card">
           <div className="card-header">
+            <h2 style={{ margin: 0 }}>
+              {activeLib ? `媒体库「${activeLib.name}」` : '全部媒体'}
+            </h2>
             <div className="row">
-              <h2 style={{ margin: 0 }}>
-                {activeLib ? `媒体库「${activeLib.name}」` : '全部媒体'}
-              </h2>
-              <span className="tag">{totalItems} 条</span>
-            </div>
-            <div className="row">
-              <div className="segmented-inline" role="tablist" aria-label="媒体展示形式">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={itemsDisplayMode === 'poster'}
-                  className={itemsDisplayMode === 'poster' ? 'active' : ''}
-                  onClick={() => setItemsDisplayMode('poster')}
-                >
-                  海报墙
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={itemsDisplayMode === 'table'}
-                  className={itemsDisplayMode === 'table' ? 'active' : ''}
-                  onClick={() => setItemsDisplayMode('table')}
-                >
-                  列表
-                </button>
-              </div>
+              <SegmentedControl
+                options={[
+                  { value: 'poster', label: '海报墙' },
+                  { value: 'table', label: '列表' }
+                ]}
+                value={itemsDisplayMode}
+                onChange={setItemsDisplayMode}
+                ariaLabel="媒体展示形式"
+              />
               {activeLib && (
                 <>
                   <button type="button" onClick={() => scanLib(activeLib.id)}>扫描</button>
@@ -936,16 +922,9 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
           </div>
 
           <div>
-            <div className="row" style={{ gap: 8, marginBottom: 2 }}>
-              <span style={{ fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
-                媒体库封面
-              </span>
-              {editingLib && hasModalCover && !coverFile && (
-                <span className={`tag ${editingLib.cover_auto ? '' : 'ok'}`}>
-                  {editingLib.cover_auto ? '自动拼贴' : '自定义'}
-                </span>
-              )}
-            </div>
+            <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600, marginBottom: 4 }}>
+              媒体库封面
+            </span>
             <div className="library-cover-editor">
               <div className="library-cover-preview">
                 {hasModalCover ? (
@@ -992,7 +971,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                   )}
                 </div>
                 <span className="field-hint">
-                  JPG / PNG / WebP / GIF，最大 10MB；未设置自定义封面时，扫描或刮削后将自动拼贴库内海报生成 16:9 封面。
+                  JPG / PNG / WebP / GIF，最大 10 MB
                 </span>
               </div>
             </div>

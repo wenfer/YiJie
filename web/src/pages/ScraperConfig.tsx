@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
+import { SkeletonCard } from '../components/Skeleton'
 
 export default function ScraperConfig() {
   const [loading, setLoading] = useState(true)
@@ -14,13 +15,11 @@ export default function ScraperConfig() {
   const [proxyUrl, setProxyUrl] = useState('')
 
   const [enableTmdb, setEnableTmdb] = useState(true)
-  const [hasTmdbKey, setHasTmdbKey] = useState(false)
   const [tmdbKey, setTmdbKey] = useState('')
   const [tmdbBaseUrl, setTmdbBaseUrl] = useState('')
   const [tmdbImgBaseUrl, setTmdbImgBaseUrl] = useState('')
 
   const [enableDouban, setEnableDouban] = useState(true)
-  const [hasDoubanCookie, setHasDoubanCookie] = useState(false)
   const [doubanCookie, setDoubanCookie] = useState('')
   const [doubanBaseUrl, setDoubanBaseUrl] = useState('')
 
@@ -40,13 +39,11 @@ export default function ScraperConfig() {
       )
       setEnableTmdb(s.enable_tmdb !== false)
       setProxyUrl(s.scrape_proxy_url || '')
-      setHasTmdbKey(Boolean(s.has_tmdb_api_key))
       setTmdbKey(s.tmdb_api_key_masked || '')
       setTmdbBaseUrl(s.tmdb_base_url || '')
       setTmdbImgBaseUrl(s.tmdb_image_base_url || '')
 
       setEnableDouban(s.enable_douban !== false)
-      setHasDoubanCookie(Boolean(s.has_douban_cookie))
       setDoubanCookie(s.douban_cookie_masked || '')
       setDoubanBaseUrl(s.douban_base_url || '')
       setErr('')
@@ -120,7 +117,7 @@ export default function ScraperConfig() {
   }
 
   if (loading) {
-    return <div className="card">正在加载刮削配置...</div>
+    return <SkeletonCard />
   }
 
   return (
@@ -154,9 +151,8 @@ export default function ScraperConfig() {
                   <input
                     value={langsText}
                     onChange={(e) => setLangsText(e.target.value)}
-                    placeholder="zh-CN, en-US"
+                    placeholder="如：zh-CN, en-US"
                   />
-                  <span className="field-hint">逗号分隔，按优先级依次抓取</span>
                 </label>
 
                 <label>
@@ -166,13 +162,11 @@ export default function ScraperConfig() {
                     onChange={(e) => setProxyUrl(e.target.value)}
                     placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
                   />
-                  <span className="field-hint">支持 HTTP / SOCKS5，留空直连</span>
                 </label>
 
                 <label className="toggle-card">
                   <div>
                     <div className="toggle-card-title">多源自动回退</div>
-                    <div className="toggle-card-desc">主源无结果时尝试备用已启用源</div>
                   </div>
                   <input
                     type="checkbox"
@@ -185,11 +179,8 @@ export default function ScraperConfig() {
             </section>
 
             <section className="config-group">
-              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div className="config-group-header">
                 <h3 className="config-group-title">TMDB</h3>
-                <span className={`tag ${hasTmdbKey ? 'ok' : 'warn'}`}>
-                  {hasTmdbKey ? '已填写' : '未填写'}
-                </span>
               </div>
               <div className="config-fields">
                 <label className="toggle-card">
@@ -235,11 +226,8 @@ export default function ScraperConfig() {
             </section>
 
             <section className="config-group">
-              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <div className="config-group-header">
                 <h3 className="config-group-title">豆瓣（Douban）</h3>
-                <span className={`tag ${enableDouban ? 'ok' : 'warn'}`}>
-                  {hasDoubanCookie ? '已设 Cookie' : (enableDouban ? '可用' : '已停用')}
-                </span>
               </div>
               <div className="config-fields">
                 <label className="toggle-card">
@@ -262,7 +250,6 @@ export default function ScraperConfig() {
                     onChange={(e) => setDoubanCookie(e.target.value)}
                     placeholder="dbcl2=...; bid=..."
                   />
-                  <span className="field-hint">遇到 403/418 频控时可补充浏览器 Cookie</span>
                 </label>
 
                 <label>

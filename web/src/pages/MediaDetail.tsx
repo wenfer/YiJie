@@ -3,6 +3,8 @@ import { api, isAbortError } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { mediaTypeLabel, scrapeStatusLabel } from '../lib/labels'
 import Modal from '../components/Modal'
+import SegmentedControl from '../components/SegmentedControl'
+import { SkeletonCard } from '../components/Skeleton'
 import { IconLibrary } from '../components/icons'
 
 interface Props {
@@ -593,7 +595,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     }
   }
 
-  if (!item) return <div className="card">{err ? <div className="alert err">{err}</div> : '正在加载...'}</div>
+  if (!item) return err ? <div className="card"><div className="alert err">{err}</div></div> : <SkeletonCard />
 
   const showSeason = item.type !== 'Movie' && item.type !== 'Video'
   const showEpisode = item.type === 'Episode'
@@ -735,7 +737,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
               {itemActors.length > 0 && (
                 <div className="media-info-item media-info-wide">
-                  <span className="media-info-label">主要演职员（共 {itemActors.length} 人）</span>
+                  <span className="media-info-label">演职员</span>
                   <span className="media-info-val">
                     {itemActors.slice(0, 10).map((a: any) => (a.character ? `${a.name} (${a.character})` : a.name)).join('、')}
                     {itemActors.length > 10 ? ` 等 ${itemActors.length} 人` : ''}
@@ -756,10 +758,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
       <div className="card">
         <div className="card-header">
-          <div className="row">
-            <h2 style={{ margin: 0 }}>媒体文件与探测信息</h2>
-            <span className="tag">{(item.sources || []).length} 个源</span>
-          </div>
+          <h2 style={{ margin: 0 }}>媒体文件与探测信息</h2>
           <button type="button" disabled={probing} onClick={reprobeItem}>
             <span className="btn-content">
               {probing && <span className="spinner" aria-hidden="true" />}
@@ -798,10 +797,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
       <div className="media-aux-grid">
         <div className="card" style={{ marginBottom: 0 }}>
           <div className="card-header">
-            <div className="row">
-              <h2 style={{ margin: 0 }}>外挂字幕</h2>
-              <span className="tag">{(item.subtitles || []).length} 个</span>
-            </div>
+            <h2 style={{ margin: 0 }}>外挂字幕</h2>
             <button type="button" className="tinted" onClick={openSubModal}>搜索匹配字幕</button>
           </div>
           {(item.subtitles || []).length === 0 ? (
@@ -839,10 +835,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
         <div className="card" style={{ marginBottom: 0 }}>
           <div className="card-header">
-            <div className="row">
-              <h2 style={{ margin: 0 }}>预览与章节缩略图</h2>
-              <span className="tag">{(item.thumbnails || []).length} 张</span>
-            </div>
+            <h2 style={{ margin: 0 }}>预览与章节缩略图</h2>
           </div>
           <div className="media-info-grid" style={{ borderTop: 'none', paddingTop: 0, marginBottom: 12 }}>
             <div className="media-info-item">
@@ -879,35 +872,16 @@ export default function MediaDetail({ itemId, onBack }: Props) {
         onClose={() => setNfoModalOpen(false)}
       >
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-          <div className="segmented-inline" role="tablist" aria-label="NFO 模式切换">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={nfoModalTab === 'edit'}
-              className={nfoModalTab === 'edit' ? 'active' : ''}
-              onClick={() => setNfoModalTab('edit')}
-            >
-              编辑
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={nfoModalTab === 'live'}
-              className={nfoModalTab === 'live' ? 'active' : ''}
-              onClick={() => setNfoModalTab('live')}
-            >
-              XML 预览
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={nfoModalTab === 'disk'}
-              className={nfoModalTab === 'disk' ? 'active' : ''}
-              onClick={() => setNfoModalTab('disk')}
-            >
-              磁盘 NFO
-            </button>
-          </div>
+          <SegmentedControl
+            options={[
+              { value: 'edit', label: '编辑' },
+              { value: 'live', label: 'XML 预览' },
+              { value: 'disk', label: '磁盘 NFO' }
+            ]}
+            value={nfoModalTab}
+            onChange={setNfoModalTab}
+            ariaLabel="NFO 模式切换"
+          />
           <div className="row" style={{ gap: 8 }}>
             {lockedFields.length > 0 && (
               <button type="button" onClick={clearLockedFields}>清空锁定 ({lockedFields.length})</button>
@@ -1101,7 +1075,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
             )}
             {nfoModalTab === 'disk' && !item.nfo_exists ? (
               <div className="empty-state">
-                暂无 NFO 文件，保存元信息或刮削后生成。
+                暂无 NFO 文件
               </div>
             ) : (
               <pre className="nfo-xml-box">{displayedXml || ''}</pre>
@@ -1337,8 +1311,8 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
       <Modal
         open={deleteOpen}
-        title="确认删除媒体"
-        subtitle={`「${item.title}」将从媒体库移除并删除对应磁盘文件`}
+        title={`确认删除「${item.title}」`}
+        subtitle="将同时删除磁盘上的媒体文件"
         width="min(480px, 100%)"
         onClose={() => setDeleteOpen(false)}
       >
@@ -1349,7 +1323,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
             onChange={(e) => setDeleteFolder(e.target.checked)}
             style={{ width: 'auto' }}
           />
-          <span>同时删除媒体所在文件夹（若与媒体库根目录或其他媒体共享则自动保留）</span>
+          <span>同时删除所在文件夹</span>
         </label>
         <div className="modal-footer">
           <button type="button" onClick={() => setDeleteOpen(false)}>取消</button>

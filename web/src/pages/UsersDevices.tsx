@@ -5,6 +5,7 @@ import { useConfirm } from '../hooks/useConfirm'
 import { userRoleLabel } from '../lib/labels'
 import Modal from '../components/Modal'
 import SwitchCard from '../components/SwitchCard'
+import SegmentedControl from '../components/SegmentedControl'
 import LoadingButton from '../components/LoadingButton'
 
 interface PermissionDef {
@@ -452,17 +453,17 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>用户与设备</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="用户管理视图切换">
-          <button type="button" role="tab" aria-selected={tab === 'users'} className={tab === 'users' ? 'active' : ''} onClick={() => setTab('users')}>
-            用户管理 ({users.length})
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'roles'} className={tab === 'roles' ? 'active' : ''} onClick={() => setTab('roles')}>
-            角色管理 ({roles.length})
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'devices'} className={tab === 'devices' ? 'active' : ''} onClick={() => setTab('devices')}>
-            设备与会话 ({devices.length})
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'users', label: `用户管理 (${users.length})` },
+            { value: 'roles', label: `角色管理 (${roles.length})` },
+            { value: 'devices', label: `设备与会话 (${devices.length})` }
+          ]}
+          value={tab}
+          onChange={setTab}
+          ariaLabel="用户管理视图切换"
+        />
         <div className="page-header-actions">
           <button type="button" onClick={load}>刷新</button>
           {tab === 'roles' ? (
@@ -477,7 +478,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         <div className="card">
           <div className="card-header">
             <h2 style={{ margin: 0 }}>用户列表</h2>
-            <span className="tag">{users.length} 人</span>
           </div>
           <div className="table-scroll">
             <table>
@@ -590,7 +590,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         <div className="card">
           <div className="card-header">
             <h2 style={{ margin: 0 }}>角色与权限矩阵</h2>
-            <span className="tag">{roles.length} 个角色</span>
           </div>
           <div className="table-scroll">
             <table>
@@ -652,10 +651,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         <>
           <div className="card">
             <div className="card-header">
-              <div>
-                <h2>快速连接授权（QuickConnect）</h2>
-                <div className="muted" style={{ fontSize: 12 }}>输入电视或客户端显示的 6 位授权码完成免密登录</div>
-              </div>
+              <h2>快速连接授权（QuickConnect）</h2>
             </div>
             <form onSubmit={authorizeQuickConnect} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
               <input
@@ -804,9 +800,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                 ))}
               </select>
             </label>
-            {editingUser?.id === currentUserId && (
-              <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>当前登录账号不能修改自身角色。</div>
-            )}
             {selectedRoleForUser && (
               <div className="row" style={{ gap: 4, flexWrap: 'wrap', marginTop: 8 }}>
                 {(selectedRoleForUser.permissions || []).map((k) => (
@@ -821,23 +814,16 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
           <div>
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
               <span style={{ fontSize: 13, fontWeight: 500 }}>媒体库访问授权</span>
-              <div className="segmented-inline">
-                <button
-                  type="button"
-                  className={uAllowAllLibs ? 'active' : ''}
-                  onClick={() => setUAllowAllLibs(true)}
-                >
-                  全部媒体库
-                </button>
-                <button
-                  type="button"
-                  disabled={uRoleId === 'admin'}
-                  className={!uAllowAllLibs ? 'active' : ''}
-                  onClick={() => setUAllowAllLibs(false)}
-                >
-                  仅限指定媒体库
-                </button>
-              </div>
+              <SegmentedControl
+                variant="radio"
+                options={[
+                  { value: 'all', label: '全部媒体库' },
+                  { value: 'selected', label: '仅限指定媒体库', disabled: uRoleId === 'admin' }
+                ]}
+                value={uAllowAllLibs ? 'all' : 'selected'}
+                onChange={(v) => setUAllowAllLibs(v === 'all')}
+                ariaLabel="媒体库访问授权范围"
+              />
             </div>
 
             {!uAllowAllLibs && uRoleId !== 'admin' && (
@@ -873,17 +859,18 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
           <div className="settings-fields-2col">
             <label>
-              同时在线设备上限（0 表示不限制）
+              设备数上限
               <input
                 type="number"
                 min={0}
                 max={100}
                 value={uMaxSessions}
+                placeholder="0 表示不限制"
                 onChange={(e) => setUMaxSessions(e.target.value)}
               />
             </label>
             <label>
-              账号有效期至（留空永久有效）
+              有效期至
               <div className="input-action-row">
                 <input
                   type="date"
@@ -944,10 +931,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
               />
             </label>
           </div>
-
-          {editingRole?.id === 'admin' && (
-            <div className="alert">超级管理员固定拥有系统全部权限，不可削减。</div>
-          )}
 
           <div>
             <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>Web 管理端权限</div>

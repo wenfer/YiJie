@@ -4,6 +4,7 @@ import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
+import SegmentedControl from '../components/SegmentedControl'
 
 export default function StrmPage() {
   const [tab, setTab] = useState<'tasks' | 'cache'>('tasks')
@@ -111,8 +112,7 @@ export default function StrmPage() {
 
   const deleteTask = async (t: any) => {
     const ok = await confirm({
-      title: `删除 strm 任务「${t.name}」`,
-      message: '不会删除已生成的本地 .strm 文件。',
+      title: `确认删除同步任务「${t.name}」？`,
       confirmLabel: '删除任务',
       destructive: true
     })
@@ -126,8 +126,7 @@ export default function StrmPage() {
 
   const clearCache = async () => {
     const ok = await confirm({
-      title: '清空直链缓存',
-      message: '清空后，下次播放将重新向对应存储插件请求播放直链。',
+      title: '确认清空所有直链缓存？',
       confirmLabel: '清空缓存',
       destructive: true
     })
@@ -143,14 +142,16 @@ export default function StrmPage() {
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>网盘与 strm</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="网盘视图">
-          <button type="button" role="tab" aria-selected={tab === 'tasks'} className={tab === 'tasks' ? 'active' : ''} onClick={() => setTab('tasks')}>
-            同步任务 ({tasks.length})
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'cache'} className={tab === 'cache' ? 'active' : ''} onClick={() => setTab('cache')}>
-            直链缓存 ({cache.length})
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'tasks', label: `同步任务 (${tasks.length})` },
+            { value: 'cache', label: `直链缓存 (${cache.length})` }
+          ]}
+          value={tab}
+          onChange={setTab}
+          ariaLabel="网盘视图"
+        />
         <div className="page-header-actions">
           <button type="button" onClick={load}>刷新</button>
           <button type="button" className="primary" onClick={openCreateModal}>+ 新建任务</button>
@@ -161,7 +162,6 @@ export default function StrmPage() {
       <div className="card">
         <div className="card-header">
           <h2>strm 任务列表</h2>
-          <span className="tag">{tasks.length} 个</span>
         </div>
         {tasks.length === 0 ? (
           <div className="empty-state">暂无同步任务</div>
@@ -213,10 +213,7 @@ export default function StrmPage() {
       {tab === 'cache' && (
       <div className="card">
         <div className="card-header">
-          <div className="row" style={{ gap: 8 }}>
-            <h2 style={{ margin: 0 }}>直链缓存</h2>
-            <span className="tag">{cache.length} 条</span>
-          </div>
+          <h2 style={{ margin: 0 }}>直链缓存</h2>
           {cache.length > 0 && (
             <button type="button" onClick={clearCache}>清空缓存</button>
           )}
@@ -239,7 +236,7 @@ export default function StrmPage() {
                   <tr key={c.cache_key}>
                     <td data-label="插件" className="col-nowrap">{c.plugin_id}</td>
                     <td data-label="文件 ID" className="col-path"><code>{c.file_id}</code></td>
-                    <td data-label="投递模式" className="col-nowrap">{c.mode}</td>
+                    <td data-label="投递模式" className="col-nowrap">{c.mode === 'proxy' ? '服务端代理' : c.mode === 'redirect' ? '302 重定向' : c.mode}</td>
                     <td data-label="直链地址" className="col-url"><code className="cell-ellipsis" title={c.url_masked || ''}>{c.url_masked || '-'}</code></td>
                     <td data-label="状态" className="col-nowrap"><span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>{c.status === 'valid' ? '有效' : '失效'}</span></td>
                     <td data-label="过期时间" className="col-nowrap">{c.expires_at}</td>
@@ -334,11 +331,11 @@ export default function StrmPage() {
           </label>
 
           <label>
-            定时调度（可选 Cron 表达式）
+            定时调度
             <input
               value={cronExpr}
               onChange={(e) => setCronExpr(e.target.value)}
-              placeholder="留空仅手动触发，如 */15 * * * * 或 @hourly"
+              placeholder="如 */15 * * * *（留空仅手动运行）"
             />
           </label>
 

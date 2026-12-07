@@ -150,7 +150,6 @@ function LoginScreen({ onAuthed }: { onAuthed: (u?: AdminUserInfo | null) => voi
   return (
     <div className="auth-wrap page-enter">
       <h1 className="auth-brand">YiJie</h1>
-      <p className="auth-sub">媒体管理 · 登录管理端</p>
       <div className="card">
         {err && <div className="alert err" role="alert">{err}</div>}
         <form onSubmit={doLogin}>
