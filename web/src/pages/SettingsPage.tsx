@@ -3,6 +3,15 @@ import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { taskStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
+import SegmentedControl from '../components/SegmentedControl'
+import SwitchCard from '../components/SwitchCard'
+import LoadingButton from '../components/LoadingButton'
+import { SkeletonCard } from '../components/Skeleton'
+
+function parseNumber(raw: string, fallback: number, float = false): number {
+  const n = float ? parseFloat(raw) : parseInt(raw, 10)
+  return Number.isFinite(n) ? n : fallback
+}
 
 export default function SettingsPage() {
   const [tab, setTab] = useState<'general' | 'backup' | 'ops'>('general')
@@ -90,10 +99,10 @@ export default function SettingsPage() {
           enable_preview_thumbnails: enableThumbs,
           enable_udp_discovery: enableUdpDiscovery,
           enable_quick_connect: enableQuickConnect,
-          played_threshold_pct: parseFloat(playedThresholdPct) || 90,
-          resume_min_pct: parseFloat(resumeMinPct) || 5,
-          direct_link_max_ttl_sec: parseInt(directLinkTTL, 10) || 3600,
-          plugin_timeout_sec: parseInt(pluginTimeoutSec, 10) || 10,
+          played_threshold_pct: parseNumber(playedThresholdPct, 90, true),
+          resume_min_pct: parseNumber(resumeMinPct, 5, true),
+          direct_link_max_ttl_sec: parseNumber(directLinkTTL, 3600),
+          plugin_timeout_sec: parseNumber(pluginTimeoutSec, 10),
           trusted_proxies: splitList(trustedProxiesText),
           allowed_lan_hosts: splitList(allowedLanHostsText),
           media_dirs: mediaDirs
@@ -245,7 +254,7 @@ export default function SettingsPage() {
     } catch (e: any) { toast.err(e.message) }
   }
 
-  if (!settings) return <div className="card">{err ? <div className="alert err">{err}</div> : '正在加载系统设置...'}</div>
+  if (!settings) return err ? <div className="card"><div className="alert err">{err}</div></div> : <SkeletonCard />
 
   const pendingCreds: any[] = preflightRep?.required_credentials ?? preflightRep?.pending_credentials ?? []
 
@@ -253,17 +262,17 @@ export default function SettingsPage() {
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>系统设置</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="系统设置模块">
-          <button type="button" role="tab" aria-selected={tab === 'general'} className={tab === 'general' ? 'active' : ''} onClick={() => setTab('general')}>
-            基础设置
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'backup'} className={tab === 'backup' ? 'active' : ''} onClick={() => setTab('backup')}>
-            备份与迁移
-          </button>
-          <button type="button" role="tab" aria-selected={tab === 'ops'} className={tab === 'ops' ? 'active' : ''} onClick={() => setTab('ops')}>
-            任务与日志
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'general', label: '基础设置' },
+            { value: 'backup', label: '备份与迁移' },
+            { value: 'ops', label: '任务与日志' }
+          ]}
+          value={tab}
+          onChange={setTab}
+          ariaLabel="系统设置模块"
+        />
       </div>
 
       {tab === 'general' && (
@@ -291,17 +300,11 @@ export default function SettingsPage() {
                     <option value="error">error</option>
                   </select>
                 </label>
-                <label className="toggle-card">
-                  <div>
-                    <div className="toggle-card-title">自动生成预览/章节图</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="switch-input"
-                    checked={enableThumbs}
-                    onChange={(e) => setEnableThumbs(e.target.checked)}
-                  />
-                </label>
+                <SwitchCard
+                  title="自动生成预览/章节图"
+                  checked={enableThumbs}
+                  onChange={setEnableThumbs}
+                />
               </div>
             </section>
 
@@ -330,14 +333,16 @@ export default function SettingsPage() {
               高级网络与播放参数
             </summary>
             <div className="form-grid" style={{ marginTop: 12 }}>
-              <label className="toggle-card">
-                <div><div className="toggle-card-title">局域网 UDP 发现 (7359)</div></div>
-                <input type="checkbox" className="switch-input" checked={enableUdpDiscovery} onChange={(e) => setEnableUdpDiscovery(e.target.checked)} />
-              </label>
-              <label className="toggle-card">
-                <div><div className="toggle-card-title">QuickConnect 快速连接</div></div>
-                <input type="checkbox" className="switch-input" checked={enableQuickConnect} onChange={(e) => setEnableQuickConnect(e.target.checked)} />
-              </label>
+              <SwitchCard
+                title="局域网 UDP 发现 (7359)"
+                checked={enableUdpDiscovery}
+                onChange={setEnableUdpDiscovery}
+              />
+              <SwitchCard
+                title="QuickConnect 快速连接"
+                checked={enableQuickConnect}
+                onChange={setEnableQuickConnect}
+              />
               <label>
                 已播完判定阈值 (%)
                 <input type="number" min={1} max={100} value={playedThresholdPct} onChange={(e) => setPlayedThresholdPct(e.target.value)} />
@@ -366,9 +371,9 @@ export default function SettingsPage() {
           </details>
 
           <div className="form-footer" style={{ justifyContent: 'flex-end' }}>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中...' : '保存设置'}
-            </button>
+            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中...">
+              保存设置
+            </LoadingButton>
           </div>
         </form>
         <DirPickerModal

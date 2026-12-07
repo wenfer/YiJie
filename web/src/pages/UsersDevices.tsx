@@ -4,6 +4,8 @@ import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { userRoleLabel } from '../lib/labels'
 import Modal from '../components/Modal'
+import SwitchCard from '../components/SwitchCard'
+import LoadingButton from '../components/LoadingButton'
 
 interface PermissionDef {
   key: string
@@ -81,7 +83,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
   const [uAllowAllLibs, setUAllowAllLibs] = useState(true)
   const [uLibIds, setULibIds] = useState<string[]>([])
   const [uCanDelete, setUCanDelete] = useState(false)
-  const [uMaxSessions, setUMaxSessions] = useState(0)
+  const [uMaxSessions, setUMaxSessions] = useState('0')
   const [uExpiresDate, setUExpiresDate] = useState('')
   const [uRemark, setURemark] = useState('')
   const [uSaving, setUSaving] = useState(false)
@@ -164,7 +166,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
     setUAllowAllLibs(true)
     setULibIds([])
     setUCanDelete(Boolean(defaultRole?.permissions.includes('media.delete')))
-    setUMaxSessions(0)
+    setUMaxSessions('0')
     setUExpiresDate('')
     setURemark('')
     setUModalErr('')
@@ -179,7 +181,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
     setUAllowAllLibs(u.role_id === 'admin' || u.role === 'admin' ? true : Boolean(u.allow_all_libraries))
     setULibIds(Array.isArray(u.allowed_library_ids) ? [...u.allowed_library_ids] : [])
     setUCanDelete(Boolean(u.can_delete))
-    setUMaxSessions(u.max_active_sessions || 0)
+    setUMaxSessions(String(u.max_active_sessions ?? 0))
     setUExpiresDate(toDateInputValue(u.expires_at))
     setURemark(u.remark || '')
     setUModalErr('')
@@ -207,6 +209,8 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
     setUSaving(true)
     const isAdminRole = uRoleId === 'admin'
     try {
+      const parsedMaxSessions = parseInt(uMaxSessions, 10)
+      const safeMaxSessions = Number.isFinite(parsedMaxSessions) && parsedMaxSessions >= 0 ? parsedMaxSessions : 0
       if (editingUser) {
         await api(`/api/v1/users/${editingUser.id}`, {
           method: 'PUT',
@@ -215,7 +219,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             allow_all_libraries: isAdminRole ? true : uAllowAllLibs,
             allowed_library_ids: isAdminRole || uAllowAllLibs ? [] : uLibIds,
             can_delete: isAdminRole ? true : uCanDelete,
-            max_active_sessions: Math.max(0, Number(uMaxSessions) || 0),
+            max_active_sessions: safeMaxSessions,
             expires_at: uExpiresDate.trim(),
             remark: uRemark.trim()
           })
@@ -231,7 +235,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             allow_all_libraries: isAdminRole ? true : uAllowAllLibs,
             allowed_library_ids: isAdminRole || uAllowAllLibs ? [] : uLibIds,
             can_delete: isAdminRole ? true : uCanDelete,
-            max_active_sessions: Math.max(0, Number(uMaxSessions) || 0),
+            max_active_sessions: safeMaxSessions,
             expires_at: uExpiresDate.trim(),
             remark: uRemark.trim()
           })
@@ -875,7 +879,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                 min={0}
                 max={100}
                 value={uMaxSessions}
-                onChange={(e) => setUMaxSessions(Number(e.target.value))}
+                onChange={(e) => setUMaxSessions(e.target.value)}
               />
             </label>
             <label>
@@ -893,22 +897,19 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             </label>
           </div>
 
-          <label className="toggle-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px' }}>
-            <span>允许在客户端删除媒体文件与目录</span>
-            <input
-              type="checkbox"
-              className="switch-input"
-              checked={uRoleId === 'admin' ? true : uCanDelete}
-              disabled={uRoleId === 'admin'}
-              onChange={(e) => setUCanDelete(e.target.checked)}
-            />
-          </label>
+          <SwitchCard
+            compact
+            title="允许在客户端删除媒体文件与目录"
+            checked={uRoleId === 'admin' ? true : uCanDelete}
+            disabled={uRoleId === 'admin'}
+            onChange={setUCanDelete}
+          />
 
           <div className="modal-footer">
             <button type="button" onClick={() => setUserModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={uSaving}>
-              {uSaving ? '保存中...' : (editingUser ? '保存授权配置' : '确认创建')}
-            </button>
+            <LoadingButton type="submit" className="primary" loading={uSaving} loadingText="保存中...">
+              {editingUser ? '保存授权配置' : '确认创建'}
+            </LoadingButton>
           </div>
         </form>
       </Modal>

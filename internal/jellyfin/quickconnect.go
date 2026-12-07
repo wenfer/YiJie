@@ -211,7 +211,7 @@ func (s *Server) handleQuickConnectAuthorize(w http.ResponseWriter, r *http.Requ
 			targetUserID = strings.TrimSpace(req.UserID)
 		}
 	}
-	if targetUserID == "" || sess.User.Role != auth.RoleAdmin {
+	if targetUserID == "" || !sess.User.IsAdmin() {
 		targetUserID = sess.User.ID
 	}
 	if err := s.qc.authorize(code, targetUserID); err != nil {

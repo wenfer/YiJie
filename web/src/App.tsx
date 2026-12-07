@@ -75,6 +75,41 @@ class AppErrorBoundary extends React.Component<
   }
 }
 
+class PageErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null }
+
+  static getDerivedStateFromError(error: Error) {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="card">
+          <h2 style={{ marginTop: 0 }}>页面渲染异常</h2>
+          <div className="alert err">{this.state.error.message || '当前视图发生未知错误'}</div>
+          <div className="row" style={{ gap: 8 }}>
+            <button
+              type="button"
+              className="primary"
+              onClick={() => this.setState({ error: null })}
+            >
+              重试
+            </button>
+            <button type="button" onClick={() => window.location.reload()}>
+              刷新页面
+            </button>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
 const SetupWizard = lazyWithRetry(() => import('./pages/SetupWizard'))
 const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'))
 const Libraries = lazyWithRetry(() => import('./pages/Libraries'))
@@ -311,32 +346,34 @@ function Shell() {
 
         <main className="main">
           <div key={nav} className="page-enter">
-            <Suspense fallback={<SkeletonCard />}>
-              {nav === 'dashboard' && <Dashboard />}
-              {nav === 'libraries' && (
-                <Libraries
-                  onSelectItem={(id: string) => {
-                    navigate('detail', id)
-                  }}
-                  onNavigate={navigate}
-                  initialBrowseState={librariesBrowseRef.current}
-                  resetNonce={librariesResetNonce}
-                  onBrowseStateChange={handleBrowseStateChange}
-                />
-              )}
-              {nav === 'detail' && (
-                <MediaDetail itemId={detailItemId} onBack={backFromDetail} />
-              )}
-              {nav === 'organize' && <WatchOrganize />}
-              {nav === 'scraper' && <ScraperConfig />}
-              {nav === 'strm' && <StrmPage />}
-              {nav === 'livetv' && <LiveTVPage />}
-              {nav === 'plugins' && <PluginsPage />}
-              {nav === 'playback' && <PlaybackProbe />}
-              {nav === 'users' && <UsersDevices currentUserId={currentUser?.id} />}
-              {nav === 'settings' && <SettingsPage />}
-              {nav === 'more' && <MorePage currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />}
-            </Suspense>
+            <PageErrorBoundary key={nav}>
+              <Suspense fallback={<SkeletonCard />}>
+                {nav === 'dashboard' && <Dashboard />}
+                {nav === 'libraries' && (
+                  <Libraries
+                    onSelectItem={(id: string) => {
+                      navigate('detail', id)
+                    }}
+                    onNavigate={navigate}
+                    initialBrowseState={librariesBrowseRef.current}
+                    resetNonce={librariesResetNonce}
+                    onBrowseStateChange={handleBrowseStateChange}
+                  />
+                )}
+                {nav === 'detail' && (
+                  <MediaDetail itemId={detailItemId} onBack={backFromDetail} />
+                )}
+                {nav === 'organize' && <WatchOrganize />}
+                {nav === 'scraper' && <ScraperConfig />}
+                {nav === 'strm' && <StrmPage />}
+                {nav === 'livetv' && <LiveTVPage />}
+                {nav === 'plugins' && <PluginsPage />}
+                {nav === 'playback' && <PlaybackProbe />}
+                {nav === 'users' && <UsersDevices currentUserId={currentUser?.id} />}
+                {nav === 'settings' && <SettingsPage />}
+                {nav === 'more' && <MorePage currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />}
+              </Suspense>
+            </PageErrorBoundary>
           </div>
         </main>
       </div>

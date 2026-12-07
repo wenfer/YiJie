@@ -10,7 +10,9 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -789,12 +791,9 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request, params 
 			}
 		}
 		if filePath == "" && s.livetv != nil {
-			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && ch.LogoURL != "" {
-				lowerLogo := strings.ToLower(ch.LogoURL)
-				if strings.HasPrefix(lowerLogo, "http://") || strings.HasPrefix(lowerLogo, "https://") {
-					http.Redirect(w, r, ch.LogoURL, http.StatusFound)
-					return
-				}
+			if ch, chErr := s.livetv.GetChannel(r.Context(), itemID); chErr == nil && isSafePublicImageRedirect(ch.LogoURL) {
+				http.Redirect(w, r, strings.TrimSpace(ch.LogoURL), http.StatusFound)
+				return
 			}
 		}
 		if filePath == "" {
@@ -1124,4 +1123,32 @@ func parseIntDefault(s string, def int) int {
 		return def
 	}
 	return v
+}
+
+func isSafePublicImageRedirect(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	sc := strings.ToLower(u.Scheme)
+	if (sc != "http" && sc != "https") || u.Host == "" {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
+		h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
+		return false
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
+		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+			return false
+		}
+		if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+			return false
+		}
+	}
+	return true
 }

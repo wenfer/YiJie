@@ -55,10 +55,11 @@ type SessionRequest struct {
 	VideoBitrate        int64  // resolved target video bps
 	AudioBitrate        int64  // resolved target audio bps
 	StartTicks          int64  // Jellyfin ticks (10,000,000 ticks/sec)
-	SubtitleFile        string // external text subtitle path for burn-in (D25)
-	SubtitleStreamIndex int    // embedded subtitle stream index (<0 if none)
-	SubtitleCodec       string // e.g., srt, ass, vtt, pgssub, dvd_subtitle
-	SubtitleMethod      string // "Encode" to burn in
+	SubtitleFile          string // external text subtitle path for burn-in (D25)
+	SubtitleStreamIndex   int    // embedded subtitle stream index (<0 if none)
+	SubtitleRelativeIndex int    // 0-based subtitle-relative index for ffmpeg subtitles=:si= (-1 if unset)
+	SubtitleCodec         string // e.g., srt, ass, vtt, pgssub, dvd_subtitle
+	SubtitleMethod        string // "Encode" to burn in
 	VideoCodec          string // "" / "h264" (default HLS) or "av1" (D52 fMP4 experimental)
 	DynamicRange        string // "" / "SDR", "HDR10", "DOVI_P5", "DOVI_P8" (D52 tone-mapping)
 	ForceBackend        string // optional explicit backend override
@@ -94,18 +95,28 @@ type SessionInfo struct {
 }
 
 type activeSession struct {
-	info          SessionInfo
-	mu            sync.Mutex
-	cmd           *exec.Cmd
-	pid           int
-	doneCh        chan struct{}
-	stopMonCh     chan struct{}
-	waitErr       error
-	stopped       bool
-	throttled     bool
-	throttleSecs  int
-	lastServedSeg int
-	lastAcc       time.Time
+	info                SessionInfo
+	subtitleFile        string
+	subtitleStreamIndex int
+	subtitleCodec       string
+	mu                  sync.Mutex
+	cmd                 *exec.Cmd
+	pid                 int
+	doneCh              chan struct{}
+	stopMonCh           chan struct{}
+	waitErr             error
+	stopped             bool
+	throttled           bool
+	throttleSecs        int
+	lastServedSeg       int
+	lastAcc             time.Time
+}
+
+func (s *activeSession) getStatus() string {
+	s.mu.Lock()
+	st := s.info.Status
+	s.mu.Unlock()
+	return st
 }
 
 // Manager orchestrates bounded ffmpeg HLS transcode processes, staged hardware->software fallback, and cleanup (D22/D24/D25).
@@ -142,7 +153,7 @@ func (m *Manager) ActiveCount() int {
 	defer m.mu.Unlock()
 	n := 0
 	for _, s := range m.sessions {
-		if s.info.Status == "running" {
+		if s.getStatus() == "running" {
 			n++
 		}
 	}
@@ -212,20 +223,27 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 	// Reuse matching active session or stop superseded session on Seek / ABR variant switch.
 	m.mu.Lock()
 	for id, s := range m.sessions {
-		if s.info.PlaySessionID == req.PlaySessionID && s.info.ItemID == req.ItemID && s.info.Status == "running" {
-			if s.info.StartTicks == req.StartTicks &&
-				s.info.Format == req.Format &&
-				s.info.Bitrate == req.MaxBitrate &&
-				s.info.TargetWidth == req.TargetWidth &&
-				s.info.TargetHeight == req.TargetHeight &&
-				s.info.SubtitleMethod == req.SubtitleMethod {
-				s.mu.Lock()
-				s.lastAcc = time.Now().UTC()
-				info := s.info
-				s.mu.Unlock()
-				m.mu.Unlock()
-				return info, nil
-			}
+		s.mu.Lock()
+		matchBase := s.info.PlaySessionID == req.PlaySessionID && s.info.ItemID == req.ItemID && (s.info.Status == "running" || s.info.Status == "completed")
+		matchParams := matchBase &&
+			s.info.StartTicks == req.StartTicks &&
+			s.info.Format == req.Format &&
+			s.info.Bitrate == req.MaxBitrate &&
+			s.info.TargetWidth == req.TargetWidth &&
+			s.info.TargetHeight == req.TargetHeight &&
+			s.info.SubtitleMethod == req.SubtitleMethod &&
+			s.subtitleFile == req.SubtitleFile &&
+			s.subtitleStreamIndex == req.SubtitleStreamIndex &&
+			s.subtitleCodec == req.SubtitleCodec
+		if matchParams {
+			s.lastAcc = time.Now().UTC()
+			info := s.info
+			s.mu.Unlock()
+			m.mu.Unlock()
+			return info, nil
+		}
+		s.mu.Unlock()
+		if matchBase {
 			// Seek or parameter change: tear down old session first cleanly so we don't leak processes or exhaust concurrency quota.
 			delete(m.sessions, id)
 			m.mu.Unlock()
@@ -241,7 +259,7 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 	}
 	runningCnt := 0
 	for _, s := range m.sessions {
-		if s.info.Status == "running" {
+		if s.getStatus() == "running" {
 			runningCnt++
 		}
 	}
@@ -383,6 +401,9 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 	}
 
 	as := &activeSession{
+		subtitleFile:        req.SubtitleFile,
+		subtitleStreamIndex: req.SubtitleStreamIndex,
+		subtitleCodec:       req.SubtitleCodec,
 		info: SessionInfo{
 			ID:               sessID,
 			PlaySessionID:    req.PlaySessionID,
@@ -421,6 +442,8 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		if !as.stopped && as.info.Status == "running" {
 			if as.waitErr != nil {
 				as.info.Status = "failed"
+			} else {
+				as.info.Status = "completed"
 			}
 		}
 		as.mu.Unlock()
@@ -523,8 +546,12 @@ func (m *Manager) ResolveSegmentPath(transcodeID, filename string) (string, erro
 	if segIdx, ok := parseSegmentIndex(cleanName); ok && segIdx > s.lastServedSeg {
 		s.lastServedSeg = segIdx
 	}
-	m.evaluateThrottleLocked(s)
 	tempDir := s.info.TempDir
+	s.mu.Unlock()
+
+	maxGen := highestGeneratedSegment(tempDir)
+	s.mu.Lock()
+	m.evaluateThrottleWithMaxGenLocked(s, maxGen)
 	s.mu.Unlock()
 
 	return filepath.Join(tempDir, cleanName), nil
@@ -562,7 +589,7 @@ func highestGeneratedSegment(dir string) int {
 }
 
 func (m *Manager) runThrottleLoop(s *activeSession) {
-	ticker := time.NewTicker(50 * time.Millisecond)
+	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -572,13 +599,23 @@ func (m *Manager) runThrottleLoop(s *activeSession) {
 			return
 		case <-ticker.C:
 			s.mu.Lock()
-			m.evaluateThrottleLocked(s)
+			if s.stopped || s.pid <= 0 || s.throttleSecs <= 0 {
+				s.mu.Unlock()
+				continue
+			}
+			tempDir := s.info.TempDir
+			s.mu.Unlock()
+
+			maxGen := highestGeneratedSegment(tempDir)
+
+			s.mu.Lock()
+			m.evaluateThrottleWithMaxGenLocked(s, maxGen)
 			s.mu.Unlock()
 		}
 	}
 }
 
-func (m *Manager) evaluateThrottleLocked(s *activeSession) {
+func (m *Manager) evaluateThrottleWithMaxGenLocked(s *activeSession, maxGen int) {
 	if s.stopped || s.pid <= 0 || s.throttleSecs <= 0 {
 		return
 	}
@@ -587,8 +624,6 @@ func (m *Manager) evaluateThrottleLocked(s *activeSession) {
 		return
 	default:
 	}
-
-	maxGen := highestGeneratedSegment(s.info.TempDir)
 	if maxGen < 0 {
 		return
 	}
@@ -639,9 +674,20 @@ func (m *Manager) StopSession(transcodeID string) bool {
 
 // StopByPlaySessionOrDevice handles DELETE /Videos/ActiveEncodings (FR-51), stopping matching processes and cleaning temp files.
 func (m *Manager) StopByPlaySessionOrDevice(playSessionID, deviceID string) int {
+	return m.StopByPlaySessionOrDeviceForUser("", true, playSessionID, deviceID)
+}
+
+// StopByPlaySessionOrDeviceForUser enforces session ownership for non-admin users when stopping active transcodes.
+func (m *Manager) StopByPlaySessionOrDeviceForUser(userID string, isAdmin bool, playSessionID, deviceID string) int {
+	if !isAdmin && playSessionID == "" && deviceID == "" {
+		return 0
+	}
 	m.mu.Lock()
 	var targets []*activeSession
 	for id, s := range m.sessions {
+		if !isAdmin && (userID == "" || s.info.UserID != userID) {
+			continue
+		}
 		if (playSessionID != "" && s.info.PlaySessionID == playSessionID) ||
 			(deviceID != "" && s.info.DeviceID == deviceID) ||
 			(playSessionID == "" && deviceID == "") {
@@ -886,7 +932,7 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	args := []string{ffPath, "-y", "-hide_banner", "-loglevel", "error"}
 
 	device := strings.TrimSpace(c.TranscodeDevice)
-	if device == "" {
+	if device == "" || config.ValidateTranscodeDevice(device) != nil {
 		device = "/dev/dri/renderD128"
 	}
 	dynRange := normalizeDynamicRange(req.DynamicRange)
@@ -926,7 +972,11 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	if burnInText {
 		vfParts = append(vfParts, "subtitles="+escapeFFmpegFilterPath(req.SubtitleFile))
 	} else if burnInEmbeddedText {
-		vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(req.InputPath), req.SubtitleStreamIndex))
+		si := req.SubtitleStreamIndex
+		if req.SubtitleRelativeIndex >= 0 {
+			si = req.SubtitleRelativeIndex
+		}
+		vfParts = append(vfParts, fmt.Sprintf("subtitles=%s:si=%d", escapeFFmpegFilterPath(req.InputPath), si))
 	}
 
 	needsScale := req.TargetWidth > 0 && req.TargetHeight > 0 &&
@@ -1010,8 +1060,8 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		args = append(args, "-map", "0:v:0", "-map", "0:a:0?")
 	}
 
-	preset := strings.TrimSpace(c.TranscodePreset)
-	if preset == "" {
+	preset := strings.ToLower(strings.TrimSpace(c.TranscodePreset))
+	if preset == "" || config.ValidateTranscodePreset(preset) != nil {
 		preset = "veryfast"
 	}
 	wantAV1 := strings.EqualFold(strings.TrimSpace(req.VideoCodec), "av1") && c.EnableExperimentalHWBackends
@@ -1121,12 +1171,22 @@ func isBitmapSubtitleCodec(codec string) bool {
 	return c == "pgssub" || c == "hdmv_pgs_subtitle" || c == "dvd_subtitle" || c == "dvdsub" || c == "dvbsub" || c == "dvb_subtitle"
 }
 
+var ffmpegFilterEscaper = strings.NewReplacer(
+	"\r", "",
+	"\n", "",
+	"\x00", "",
+	`\`, `\\`,
+	`:`, `\:`,
+	`'`, `\'`,
+	`,`, `\,`,
+	`[`, `\[`,
+	`]`, `\]`,
+	`;`, `\;`,
+)
+
 func escapeFFmpegFilterPath(p string) string {
-	// Escape characters significant to Linux ffmpeg filtergraph option parsing (colons, quotes, backslashes).
-	r := strings.ReplaceAll(p, `\`, `\\`)
-	r = strings.ReplaceAll(r, `:`, `\:`)
-	r = strings.ReplaceAll(r, `'`, `\'`)
-	return "'" + r + "'"
+	// Escape filtergraph metacharacters without single-quote wrapping (FFmpeg av_get_token treats \' literally inside '...').
+	return ffmpegFilterEscaper.Replace(p)
 }
 
 func clipMsg(s string) string {

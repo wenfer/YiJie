@@ -23,6 +23,8 @@
   --glass-fill-solid: var(--surface);
   --glass-border: rgba(60, 60, 67, 0.14);
   --glass-hairline: rgba(60, 60, 67, 0.14);
+  --border-hover: rgba(60, 60, 67, 0.22);
+  --shimmer-highlight: rgba(255, 255, 255, 0.55);
   --surface-muted: rgba(120, 120, 128, 0.08);
   --media-thumb-bg: rgba(120, 120, 128, 0.12);
   --scrollbar-thumb: rgba(60, 60, 67, 0.28);
@@ -79,7 +81,7 @@
   --z-topbar: 40;
   --z-tabbar: 40;
   --z-sidebar: 50;
-  --z-toast: 90;
+  --z-toast: 1100;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -90,6 +92,8 @@
     --surface-translucent: rgba(28, 28, 30, 0.82);
     --glass-border: rgba(235, 235, 245, 0.16);
     --glass-hairline: rgba(235, 235, 245, 0.16);
+    --border-hover: rgba(235, 235, 245, 0.28);
+    --shimmer-highlight: rgba(255, 255, 255, 0.10);
     --surface-muted: rgba(118, 118, 128, 0.24);
     --media-thumb-bg: rgba(255, 255, 255, 0.08);
     --scrollbar-thumb: rgba(235, 235, 245, 0.30);
@@ -126,6 +130,8 @@
     --surface-translucent: light-dark(rgba(255, 255, 255, 0.82), rgba(28, 28, 30, 0.82));
     --glass-border: light-dark(rgba(60, 60, 67, 0.14), rgba(235, 235, 245, 0.16));
     --glass-hairline: light-dark(rgba(60, 60, 67, 0.14), rgba(235, 235, 245, 0.16));
+    --border-hover: light-dark(rgba(60, 60, 67, 0.22), rgba(235, 235, 245, 0.28));
+    --shimmer-highlight: light-dark(rgba(255, 255, 255, 0.55), rgba(255, 255, 255, 0.10));
     --surface-muted: light-dark(rgba(120, 120, 128, 0.08), rgba(118, 118, 128, 0.24));
     --media-thumb-bg: light-dark(rgba(120, 120, 128, 0.12), rgba(255, 255, 255, 0.08));
     --scrollbar-thumb: light-dark(rgba(60, 60, 67, 0.28), rgba(235, 235, 245, 0.30));

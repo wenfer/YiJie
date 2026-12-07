@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api } from '../lib/api'
+import { api, isAbortError } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { mediaTypeLabel, scanStatusLabel, scrapeStatusLabel } from '../lib/labels'
@@ -7,6 +7,9 @@ import type { NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
+import SegmentedControl from '../components/SegmentedControl'
+import Pagination from '../components/Pagination'
+import LoadingButton from '../components/LoadingButton'
 import { IconLibrary } from '../components/icons'
 
 export interface LibrariesBrowseState {
@@ -39,20 +42,6 @@ function libraryCoverUrl(lib: any): string {
   return `/Items/${lib.id}/Images/Primary?maxWidth=720${tag}`
 }
 
-function buildPageList(current: number, total: number): Array<number | 'ellipsis'> {
-  if (total <= 7) {
-    return Array.from({ length: total }, (_, i) => i + 1)
-  }
-  const pages: Array<number | 'ellipsis'> = [1]
-  const start = Math.max(2, current - 1)
-  const end = Math.min(total - 1, current + 1)
-  if (start > 2) pages.push('ellipsis')
-  for (let p = start; p <= end; p++) pages.push(p)
-  if (end < total - 1) pages.push('ellipsis')
-  pages.push(total)
-  return pages
-}
-
 function scanIntervalLabel(mins?: number): string {
   if (!mins) return '手动扫描'
   if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
@@ -72,7 +61,6 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   const [totalItems, setTotalItems] = useState(0)
   const [page, setPage] = useState(initialBrowseState?.page || 1)
   const [pageSize, setPageSize] = useState(initialBrowseState?.pageSize || 24)
-  const [jumpInput, setJumpInput] = useState('')
 
   const [search, setSearch] = useState(initialBrowseState?.search || '')
   const [searchApplied, setSearchApplied] = useState(initialBrowseState?.searchApplied || '')
@@ -89,6 +77,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   const [coverFile, setCoverFile] = useState<File | null>(null)
   const [coverObjectUrl, setCoverObjectUrl] = useState('')
   const [removeCover, setRemoveCover] = useState(false)
+  const [generatingCover, setGeneratingCover] = useState(false)
   const [saving, setSaving] = useState(false)
   const [modalErr, setModalErr] = useState('')
   const coverInputRef = useRef<HTMLInputElement | null>(null)
@@ -98,6 +87,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   const [scrapeTasks, setScrapeTasks] = useState<Record<string, { message: string }>>({})
   const prevScrapingIdsRef = useRef<string[]>([])
   const scanPollBusyRef = useRef(false)
+  const itemsAbortRef = useRef<AbortController | null>(null)
   const libsSnapshotRef = useRef<any[]>([])
   const browseParamsRef = useRef({ viewMode, page, pageSize, libFilter, onlyMissing, searchApplied })
   browseParamsRef.current = { viewMode, page, pageSize, libFilter, onlyMissing, searchApplied }
@@ -145,13 +135,18 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
     nextSearch = searchApplied,
     silent = false
   ) => {
+    itemsAbortRef.current?.abort()
+    const controller = new AbortController()
+    itemsAbortRef.current = controller
     if (!silent) setItemsLoading(true)
     try {
       const safePage = Math.max(1, nextPage)
       const off = (safePage - 1) * nextSize
       const itRes = await api(
-        `/api/v1/items?paged=1&limit=${nextSize}&offset=${off}&library_id=${encodeURIComponent(nextLib)}&missing=${nextMissing ? '1' : ''}&q=${encodeURIComponent(nextSearch)}`
+        `/api/v1/items?paged=1&limit=${nextSize}&offset=${off}&library_id=${encodeURIComponent(nextLib)}&missing=${nextMissing ? '1' : ''}&q=${encodeURIComponent(nextSearch)}`,
+        { signal: controller.signal }
       )
+      if (controller.signal.aborted) return
       if (Array.isArray(itRes)) {
         setItems(itRes)
         setTotalItems(itRes.length)
@@ -160,11 +155,16 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
         setTotalItems(itRes?.total ?? 0)
       }
     } catch (e: any) {
+      if (isAbortError(e)) return
       if (!silent) toast.err(e.message)
     } finally {
-      if (!silent) setItemsLoading(false)
+      if (!silent && itemsAbortRef.current === controller) setItemsLoading(false)
     }
   }
+
+  useEffect(() => {
+    return () => itemsAbortRef.current?.abort()
+  }, [])
 
   useEffect(() => {
     if (!resetNonce) return
@@ -296,7 +296,6 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   const openLibraryItems = (libraryId = '') => {
     setLibFilter(libraryId)
     setPage(1)
-    setJumpInput('')
     if (viewMode === 'items') {
       loadItems(1, pageSize, libraryId, onlyMissing, searchApplied)
     } else {
@@ -355,6 +354,37 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
     setModalErr('')
     setCoverFile(f)
     setRemoveCover(false)
+  }
+
+  const generateAutoCover = async () => {
+    if (!editingLib?.id || generatingCover) return
+    setGeneratingCover(true)
+    setModalErr('')
+    try {
+      const res = await api<{ cover_tag?: string; cover_auto?: boolean }>(
+        `/api/v1/libraries/${editingLib.id}/cover/generate`,
+        { method: 'POST' }
+      )
+      setCoverFile(null)
+      setRemoveCover(false)
+      if (coverInputRef.current) coverInputRef.current.value = ''
+      setEditingLib((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              has_cover: true,
+              cover_auto: res?.cover_auto ?? true,
+              cover_tag: res?.cover_tag || prev.cover_tag,
+            }
+          : prev
+      )
+      toast.ok('已根据库内海报自动生成封面')
+      await loadLibraries(true)
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setGeneratingCover(false)
+    }
   }
 
   const saveLib = async (e: React.FormEvent) => {
@@ -473,15 +503,11 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
 
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize))
   const safePage = Math.min(page, totalPages)
-  const pageNumbers = useMemo(() => buildPageList(safePage, totalPages), [safePage, totalPages])
-  const startIdx = totalItems === 0 ? 0 : (safePage - 1) * pageSize + 1
-  const endIdx = Math.min(totalItems, safePage * pageSize)
   const activeLib = useMemo(() => libs.find((l) => l.id === libFilter) || null, [libs, libFilter])
 
   const goToPage = (targetPage: number) => {
     const clamped = Math.min(Math.max(1, targetPage), totalPages)
     setPage(clamped)
-    setJumpInput('')
     loadItems(clamped, pageSize, libFilter, onlyMissing, searchApplied)
   }
 
@@ -492,26 +518,19 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>媒体库</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="视图切换">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'libraries'}
-            className={viewMode === 'libraries' ? 'active' : ''}
-            onClick={() => setViewMode('libraries')}
-          >
-            媒体库 ({libs.length})
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={viewMode === 'items'}
-            className={viewMode === 'items' ? 'active' : ''}
-            onClick={() => openLibraryItems(libFilter)}
-          >
-            媒体列表
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'libraries', label: `媒体库 (${libs.length})` },
+            { value: 'items', label: '媒体列表' }
+          ]}
+          value={viewMode}
+          onChange={(nextMode) => {
+            if (nextMode === 'items') openLibraryItems(libFilter)
+            else setViewMode('libraries')
+          }}
+          ariaLabel="视图切换"
+        />
         <div className="page-header-actions">
           <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
         </div>
@@ -858,87 +877,13 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                 </div>
               )}
 
-              {totalItems > 0 && (
-                <div className="pagination-bar">
-                  <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
-                    显示第 {startIdx}–{endIdx} 条，共 {totalItems} 条（第 {safePage} / {totalPages} 页）
-                  </span>
-                  <div className="pagination-pages">
-                    <button
-                      type="button"
-                      className="pagination-page-btn"
-                      disabled={safePage <= 1}
-                      onClick={() => goToPage(1)}
-                    >
-                      首页
-                    </button>
-                    <button
-                      type="button"
-                      className="pagination-page-btn"
-                      disabled={safePage <= 1}
-                      onClick={() => goToPage(safePage - 1)}
-                    >
-                      上一页
-                    </button>
-                    {pageNumbers.map((token, idx) =>
-                      token === 'ellipsis' ? (
-                        <span key={`e-${idx}`} className="pagination-ellipsis">…</span>
-                      ) : (
-                        <button
-                          key={token}
-                          type="button"
-                          className={`pagination-page-btn${token === safePage ? ' active' : ''}`}
-                          aria-current={token === safePage ? 'page' : undefined}
-                          onClick={() => goToPage(token)}
-                        >
-                          {token}
-                        </button>
-                      )
-                    )}
-                    <button
-                      type="button"
-                      className="pagination-page-btn"
-                      disabled={safePage >= totalPages}
-                      onClick={() => goToPage(safePage + 1)}
-                    >
-                      下一页
-                    </button>
-                    <button
-                      type="button"
-                      className="pagination-page-btn"
-                      disabled={safePage >= totalPages}
-                      onClick={() => goToPage(totalPages)}
-                    >
-                      末页
-                    </button>
-                    {totalPages > 1 && (
-                      <form
-                        className="pagination-jump"
-                        onSubmit={(e) => {
-                          e.preventDefault()
-                          const parsed = parseInt(jumpInput, 10)
-                          if (!Number.isNaN(parsed) && parsed >= 1) {
-                            goToPage(parsed)
-                          }
-                        }}
-                      >
-                        <span>跳至</span>
-                        <input
-                          type="number"
-                          min={1}
-                          max={totalPages}
-                          value={jumpInput}
-                          onChange={(e) => setJumpInput(e.target.value)}
-                          placeholder={String(safePage)}
-                          aria-label="跳转页码"
-                        />
-                        <span>页</span>
-                        <button type="submit">跳转</button>
-                      </form>
-                    )}
-                  </div>
-                </div>
-              )}
+              <Pagination
+                page={safePage}
+                totalPages={totalPages}
+                totalItems={totalItems}
+                pageSize={pageSize}
+                onPageChange={goToPage}
+              />
             </>
           )}
         </div>
@@ -991,9 +936,16 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
           </div>
 
           <div>
-            <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
-              媒体库封面
-            </span>
+            <div className="row" style={{ gap: 8, marginBottom: 2 }}>
+              <span style={{ fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
+                媒体库封面
+              </span>
+              {editingLib && hasModalCover && !coverFile && (
+                <span className={`tag ${editingLib.cover_auto ? '' : 'ok'}`}>
+                  {editingLib.cover_auto ? '自动拼贴' : '自定义'}
+                </span>
+              )}
+            </div>
             <div className="library-cover-editor">
               <div className="library-cover-preview">
                 {hasModalCover ? (
@@ -1003,7 +955,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                 )}
               </div>
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 200px' }}>
-                <div className="row">
+                <div className="row" style={{ flexWrap: 'wrap' }}>
                   <input
                     ref={coverInputRef}
                     type="file"
@@ -1014,6 +966,17 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                   <button type="button" onClick={() => coverInputRef.current?.click()}>
                     {hasModalCover ? '更换封面' : '选择封面图片'}
                   </button>
+                  {editingLib && (
+                    <LoadingButton
+                      type="button"
+                      className="tinted"
+                      loading={generatingCover}
+                      loadingText="生成中..."
+                      onClick={generateAutoCover}
+                    >
+                      {hasModalCover ? '重新生成封面' : '自动生成封面'}
+                    </LoadingButton>
+                  )}
                   {hasModalCover && (
                     <button
                       type="button"
@@ -1029,7 +992,7 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                   )}
                 </div>
                 <span className="field-hint">
-                  JPG / PNG / WebP / GIF，最大 10MB，建议 16:9
+                  JPG / PNG / WebP / GIF，最大 10MB；未设置自定义封面时，扫描或刮削后将自动拼贴库内海报生成 16:9 封面。
                 </span>
               </div>
             </div>

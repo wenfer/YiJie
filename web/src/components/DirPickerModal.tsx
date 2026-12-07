@@ -77,9 +77,10 @@ export default function DirPickerModal({
 
   useEffect(() => {
     if (!open) return
+    setShowHidden(false)
     const start = initialPath.trim() || '/'
-    loadDir(start, showHidden, start !== '/').catch(() => {})
-  }, [open, pluginId])
+    loadDir(start, false, start !== '/').catch(() => {})
+  }, [open, pluginId, initialPath, mode])
 
   return (
     <Modal
@@ -97,7 +98,6 @@ export default function DirPickerModal({
               type="button"
               onClick={() => loadDir(r)}
               style={{
-                minHeight: 30,
                 padding: '4px 10px',
                 fontSize: 12,
                 borderColor: currentPath === r ? 'var(--primary)' : undefined,

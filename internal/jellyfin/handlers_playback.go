@@ -575,7 +575,7 @@ func (s *Server) handleHLSMasterPlaylist(w http.ResponseWriter, r *http.Request,
 		if sm := strings.TrimSpace(q.Get("SubtitleMethod")); sm != "" {
 			vp.Set("SubtitleMethod", sm)
 		}
-		if tok := auth.ExtractJellyfinToken(r); tok != "" && q.Get("api_key") != "" {
+		if tok := auth.ExtractJellyfinToken(r); tok != "" && (q.Get("api_key") != "" || q.Get("ApiKey") != "") {
 			vp.Set("api_key", tok)
 		}
 		fmt.Fprintf(&b, "#EXT-X-STREAM-INF:BANDWIDTH=%d,AVERAGE-BANDWIDTH=%d,RESOLUTION=%dx%d,CODECS=\"avc1.640028,mp4a.40.2\"\n",
@@ -680,6 +680,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 	}
 	startTicks, _ := strconv.ParseInt(q.Get("StartTimeTicks"), 10, 64)
 	subIdx := -1
+	subRelIdx := -1
 	subFile := ""
 	subCodec := ""
 	subMethod := strings.TrimSpace(q.Get("SubtitleMethod"))
@@ -696,28 +697,29 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 			subCodec = cd
 		}
 	} else if subMethod == "Encode" && subIdx >= 0 {
-		subCodec = probe.ProbeSubtitleCodec(r.Context(), c.FFprobePath, inputPath, subIdx)
+		subCodec, subRelIdx = probe.ProbeEmbeddedSubtitle(r.Context(), c.FFprobePath, inputPath, subIdx)
 	}
 
 	info, err := s.transcode.StartOrReuse(r.Context(), transcode.SessionRequest{
-		PlaySessionID:       q.Get("PlaySessionId"),
-		UserID:              sess.User.ID,
-		DeviceID:            sess.Client.DeviceID,
-		ItemID:              itemID,
-		MediaSourceID:       src.id,
-		InputPath:           inputPath,
-		Format:              q.Get("Container"),
-		MaxBitrate:          maxBitrate,
-		SourceWidth:         src.width,
-		SourceHeight:        src.height,
-		SourceBitrate:       src.bitrate,
-		MaxWidth:            maxWidth,
-		MaxHeight:           maxHeight,
-		StartTicks:          startTicks,
-		SubtitleFile:        subFile,
-		SubtitleStreamIndex: subIdx,
-		SubtitleCodec:       subCodec,
-		SubtitleMethod:      subMethod,
+		PlaySessionID:         q.Get("PlaySessionId"),
+		UserID:                sess.User.ID,
+		DeviceID:              sess.Client.DeviceID,
+		ItemID:                itemID,
+		MediaSourceID:         src.id,
+		InputPath:             inputPath,
+		Format:                q.Get("Container"),
+		MaxBitrate:            maxBitrate,
+		SourceWidth:           src.width,
+		SourceHeight:          src.height,
+		SourceBitrate:         src.bitrate,
+		MaxWidth:              maxWidth,
+		MaxHeight:             maxHeight,
+		StartTicks:            startTicks,
+		SubtitleFile:          subFile,
+		SubtitleStreamIndex:   subIdx,
+		SubtitleRelativeIndex: subRelIdx,
+		SubtitleCodec:         subCodec,
+		SubtitleMethod:        subMethod,
 	})
 	if err != nil {
 		switch {
@@ -743,7 +745,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 	}
 
 	tokQuery := ""
-	if tok := auth.ExtractJellyfinToken(r); tok != "" && q.Get("api_key") != "" {
+	if tok := auth.ExtractJellyfinToken(r); tok != "" && (q.Get("api_key") != "" || q.Get("ApiKey") != "") {
 		tokQuery = "?api_key=" + url.QueryEscape(tok)
 	}
 	baseSegURL := fmt.Sprintf("/Videos/%s/hls/%s/", itemID, info.ID)
@@ -767,10 +769,43 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 	_, _ = w.Write([]byte(strings.Join(lines, "\n")))
 }
 
+func (s *Server) itemLibraryID(ctx context.Context, itemID string) (string, bool) {
+	if s.db == nil || itemID == "" {
+		return "", false
+	}
+	var libID string
+	if err := s.db.QueryRowContext(ctx, `SELECT library_id FROM media_items WHERE id = ?`, itemID).Scan(&libID); err != nil {
+		return "", false
+	}
+	return libID, true
+}
+
 func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	if s.transcode == nil {
 		http.NotFound(w, r)
 		return
+	}
+	sess := sessionFromReq(r)
+	if sess != nil && (!sess.User.AllowsPlay() || !sess.User.AllowsTranscode()) {
+		http.Error(w, "forbidden: media transcoding is disabled for this user", http.StatusForbidden)
+		return
+	}
+	tSess, ok := s.transcode.GetSession(params["transcodeId"])
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	if sess != nil && !sess.User.IsAdmin() {
+		if tSess.UserID != "" && tSess.UserID != sess.User.ID {
+			http.Error(w, "forbidden: session owned by another user", http.StatusForbidden)
+			return
+		}
+		if tSess.ItemID != "" {
+			if libID, found := s.itemLibraryID(r.Context(), tSess.ItemID); found && !sess.User.CanAccessLibrary(libID) {
+				http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+				return
+			}
+		}
 	}
 	segPath, err := s.transcode.ResolveSegmentPath(params["transcodeId"], params["file"])
 	if err != nil {
@@ -792,20 +827,24 @@ func (s *Server) handleHLSSegment(w http.ResponseWriter, r *http.Request, params
 	case ".m3u8":
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	}
-	sess := sessionFromReq(r)
 	remoteIP := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
 	sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
 	startAt := time.Now()
 	http.ServeFile(sw, r, segPath)
-	if sw.status >= 200 && sw.status < 300 {
+	if sw.status >= 200 && sw.status < 300 && sess != nil {
 		s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startAt))
 	}
 }
 
 func (s *Server) handleDeleteActiveEncodings(w http.ResponseWriter, r *http.Request, _ map[string]string) {
+	sess := sessionFromReq(r)
+	if sess == nil {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
 	if s.transcode != nil {
 		q := r.URL.Query()
-		s.transcode.StopByPlaySessionOrDevice(strings.TrimSpace(q.Get("PlaySessionId")), strings.TrimSpace(q.Get("DeviceId")))
+		s.transcode.StopByPlaySessionOrDeviceForUser(sess.User.ID, sess.User.IsAdmin(), strings.TrimSpace(q.Get("PlaySessionId")), strings.TrimSpace(q.Get("DeviceId")))
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -922,7 +961,9 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 				if errors.Is(err, os.ErrNotExist) {
 					statusCode = http.StatusNotFound
 				}
-				http.Error(w, fmt.Sprintf("plugin %s stream delivery failed", src.pluginID), statusCode)
+				if !sw.wroteHeader {
+					http.Error(w, fmt.Sprintf("plugin %s stream delivery failed", src.pluginID), statusCode)
+				}
 			} else {
 				statusCode = sw.status
 			}
@@ -943,6 +984,17 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 
 func (s *Server) handleSubtitleStream(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	itemID := params["itemId"]
+	sess := sessionFromReq(r)
+	if sess != nil {
+		if !sess.User.AllowsPlay() {
+			http.Error(w, "forbidden: media playback is disabled for this user", http.StatusForbidden)
+			return
+		}
+		if libID, found := s.itemLibraryID(r.Context(), itemID); found && !sess.User.CanAccessLibrary(libID) {
+			http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+			return
+		}
+	}
 	sourceID := params["mediaSourceId"]
 	idx, err := strconv.Atoi(params["index"])
 	if err != nil {
@@ -1166,7 +1218,13 @@ func (s *Server) handleSessionStopped(w http.ResponseWriter, r *http.Request, _ 
 func (s *Server) handleSessionPing(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	psID := r.URL.Query().Get("playSessionId")
 	if psID != "" {
-		_, _ = s.db.ExecContext(r.Context(), `UPDATE playback_sessions SET last_activity_at = ? WHERE play_session_id = ?`, time.Now().UTC().Format(time.RFC3339Nano), psID)
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		sess := sessionFromReq(r)
+		if sess != nil && !sess.User.IsAdmin() {
+			_, _ = s.db.ExecContext(r.Context(), `UPDATE playback_sessions SET last_activity_at = ? WHERE play_session_id = ? AND user_id = ?`, now, psID, sess.User.ID)
+		} else {
+			_, _ = s.db.ExecContext(r.Context(), `UPDATE playback_sessions SET last_activity_at = ? WHERE play_session_id = ?`, now, psID)
+		}
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1275,6 +1333,9 @@ func (s *Server) updateUserProgressLocked(ctx context.Context, userID, itemID st
 			// FR-44: <=5% and remaining >5min -> do not store resume point.
 			savedPos = 0
 		}
+	} else if runtimeTicks == 0 && isStop && positionTicks > 0 && positionTicks < 30*10_000_000 {
+		// Ignore fleeting accidental opens on unprobed STRM items (<30s).
+		savedPos = 0
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1299,7 +1360,7 @@ func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request, _ ma
 	}
 	out := make([]SessionDto, 0)
 	for _, t := range tokens {
-		if sess.User.Role != "admin" && t.UserID != sess.User.ID {
+		if !sess.User.IsAdmin() && t.UserID != sess.User.ID {
 			continue
 		}
 		out = append(out, SessionDto{
@@ -1432,22 +1493,47 @@ func boolToInt(b bool) int {
 
 type statusCaptureWriter struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
+	status      int
+	bytes       int64
+	wroteHeader bool
 }
 
 func (w *statusCaptureWriter) WriteHeader(code int) {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
 	w.status = code
 	w.ResponseWriter.WriteHeader(code)
 }
 
 func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+	}
 	n, err := w.ResponseWriter.Write(p)
 	w.bytes += int64(n)
 	return n, err
 }
 
+func (w *statusCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
 func (s *Server) handleItemThumbnails(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	sess := sessionFromReq(r)
+	if sess != nil {
+		if libID, found := s.itemLibraryID(r.Context(), params["itemId"]); found && !sess.User.CanAccessLibrary(libID) {
+			http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+			return
+		}
+	}
 	if s.thumbs == nil {
 		writeJSON(w, http.StatusOK, []any{})
 		return
@@ -1461,6 +1547,13 @@ func (s *Server) handleItemThumbnails(w http.ResponseWriter, r *http.Request, pa
 }
 
 func (s *Server) handleItemThumbnailImage(w http.ResponseWriter, r *http.Request, params map[string]string) {
+	sess := sessionFromReq(r)
+	if sess != nil {
+		if libID, found := s.itemLibraryID(r.Context(), params["itemId"]); found && !sess.User.CanAccessLibrary(libID) {
+			http.Error(w, "forbidden: library access denied", http.StatusForbidden)
+			return
+		}
+	}
 	if s.thumbs == nil {
 		http.NotFound(w, r)
 		return

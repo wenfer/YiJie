@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -117,7 +118,7 @@ type Service struct {
 	providers      map[string]Provider
 	customProvider bool
 	sleepFn        func(context.Context, time.Duration) error
-	autoStop       bool
+	autoStop       atomic.Bool
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, provider Provider) *Service {
@@ -168,8 +169,8 @@ func (s *Service) RegisterProvider(p Provider) {
 }
 
 func (s *Service) WithSleep(fn func(context.Context, time.Duration) error) { s.sleepFn = fn }
-func (s *Service) IsAutoScrapeStopped() bool                              { return s.autoStop }
-func (s *Service) ResumeAutoScrape()                                      { s.autoStop = false }
+func (s *Service) IsAutoScrapeStopped() bool                              { return s.autoStop.Load() }
+func (s *Service) ResumeAutoScrape()                                      { s.autoStop.Store(false) }
 
 func (s *Service) resolveProviders(requested string, manualAll bool) []Provider {
 	if s.customProvider && s.provider != nil {
@@ -878,7 +879,7 @@ func (s *Service) ListItemActors(ctx context.Context, itemID string) []Actor {
 }
 
 func (s *Service) handleInvalidKey(ctx context.Context, itemID string, err error) {
-	s.autoStop = true
+	s.autoStop.Store(true)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, _ = s.db.ExecContext(ctx, `UPDATE media_items SET scrape_status = 'failed', scrape_error = ?, updated_at = ? WHERE id = ?`, err.Error(), now, itemID)
 	if s.events != nil {

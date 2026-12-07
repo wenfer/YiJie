@@ -141,6 +141,29 @@ func (s *Server) handleDeleteLibraryCover(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func (s *Server) handleGenerateLibraryCover(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "缺少媒体库 ID")
+		return
+	}
+	tag, _, err := s.lib.GenerateLibraryCover(r.Context(), id, true)
+	if err != nil {
+		if strings.Contains(err.Error(), "不存在") {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"has_cover":  true,
+		"cover_auto": true,
+		"cover_tag":  tag,
+	})
+}
+
 func (s *Server) handleScrapeLibrary(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
@@ -178,6 +201,9 @@ func (s *Server) handleScrapeLibrary(w http.ResponseWriter, r *http.Request) {
 			}
 			update(fmt.Sprintf("正在刮削 %d / %d", i+1, len(itemIDs)))
 			_ = s.scr.ScrapeItem(ctx, itemID, "", force, false)
+		}
+		if ctx.Err() == nil {
+			_, _, _ = s.lib.GenerateLibraryCover(ctx, id, false)
 		}
 		if s.onLibraryChanged != nil {
 			s.onLibraryChanged(id, itemIDs)
@@ -602,20 +628,33 @@ func (s *Server) handleScrapeTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfgSnap := s.cfg.Get()
+	origTMDBBase := strings.TrimSpace(cfgSnap.TMDBBaseURL)
+	origDoubanBase := strings.TrimSpace(cfgSnap.DoubanBaseURL)
+	origProxy := strings.TrimSpace(cfgSnap.ScrapeProxyURL)
+	suppliedTMDBKey := strings.TrimSpace(req.TMDBAPIKey) != "" && req.TMDBAPIKey != "********"
+	suppliedDoubanCookie := strings.TrimSpace(req.DoubanCookie) != "" && req.DoubanCookie != "********"
+
 	if strings.TrimSpace(req.ScrapeProxyURL) != "" {
 		cfgSnap.ScrapeProxyURL = strings.TrimSpace(req.ScrapeProxyURL)
 	}
-	if strings.TrimSpace(req.TMDBAPIKey) != "" && req.TMDBAPIKey != "********" {
+	if suppliedTMDBKey {
 		cfgSnap.TMDBAPIKey = strings.TrimSpace(req.TMDBAPIKey)
 	}
 	if strings.TrimSpace(req.TMDBBaseURL) != "" {
 		cfgSnap.TMDBBaseURL = strings.TrimSpace(req.TMDBBaseURL)
 	}
-	if strings.TrimSpace(req.DoubanCookie) != "" && req.DoubanCookie != "********" {
+	if suppliedDoubanCookie {
 		cfgSnap.DoubanCookie = strings.TrimSpace(req.DoubanCookie)
 	}
 	if strings.TrimSpace(req.DoubanBaseURL) != "" {
 		cfgSnap.DoubanBaseURL = strings.TrimSpace(req.DoubanBaseURL)
+	}
+	// Never forward stored credentials to caller-overridden endpoints or proxies.
+	if !suppliedTMDBKey && (strings.TrimSpace(cfgSnap.TMDBBaseURL) != origTMDBBase || strings.TrimSpace(cfgSnap.ScrapeProxyURL) != origProxy) {
+		cfgSnap.TMDBAPIKey = ""
+	}
+	if !suppliedDoubanCookie && (strings.TrimSpace(cfgSnap.DoubanBaseURL) != origDoubanBase || strings.TrimSpace(cfgSnap.ScrapeProxyURL) != origProxy) {
+		cfgSnap.DoubanCookie = ""
 	}
 	start := time.Now()
 	cands, err := scraper.TestProvider(r.Context(), cfgSnap, req.Provider, req.Query)

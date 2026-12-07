@@ -223,7 +223,7 @@ func (s *Service) DownloadSubtitleToMedia(ctx context.Context, mediaPath, rawURL
 		}
 		return ""
 	}
-	client := NewProxyHTTPClient(25*time.Second, proxyFn)
+	client := NewSafePublicHTTPClient(25*time.Second, proxyFn)
 	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("重定向次数过多")
@@ -477,7 +477,7 @@ func validateSubtitleDownloadURL(rawURL string) error {
 		return errors.New("禁止访问本地或内网地址")
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isBlockedPublicIP(ip) {
 			return errors.New("禁止访问内网或回环 IP 地址")
 		}
 	}

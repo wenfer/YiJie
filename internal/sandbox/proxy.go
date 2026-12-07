@@ -220,8 +220,14 @@ func (p *OutboundProxy) authorizeHostPort(ctx context.Context, scheme, hostPort 
 		if ip == nil {
 			continue
 		}
+		if v4 := ip.To4(); v4 != nil {
+			ip = v4
+		}
 		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 			return "", "", fmt.Errorf("禁止访问链路本地或保留地址 (%s)", ip.String())
+		}
+		if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+			return "", "", fmt.Errorf("禁止访问 CGNAT 保留地址 (%s)", ip.String())
 		}
 		if ip.IsLoopback() || ip.IsPrivate() {
 			if !lanPermitted {

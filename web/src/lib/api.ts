@@ -14,15 +14,32 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(e: unknown): boolean {
+  return Boolean(e && typeof e === 'object' && (e as { name?: string }).name === 'AbortError')
+}
+
 const DEFAULT_TIMEOUT_MS = 30_000
 
 export async function api<T = any>(
   path: string,
   init?: RequestInit & { timeoutMs?: number }
 ): Promise<T> {
-  const { timeoutMs = DEFAULT_TIMEOUT_MS, ...rest } = init || {}
+  const { timeoutMs = DEFAULT_TIMEOUT_MS, signal: externalSignal, ...rest } = init || {}
   const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+
+  const onExternalAbort = () => controller.abort(externalSignal?.reason)
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      onExternalAbort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
 
   const isFormData = typeof FormData !== 'undefined' && rest.body instanceof FormData
   const headers: Record<string, string> = {
@@ -40,11 +57,17 @@ export async function api<T = any>(
     })
   } catch (e: any) {
     if (e?.name === 'AbortError') {
+      if (!timedOut && externalSignal?.aborted) {
+        throw e
+      }
       throw new ApiError('请求超时，请检查网络或服务状态', 0)
     }
     throw new ApiError(e?.message || '网络请求失败', 0)
   } finally {
     clearTimeout(timer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 
   const text = await res.text()

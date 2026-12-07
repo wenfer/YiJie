@@ -609,6 +609,7 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 
 	if err := cmd.Start(); err != nil {
 		_ = proxy.Close()
+		_ = os.RemoveAll(sockDir)
 		m.markPluginError(ctx, pluginID, err.Error())
 		return err
 	}
@@ -660,7 +661,7 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		if rp.proxy != nil {
 			_ = rp.proxy.Close()
 		}
-		_ = os.Remove(sockPath)
+		_ = os.RemoveAll(sockDir)
 		if err == nil {
 			err = errors.New("插件握手超时")
 		}
@@ -925,6 +926,9 @@ func extractArchiveSafe(archivePath, destDir string, maxBytes int64) error {
 		defer zr.Close()
 		var total int64
 		for _, f := range zr.File {
+			if f.Mode()&os.ModeSymlink != 0 {
+				continue
+			}
 			target := filepath.Clean(filepath.Join(destDir, f.Name))
 			rel, rErr := filepath.Rel(destDir, target)
 			if rErr != nil || strings.HasPrefix(rel, "..") {

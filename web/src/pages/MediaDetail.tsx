@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react'
-import { api } from '../lib/api'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import { api, isAbortError } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { mediaTypeLabel, scrapeStatusLabel } from '../lib/labels'
 import Modal from '../components/Modal'
@@ -207,6 +207,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
   const [deleteFolder, setDeleteFolder] = useState(false)
   const [deleting, setDeleting] = useState(false)
   const [err, setErr] = useState('')
+  const loadAbortRef = useRef<AbortController | null>(null)
   const toast = useToast()
 
   const applyItemState = (d: any) => {
@@ -244,10 +245,15 @@ export default function MediaDetail({ itemId, onBack }: Props) {
   }
 
   const load = async () => {
+    loadAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadAbortRef.current = controller
     try {
-      const d = await api(`/api/v1/items/${itemId}`)
+      const d = await api(`/api/v1/items/${itemId}`, { signal: controller.signal })
+      if (controller.signal.aborted) return
       applyItemState(d)
     } catch (e: any) {
+      if (isAbortError(e)) return
       setErr(e.message)
     }
   }
@@ -268,6 +274,7 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     setScrapeModalOpen(false)
     setSubModalOpen(false)
     load()
+    return () => loadAbortRef.current?.abort()
   }, [itemId])
 
   const parsedGenres = useMemo(() => splitTagInput(genresText), [genresText])

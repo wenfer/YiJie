@@ -128,11 +128,23 @@ func (s *Server) TriggerAutoScrape(itemIDs []string) {
 	}
 	_, _ = s.tasks.Start(context.Background(), "autoscrape:"+itemIDs[0], "auto_scrape", func(ctx context.Context, update func(string)) error {
 		update("正在自动刮削新入库条目")
+		touchedLibs := make(map[string]bool)
 		for _, id := range itemIDs {
 			if ctx.Err() != nil || s.scr.IsAutoScrapeStopped() {
 				break
 			}
 			_ = s.scr.ScrapeItem(ctx, id, "", false, false)
+			if s.db != nil {
+				var libID string
+				if s.db.QueryRowContext(ctx, `SELECT library_id FROM media_items WHERE id = ?`, id).Scan(&libID) == nil && libID != "" {
+					touchedLibs[libID] = true
+				}
+			}
+		}
+		if s.lib != nil && ctx.Err() == nil {
+			for libID := range touchedLibs {
+				_, _, _ = s.lib.GenerateLibraryCover(ctx, libID, false)
+			}
 		}
 		return nil
 	})
@@ -176,6 +188,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/libraries/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleUpdateLibrary))
 	s.mux.HandleFunc("DELETE /api/v1/libraries/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleDeleteLibrary))
 	s.mux.HandleFunc("POST /api/v1/libraries/{id}/cover", s.requirePerm(auth.PermAdminLibraries, s.handleUploadLibraryCover))
+	s.mux.HandleFunc("POST /api/v1/libraries/{id}/cover/generate", s.requirePerm(auth.PermAdminLibraries, s.handleGenerateLibraryCover))
 	s.mux.HandleFunc("DELETE /api/v1/libraries/{id}/cover", s.requirePerm(auth.PermAdminLibraries, s.handleDeleteLibraryCover))
 	s.mux.HandleFunc("POST /api/v1/libraries/{id}/scan", s.requirePerm(auth.PermAdminLibraries, s.handleScanLibrary))
 	s.mux.HandleFunc("POST /api/v1/libraries/{id}/scrape", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeLibrary))

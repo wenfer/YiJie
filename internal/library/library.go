@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"yijie/internal/config"
@@ -37,6 +38,7 @@ type Library struct {
 	Paths              []string    `json:"paths"`
 	CoverPath          string      `json:"cover_path,omitempty"`
 	HasCover           bool        `json:"has_cover"`
+	CoverAuto          bool        `json:"cover_auto,omitempty"`
 	CoverTag           string      `json:"cover_tag,omitempty"`
 	ScanStatus         string      `json:"scan_status"`
 	ScanIntervalMins   int         `json:"scan_interval_mins"`
@@ -150,11 +152,15 @@ var subtitleExtensions = map[string]string{
 	".ssa": "ssa",
 }
 
+var ErrScanInProgress = errors.New("媒体库正在扫描中")
+
 // Service manages media libraries, scanning, items, sources, and subtitles (D04).
 type Service struct {
-	db     *sql.DB
-	cfg    *config.Manager
-	events *telemetry.EventStore
+	db       *sql.DB
+	cfg      *config.Manager
+	events   *telemetry.EventStore
+	scanMu   sync.Mutex
+	scanning map[string]bool
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *Service {
@@ -162,7 +168,12 @@ func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *
 		// Reset stale 'scanning' status left by an interrupted process restart.
 		_, _ = db.Exec(`UPDATE libraries SET scan_status = 'idle' WHERE scan_status = 'scanning'`)
 	}
-	return &Service{db: db, cfg: cfg, events: events}
+	return &Service{
+		db:       db,
+		cfg:      cfg,
+		events:   events,
+		scanning: make(map[string]bool),
+	}
 }
 
 // ValidateDirAccessible ensures a path exists, is a directory, and is readable (and optionally writable).
@@ -261,6 +272,7 @@ func (s *Service) ListLibraries(ctx context.Context) ([]Library, error) {
 		_ = json.Unmarshal([]byte(pathsRaw), &lib.Paths)
 		lib.CoverPath = strings.TrimSpace(lib.CoverPath)
 		lib.HasCover = lib.CoverPath != ""
+		lib.CoverAuto = IsAutoCoverPath(lib.CoverPath)
 		lib.CoverTag = buildLibraryCoverTag(lib.CoverPath, lib.UpdatedAt)
 		out = append(out, lib)
 	}
@@ -280,6 +292,7 @@ func (s *Service) GetLibrary(ctx context.Context, id string) (*Library, error) {
 	_ = json.Unmarshal([]byte(pathsRaw), &lib.Paths)
 	lib.CoverPath = strings.TrimSpace(lib.CoverPath)
 	lib.HasCover = lib.CoverPath != ""
+	lib.CoverAuto = IsAutoCoverPath(lib.CoverPath)
 	lib.CoverTag = buildLibraryCoverTag(lib.CoverPath, lib.UpdatedAt)
 	return &lib, nil
 }
@@ -417,6 +430,22 @@ type scannedFile struct {
 // ScanLibrary performs an incremental or resumable full scan (FR-08, FR-09).
 func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan bool) (*ScanSummary, error) {
 	start := time.Now()
+	s.scanMu.Lock()
+	if s.scanning == nil {
+		s.scanning = make(map[string]bool)
+	}
+	if s.scanning[libraryID] {
+		s.scanMu.Unlock()
+		return nil, ErrScanInProgress
+	}
+	s.scanning[libraryID] = true
+	s.scanMu.Unlock()
+	defer func() {
+		s.scanMu.Lock()
+		delete(s.scanning, libraryID)
+		s.scanMu.Unlock()
+	}()
+
 	lib, err := s.GetLibrary(ctx, libraryID)
 	if err != nil {
 		return nil, err
@@ -539,37 +568,12 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 	resumePast := !fullRescan || lib.LastScanCheckpoint == ""
 	ffprobeBin := s.cfg.Get().FFprobePath
 
-	// Batch upserts in chunks of 200 inside SQLite transactions so sequential SSD scans avoid per-file WAL fsync overhead (NFR-04).
-	const scanBatchSize = 200
-	var batchTx *sql.Tx
-	batchOps := 0
-	ensuredSeriesSeasons := make(map[string]bool)
-	scanCtx := &scanWalkContext{
-		dirFiles:             dirFiles,
-		dirSubtitles:         dirSubtitles,
-		ensuredSeriesSeasons: ensuredSeriesSeasons,
+	type pendingScanFile struct {
+		file    scannedFile
+		existed bool
 	}
-
-	commitBatch := func() {
-		if batchTx != nil {
-			_ = batchTx.Commit()
-			batchTx = nil
-			batchOps = 0
-		}
-	}
-	defer func() {
-		if batchTx != nil {
-			_ = batchTx.Rollback()
-		}
-	}()
-
-	for idx, f := range discovered {
-		if ctx.Err() != nil {
-			commitBatch()
-			_, _ = s.db.ExecContext(context.Background(), `UPDATE libraries SET last_scan_checkpoint = ?, updated_at = ? WHERE id = ?`,
-				f.filePath, time.Now().UTC().Format(time.RFC3339Nano), libraryID)
-			return summary, ctx.Err()
-		}
+	var toProcess []pendingScanFile
+	for _, f := range discovered {
 		if !resumePast {
 			if f.filePath <= lib.LastScanCheckpoint {
 				if _, ok := existing[f.filePath]; ok {
@@ -580,42 +584,79 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 			resumePast = true
 		}
 
-		ex, existed := existing[f.filePath]
-		if existed && !fullRescan && ex.size == f.size && ex.mtime == f.mtime && !ex.missing {
+		_, existed := existing[f.filePath]
+		if existed && !fullRescan && existing[f.filePath].size == f.size && existing[f.filePath].mtime == f.mtime && !existing[f.filePath].missing {
 			summary.Skipped++
 			continue
 		}
+		toProcess = append(toProcess, pendingScanFile{file: f, existed: existed})
+	}
 
-		if batchTx == nil {
-			if tx, txErr := s.db.BeginTx(ctx, nil); txErr == nil {
-				batchTx = tx
+	// Probe/parse in chunks outside SQLite transactions, then write each chunk in a short batchTx (prevents SQLITE_BUSY during slow ffprobe).
+	const scanBatchSize = 200
+	ensuredSeriesSeasons := make(map[string]bool)
+	scanCtx := &scanWalkContext{
+		dirFiles:             dirFiles,
+		dirSubtitles:         dirSubtitles,
+		ensuredSeriesSeasons: ensuredSeriesSeasons,
+	}
+
+	for startIdx := 0; startIdx < len(toProcess); startIdx += scanBatchSize {
+		endIdx := startIdx + scanBatchSize
+		if endIdx > len(toProcess) {
+			endIdx = len(toProcess)
+		}
+		chunk := toProcess[startIdx:endIdx]
+
+		if ctx.Err() != nil {
+			_, _ = s.db.ExecContext(context.Background(), `UPDATE libraries SET last_scan_checkpoint = ?, updated_at = ? WHERE id = ?`,
+				chunk[0].file.filePath, time.Now().UTC().Format(time.RFC3339Nano), libraryID)
+			return summary, ctx.Err()
+		}
+
+		prepared := make([]preparedMediaFile, 0, len(chunk))
+		for _, item := range chunk {
+			if ctx.Err() != nil {
+				_, _ = s.db.ExecContext(context.Background(), `UPDATE libraries SET last_scan_checkpoint = ?, updated_at = ? WHERE id = ?`,
+					item.file.filePath, time.Now().UTC().Format(time.RFC3339Nano), libraryID)
+				return summary, ctx.Err()
 			}
+			prepared = append(prepared, prepareMediaFile(ctx, item.file, item.existed, ffprobeBin, scanCtx))
+		}
+
+		var batchTx *sql.Tx
+		if tx, txErr := s.db.BeginTx(ctx, nil); txErr == nil {
+			batchTx = tx
 		}
 		var exec sqlExec = s.db
 		if batchTx != nil {
 			exec = batchTx
 		}
 
-		itemID, isNew, err := s.upsertMediaFile(ctx, exec, lib, f, existed, ffprobeBin, scanCtx)
-		if err != nil {
-			continue
+		batchHadErr := false
+		for _, prep := range prepared {
+			itemID, isNew, uErr := s.upsertPreparedMediaFile(ctx, exec, lib, prep, scanCtx)
+			if uErr != nil {
+				batchHadErr = true
+				continue
+			}
+			if isNew {
+				summary.Added++
+				summary.NewItemIDs = append(summary.NewItemIDs, itemID)
+			} else {
+				summary.Updated++
+			}
 		}
-		if isNew {
-			summary.Added++
-			summary.NewItemIDs = append(summary.NewItemIDs, itemID)
-		} else {
-			summary.Updated++
-		}
-		batchOps++
 
-		if idx > 0 && idx%scanBatchSize == 0 {
-			_, _ = exec.ExecContext(ctx, `UPDATE libraries SET last_scan_checkpoint = ? WHERE id = ?`, f.filePath, libraryID)
-			commitBatch()
-		} else if batchOps >= scanBatchSize {
-			commitBatch()
+		if !batchHadErr && len(chunk) > 0 {
+			_, _ = exec.ExecContext(ctx, `UPDATE libraries SET last_scan_checkpoint = ? WHERE id = ?`, chunk[len(chunk)-1].file.filePath, libraryID)
+		}
+		if batchTx != nil {
+			if cErr := batchTx.Commit(); cErr != nil {
+				_ = batchTx.Rollback()
+			}
 		}
 	}
-	commitBatch()
 
 	// Mark missing sources ONLY for roots that were actually accessible (prevent mount disconnect wipe!).
 	if len(inaccessibleRoots) == 0 {
@@ -637,6 +678,7 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	_, _ = s.db.ExecContext(ctx, `UPDATE libraries SET scan_status = 'idle', last_scan_at = ?, last_scan_checkpoint = '', updated_at = ? WHERE id = ?`, now, now, libraryID)
+	_, _, _ = s.GenerateLibraryCover(ctx, libraryID, false)
 
 	summary.DurationMs = time.Since(start).Milliseconds()
 	if s.events != nil {
@@ -681,73 +723,96 @@ func (sc *scanWalkContext) findSidecarNFO(mediaPath string) string {
 	return ""
 }
 
-func (s *Service) upsertMediaFile(ctx context.Context, exec sqlExec, lib *Library, f scannedFile, existed bool, ffprobeBin string, scanCtx *scanWalkContext) (string, bool, error) {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	sourceID := crypto.StableGUID("source", lib.ID+":"+f.filePath)
+type preparedMediaFile struct {
+	file         scannedFile
+	existed      bool
+	kind         string
+	strmTarget   string
+	pluginID     string
+	pluginFileID string
+	container    string
+	videoCodec   string
+	audioCodec   string
+	width        int
+	height       int
+	bitrate      int64
+	runtimeTicks int64
+	probeStatus  string
+	probeError   string
+	parsed       mediautil.ParsedMedia
+	nfoPath      string
+	nfo          *mediautil.NFOData
+}
 
-	kind := "local"
-	strmTarget := ""
-	pluginID := ""
-	pluginFileID := ""
-	container := strings.TrimPrefix(strings.ToLower(filepath.Ext(f.filePath)), ".")
+func prepareMediaFile(ctx context.Context, f scannedFile, existed bool, ffprobeBin string, scanCtx *scanWalkContext) preparedMediaFile {
+	prep := preparedMediaFile{
+		file:      f,
+		existed:   existed,
+		kind:      "local",
+		container: strings.TrimPrefix(strings.ToLower(filepath.Ext(f.filePath)), "."),
+	}
 
 	if strings.EqualFold(filepath.Ext(f.filePath), ".strm") {
 		rawBytes, err := os.ReadFile(f.filePath)
 		if err == nil {
 			line := firstNonEmptyLine(string(rawBytes))
-			strmTarget = line
-			kind, pluginID, pluginFileID, container = classifyStrmTarget(line, f.filePath)
+			prep.strmTarget = line
+			prep.kind, prep.pluginID, prep.pluginFileID, prep.container = classifyStrmTarget(line, f.filePath)
 		}
 	}
 
-	// Probe local files with ffprobe if available (DEC-06).
-	var videoCodec, audioCodec, probeStatus, probeError string
-	var width, height int
-	var bitrate, runtimeTicks int64
-	if kind == "local" {
+	if prep.kind == "local" {
 		targetPath := f.filePath
-		if strmTarget != "" {
-			targetPath = strmTarget
+		if prep.strmTarget != "" {
+			targetPath = prep.strmTarget
 		}
 		if info, err := probe.ProbeMedia(ctx, ffprobeBin, targetPath); err == nil {
-			container = info.Container
-			videoCodec = info.VideoCodec
-			audioCodec = info.AudioCodec
-			width = info.Width
-			height = info.Height
-			bitrate = info.Bitrate
-			runtimeTicks = info.RuntimeTicks
-			probeStatus = "ok"
+			prep.container = info.Container
+			prep.videoCodec = info.VideoCodec
+			prep.audioCodec = info.AudioCodec
+			prep.width = info.Width
+			prep.height = info.Height
+			prep.bitrate = info.Bitrate
+			prep.runtimeTicks = info.RuntimeTicks
+			prep.probeStatus = "ok"
 		} else {
-			probeStatus = "unavailable"
-			probeError = err.Error()
+			prep.probeStatus = "unavailable"
+			prep.probeError = err.Error()
 		}
 	} else {
-		probeStatus = "strm_skipped"
+		prep.probeStatus = "strm_skipped"
 	}
 
-	parsed := mediautil.ParseFilename(f.filePath)
-	nfoPath := scanCtx.findSidecarNFO(f.filePath)
-	var nfo *mediautil.NFOData
-	if nfoPath != "" {
-		nfo, _ = mediautil.ReadNFO(nfoPath)
+	prep.parsed = mediautil.ParseFilename(f.filePath)
+	prep.nfoPath = scanCtx.findSidecarNFO(f.filePath)
+	if prep.nfoPath != "" {
+		prep.nfo, _ = mediautil.ReadNFO(prep.nfoPath)
 	}
+	return prep
+}
+
+func (s *Service) upsertPreparedMediaFile(ctx context.Context, exec sqlExec, lib *Library, prep preparedMediaFile, scanCtx *scanWalkContext) (string, bool, error) {
+	f := prep.file
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	sourceID := crypto.StableGUID("source", lib.ID+":"+f.filePath)
 
 	var itemID string
 	switch lib.Type {
 	case TypeSeries:
-		seriesTitle := parsed.Title
+		seriesTitle := prep.parsed.Title
 		seriesDir := findSeriesDir(f.rootPath, f.filePath)
-		if (parsed.Ambiguous || seriesTitle == "") && seriesDir != "" {
+		if (prep.parsed.Ambiguous || seriesTitle == "") && seriesDir != "" {
 			if dirClean := mediautil.CleanMediaTitle(filepath.Base(seriesDir)); dirClean != "" {
 				seriesTitle = dirClean
 			}
 		}
 		seriesID := crypto.StableGUID("series", lib.ID+":"+seriesDir)
-		s.ensureSeriesAndSeason(ctx, exec, lib.ID, seriesID, seriesDir, seriesTitle, parsed.Year, parsed.Season, parsed.TMDBID, parsed.IMDBID, now, scanCtx)
+		if err := s.ensureSeriesAndSeason(ctx, exec, lib.ID, seriesID, seriesDir, seriesTitle, prep.parsed.Year, prep.parsed.Season, prep.parsed.TMDBID, prep.parsed.IMDBID, now, scanCtx); err != nil {
+			return "", false, err
+		}
 
-		epNum := parsed.Episode
-		seaNum := parsed.Season
+		epNum := prep.parsed.Episode
+		seaNum := prep.parsed.Season
 		if seaNum <= 0 {
 			seaNum = 1
 		}
@@ -755,12 +820,12 @@ func (s *Service) upsertMediaFile(ctx context.Context, exec sqlExec, lib *Librar
 		itemID = crypto.StableGUID("episode", lib.ID+":"+f.filePath)
 		epTitle := fmt.Sprintf("第 %d 集", epNum)
 		if epNum <= 0 {
-			epTitle = parsed.Title
+			epTitle = prep.parsed.Title
 		}
-		if nfo != nil && nfo.Title != "" {
-			epTitle = nfo.Title
+		if prep.nfo != nil && prep.nfo.Title != "" {
+			epTitle = prep.nfo.Title
 		}
-		s.upsertItemRow(ctx, exec, itemParams{
+		if err := s.upsertItemRow(ctx, exec, itemParams{
 			id:            itemID,
 			libraryID:     lib.ID,
 			parentID:      seasonID,
@@ -768,44 +833,48 @@ func (s *Service) upsertMediaFile(ctx context.Context, exec sqlExec, lib *Librar
 			seasonID:      seasonID,
 			typ:           "Episode",
 			title:         epTitle,
-			year:          parsed.Year,
+			year:          prep.parsed.Year,
 			seasonNumber:  seaNum,
 			episodeNumber: epNum,
-			runtimeTicks:  runtimeTicks,
-			nfo:           nfo,
-			nfoPath:       nfoPath,
+			runtimeTicks:  prep.runtimeTicks,
+			nfo:           prep.nfo,
+			nfoPath:       prep.nfoPath,
 			mediaDir:      filepath.Dir(f.filePath),
 			mediaPath:     f.filePath,
 			now:           now,
 			scanCtx:       scanCtx,
-		})
+		}); err != nil {
+			return "", false, err
+		}
 	default:
 		itemType := "Movie"
 		if lib.Type == TypeOther {
 			itemType = "Video"
 		}
 		itemID = crypto.StableGUID("item", lib.ID+":"+f.filePath)
-		title := parsed.Title
-		if nfo != nil && nfo.Title != "" {
-			title = nfo.Title
+		title := prep.parsed.Title
+		if prep.nfo != nil && prep.nfo.Title != "" {
+			title = prep.nfo.Title
 		}
-		s.upsertItemRow(ctx, exec, itemParams{
+		if err := s.upsertItemRow(ctx, exec, itemParams{
 			id:           itemID,
 			libraryID:    lib.ID,
 			parentID:     lib.ID,
 			typ:          itemType,
 			title:        title,
-			year:         parsed.Year,
-			tmdbID:       parsed.TMDBID,
-			imdbID:       parsed.IMDBID,
-			runtimeTicks: runtimeTicks,
-			nfo:          nfo,
-			nfoPath:      nfoPath,
+			year:         prep.parsed.Year,
+			tmdbID:       prep.parsed.TMDBID,
+			imdbID:       prep.parsed.IMDBID,
+			runtimeTicks: prep.runtimeTicks,
+			nfo:          prep.nfo,
+			nfoPath:      prep.nfoPath,
 			mediaDir:     filepath.Dir(f.filePath),
 			mediaPath:    f.filePath,
 			now:          now,
 			scanCtx:      scanCtx,
-		})
+		}); err != nil {
+			return "", false, err
+		}
 	}
 
 	_, err := exec.ExecContext(ctx, `
@@ -830,13 +899,13 @@ func (s *Service) upsertMediaFile(ctx context.Context, exec sqlExec, lib *Librar
 			probe_error = excluded.probe_error,
 			missing = 0,
 			updated_at = excluded.updated_at
-	`, sourceID, itemID, lib.ID, f.rootPath, f.filePath, kind, strmTarget, pluginID, pluginFileID, container, videoCodec, audioCodec, width, height, bitrate, f.size, f.mtime, runtimeTicks, probeStatus, probeError, now, now)
+	`, sourceID, itemID, lib.ID, f.rootPath, f.filePath, prep.kind, prep.strmTarget, prep.pluginID, prep.pluginFileID, prep.container, prep.videoCodec, prep.audioCodec, prep.width, prep.height, prep.bitrate, f.size, f.mtime, prep.runtimeTicks, prep.probeStatus, prep.probeError, now, now)
 	if err != nil {
 		return "", false, err
 	}
 
-	s.syncExternalSubtitles(ctx, exec, sourceID, itemID, f.filePath, existed, scanCtx)
-	return itemID, !existed, nil
+	s.syncExternalSubtitles(ctx, exec, sourceID, itemID, f.filePath, prep.existed, scanCtx)
+	return itemID, !prep.existed, nil
 }
 
 type itemParams struct {
@@ -861,7 +930,7 @@ type itemParams struct {
 	scanCtx       *scanWalkContext
 }
 
-func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams) {
+func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams) error {
 	overview := ""
 	tmdbID := p.tmdbID
 	imdbID := p.imdbID
@@ -919,7 +988,7 @@ func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams)
 		epArg = p.episodeNumber
 	}
 
-	_, _ = exec.ExecContext(ctx, `
+	_, err := exec.ExecContext(ctx, `
 		INSERT INTO media_items(id, library_id, parent_id, series_id, season_id, type, title, original_title, sort_title, overview, year, premiere_date, season_number, episode_number, runtime_ticks, tmdb_id, imdb_id, genres_json, studios_json, tags_json, official_rating, community_rating, poster_path, backdrop_path, thumb_path, nfo_path, scrape_status, missing, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
@@ -932,15 +1001,16 @@ func (s *Service) upsertItemRow(ctx context.Context, exec sqlExec, p itemParams)
 			thumb_path = CASE WHEN media_items.thumb_path = '' THEN excluded.thumb_path ELSE media_items.thumb_path END,
 			updated_at = excluded.updated_at
 	`, p.id, p.libraryID, p.parentID, p.seriesID, p.seasonID, p.typ, p.title, p.title, p.title, overview, yearArg, premiere, seaArg, epArg, p.runtimeTicks, tmdbID, imdbID, string(genresJSON), string(studiosJSON), string(tagsJSON), officialRating, rating, posterPath, backdropPath, thumbPath, p.nfoPath, scrapeStatus, p.now, p.now)
+	return err
 }
 
-func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libraryID, seriesID, seriesDir, seriesTitle string, year, seasonNum int, tmdbID, imdbID, now string, scanCtx *scanWalkContext) {
+func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libraryID, seriesID, seriesDir, seriesTitle string, year, seasonNum int, tmdbID, imdbID, now string, scanCtx *scanWalkContext) error {
 	if seasonNum <= 0 {
 		seasonNum = 1
 	}
 	seasonKey := fmt.Sprintf("%s:%d", seriesID, seasonNum)
 	if scanCtx != nil && scanCtx.ensuredSeriesSeasons[seasonKey] {
-		return
+		return nil
 	}
 
 	if scanCtx == nil || !scanCtx.ensuredSeriesSeasons[seriesID] {
@@ -966,7 +1036,7 @@ func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libra
 				seriesTitle = nfo.Title
 			}
 		}
-		s.upsertItemRow(ctx, exec, itemParams{
+		if err := s.upsertItemRow(ctx, exec, itemParams{
 			id:        seriesID,
 			libraryID: libraryID,
 			parentID:  libraryID,
@@ -980,14 +1050,16 @@ func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libra
 			mediaDir:  seriesDir,
 			now:       now,
 			scanCtx:   scanCtx,
-		})
+		}); err != nil {
+			return err
+		}
 		if scanCtx != nil {
 			scanCtx.ensuredSeriesSeasons[seriesID] = true
 		}
 	}
 
 	seasonID := crypto.StableGUID("season", seasonKey)
-	s.upsertItemRow(ctx, exec, itemParams{
+	if err := s.upsertItemRow(ctx, exec, itemParams{
 		id:           seasonID,
 		libraryID:    libraryID,
 		parentID:     seriesID,
@@ -998,10 +1070,13 @@ func (s *Service) ensureSeriesAndSeason(ctx context.Context, exec sqlExec, libra
 		mediaDir:     seriesDir,
 		now:          now,
 		scanCtx:      scanCtx,
-	})
+	}); err != nil {
+		return err
+	}
 	if scanCtx != nil {
 		scanCtx.ensuredSeriesSeasons[seasonKey] = true
 	}
+	return nil
 }
 
 func findSeriesDir(rootPath, filePath string) string {

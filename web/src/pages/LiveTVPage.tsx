@@ -1,8 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { api } from '../lib/api'
+import { api, isAbortError } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import Modal from '../components/Modal'
+import SegmentedControl from '../components/SegmentedControl'
+import Pagination from '../components/Pagination'
+import { SkeletonCard } from '../components/Skeleton'
 
 interface LiveSource {
   id: string
@@ -132,7 +135,12 @@ export default function LiveTVPage() {
     }
   }
 
+  const loadChannelsAbortRef = useRef<AbortController | null>(null)
+
   const loadChannels = async (targetPage = page) => {
+    loadChannelsAbortRef.current?.abort()
+    const controller = new AbortController()
+    loadChannelsAbortRef.current = controller
     setLoadingChannels(true)
     try {
       const params = new URLSearchParams()
@@ -143,17 +151,27 @@ export default function LiveTVPage() {
       params.set('limit', String(PAGE_SIZE))
       params.set('offset', String(targetPage * PAGE_SIZE))
 
-      const res = await api<ChannelListResponse>(`/api/v1/livetv/channels?${params.toString()}`)
+      const res = await api<ChannelListResponse>(`/api/v1/livetv/channels?${params.toString()}`, {
+        signal: controller.signal
+      })
+      if (controller.signal.aborted) return
       setChannels(res?.items || [])
       setTotalChannels(res?.total || 0)
       setGroups(res?.groups || [])
       setSelectedIds(new Set())
     } catch (e: any) {
+      if (isAbortError(e)) return
       toast.err(e.message)
     } finally {
-      setLoadingChannels(false)
+      if (loadChannelsAbortRef.current === controller) {
+        setLoadingChannels(false)
+      }
     }
   }
+
+  useEffect(() => {
+    return () => loadChannelsAbortRef.current?.abort()
+  }, [])
 
   const reloadAll = async () => {
     await Promise.all([loadSources(), loadChannels(page)])
@@ -458,14 +476,16 @@ export default function LiveTVPage() {
     <div>
       <div className="page-header has-tabs">
         <h1 style={{ margin: 0 }}>电视直播</h1>
-        <div className="segmented-inline page-header-tabs" role="tablist" aria-label="电视直播视图">
-          <button type="button" role="tab" aria-selected={liveTab === 'channels'} className={liveTab === 'channels' ? 'active' : ''} onClick={() => setLiveTab('channels')}>
-            电视频道 ({totalChannels})
-          </button>
-          <button type="button" role="tab" aria-selected={liveTab === 'sources'} className={liveTab === 'sources' ? 'active' : ''} onClick={() => setLiveTab('sources')}>
-            直播源 ({sources.length})
-          </button>
-        </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'channels', label: `电视频道 (${totalChannels})` },
+            { value: 'sources', label: `直播源 (${sources.length})` }
+          ]}
+          value={liveTab}
+          onChange={setLiveTab}
+          ariaLabel="电视直播视图"
+        />
         <div className="page-header-actions">
           <button type="button" onClick={exportM3U}>导出 M3U</button>
           <button type="button" onClick={reloadAll}>刷新</button>
@@ -516,7 +536,7 @@ export default function LiveTVPage() {
                     <td data-label="状态" className="col-nowrap">
                       {formatSyncBadge(src, syncingId === src.id)}
                       {src.last_sync_at && (
-                        <div style={{ fontSize: 12, color: 'var(--muted)', marginTop: 2 }}>{src.last_sync_at}</div>
+                        <div style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>{src.last_sync_at}</div>
                       )}
                     </td>
                     <td data-label="操作" className="col-actions">
@@ -607,7 +627,7 @@ export default function LiveTVPage() {
         </div>
 
         {loadingChannels && channels.length === 0 ? (
-          <div className="empty-state">加载频道中...</div>
+          <SkeletonCard />
         ) : channels.length === 0 ? (
           <div className="empty-state">暂无频道</div>
         ) : (
@@ -657,7 +677,7 @@ export default function LiveTVPage() {
                             }}
                           />
                         ) : (
-                          <span style={{ color: 'var(--muted)', fontSize: 12 }}>-</span>
+                          <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>-</span>
                         )}
                       </td>
                       <td data-label="频道名称" className="col-title"><strong>{ch.name}</strong></td>
@@ -687,25 +707,14 @@ export default function LiveTVPage() {
               </table>
             </div>
 
-            {totalPages > 1 && (
-              <div className="row" style={{ justifyContent: 'space-between', marginTop: 12 }}>
-                <span style={{ fontSize: 13, color: 'var(--muted)' }}>
-                  第 {page + 1} / {totalPages} 页（共 {totalChannels} 个频道）
-                </span>
-                <div className="row" style={{ gap: 8 }}>
-                  <button type="button" disabled={page <= 0} onClick={() => setPage((p) => Math.max(0, p - 1))}>
-                    上一页
-                  </button>
-                  <button
-                    type="button"
-                    disabled={page + 1 >= totalPages}
-                    onClick={() => setPage((p) => p + 1)}
-                  >
-                    下一页
-                  </button>
-                </div>
-              </div>
-            )}
+            <Pagination
+              page={page + 1}
+              totalPages={totalPages}
+              totalItems={totalChannels}
+              pageSize={PAGE_SIZE}
+              itemUnit="个频道"
+              onPageChange={(p) => setPage(p - 1)}
+            />
           </>
         )}
       </div>
@@ -732,22 +741,17 @@ export default function LiveTVPage() {
             </label>
             <div>
               <span style={{ display: 'block', fontSize: 13, marginBottom: 6 }}>导入方式</span>
-              <div className="segmented-inline" role="radiogroup" aria-label="导入方式">
-                {([
-                  ['url', 'URL 订阅'],
-                  ['inline', '文本 / 文件'],
-                  ['file', '本地路径']
-                ] as const).map(([val, label]) => (
-                  <button
-                    key={val}
-                    type="button"
-                    className={srcType === val ? 'active' : ''}
-                    onClick={() => setSrcType(val)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <SegmentedControl
+                variant="radio"
+                options={[
+                  { value: 'url', label: 'URL 订阅' },
+                  { value: 'inline', label: '文本 / 文件' },
+                  { value: 'file', label: '本地路径' }
+                ]}
+                value={srcType}
+                onChange={setSrcType}
+                ariaLabel="导入方式"
+              />
             </div>
           </div>
 

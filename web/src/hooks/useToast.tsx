@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
 /**
  * Toast 系统：顶部浮动通知胶囊，支持悬停/聚焦暂停计时与显式关闭。
@@ -29,6 +29,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([])
   const seq = useRef(0)
   const timers = useRef<Map<number, number>>(new Map())
+  const leaveTimers = useRef<Map<number, number>>(new Map())
 
   const clearTimer = useCallback((id: number) => {
     const t = timers.current.get(id)
@@ -36,15 +37,22 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
       window.clearTimeout(t)
       timers.current.delete(id)
     }
+    const lt = leaveTimers.current.get(id)
+    if (lt !== undefined) {
+      window.clearTimeout(lt)
+      leaveTimers.current.delete(id)
+    }
   }, [])
 
   const remove = useCallback(
     (id: number) => {
       clearTimer(id)
       setItems((cur) => cur.map((t) => (t.id === id ? { ...t, leaving: true } : t)))
-      window.setTimeout(() => {
+      const handle = window.setTimeout(() => {
+        leaveTimers.current.delete(id)
         setItems((cur) => cur.filter((t) => t.id !== id))
       }, LEAVE_MS)
+      leaveTimers.current.set(id, handle)
     },
     [clearTimer]
   )
@@ -62,23 +70,35 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     return () => {
       timers.current.forEach((h) => window.clearTimeout(h))
       timers.current.clear()
+      leaveTimers.current.forEach((h) => window.clearTimeout(h))
+      leaveTimers.current.clear()
     }
   }, [])
 
   const show = useCallback(
     (text: string, kind: ToastKind = 'info', durationMs = 3000) => {
       const id = ++seq.current
-      setItems((cur) => [...cur.slice(-3), { id, kind, text, leaving: false, durationMs }])
+      setItems((cur) => {
+        if (cur.length >= 4) {
+          for (const evicted of cur.slice(0, cur.length - 3)) {
+            clearTimer(evicted.id)
+          }
+        }
+        return [...cur.slice(-3), { id, kind, text, leaving: false, durationMs }]
+      })
       scheduleDismiss(id, durationMs)
     },
-    [scheduleDismiss]
+    [clearTimer, scheduleDismiss]
   )
 
-  const apiRef: ToastApi = {
-    show,
-    ok: (text, d) => show(text, 'ok', d ?? 3000),
-    err: (text, d) => show(text, 'err', d ?? 6000)
-  }
+  const apiRef = useMemo<ToastApi>(
+    () => ({
+      show,
+      ok: (text, d) => show(text, 'ok', d ?? 3000),
+      err: (text, d) => show(text, 'err', d ?? 6000)
+    }),
+    [show]
+  )
 
   return (
     <ToastContext.Provider value={apiRef}>

@@ -1,10 +1,13 @@
 import React, { useEffect, useState } from 'react'
-import { createPortal } from 'react-dom'
 import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { pluginStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
+import Modal from '../components/Modal'
+import SegmentedControl from '../components/SegmentedControl'
+import FileDropzone from '../components/FileDropzone'
+import LoadingButton from '../components/LoadingButton'
 
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return '0 B'
@@ -32,7 +35,6 @@ export default function PluginsPage() {
   const [installOpen, setInstallOpen] = useState(false)
   const [installMode, setInstallMode] = useState<'upload' | 'path'>('upload')
   const [installFile, setInstallFile] = useState<File | null>(null)
-  const [installDragging, setInstallDragging] = useState(false)
   const [archivePath, setArchivePath] = useState('')
   const [installing, setInstalling] = useState(false)
   const [installErr, setInstallErr] = useState('')
@@ -91,20 +93,6 @@ export default function PluginsPage() {
   }
 
   useEffect(() => { load() }, [])
-
-  useEffect(() => {
-    if (!installOpen && !enableTarget && !selected && !qrFieldKey) return
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      if (cfgRemoteDirKey || cfgLocalDirKey || l2PickerOpen) return
-      if (qrFieldKey) setQrFieldKey('')
-      else if (enableTarget) setEnableTarget(null)
-      else if (installOpen) setInstallOpen(false)
-      else if (selected) setSelected(null)
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [installOpen, enableTarget, selected, qrFieldKey, cfgRemoteDirKey, cfgLocalDirKey, l2PickerOpen])
 
   const startQRLogin = async (fieldKey: string, appOverride?: string) => {
     if (!selected) return
@@ -639,111 +627,68 @@ export default function PluginsPage() {
         </details>
       )}
 
-      {installOpen && createPortal(
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="安装插件"
-          onClick={(e) => { if (e.target === e.currentTarget) setInstallOpen(false) }}
-        >
-          <div className="modal-dialog" style={{ width: 'min(540px, 100%)' }}>
-            <div className="modal-header">
-              <div>
-                <h2 className="modal-title">安装插件</h2>
-              </div>
-              <button type="button" className="modal-close" aria-label="关闭" onClick={() => setInstallOpen(false)}>×</button>
+      <Modal
+        open={installOpen}
+        title="安装插件"
+        width="min(540px, 100%)"
+        onClose={() => setInstallOpen(false)}
+      >
+        {installErr && <div className="alert err" style={{ marginBottom: 0 }}>{installErr}</div>}
+
+        <div>
+          <SegmentedControl
+            options={[
+              { value: 'upload', label: '上传安装包' },
+              { value: 'path', label: '服务端本地路径' }
+            ]}
+            value={installMode}
+            onChange={(mode) => { setInstallMode(mode); setInstallErr('') }}
+            ariaLabel="安装方式"
+          />
+        </div>
+
+        <form onSubmit={installArchive} className="config-fields">
+          {installMode === 'upload' ? (
+            <FileDropzone
+              accept=".tar.gz,.tgz,.zip"
+              file={installFile}
+              title="点击选择或拖拽插件包到此处"
+              subtitle="支持 .tar.gz / .tgz / .zip（最大 256 MB）"
+              formatSize={formatBytes}
+              onFileSelect={onSelectInstallFile}
+            />
+          ) : (
+            <label>
+              服务端压缩包路径
+              <input
+                value={archivePath}
+                onChange={(e) => setArchivePath(e.target.value)}
+                placeholder="/path/to/plugin.tar.gz"
+                required
+              />
+            </label>
+          )}
+
+          <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
+            <div className="row" style={{ gap: 8 }}>
+              <button type="button" onClick={() => setInstallOpen(false)}>取消</button>
+              <LoadingButton type="submit" className="primary" loading={installing} loadingText="安装中...">
+                开始安装
+              </LoadingButton>
             </div>
-
-            {installErr && <div className="alert err" style={{ marginBottom: 0 }}>{installErr}</div>}
-
-            <div>
-              <div className="segmented-inline" role="tablist" aria-label="安装方式">
-                <button type="button" className={installMode === 'upload' ? 'active' : ''} onClick={() => { setInstallMode('upload'); setInstallErr('') }}>
-                  上传安装包
-                </button>
-                <button type="button" className={installMode === 'path' ? 'active' : ''} onClick={() => { setInstallMode('path'); setInstallErr('') }}>
-                  服务端本地路径
-                </button>
-              </div>
-            </div>
-
-            <form onSubmit={installArchive} className="config-fields">
-              {installMode === 'upload' ? (
-                <label
-                  className={`upload-dropzone ${installDragging ? 'dragging' : ''}`}
-                  onDragOver={(e) => { e.preventDefault(); setInstallDragging(true) }}
-                  onDragLeave={() => setInstallDragging(false)}
-                  onDrop={(e) => {
-                    e.preventDefault()
-                    setInstallDragging(false)
-                    const f = e.dataTransfer.files?.[0] || null
-                    onSelectInstallFile(f)
-                  }}
-                >
-                  <input
-                    type="file"
-                    accept=".tar.gz,.tgz,.zip"
-                    style={{ display: 'none' }}
-                    onChange={(e) => onSelectInstallFile(e.target.files?.[0] || null)}
-                  />
-                  {installFile ? (
-                    <>
-                      <span className="upload-dropzone-title">{installFile.name}</span>
-                      <span className="upload-dropzone-sub">{formatBytes(installFile.size)} · 点击更换</span>
-                    </>
-                  ) : (
-                    <>
-                      <span className="upload-dropzone-title">点击选择或拖拽插件包到此处</span>
-                      <span className="upload-dropzone-sub">支持 .tar.gz / .tgz / .zip（最大 256 MB）</span>
-                    </>
-                  )}
-                </label>
-              ) : (
-                <label>
-                  服务端压缩包路径
-                  <input
-                    value={archivePath}
-                    onChange={(e) => setArchivePath(e.target.value)}
-                    placeholder="/path/to/plugin.tar.gz"
-                    required
-                  />
-                </label>
-              )}
-
-              <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-                <div className="row" style={{ gap: 8 }}>
-                  <button type="button" onClick={() => setInstallOpen(false)}>取消</button>
-                  <button type="submit" className="primary" disabled={installing}>
-                    {installing ? '安装中...' : '开始安装'}
-                  </button>
-                </div>
-              </div>
-            </form>
           </div>
-        </div>,
-        document.body
-      )}
+        </form>
+      </Modal>
 
-      {enableTarget && createPortal(
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="核对权限并启用插件"
-          onClick={(e) => { if (e.target === e.currentTarget) setEnableTarget(null) }}
-        >
-          <div className="modal-dialog" style={{ width: 'min(560px, 100%)' }}>
-            <div className="modal-header">
-              <div>
-                <h2 className="modal-title">启用插件：{enableTarget.name}</h2>
-                <p className="modal-subtitle">
-                  <code>{enableTarget.id}</code> · {enableTarget.version} / v{enableTarget.contract_version}
-                </p>
-              </div>
-              <button type="button" className="modal-close" aria-label="关闭" onClick={() => setEnableTarget(null)}>×</button>
-            </div>
-
+      <Modal
+        open={Boolean(enableTarget)}
+        title={enableTarget ? `启用插件：${enableTarget.name}` : '启用插件'}
+        subtitle={enableTarget ? `${enableTarget.id} · ${enableTarget.version} / v${enableTarget.contract_version}` : undefined}
+        width="min(560px, 100%)"
+        onClose={() => setEnableTarget(null)}
+      >
+        {enableTarget && (
+          <>
             <div className="plugin-perm-list">
               <div className="plugin-perm-row">
                 <span className="plugin-perm-label">声明能力</span>
@@ -796,48 +741,47 @@ export default function PluginsPage() {
             <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
               <div className="row" style={{ gap: 8 }}>
                 <button type="button" onClick={() => setEnableTarget(null)}>取消</button>
-                <button
+                <LoadingButton
                   type="button"
                   className="primary"
-                  disabled={enabling || !riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
+                  loading={enabling}
+                  loadingText="启用中..."
+                  disabled={!riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
                   onClick={confirmEnable}
                 >
-                  {enabling ? '启用中...' : '确认启用'}
-                </button>
+                  确认启用
+                </LoadingButton>
               </div>
             </div>
-          </div>
-        </div>,
-        document.body
-      )}
+          </>
+        )}
+      </Modal>
 
-      {selected && createPortal(
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="插件配置与详情"
-          onClick={(e) => { if (e.target === e.currentTarget) setSelected(null) }}
-        >
-          <div className="modal-dialog" style={{ width: 'min(660px, 100%)' }}>
-            <div className="modal-header">
-              <div>
-                <h2 className="modal-title">{selected.name}</h2>
-                <p className="modal-subtitle">
-                  <code>{selected.id}</code> · {selected.version} / v{selected.contract_version} · 域名白名单：{(selected.permissions?.network_domains || []).join(', ') || '无'}
-                </p>
-              </div>
-              <button type="button" className="modal-close" aria-label="关闭" onClick={() => setSelected(null)}>×</button>
-            </div>
-
+      <Modal
+        open={Boolean(selected)}
+        title={selected?.name || '插件配置与详情'}
+        subtitle={selected ? `${selected.id} · ${selected.version} / v${selected.contract_version} · 域名白名单：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
+        width="min(660px, 100%)"
+        onClose={() => setSelected(null)}
+      >
+        {selected && (
+          <>
             {detailErr && <div className="alert err" style={{ marginBottom: 0 }}>{detailErr}</div>}
 
             <div>
-              <div className="segmented-inline" role="tablist">
-                <button type="button" className={detailTab === 'config' ? 'active' : ''} onClick={() => setDetailTab('config')}>参数配置</button>
-                <button type="button" className={detailTab === 'upgrade' ? 'active' : ''} onClick={() => setDetailTab('upgrade')}>插件升级</button>
-                <button type="button" className={detailTab === 'logs' ? 'active' : ''} onClick={() => { setDetailTab('logs'); refreshLogs() }}>运行日志</button>
-              </div>
+              <SegmentedControl
+                options={[
+                  { value: 'config', label: '参数配置' },
+                  { value: 'upgrade', label: '插件升级' },
+                  { value: 'logs', label: '运行日志' }
+                ]}
+                value={detailTab}
+                onChange={(nextTab) => {
+                  setDetailTab(nextTab)
+                  if (nextTab === 'logs') refreshLogs()
+                }}
+                ariaLabel="插件详情模块"
+              />
             </div>
 
             {detailTab === 'config' && (
@@ -952,9 +896,9 @@ export default function PluginsPage() {
                   <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
                     <div className="row" style={{ gap: 8 }}>
                       <button type="button" onClick={() => setSelected(null)}>取消</button>
-                      <button type="submit" className="primary" disabled={savingCfg}>
-                        {savingCfg ? '保存中...' : '保存配置'}
-                      </button>
+                      <LoadingButton type="submit" className="primary" loading={savingCfg} loadingText="保存中...">
+                        保存配置
+                      </LoadingButton>
                     </div>
                   </div>
                 )}
@@ -964,39 +908,32 @@ export default function PluginsPage() {
             {detailTab === 'upgrade' && (
               <form onSubmit={upgradePlugin} className="config-fields">
                 <div>
-                  <div className="segmented-inline">
-                    <button type="button" className={upgradeMode === 'upload' ? 'active' : ''} onClick={() => setUpgradeMode('upload')}>上传升级包</button>
-                    <button type="button" className={upgradeMode === 'path' ? 'active' : ''} onClick={() => setUpgradeMode('path')}>本地路径</button>
-                  </div>
+                  <SegmentedControl
+                    options={[
+                      { value: 'upload', label: '上传升级包' },
+                      { value: 'path', label: '本地路径' }
+                    ]}
+                    value={upgradeMode}
+                    onChange={(mode) => setUpgradeMode(mode)}
+                    ariaLabel="升级方式"
+                  />
                 </div>
                 {upgradeMode === 'upload' ? (
-                  <label className="upload-dropzone">
-                    <input
-                      type="file"
-                      accept=".tar.gz,.tgz,.zip"
-                      style={{ display: 'none' }}
-                      onChange={(e) => {
-                        const f = e.target.files?.[0] || null
-                        if (f && !isSupportedPluginArchive(f.name)) {
-                          setDetailErr('仅支持 .tar.gz / .tgz / .zip 格式')
-                          return
-                        }
-                        setDetailErr('')
-                        setUpgradeFile(f)
-                      }}
-                    />
-                    {upgradeFile ? (
-                      <>
-                        <span className="upload-dropzone-title">{upgradeFile.name}</span>
-                        <span className="upload-dropzone-sub">{formatBytes(upgradeFile.size)} · 点击更换</span>
-                      </>
-                    ) : (
-                      <>
-                        <span className="upload-dropzone-title">点击选择新版本插件包</span>
-                        <span className="upload-dropzone-sub">升级失败自动回滚至原版本</span>
-                      </>
-                    )}
-                  </label>
+                  <FileDropzone
+                    accept=".tar.gz,.tgz,.zip"
+                    file={upgradeFile}
+                    title="点击或拖拽选择新版本插件包"
+                    subtitle="升级失败自动回滚至原版本"
+                    formatSize={formatBytes}
+                    onFileSelect={(f) => {
+                      if (f && !isSupportedPluginArchive(f.name)) {
+                        setDetailErr('仅支持 .tar.gz / .tgz / .zip 格式')
+                        return
+                      }
+                      setDetailErr('')
+                      setUpgradeFile(f)
+                    }}
+                  />
                 ) : (
                   <label>
                     升级包路径 (.tar.gz / .zip)
@@ -1011,9 +948,9 @@ export default function PluginsPage() {
                 <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
                   <div className="row" style={{ gap: 8 }}>
                     <button type="button" onClick={() => setSelected(null)}>取消</button>
-                    <button type="submit" className="primary" disabled={upgrading}>
-                      {upgrading ? '升级中...' : '执行升级'}
-                    </button>
+                    <LoadingButton type="submit" className="primary" loading={upgrading} loadingText="升级中...">
+                      执行升级
+                    </LoadingButton>
                   </div>
                 </div>
               </form>
@@ -1028,27 +965,18 @@ export default function PluginsPage() {
                 </div>
               </div>
             )}
-          </div>
-        </div>,
-        document.body
-      )}
+          </>
+        )}
+      </Modal>
 
-      {selected && Boolean(qrFieldKey) && createPortal(
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="扫码自动配置"
-          onClick={(e) => { if (e.target === e.currentTarget) setQrFieldKey('') }}
-        >
-          <div className="modal-dialog" style={{ width: 'min(420px, 100%)' }}>
-            <div className="modal-header">
-              <div>
-                <h2 className="modal-title">扫码自动配置</h2>
-              </div>
-              <button type="button" className="modal-close" aria-label="关闭" onClick={() => setQrFieldKey('')}>×</button>
-            </div>
-
+      <Modal
+        open={Boolean(selected && qrFieldKey)}
+        title="扫码自动配置"
+        width="min(420px, 100%)"
+        onClose={() => setQrFieldKey('')}
+      >
+        {selected && Boolean(qrFieldKey) && (
+          <>
             {isPan115Selected && (
               <div className="row" style={{ justifyContent: 'space-between' }}>
                 <span className="muted" style={{ fontSize: 12 }}>登录端类型</span>
@@ -1089,10 +1017,9 @@ export default function PluginsPage() {
               <span className="muted" style={{ fontSize: 12 }}>每 2 秒自动检测</span>
               <button type="button" onClick={() => startQRLogin(qrFieldKey)}>刷新二维码</button>
             </div>
-          </div>
-        </div>,
-        document.body
-      )}
+          </>
+        )}
+      </Modal>
 
       {selected && (
         <DirPickerModal

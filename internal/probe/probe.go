@@ -28,15 +28,21 @@ type MediaInfo struct {
 
 // ProbeSubtitleCodec inspects a container via ffprobe to return the codec_name of an embedded subtitle stream index (D25 / FR-52).
 func ProbeSubtitleCodec(ctx context.Context, ffprobeBin, filePath string, streamIdx int) string {
+	codec, _ := ProbeEmbeddedSubtitle(ctx, ffprobeBin, filePath, streamIdx)
+	return codec
+}
+
+// ProbeEmbeddedSubtitle returns (codec_name, 0-based subtitle-relative index) for a container subtitle stream index.
+func ProbeEmbeddedSubtitle(ctx context.Context, ffprobeBin, filePath string, streamIdx int) (string, int) {
 	if streamIdx < 0 || strings.TrimSpace(filePath) == "" {
-		return ""
+		return "", -1
 	}
 	if ffprobeBin == "" {
 		ffprobeBin = "ffprobe"
 	}
 	binPath, err := exec.LookPath(ffprobeBin)
 	if err != nil {
-		return ""
+		return "", -1
 	}
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -47,7 +53,7 @@ func ProbeSubtitleCodec(ctx context.Context, ffprobeBin, filePath string, stream
 		filePath,
 	).Output()
 	if err != nil {
-		return ""
+		return "", -1
 	}
 	var parsed struct {
 		Streams []struct {
@@ -57,14 +63,19 @@ func ProbeSubtitleCodec(ctx context.Context, ffprobeBin, filePath string, stream
 		} `json:"streams"`
 	}
 	if json.Unmarshal(out, &parsed) != nil {
-		return ""
+		return "", -1
 	}
+	subRelIdx := 0
 	for _, st := range parsed.Streams {
-		if st.Index == streamIdx && st.CodecType == "subtitle" {
-			return strings.ToLower(strings.TrimSpace(st.CodecName))
+		if st.CodecType != "subtitle" {
+			continue
 		}
+		if st.Index == streamIdx {
+			return strings.ToLower(strings.TrimSpace(st.CodecName)), subRelIdx
+		}
+		subRelIdx++
 	}
-	return ""
+	return "", -1
 }
 
 // BackendStatus describes a hardware acceleration backend probe result (FR-46 / FR-48 / FR-57).

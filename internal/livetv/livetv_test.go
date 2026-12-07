@@ -58,6 +58,12 @@ func TestLiveTVSourceAutoSyncManageAndSchedule(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	database, err := db.Open(cfgMgr.DBPath())
 	if err != nil {
 		t.Fatal(err)
@@ -121,5 +127,43 @@ func TestLiveTVSourceAutoSyncManageAndSchedule(t *testing.T) {
 	m3uOut, err := svc.ExportM3U(ctx, src.ID, "", true)
 	if err != nil || !strings.Contains(m3uOut, "CCTV-1") || strings.Contains(m3uOut, "江苏卫视") {
 		t.Fatalf("unexpected exported M3U (enabled only): %s err=%v", m3uOut, err)
+	}
+}
+
+func TestLiveTVSSRFProtection(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfgMgr.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	svc := NewService(database.DB, cfgMgr, nil)
+	blockedURLs := []string{
+		"http://127.0.0.1:8096/live.m3u",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://100.64.0.1/internal.m3u",
+	}
+	for _, u := range blockedURLs {
+		if _, _, err := svc.CreateSource(ctx, SourceInput{
+			Name:       "blocked",
+			SourceType: "url",
+			URL:        u,
+		}); err == nil {
+			t.Fatalf("expected SSRF URL %q to be rejected", u)
+		}
+	}
+	if _, _, err := svc.CreateSource(ctx, SourceInput{
+		Name:       "bad-epg",
+		SourceType: "inline",
+		Content:    "#EXTM3U\n#EXTINF:-1,CCTV1\nhttps://example.com/1.m3u8\n",
+		EPGURL:     "http://100.64.0.5/epg.xml",
+	}); err == nil {
+		t.Fatalf("expected SSRF EPG URL to be rejected")
 	}
 }

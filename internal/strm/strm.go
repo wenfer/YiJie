@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -454,8 +455,14 @@ func (s *Service) safeDialContext(ctx context.Context, dialer *net.Dialer, netwo
 }
 
 func checkRemoteIP(host string, ip net.IP, allowedLAN []string) error {
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
 	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
 		return errors.New("禁止访问链路本地或保留地址")
+	}
+	if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
+		return errors.New("禁止访问 CGNAT 保留地址 (SSRF 防护)")
 	}
 	if ip.IsLoopback() || ip.IsPrivate() {
 		if hostInAllowlist(host, allowedLAN) || hostInAllowlist(ip.String(), allowedLAN) || ipInAllowedCIDR(ip, allowedLAN) {
@@ -613,65 +620,132 @@ func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 	}
 
 	generated := 0
-	cursor := t.CheckpointCursor
-	for {
-		if ctx.Err() != nil {
-			s.updateStrmTaskResult(context.Background(), taskID, "cancelled", ctx.Err().Error(), generated, cursor)
-			return generated, ctx.Err()
-		}
-		dirStart := time.Now()
-		resp, err := cli.ListDir(ctx, plugin.ListDirRequest{
-			Path:     t.RemotePath,
-			Cursor:   cursor,
-			PageSize: 100,
-		})
-		s.plugins.RecordPluginCall(ctx, t.PluginID, "L1", "ListDir", err == nil, time.Since(dirStart))
-		if err != nil {
-			// FR-31: upstream failure must NOT delete existing local .strm files.
-			s.updateStrmTaskResult(ctx, taskID, "failed", err.Error(), generated, cursor)
-			return generated, err
-		}
+	type dirWork struct {
+		remotePath string
+		relLocal   string
+		depth      int
+	}
+	const maxStrmDepth = 16
+	queue := []dirWork{{remotePath: t.RemotePath, relLocal: "", depth: 0}}
+	visited := map[string]bool{t.RemotePath: true}
 
-		for _, e := range resp.Entries {
-			if e.IsDir {
-				continue
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+
+		cursor := ""
+		if cur.depth == 0 {
+			cursor = t.CheckpointCursor
+		}
+		for {
+			if ctx.Err() != nil {
+				saveCursor := ""
+				if cur.depth == 0 {
+					saveCursor = cursor
+				}
+				s.updateStrmTaskResult(context.Background(), taskID, "cancelled", ctx.Err().Error(), generated, saveCursor)
+				return generated, ctx.Err()
 			}
-			safeName := filepath.Base(strings.ReplaceAll(e.Name, "..", "_"))
-			strmPath := filepath.Join(t.TargetDir, safeName+".strm")
-			// Do not overwrite existing strm files or dangling symlinks (FR-31 / V0.1-SEC-01).
-			if _, statErr := os.Lstat(strmPath); statErr == nil {
-				continue
-			}
-			content := fmt.Sprintf("plugin://%s/%s\n", t.PluginID, strings.TrimLeft(e.FileID, "/"))
-			// Use os.CreateTemp (O_CREATE|O_EXCL) so pre-planted .strm.tmp symlinks cannot be followed (V0.1-SEC-01).
-			tmpFile, err := os.CreateTemp(t.TargetDir, ".yijie-strm-*.tmp")
+			dirStart := time.Now()
+			resp, err := cli.ListDir(ctx, plugin.ListDirRequest{
+				Path:     cur.remotePath,
+				Cursor:   cursor,
+				PageSize: 100,
+			})
+			s.plugins.RecordPluginCall(ctx, t.PluginID, "L1", "ListDir", err == nil, time.Since(dirStart))
 			if err != nil {
-				continue
+				// FR-31: upstream failure must NOT delete existing local .strm files.
+				saveCursor := ""
+				if cur.depth == 0 {
+					saveCursor = cursor
+				}
+				s.updateStrmTaskResult(ctx, taskID, "failed", err.Error(), generated, saveCursor)
+				return generated, err
 			}
-			tmpName := tmpFile.Name()
-			_, wErr := tmpFile.WriteString(content)
-			cErr := tmpFile.Close()
-			if wErr != nil || cErr != nil {
-				_ = os.Remove(tmpName)
-				continue
-			}
-			if err := os.Chmod(tmpName, 0o644); err != nil {
-				_ = os.Remove(tmpName)
-				continue
-			}
-			if err := os.Rename(tmpName, strmPath); err == nil {
-				generated++
-			} else {
-				_ = os.Remove(tmpName)
-			}
-		}
 
-		if !resp.HasMore || resp.NextCursor == "" {
-			cursor = ""
-			break
+			for _, e := range resp.Entries {
+				if e.IsDir {
+					safeDir := filepath.Base(strings.ReplaceAll(strings.TrimSpace(e.Name), "..", "_"))
+					if safeDir == "" || safeDir == "." || safeDir == string(filepath.Separator) || safeDir == "/" {
+						continue
+					}
+					if cur.depth >= maxStrmDepth {
+						continue
+					}
+					cleanName := strings.TrimPrefix(strings.TrimSpace(e.Name), "/")
+					if cleanName == "" {
+						continue
+					}
+					var childRemote string
+					if strings.TrimSpace(cur.remotePath) == "" || cur.remotePath == "/" {
+						childRemote = "/" + cleanName
+					} else {
+						childRemote = path.Join(cur.remotePath, cleanName)
+					}
+					if !visited[childRemote] {
+						visited[childRemote] = true
+						queue = append(queue, dirWork{
+							remotePath: childRemote,
+							relLocal:   filepath.Join(cur.relLocal, safeDir),
+							depth:      cur.depth + 1,
+						})
+					}
+					continue
+				}
+
+				safeName := filepath.Base(strings.ReplaceAll(e.Name, "..", "_"))
+				if safeName == "" || safeName == "." || safeName == ".." {
+					continue
+				}
+				outDir := t.TargetDir
+				if cur.relLocal != "" {
+					outDir = filepath.Join(t.TargetDir, cur.relLocal)
+				}
+				relCheck, relErr := filepath.Rel(t.TargetDir, outDir)
+				if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
+					continue
+				}
+				if err := os.MkdirAll(outDir, 0o755); err != nil {
+					continue
+				}
+
+				strmPath := filepath.Join(outDir, safeName+".strm")
+				// Do not overwrite existing strm files or dangling symlinks (FR-31 / V0.1-SEC-01).
+				if _, statErr := os.Lstat(strmPath); statErr == nil {
+					continue
+				}
+				content := fmt.Sprintf("plugin://%s/%s\n", t.PluginID, strings.TrimLeft(e.FileID, "/"))
+				// Use os.CreateTemp (O_CREATE|O_EXCL) so pre-planted .strm.tmp symlinks cannot be followed (V0.1-SEC-01).
+				tmpFile, err := os.CreateTemp(outDir, ".yijie-strm-*.tmp")
+				if err != nil {
+					continue
+				}
+				tmpName := tmpFile.Name()
+				_, wErr := tmpFile.WriteString(content)
+				cErr := tmpFile.Close()
+				if wErr != nil || cErr != nil {
+					_ = os.Remove(tmpName)
+					continue
+				}
+				if err := os.Chmod(tmpName, 0o644); err != nil {
+					_ = os.Remove(tmpName)
+					continue
+				}
+				if err := os.Rename(tmpName, strmPath); err == nil {
+					generated++
+				} else {
+					_ = os.Remove(tmpName)
+				}
+			}
+
+			if !resp.HasMore || resp.NextCursor == "" {
+				break
+			}
+			cursor = resp.NextCursor
+			if cur.depth == 0 {
+				_, _ = s.db.ExecContext(ctx, `UPDATE strm_tasks SET checkpoint_cursor = ? WHERE id = ?`, cursor, taskID)
+			}
 		}
-		cursor = resp.NextCursor
-		_, _ = s.db.ExecContext(ctx, `UPDATE strm_tasks SET checkpoint_cursor = ? WHERE id = ?`, cursor, taskID)
 	}
 
 	s.updateStrmTaskResult(ctx, taskID, "completed", "", generated, "")

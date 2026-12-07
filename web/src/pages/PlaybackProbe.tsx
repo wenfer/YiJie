@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
+import LoadingButton from '../components/LoadingButton'
+
+function parseNonNegInt(raw: string, fallback: number): number {
+  const n = parseInt(raw, 10)
+  return Number.isFinite(n) && n >= 0 ? n : fallback
+}
 
 function shortToolVersion(raw?: string): string {
   if (!raw) return '未检测到'
@@ -110,9 +116,9 @@ export default function PlaybackProbe() {
           transcode_device: devicePath,
           transcode_format: format,
           transcode_preset: preset,
-          transcode_max_concurrent: parseInt(maxConc, 10) || 2,
-          transcode_throttle_secs: parseInt(throttleSecs, 10) || 30,
-          transcode_min_free_mb: parseInt(minFreeMB, 10) || 1024,
+          transcode_max_concurrent: parseNonNegInt(maxConc, 2),
+          transcode_throttle_secs: parseNonNegInt(throttleSecs, 30),
+          transcode_min_free_mb: parseNonNegInt(minFreeMB, 1024),
         }),
       })
       toast.ok('转码与硬件配置已保存')
@@ -470,9 +476,9 @@ export default function PlaybackProbe() {
             </div>
 
             <div className="form-footer" style={{ justifyContent: 'flex-end' }}>
-              <button type="submit" className="primary" disabled={saving}>
-                {saving ? '保存中...' : '保存转码配置'}
-              </button>
+              <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中...">
+                保存转码配置
+              </LoadingButton>
             </div>
           </form>
         </div>

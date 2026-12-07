@@ -348,3 +348,41 @@ func writeFileAtomic(path string, cfg Config, masterKey []byte) error {
 	}
 	return nil
 }
+
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateTranscodeDevice restricts hardware transcode device paths to known Linux render/video nodes.
+func ValidateTranscodeDevice(dev string) error {
+	d := strings.TrimSpace(dev)
+	if d == "" || d == "/dev/mpp_service" || d == "/dev/rga" {
+		return nil
+	}
+	if strings.HasPrefix(d, "/dev/dri/renderD") && isASCIIDigits(strings.TrimPrefix(d, "/dev/dri/renderD")) {
+		return nil
+	}
+	if strings.HasPrefix(d, "/dev/video") && isASCIIDigits(strings.TrimPrefix(d, "/dev/video")) {
+		return nil
+	}
+	return fmt.Errorf("不支持的转码设备节点路径: %q", dev)
+}
+
+// ValidateTranscodePreset restricts FFmpeg encoding presets to the standard allowlist.
+func ValidateTranscodePreset(preset string) error {
+	p := strings.ToLower(strings.TrimSpace(preset))
+	switch p {
+	case "", "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow":
+		return nil
+	default:
+		return fmt.Errorf("不支持的编码预设: %q", preset)
+	}
+}

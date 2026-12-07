@@ -128,13 +128,113 @@ func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *
 		}
 		return cfg.Get().ScrapeProxyURL
 	}
-	s.fetchCli = newProxyClient(30*time.Second, proxyFn)
-	s.streamCli = newProxyClient(0, proxyFn)
+	allowedLANFn := func() []string {
+		if cfg == nil {
+			return nil
+		}
+		return cfg.Get().AllowedLANHosts
+	}
+	s.fetchCli = newProxyClient(30*time.Second, proxyFn, allowedLANFn)
+	s.streamCli = newProxyClient(0, proxyFn, allowedLANFn)
 	return s
 }
 
-func newProxyClient(timeout time.Duration, proxyURLFn func() string) *http.Client {
+func (s *Service) allowedLAN() []string {
+	if s == nil || s.cfg == nil {
+		return nil
+	}
+	return s.cfg.Get().AllowedLANHosts
+}
+
+func (s *Service) mediaDirs() []string {
+	if s == nil || s.cfg == nil {
+		return nil
+	}
+	return s.cfg.Get().MediaDirs
+}
+
+func isCGNAT(ip net.IP) bool {
+	if v4 := ip.To4(); v4 != nil {
+		return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	}
+	return false
+}
+
+func checkRemoteIP(host string, ip net.IP, allowedLAN []string) error {
+	if ip == nil {
+		return errors.New("无效的目标 IP")
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return errors.New("禁止访问链路本地或保留地址")
+	}
+	if isCGNAT(ip) {
+		return errors.New("禁止访问 CGNAT 保留地址 (SSRF 防护)")
+	}
+	if ip.IsLoopback() || ip.IsPrivate() {
+		if hostInAllowlist(host, allowedLAN) || hostInAllowlist(ip.String(), allowedLAN) || ipInAllowedCIDR(ip, allowedLAN) {
+			return nil
+		}
+		return errors.New("禁止访问未授权的私网或回环地址 (SSRF 防护)")
+	}
+	return nil
+}
+
+func hostInAllowlist(host string, allowlist []string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, a := range allowlist {
+		a = strings.ToLower(strings.TrimSpace(a))
+		if a == "" {
+			continue
+		}
+		if a == h || (strings.HasPrefix(a, "*.") && strings.HasSuffix(h, a[1:])) {
+			return true
+		}
+	}
+	return false
+}
+
+func ipInAllowedCIDR(ip net.IP, allowlist []string) bool {
+	for _, a := range allowlist {
+		if strings.Contains(a, "/") {
+			if _, cidr, err := net.ParseCIDR(strings.TrimSpace(a)); err == nil && cidr.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func newProxyClient(timeout time.Duration, proxyURLFn func() string, allowedLANFn func() []string) *http.Client {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	safeDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		var allowed []string
+		if allowedLANFn != nil {
+			allowed = allowedLANFn()
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if err := checkRemoteIP(host, ip, allowed); err != nil {
+				return nil, err
+			}
+			return dialer.DialContext(ctx, network, addr)
+		}
+		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(ips) == 0 {
+			return nil, fmt.Errorf("DNS 解析失败: %s", host)
+		}
+		for _, ipa := range ips {
+			if err := checkRemoteIP(host, ipa.IP, allowed); err != nil {
+				return nil, err
+			}
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if proxyURLFn != nil {
@@ -159,7 +259,7 @@ func newProxyClient(timeout time.Duration, proxyURLFn func() string) *http.Clien
 					}
 				}
 			}
-			return dialer.DialContext(ctx, network, addr)
+			return safeDial(ctx, network, addr)
 		},
 		Proxy: func(req *http.Request) (*url.URL, error) {
 			if proxyURLFn != nil {
@@ -181,28 +281,78 @@ func newProxyClient(timeout time.Duration, proxyURLFn func() string) *http.Clien
 		ResponseHeaderTimeout: 15 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
 	}
-	return &http.Client{Timeout: timeout, Transport: tr}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("重定向次数过多")
+			}
+			var allowed []string
+			if allowedLANFn != nil {
+				allowed = allowedLANFn()
+			}
+			if err := validateHTTPURL(req.URL.String(), allowed); err != nil {
+				return err
+			}
+			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
+				req.Header.Del("Cookie")
+				req.Header.Del("Authorization")
+			}
+			return nil
+		},
+	}
 }
 
-func validatePlaylistLocation(sourceType, rawURL string) error {
+func validateHTTPURL(rawURL string, allowedLAN []string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return errors.New("无效的 URL")
+	}
+	sc := strings.ToLower(u.Scheme)
+	if (sc != "http" && sc != "https") || u.Host == "" {
+		return errors.New("必须为有效的 http/https URL")
+	}
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
+		return errors.New("禁止访问云元数据端点")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return checkRemoteIP(h, ip, allowedLAN)
+	}
+	if (h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal")) && !hostInAllowlist(h, allowedLAN) {
+		return errors.New("禁止访问未授权的本地或内网域名")
+	}
+	return nil
+}
+
+func validatePlaylistLocation(sourceType, rawURL string, mediaDirs, allowedLAN []string) error {
 	switch sourceType {
 	case "url":
-		u, err := url.Parse(strings.TrimSpace(rawURL))
-		if err != nil {
-			return errors.New("无效的直播源 URL")
-		}
-		sc := strings.ToLower(u.Scheme)
-		if (sc != "http" && sc != "https") || u.Host == "" {
-			return errors.New("订阅地址必须为有效的 http/https URL")
-		}
-		h := strings.ToLower(u.Hostname())
-		if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
-			return errors.New("禁止访问云元数据端点")
+		if err := validateHTTPURL(rawURL, allowedLAN); err != nil {
+			return err
 		}
 	case "file":
 		clean := filepath.Clean(strings.TrimSpace(rawURL))
 		if !filepath.IsAbs(clean) || strings.Contains(rawURL, "..") {
 			return errors.New("本地直播源路径必须为无穿越绝对路径")
+		}
+		if len(mediaDirs) > 0 {
+			inside := false
+			for _, dir := range mediaDirs {
+				base := filepath.Clean(strings.TrimSpace(dir))
+				if base == "" {
+					continue
+				}
+				rel, err := filepath.Rel(base, clean)
+				if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+					inside = true
+					break
+				}
+			}
+			if !inside {
+				return errors.New("本地直播源文件必须位于已配置的媒体目录白名单内")
+			}
 		}
 		if _, err := os.Stat(clean); err != nil {
 			return fmt.Errorf("无法访问本地直播源文件 %s: %w", clean, err)
@@ -214,19 +364,26 @@ func validatePlaylistLocation(sourceType, rawURL string) error {
 	return nil
 }
 
-func validateStreamURL(raw string) error {
+func validateStreamURL(raw string, allowedLAN []string) error {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {
 		return errors.New("无效的直播流地址")
 	}
-	switch strings.ToLower(u.Scheme) {
+	sc := strings.ToLower(u.Scheme)
+	switch sc {
 	case "http", "https", "rtmp", "rtsp", "rtp", "udp":
 	default:
 		return fmt.Errorf("不支持的流协议: %s", u.Scheme)
 	}
-	h := strings.ToLower(u.Hostname())
+	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
 	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
 		return errors.New("禁止访问云元数据端点")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return checkRemoteIP(h, ip, allowedLAN)
+	}
+	if (h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal")) && !hostInAllowlist(h, allowedLAN) {
+		return errors.New("禁止访问未授权的本地或内网域名")
 	}
 	return nil
 }
@@ -250,8 +407,14 @@ func (s *Service) CreateSource(ctx context.Context, in SourceInput) (*LiveSource
 	if st == "file" {
 		rawURL = filepath.Clean(rawURL)
 	}
-	if err := validatePlaylistLocation(st, rawURL); err != nil {
+	if err := validatePlaylistLocation(st, rawURL, s.mediaDirs(), s.allowedLAN()); err != nil {
 		return nil, nil, err
+	}
+	epgURL := strings.TrimSpace(in.EPGURL)
+	if epgURL != "" {
+		if err := validateHTTPURL(epgURL, s.allowedLAN()); err != nil {
+			return nil, nil, fmt.Errorf("无效 EPG 地址: %w", err)
+		}
 	}
 	if st == "inline" && strings.TrimSpace(in.Content) == "" {
 		return nil, nil, errors.New("请提供 M3U 或 TXT 直播源文本内容")
@@ -280,7 +443,7 @@ func (s *Service) CreateSource(ctx context.Context, in SourceInput) (*LiveSource
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO live_sources(id, name, source_type, url, content, epg_url, user_agent, refresh_interval_mins, proxy_mode, enabled, channel_count, last_sync_at, last_status, last_error, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 'idle', '', ?, ?)
-	`, id, name, st, rawURL, in.Content, strings.TrimSpace(in.EPGURL), strings.TrimSpace(in.UserAgent), refreshMins, pm, boolToInt(enabled), now, now)
+	`, id, name, st, rawURL, in.Content, epgURL, strings.TrimSpace(in.UserAgent), refreshMins, pm, boolToInt(enabled), now, now)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -317,8 +480,14 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in SourceInput) (
 	if st == "file" {
 		rawURL = filepath.Clean(rawURL)
 	}
-	if err := validatePlaylistLocation(st, rawURL); err != nil {
+	if err := validatePlaylistLocation(st, rawURL, s.mediaDirs(), s.allowedLAN()); err != nil {
 		return nil, err
+	}
+	epgURL := strings.TrimSpace(in.EPGURL)
+	if epgURL != "" {
+		if err := validateHTTPURL(epgURL, s.allowedLAN()); err != nil {
+			return nil, fmt.Errorf("无效 EPG 地址: %w", err)
+		}
 	}
 	content := in.Content
 	if st == "inline" && strings.TrimSpace(content) == "" {
@@ -351,7 +520,7 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in SourceInput) (
 		UPDATE live_sources
 		SET name = ?, source_type = ?, url = ?, content = ?, epg_url = ?, user_agent = ?, refresh_interval_mins = ?, proxy_mode = ?, enabled = ?, updated_at = ?
 		WHERE id = ?
-	`, name, st, rawURL, content, strings.TrimSpace(in.EPGURL), strings.TrimSpace(in.UserAgent), refreshMins, pm, boolToInt(enabled), now, id)
+	`, name, st, rawURL, content, epgURL, strings.TrimSpace(in.UserAgent), refreshMins, pm, boolToInt(enabled), now, id)
 	if err != nil {
 		return nil, err
 	}
@@ -554,7 +723,7 @@ func (s *Service) loadSourcePayload(ctx context.Context, src *LiveSource) (strin
 		}
 		return string(b), nil
 	case "url":
-		if err := validatePlaylistLocation("url", src.URL); err != nil {
+		if err := validatePlaylistLocation("url", src.URL, s.mediaDirs(), s.allowedLAN()); err != nil {
 			return "", err
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
@@ -751,7 +920,7 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, p ChannelPatch) 
 	}
 	if p.StreamURL != nil && strings.TrimSpace(*p.StreamURL) != "" {
 		u := strings.TrimSpace(*p.StreamURL)
-		if err := validateStreamURL(u); err != nil {
+		if err := validateStreamURL(u, s.allowedLAN()); err != nil {
 			return nil, err
 		}
 		cur.StreamURL = u
@@ -845,7 +1014,7 @@ func (s *Service) StreamChannel(ctx context.Context, w http.ResponseWriter, r *h
 	if chEn == 0 || srcEn == 0 {
 		return errors.New("频道或所属直播源已停用")
 	}
-	if err := validateStreamURL(streamURL); err != nil {
+	if err := validateStreamURL(streamURL, s.allowedLAN()); err != nil {
 		return err
 	}
 

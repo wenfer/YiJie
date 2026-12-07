@@ -22,6 +22,9 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])'
 ].join(', ')
 
+let openModalCount = 0
+let savedBodyOverflow = ''
+
 function getFocusableElements(container: HTMLElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
     (el) => el.offsetParent !== null || el.getClientRects().length > 0
@@ -47,6 +50,12 @@ export default function Modal({
 
   useEffect(() => {
     if (!open) return
+
+    if (openModalCount === 0) {
+      savedBodyOverflow = document.body.style.overflow
+      document.body.style.overflow = 'hidden'
+    }
+    openModalCount++
 
     const prevFocused = document.activeElement as HTMLElement | null
 
@@ -105,6 +114,10 @@ export default function Modal({
 
     window.addEventListener('keydown', onKeyDown)
     return () => {
+      openModalCount = Math.max(0, openModalCount - 1)
+      if (openModalCount === 0) {
+        document.body.style.overflow = savedBodyOverflow
+      }
       window.cancelAnimationFrame(raf)
       window.removeEventListener('keydown', onKeyDown)
       if (prevFocused && typeof prevFocused.focus === 'function' && prevFocused.isConnected) {

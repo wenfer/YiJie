@@ -221,6 +221,9 @@ func (c *wsClient) writeLoop(keepAlive time.Duration) {
 			if err := c.writeFrame(0x1, ka); err != nil {
 				return
 			}
+			if err := c.writeFrame(0x9, nil); err != nil {
+				return
+			}
 		}
 	}
 }
@@ -259,7 +262,12 @@ func (c *wsClient) writeFrame(opcode byte, payload []byte) error {
 
 func (s *Server) wsReadLoop(c *wsClient, br *bufio.Reader) {
 	defer c.close()
+	readTimeout := 3 * s.wsKeepAlive()
+	if readTimeout < 30*time.Second {
+		readTimeout = 30 * time.Second
+	}
 	for {
+		_ = c.conn.SetReadDeadline(time.Now().Add(readTimeout))
 		op, payload, err := readWSFrame(br)
 		if err != nil {
 			return
@@ -372,7 +380,6 @@ func (s *Server) buildSessionsSnapshotFor(ctx context.Context, userID, role stri
 	}
 	activePlay := make(map[string]playRow)
 	if s.db != nil {
-		s.reapStalePlaybackSessions(ctx, DefaultPlaybackSessionIdleTimeout)
 		cutoff := time.Now().UTC().Add(-DefaultPlaybackSessionIdleTimeout).Format(time.RFC3339Nano)
 		rows, qErr := s.db.QueryContext(ctx, `
 			SELECT user_id, device_id, item_id, media_source_id, play_method, position_ticks, is_paused, state
@@ -433,11 +440,20 @@ func (s *Server) NotifySessions(userID string) {
 	if s.ws == nil || s.ws.ClientCount() == 0 {
 		return
 	}
+	cache := make(map[string][]SessionDto)
 	for _, c := range s.ws.snapshotClients() {
 		if userID != "" && c.role != "admin" && c.userID != userID {
 			continue
 		}
-		snap := s.buildSessionsSnapshotFor(context.Background(), c.userID, c.role)
+		key := "user:" + c.userID
+		if c.role == "admin" {
+			key = "admin"
+		}
+		snap, ok := cache[key]
+		if !ok {
+			snap = s.buildSessionsSnapshotFor(context.Background(), c.userID, c.role)
+			cache[key] = snap
+		}
 		c.enqueue(map[string]any{
 			"MessageType": "Sessions",
 			"MessageId":   newWSMessageID(),

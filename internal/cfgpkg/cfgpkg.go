@@ -132,7 +132,7 @@ type CredentialPrompt struct {
 }
 
 // ConfigBundle is the portable configuration migration package (FR-54).
-// It retains full settings and plugin credentials for seamless migration while excluding .master.key.
+// Sensitive credentials (TMDB API key, Douban cookie, plugin secret fields) are redacted on export and tracked in PendingCredentials for refill on import.
 type ConfigBundle struct {
 	Schema             string             `json:"schema"`
 	SchemaVersion      string             `json:"schema_version"`
@@ -191,7 +191,7 @@ func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, eve
 }
 
 // Export generates a portable configuration bundle with SHA-256 checksum (FR-54).
-// Full settings and plugin credentials are retained for seamless migration; .master.key is never exported.
+// Sensitive credentials are redacted and listed in PendingCredentials so backups never leak plaintext secrets.
 func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	c := s.cfg.Get()
 	b := &ConfigBundle{
@@ -206,12 +206,11 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			MediaDirs:               append([]string(nil), c.MediaDirs...),
 			ScrapePrimaryProvider:   c.ScrapePrimaryProvider,
 			ScrapeFallbackEnabled:   c.ScrapeFallbackEnabled,
+			ScrapeProxyURL:          c.ScrapeProxyURL,
 			EnableTMDB:              c.EnableTMDB,
-			TMDBAPIKey:              c.TMDBAPIKey,
 			TMDBBaseURL:             c.TMDBBaseURL,
 			TMDBImageBaseURL:        c.TMDBImageBaseURL,
 			EnableDouban:            c.EnableDouban,
-			DoubanCookie:            c.DoubanCookie,
 			DoubanBaseURL:           c.DoubanBaseURL,
 			MetadataLanguages:       append([]string(nil), c.MetadataLanguages...),
 			MinFreeSpaceMB:          c.MinFreeSpaceMB,
@@ -247,6 +246,28 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		StrmTasks:          []ExportStrmTask{},
 		Plugins:            []ExportPlugin{},
 		PendingCredentials: []CredentialPrompt{},
+	}
+	if strings.TrimSpace(c.TMDBAPIKey) != "" {
+		b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+			Key:      "system:tmdb_api_key",
+			Scope:    "system",
+			TargetID: "system",
+			FieldKey: "tmdb_api_key",
+			Label:    "TMDB API Key",
+			Required: c.EnableTMDB,
+			Reason:   "敏感凭据已在导出时脱敏，导入后请重新填写",
+		})
+	}
+	if strings.TrimSpace(c.DoubanCookie) != "" {
+		b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+			Key:      "system:douban_cookie",
+			Scope:    "system",
+			TargetID: "system",
+			FieldKey: "douban_cookie",
+			Label:    "豆瓣 Cookie",
+			Required: false,
+			Reason:   "敏感凭据已在导出时脱敏，导入后请重新填写",
+		})
 	}
 
 	libNameByID := make(map[string]string)
@@ -307,8 +328,34 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		if pErr == nil {
 			for _, p := range plist {
 				fullCfg, _ := s.plugins.GetDecryptedConfig(ctx, p.ID)
+				typeByKey := make(map[string]string, len(p.ConfigSchema))
+				labelByKey := make(map[string]string, len(p.ConfigSchema))
+				reqByKey := make(map[string]bool, len(p.ConfigSchema))
+				for _, f := range p.ConfigSchema {
+					typeByKey[f.Key] = f.Type
+					labelByKey[f.Key] = f.Label
+					reqByKey[f.Key] = f.Required
+				}
 				exportCfg := make(map[string]string, len(fullCfg))
 				for k, v := range fullCfg {
+					if isSensitivePluginField(k, typeByKey[k]) {
+						if strings.TrimSpace(v) != "" {
+							lbl := labelByKey[k]
+							if lbl == "" {
+								lbl = k
+							}
+							b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+								Key:      "plugin:" + p.ID + ":" + k,
+								Scope:    "plugin",
+								TargetID: p.ID,
+								FieldKey: k,
+								Label:    p.Name + " / " + lbl,
+								Required: reqByKey[k],
+								Reason:   "插件敏感凭据已在导出时脱敏，导入后请重新填写",
+							})
+						}
+						continue
+					}
 					exportCfg[k] = v
 				}
 				b.Plugins = append(b.Plugins, ExportPlugin{
@@ -582,11 +629,14 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		if es.ScrapePrimaryProvider != "" {
 			c.ScrapePrimaryProvider = es.ScrapePrimaryProvider
 			c.ScrapeFallbackEnabled = es.ScrapeFallbackEnabled
+			c.ScrapeProxyURL = strings.TrimSpace(es.ScrapeProxyURL)
 			c.EnableTMDB = es.EnableTMDB
 			c.TMDBBaseURL = es.TMDBBaseURL
 			c.TMDBImageBaseURL = es.TMDBImageBaseURL
 			c.EnableDouban = es.EnableDouban
 			c.DoubanBaseURL = es.DoubanBaseURL
+		} else if strings.TrimSpace(es.ScrapeProxyURL) != "" {
+			c.ScrapeProxyURL = strings.TrimSpace(es.ScrapeProxyURL)
 		}
 		if strings.TrimSpace(es.TMDBAPIKey) != "" {
 			c.TMDBAPIKey = strings.TrimSpace(es.TMDBAPIKey)
@@ -728,6 +778,19 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+func isSensitivePluginField(key, fieldType string) bool {
+	if strings.EqualFold(strings.TrimSpace(fieldType), "secret") {
+		return true
+	}
+	lk := strings.ToLower(strings.TrimSpace(key))
+	return strings.Contains(lk, "secret") ||
+		strings.Contains(lk, "token") ||
+		strings.Contains(lk, "cookie") ||
+		strings.Contains(lk, "password") ||
+		strings.Contains(lk, "passwd") ||
+		strings.Contains(lk, "api_key")
 }
 
 var ErrInvalidBundle = errors.New("invalid config bundle")

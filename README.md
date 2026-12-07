@@ -13,7 +13,7 @@
   - 内置强化版文件名解析引擎，自动清洗分辨率、编码、字幕组、剧集标识等混淆词提取规范片名与年份。
   - 支持 TMDB 多候选查询、放宽年份检索及豆瓣元数据回退，并支持目录监控、自动整理归档与重命名。
 - **STRM 与网盘插件体系**
-  - 容器镜像内置 `openlist-plugin`（OpenList 桥接）与 `pan115-plugin`（115 网盘扫码/凭证接入），支持远程目录浏览、STRM 生成与直链播放。
+  - 容器镜像在 `/usr/local/share/yijie/` 预置了 `openlist-plugin`（OpenList 桥接）与 `pan115-plugin`（115 网盘扫码/凭证接入）二进制文件，可在 Web 管理端插件页面按需安装与启用，支持远程目录浏览、STRM 生成与直链播放。
   - 支持插件隔离运行，配合自定义 seccomp 配置可在 Linux 宿主机启用 5 层 OS 沙箱约束与出站代理校验。
 - **直播源（IPTV / Live TV）管理**
   - 支持导入 M3U / M3U8 / TXT 格式直播源并自动拉取/同步电视频道列表，直接通过 Jellyfin Live TV 接口向客户端输出频道与播放流。
@@ -59,7 +59,7 @@ services:
       - ./config:/config
       - ./data:/data
       - /path/to/media:/media
-    # 在内核 >= 5.13 的 Linux NAS 宿主机上如需开启 strict 5 层插件沙箱，可挂载 deploy/seccomp-yijie-sandbox.json：
+    # 在内核 >= 5.13 的 Linux NAS 宿主机上如需开启 strict 5 层插件沙箱，可挂载 deploy/seccomp-yijie-sandbox.json（若在 deploy/ 目录运行 compose 则为 ./seccomp-yijie-sandbox.json）：
     # security_opt:
     #   - seccomp:./deploy/seccomp-yijie-sandbox.json
     # 如需开启硬件转码加速（Intel/AMD VAAPI/QSV），取消下方设备映射注释：
@@ -159,7 +159,7 @@ services:
 | `YIJIE_DATA_DIR` | `./data` / `/data` | SQLite 数据库、缓存、缩略图与备份目录 |
 | `YIJIE_LISTEN` | `:8096` / `:8096` | HTTP / WebSocket 监听地址 |
 | `TZ` | `UTC` | 容器时区（推荐 `Asia/Shanghai`） |
-| `PUID` / `PGID` | 未设置（默认 `root`） | 可选；设置后启动时自动 `chown` 配置与数据目录并降权为指定 UID/GID 运行 |
+| `PUID` / `PGID` | `1000` / `1000` | 默认以非特权 `yijie` (1000:1000) 用户运行；可按需调整 UID/GID（如需 root 显式设为 `0`） |
 
 ### CLI 子命令
 

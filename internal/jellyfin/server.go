@@ -33,6 +33,7 @@ type TranscodeManager interface {
 	GetSession(id string) (transcode.SessionInfo, bool)
 	ResolveSegmentPath(transcodeID, filename string) (string, error)
 	StopByPlaySessionOrDevice(playSessionID, deviceID string) int
+	StopByPlaySessionOrDeviceForUser(userID string, isAdmin bool, playSessionID, deviceID string) int
 	StopByItemID(itemID string) int
 }
 

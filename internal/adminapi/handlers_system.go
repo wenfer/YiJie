@@ -477,13 +477,21 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			c.TranscodeBackend = bk
 		}
 		if req.TranscodeDevice != nil {
-			c.TranscodeDevice = strings.TrimSpace(*req.TranscodeDevice)
+			dev := strings.TrimSpace(*req.TranscodeDevice)
+			if err := config.ValidateTranscodeDevice(dev); err != nil {
+				return err
+			}
+			c.TranscodeDevice = dev
 		}
 		if req.TranscodeFormat != nil && (*req.TranscodeFormat == "ts" || *req.TranscodeFormat == "fmp4") {
 			c.TranscodeFormat = *req.TranscodeFormat
 		}
 		if req.TranscodePreset != nil && strings.TrimSpace(*req.TranscodePreset) != "" {
-			c.TranscodePreset = strings.TrimSpace(*req.TranscodePreset)
+			preset := strings.ToLower(strings.TrimSpace(*req.TranscodePreset))
+			if err := config.ValidateTranscodePreset(preset); err != nil {
+				return err
+			}
+			c.TranscodePreset = preset
 		}
 		if req.TranscodeMaxConcurrent != nil && *req.TranscodeMaxConcurrent > 0 && *req.TranscodeMaxConcurrent <= 16 {
 			c.TranscodeMaxConcurrent = *req.TranscodeMaxConcurrent

@@ -81,12 +81,12 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 	}
 	rawBundle, _ := json.Marshal(bundle)
 	rawStr := string(rawBundle)
-	// Exported bundle retains full credentials directly for seamless migration without redaction.
-	if !strings.Contains(rawStr, secretTMDB) || !strings.Contains(rawStr, secretCookie) {
-		t.Fatalf("expected exported config bundle to contain full secrets, got: %s", rawStr)
+	// Exported bundle MUST redact secrets and emit PendingCredentials prompts.
+	if strings.Contains(rawStr, secretTMDB) || strings.Contains(rawStr, secretCookie) {
+		t.Fatalf("expected exported config bundle to redact secrets, got: %s", rawStr)
 	}
-	if len(bundle.PendingCredentials) != 0 {
-		t.Fatalf("expected 0 pending credential prompts when exporting unredacted bundle, got %+v", bundle.PendingCredentials)
+	if len(bundle.PendingCredentials) != 2 {
+		t.Fatalf("expected 2 pending credential prompts when exporting redacted bundle, got %+v", bundle.PendingCredentials)
 	}
 
 	// Setup target instance with an existing server name & invalid directory check.
@@ -153,7 +153,7 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 		t.Fatalf("unexpected unified manifest: %+v", uMan)
 	}
 	pre, err := svcDst.PreflightUnifiedBackup(ctx, archive, true)
-	if err != nil || !pre.Valid || !pre.DBIntegrityOK || len(pre.PendingCredentials) != 0 {
+	if err != nil || !pre.Valid || !pre.DBIntegrityOK || len(pre.PendingCredentials) != 2 {
 		t.Fatalf("PreflightUnifiedBackup failed: pre=%+v err=%v", pre, err)
 	}
 	// Corrupt archive -> preflight MUST reject and Restore MUST refuse without changing config!

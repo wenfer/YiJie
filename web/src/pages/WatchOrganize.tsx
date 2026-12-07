@@ -5,6 +5,7 @@ import { useConfirm } from '../hooks/useConfirm'
 import { organizeModeLabel, organizeStatusLabel, watchStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
+import LoadingButton from '../components/LoadingButton'
 
 export default function WatchOrganize() {
   const [tab, setTab] = useState<'tasks' | 'dirs'>('tasks')
@@ -102,13 +103,15 @@ export default function WatchOrganize() {
     e.preventDefault()
     setSaving(true)
     setModalErr('')
+    const parsedMinSize = parseInt(minSizeMB, 10)
+    const parsedStable = parseInt(stableSeconds, 10)
     const payload = {
       name: name.trim(),
       source_path: sourcePath.trim(),
       target_root_path: targetRoot.trim(),
       mode,
-      min_size_mb: parseInt(minSizeMB, 10) || 50,
-      stable_seconds: parseInt(stableSeconds, 10) || 15,
+      min_size_mb: Number.isFinite(parsedMinSize) && parsedMinSize >= 0 ? parsedMinSize : 50,
+      stable_seconds: Number.isFinite(parsedStable) && parsedStable >= 0 ? parsedStable : 15,
       auto_execute: autoExec,
       enabled: editingDir ? Boolean(editingDir.enabled ?? true) : true
     }
@@ -513,9 +516,9 @@ export default function WatchOrganize() {
 
           <div className="modal-footer">
             <button type="button" onClick={() => setModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中...' : '保存'}
-            </button>
+            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中...">
+              保存
+            </LoadingButton>
           </div>
         </form>
       </Modal>
