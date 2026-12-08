@@ -12,7 +12,7 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
-ARG APP_VERSION=0.5.0
+ARG APP_VERSION=dev
 ARG GIT_COMMIT=dev
 ARG BUILD_TIME=unknown
 RUN LDFLAGS="-s -w -X yijie/internal/config.AppVersion=${APP_VERSION} -X yijie/internal/config.GitCommit=${GIT_COMMIT} -X yijie/internal/config.BuildTime=${BUILD_TIME}" && \
