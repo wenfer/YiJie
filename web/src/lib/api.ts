@@ -627,3 +627,42 @@ export function runEnrichmentBatch(): Promise<EnrichmentBatchResult> {
     timeoutMs: 120_000
   })
 }
+
+/* ============================================================
+ * Cinema Live TV (Unified Delivery Streaming)
+ * ============================================================ */
+
+export interface CinemaLiveChannel {
+  id: string
+  name: string
+  group_title: string
+  channel_number?: number
+  logo_url?: string
+  stream_url: string
+}
+
+export interface CinemaLiveChannelsResponse {
+  items: CinemaLiveChannel[]
+  total: number
+  groups: string[]
+}
+
+export async function listCinemaLiveChannels(
+  params?: { group?: string; q?: string; limit?: number; offset?: number },
+  signal?: AbortSignal
+): Promise<CinemaLiveChannelsResponse> {
+  const qs = new URLSearchParams()
+  if (params?.group) qs.set('group', params.group)
+  if (params?.q) qs.set('q', params.q)
+  qs.set('limit', String(params?.limit ?? 200))
+  if (params?.offset) qs.set('offset', String(params.offset))
+  const res = await api<CinemaLiveChannelsResponse>(
+    `/api/v1/cinema/livetv/channels?${qs.toString()}`,
+    { signal }
+  )
+  return {
+    items: Array.isArray(res?.items) ? res.items : [],
+    total: typeof res?.total === 'number' ? res.total : 0,
+    groups: Array.isArray(res?.groups) ? res.groups : []
+  }
+}

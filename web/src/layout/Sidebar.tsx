@@ -1,6 +1,15 @@
 import React, { useState } from 'react'
-import { NAV_GROUPS, NAV_ITEMS, hasUserPerm, type AdminUserInfo, type NavKey } from './nav'
-import { IconLogout, IconSidebarToggle } from '../components/icons'
+import {
+  CINEMA_ITEMS,
+  CONSOLE_GROUPS,
+  CONSOLE_ITEMS,
+  canAccessConsole,
+  hasUserPerm,
+  isCinemaNav,
+  type AdminUserInfo,
+  type NavKey
+} from './nav'
+import { IconChevronLeft, IconGear, IconLogout, IconSidebarToggle } from '../components/icons'
 import { userRoleLabel } from '../lib/labels'
 
 interface SidebarProps {
@@ -12,7 +21,7 @@ interface SidebarProps {
 
 const COLLAPSE_STORAGE_KEY = 'yijie_sidebar_collapsed'
 
-/** 桌面左侧边栏（支持分组、收起/展开，用户信息与退出位于顶部避免底栏被窗口遮挡） */
+/** 桌面左侧边栏：严格隔离「前台观影」与「后台控制台」两种导航模式 */
 export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: SidebarProps) {
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
@@ -34,15 +43,30 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
     })
   }
 
-  const visibleItems = NAV_ITEMS.filter(
-    (it) => it.key !== 'more' && hasUserPerm(currentUser, it.requiredPerm)
-  )
+  const inCinema = isCinemaNav(nav)
+  const isAdmin = canAccessConsole(currentUser)
+
+  const cinemaItems = CINEMA_ITEMS.filter((it) => hasUserPerm(currentUser, it.requiredPerm))
+  const consoleItems = CONSOLE_ITEMS.filter((it) => hasUserPerm(currentUser, it.requiredPerm))
 
   return (
-    <aside className={`sidebar glass-sidebar${collapsed ? ' collapsed' : ''}`} aria-label="主导航">
+    <aside
+      className={`sidebar glass-sidebar${collapsed ? ' collapsed' : ''}${inCinema ? ' is-cinema-mode' : ' is-console-mode'}`}
+      aria-label={inCinema ? '前台导航' : '控制台导航'}
+    >
       <div className="sidebar-head">
         <div className="sidebar-head-top">
-          <div className="brand">YiJie</div>
+          <div className="brand-wrap">
+            <button
+              type="button"
+              className="brand brand-btn"
+              onClick={() => onNavigate('libraries')}
+              title="返回媒体库"
+            >
+              YiJie
+            </button>
+            {!inCinema && !collapsed && <span className="sidebar-mode-badge">控制台</span>}
+          </div>
           <button
             type="button"
             className="sidebar-toggle"
@@ -74,46 +98,82 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
             </button>
           </div>
         )}
+
+        {!inCinema && (
+          <button
+            type="button"
+            className="sidebar-mode-btn is-back"
+            title={collapsed ? '返回前台' : undefined}
+            onClick={() => onNavigate('libraries')}
+          >
+            <IconChevronLeft size={18} />
+            <span className="nav-item-label">返回前台</span>
+          </button>
+        )}
       </div>
 
-      <nav aria-label="主导航">
-        {NAV_GROUPS.map((grp, idx) => {
-          const groupItems = visibleItems.filter((it) => (it.group || 'console_ops') === grp.key)
-          if (groupItems.length === 0) return null
-          const prevGrp = idx > 0 ? NAV_GROUPS[idx - 1] : null
-          const showSurfaceDivider = Boolean(
-            prevGrp &&
-              prevGrp.surface !== grp.surface &&
-              visibleItems.some((it) => it.surface === prevGrp.surface)
-          )
-          return (
-            <div key={grp.key} className={showSurfaceDivider ? 'sidebar-surface-group' : undefined}>
-              {showSurfaceDivider && <div className="sidebar-surface-divider" aria-hidden="true" />}
-              {grp.label && (
-                <div className={`sidebar-section-label${grp.surface === 'cinema' ? ' is-cinema' : ''}`}>
-                  {grp.label}
-                </div>
-              )}
-              {groupItems.map((it) => {
-                const active = nav === it.key || (nav === 'detail' && it.key === 'libraries')
-                return (
-                  <button
-                    key={it.key}
-                    type="button"
-                    className={`nav-item ${active ? 'active' : ''}`}
-                    aria-current={active ? 'page' : undefined}
-                    title={collapsed ? it.label : undefined}
-                    onClick={() => onNavigate(it.key)}
-                  >
-                    <it.icon size={20} filled={active} />
-                    <span className="nav-item-label">{it.label}</span>
-                  </button>
-                )
-              })}
-            </div>
-          )
-        })}
-      </nav>
+      {inCinema ? (
+        <nav className="sidebar-nav" aria-label="前台导航">
+          {cinemaItems.map((it) => {
+            const active = nav === it.key || (nav === 'detail' && it.key === 'libraries')
+            return (
+              <button
+                key={it.key}
+                type="button"
+                className={`nav-item ${active ? 'active' : ''}`}
+                aria-current={active ? 'page' : undefined}
+                title={collapsed ? it.label : undefined}
+                onClick={() => onNavigate(it.key)}
+              >
+                <it.icon size={20} filled={active} />
+                <span className="nav-item-label">{it.label}</span>
+              </button>
+            )
+          })}
+        </nav>
+      ) : (
+        <nav className="sidebar-nav" aria-label="控制台导航">
+          {CONSOLE_GROUPS.map((grp) => {
+            const groupItems = consoleItems.filter((it) => (it.group || 'console_ops') === grp.key)
+            if (groupItems.length === 0) return null
+            return (
+              <div key={grp.key}>
+                <div className="sidebar-section-label">{grp.label}</div>
+                {groupItems.map((it) => {
+                  const active = nav === it.key
+                  return (
+                    <button
+                      key={it.key}
+                      type="button"
+                      className={`nav-item ${active ? 'active' : ''}`}
+                      aria-current={active ? 'page' : undefined}
+                      title={collapsed ? it.label : undefined}
+                      onClick={() => onNavigate(it.key)}
+                    >
+                      <it.icon size={20} filled={active} />
+                      <span className="nav-item-label">{it.label}</span>
+                    </button>
+                  )
+                })}
+              </div>
+            )
+          })}
+        </nav>
+      )}
+
+      {inCinema && isAdmin && (
+        <div className="sidebar-footer">
+          <button
+            type="button"
+            className="sidebar-mode-btn"
+            title={collapsed ? '控制台' : undefined}
+            onClick={() => onNavigate('dashboard')}
+          >
+            <IconGear size={18} />
+            <span className="nav-item-label">控制台</span>
+          </button>
+        </div>
+      )}
     </aside>
   )
 }

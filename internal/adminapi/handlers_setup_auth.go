@@ -325,9 +325,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusUnauthorized, "用户名或密码错误")
 		return
 	}
-	if !sess.User.AllowsAdminPortal() {
+	if !sess.User.AllowsAdminPortal() && !sess.User.AllowsPlay() && !sess.User.AllowsLiveTV() {
 		_ = s.auth.RevokeRawToken(r.Context(), rawToken)
-		writeErr(w, http.StatusForbidden, "当前角色无权登录 Web 管理端")
+		writeErr(w, http.StatusForbidden, "当前角色无权登录 Web 端")
 		return
 	}
 	http.SetCookie(w, &http.Cookie{

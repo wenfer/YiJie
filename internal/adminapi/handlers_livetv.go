@@ -1,12 +1,17 @@
 package adminapi
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
 	"yijie/internal/livetv"
+	"yijie/internal/telemetry"
 )
 
 func (s *Server) handleListLiveSources(w http.ResponseWriter, r *http.Request) {
@@ -194,4 +199,94 @@ func (s *Server) handleExportLiveM3U(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", `attachment; filename="yijie-livetv.m3u"`)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write([]byte(m3u))
+}
+
+func (s *Server) handleCinemaListLiveChannels(w http.ResponseWriter, r *http.Request) {
+	if s.livetv == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []any{}, "total": 0, "groups": []string{}})
+		return
+	}
+	q := r.URL.Query()
+	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 {
+		limit = 200
+	} else if limit > 500 {
+		limit = 500
+	}
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	items, total, err := s.livetv.ListChannels(r.Context(), livetv.ChannelFilter{
+		GroupTitle:  q.Get("group"),
+		Query:       q.Get("q"),
+		OnlyEnabled: true,
+		Limit:       limit,
+		Offset:      offset,
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	out := make([]map[string]any, 0, len(items))
+	for _, ch := range items {
+		out = append(out, map[string]any{
+			"id":             ch.ID,
+			"name":           ch.Name,
+			"group_title":    ch.GroupTitle,
+			"channel_number": ch.ChannelNumber,
+			"logo_url":       ch.LogoURL,
+			"stream_url":     fmt.Sprintf("/api/v1/cinema/livetv/channels/%s/stream", url.PathEscape(ch.ID)),
+		})
+	}
+
+	groups := make([]string, 0)
+	if s.db != nil {
+		rows, gErr := s.db.QueryContext(r.Context(), `
+			SELECT DISTINCT c.group_title
+			FROM live_channels c
+			JOIN live_sources s ON s.id = c.source_id
+			WHERE c.enabled = 1 AND s.enabled = 1 AND c.group_title != ''
+			ORDER BY c.group_title ASC
+		`)
+		if gErr == nil {
+			for rows.Next() {
+				var g string
+				if rows.Scan(&g) == nil && g != "" {
+					groups = append(groups, g)
+				}
+			}
+			_ = rows.Close()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":  out,
+		"total":  total,
+		"groups": groups,
+	})
+}
+
+func (s *Server) handleCinemaStreamLiveChannel(w http.ResponseWriter, r *http.Request) {
+	if s.livetv == nil {
+		http.Error(w, "livetv unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.NotFound(w, r)
+		return
+	}
+	hw := &headerTrackWriter{ResponseWriter: w}
+	if err := s.livetv.StreamChannelProxy(r.Context(), hw, r, id, "YiJie Web"); err != nil && !hw.wroteHeader {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+			http.NotFound(w, r)
+		case strings.Contains(err.Error(), "已停用"):
+			http.Error(w, "channel disabled", http.StatusForbidden)
+		default:
+			http.Error(w, telemetry.RedactURLsInText(err.Error()), http.StatusBadGateway)
+		}
+	}
 }

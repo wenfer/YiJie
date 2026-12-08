@@ -254,7 +254,13 @@ func main() {
 		switch {
 		case strings.HasPrefix(p, "/api/v1/") || p == "/metrics":
 			admSrv.ServeHTTP(w, r)
-		case p == "/" || p == "/index.html" || p == "/admin" || strings.HasPrefix(p, "/admin/") || strings.HasPrefix(p, "/assets/") || p == "/favicon.ico":
+		case p == "/" || p == "/index.html" || p == "/favicon.ico" ||
+			p == "/libraries" || strings.HasPrefix(p, "/libraries/") ||
+			p == "/discover" || strings.HasPrefix(p, "/discover/") ||
+			p == "/favorites" || strings.HasPrefix(p, "/favorites/") ||
+			p == "/tv" || strings.HasPrefix(p, "/tv/") ||
+			p == "/admin" || strings.HasPrefix(p, "/admin/") ||
+			strings.HasPrefix(p, "/assets/"):
 			webHandler.ServeHTTP(w, r)
 		default:
 			jfSrv.ServeHTTP(w, r)

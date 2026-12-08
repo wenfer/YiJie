@@ -24,10 +24,15 @@ func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if list == nil {
-		list = []library.Library{}
+	sess := currentAdminSession(r)
+	out := make([]library.Library, 0, len(list))
+	for _, lib := range list {
+		if sess != nil && !sess.User.CanAccessLibrary(lib.ID) {
+			continue
+		}
+		out = append(out, lib)
 	}
-	writeJSON(w, http.StatusOK, list)
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleCreateLibrary(w http.ResponseWriter, r *http.Request) {
@@ -290,9 +295,25 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 
 	where := []string{"1=1"}
 	args := []any{}
+	sess := currentAdminSession(r)
 	if libID != "" {
+		if sess != nil && !sess.User.CanAccessLibrary(libID) {
+			writeErr(w, http.StatusForbidden, "当前账号无权访问该媒体库")
+			return
+		}
 		where = append(where, "library_id = ?")
 		args = append(args, libID)
+	} else if allowedLibs := allowedLibraryIDsForSession(sess); allowedLibs != nil {
+		if len(allowedLibs) == 0 {
+			where = append(where, "1=0")
+		} else {
+			ph := make([]string, len(allowedLibs))
+			for i, id := range allowedLibs {
+				ph[i] = "?"
+				args = append(args, id)
+			}
+			where = append(where, "library_id IN ("+strings.Join(ph, ",")+")")
+		}
 	}
 	if typ != "" {
 		where = append(where, "type = ?")
@@ -391,6 +412,12 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sess := currentAdminSession(r)
+	if sess != nil && !sess.User.CanAccessLibrary(lid) {
+		writeErr(w, http.StatusForbidden, "当前账号无权访问该媒体库")
+		return
+	}
+
 	var genres, studios, tags, locked []string
 	_ = json.Unmarshal([]byte(genresJSON), &genres)
 	_ = json.Unmarshal([]byte(studiosJSON), &studios)
@@ -425,7 +452,6 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sess := currentAdminSession(r)
 	sources := []map[string]any{}
 	var sRows *sql.Rows
 	if workID != "" {

@@ -7,15 +7,19 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/delivery"
 	"yijie/internal/kernel"
 	"yijie/internal/library"
+	"yijie/internal/livetv"
 	"yijie/internal/telemetry"
 )
 
@@ -350,6 +354,284 @@ func TestM1ToM3KernelRBACAndIntentOwnershipIsolation(t *testing.T) {
 	} {
 		if rr := doReq(adminTok, rt.method, rt.path, nil); rr.Code != http.StatusOK {
 			t.Fatalf("admin %s %s: expected 200, got %d (%s)", rt.method, rt.path, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	delEng := delivery.NewEngine(delivery.Options{
+		DB: d.DB,
+		GuardOpts: delivery.GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1", "localhost"} },
+		},
+	})
+	ltvSvc := livetv.NewService(d.DB, cfg, events)
+	ltvSvc.SetDeliveryEngine(delEng)
+	bus := kernel.NewEventBus()
+	defer bus.Close()
+	wg := kernel.NewWorkGraph(d.DB, bus)
+	colSvc := kernel.NewSmartCollections(d.DB)
+
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, LiveTV: ltvSvc,
+		Events: events, EventBus: bus, WorkGraph: wg, Collections: colSvc, Delivery: delEng,
+	})
+
+	// Create admin + two libraries (libA allowed, libB restricted).
+	if _, err := authSvc.CreateUser(ctx, "root", "pass1234", auth.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	dirA := filepath.Join(tmp, "libA")
+	dirB := filepath.Join(tmp, "libB")
+	_ = os.MkdirAll(dirA, 0o755)
+	_ = os.MkdirAll(dirB, 0o755)
+	libA, err := libSvc.CreateLibrary(ctx, "电影库A", library.TypeMovie, []string{dirA})
+	if err != nil {
+		t.Fatal(err)
+	}
+	libB, err := libSvc.CreateLibrary(ctx, "私密库B", library.TypeMovie, []string{dirB})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mediaA := filepath.Join(dirA, "movieA.mp4")
+	mediaB := filepath.Join(dirB, "movieB.mp4")
+	_ = os.WriteFile(mediaA, []byte("PAYLOAD_MOVIE_A_1234567890"), 0o644)
+	_ = os.WriteFile(mediaB, []byte("PAYLOAD_MOVIE_B_0987654321"), 0o644)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_items(id, library_id, type, title, runtime_ticks, created_at, updated_at)
+		VALUES('itm-a', ?, 'Movie', '电影A', 6000000000, ?, ?),
+		      ('itm-b', ?, 'Movie', '私密电影B', 6000000000, ?, ?)
+	`, libA.ID, now, now, libB.ID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, width, height, size_bytes, runtime_ticks, created_at, updated_at)
+		VALUES('src-a', 'itm-a', ?, ?, 'local', 'mp4', 1920, 1080, 26, 6000000000, ?, ?),
+		      ('src-b', 'itm-b', ?, ?, 'local', 'mp4', 1920, 1080, 26, 6000000000, ?, ?)
+	`, libA.ID, mediaA, now, now, libB.ID, mediaB, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a plain family viewer (role: user) scoped ONLY to libA.
+	allowAll := false
+	viewer, err := authSvc.CreateUserWithOptions(ctx, auth.CreateUserInput{
+		Username:          "familyviewer",
+		Password:          "viewer123",
+		Role:              auth.RoleUser,
+		AllowAllLibraries: &allowAll,
+		AllowedLibraryIDs: []string{libA.ID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if viewer.AllowsAdminPortal() {
+		t.Fatalf("plain viewer must NOT have AllowsAdminPortal()")
+	}
+
+	// Upstream HLS live TV server with secret token in query string.
+	hlsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg001.ts\n"))
+	}))
+	defer hlsSrv.Close()
+
+	m3u := "#EXTM3U\n" +
+		"#EXTINF:-1 tvg-chno=\"1\" group-title=\"央视\",CCTV-1\n" +
+		hlsSrv.URL + "/live/cctv1.m3u8?token=SUPER_SECRET_UPSTREAM_TOK\n" +
+		"#EXTINF:-1 tvg-chno=\"2\" group-title=\"卫视\",停用频道\n" +
+		hlsSrv.URL + "/live/off.m3u8\n"
+	_, syncRes, err := ltvSvc.CreateSource(ctx, livetv.SourceInput{
+		Name:       "测试直播源",
+		SourceType: "inline",
+		Content:    m3u,
+		ProxyMode:  "redirect", // Even if source is redirect, Cinema proxy forces proxy mode!
+	})
+	if err != nil || syncRes == nil || syncRes.Added != 2 {
+		t.Fatalf("CreateSource live failed: res=%+v err=%v", syncRes, err)
+	}
+	allCh, _, err := ltvSvc.ListChannels(ctx, livetv.ChannelFilter{Limit: 10})
+	if err != nil || len(allCh) != 2 {
+		t.Fatalf("ListChannels failed: %v", err)
+	}
+	var cctvID, offID string
+	for _, ch := range allCh {
+		if ch.Name == "CCTV-1" {
+			cctvID = ch.ID
+		} else {
+			offID = ch.ID
+		}
+	}
+	if _, err := ltvSvc.BatchSetChannelsEnabled(ctx, []string{offID}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Plain viewer logs into Web Cinema via POST /api/v1/auth/login -> 200 OK.
+	loginBody, _ := json.Marshal(map[string]string{"username": "familyviewer", "password": "viewer123"})
+	loginRec := httptest.NewRecorder()
+	srv.ServeHTTP(loginRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(loginBody)))
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("expected plain viewer login 200, got %d %s", loginRec.Code, loginRec.Body.String())
+	}
+	var loginOut struct {
+		Token string    `json:"token"`
+		User  auth.User `json:"user"`
+	}
+	if err := json.Unmarshal(loginRec.Body.Bytes(), &loginOut); err != nil || loginOut.Token == "" {
+		t.Fatalf("invalid login response: %s", loginRec.Body.String())
+	}
+	viewerTok := loginOut.Token
+
+	doReq := func(tok, method, path string, body []byte) *httptest.ResponseRecorder {
+		var rdr io.Reader
+		if body != nil {
+			rdr = bytes.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. Viewer sees ONLY libA in /libraries, ONLY itm-a in /items, gets 403 on libB/itm-b, and can play itm-a.
+	meRec := doReq(viewerTok, http.MethodGet, "/api/v1/auth/me", nil)
+	if meRec.Code != http.StatusOK {
+		t.Fatalf("viewer /auth/me expected 200, got %d", meRec.Code)
+	}
+	libsRec := doReq(viewerTok, http.MethodGet, "/api/v1/libraries", nil)
+	if libsRec.Code != http.StatusOK {
+		t.Fatalf("viewer /libraries expected 200, got %d", libsRec.Code)
+	}
+	var libsOut []library.Library
+	_ = json.Unmarshal(libsRec.Body.Bytes(), &libsOut)
+	if len(libsOut) != 1 || libsOut[0].ID != libA.ID {
+		t.Fatalf("viewer must see only libA, got %+v", libsOut)
+	}
+
+	itemsRec := doReq(viewerTok, http.MethodGet, "/api/v1/items", nil)
+	if itemsRec.Code != http.StatusOK || !strings.Contains(itemsRec.Body.String(), "itm-a") || strings.Contains(itemsRec.Body.String(), "itm-b") {
+		t.Fatalf("viewer /items leaked unauthorized item: code=%d body=%s", itemsRec.Code, itemsRec.Body.String())
+	}
+	if rr := doReq(viewerTok, http.MethodGet, "/api/v1/items?library_id="+libB.ID, nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("viewer /items?library_id=libB expected 403, got %d", rr.Code)
+	}
+	if rr := doReq(viewerTok, http.MethodGet, "/api/v1/items/itm-b", nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("viewer /items/itm-b expected 403, got %d", rr.Code)
+	}
+	if rr := doReq(viewerTok, http.MethodPost, "/api/v1/player/items/itm-a/session", []byte(`{}`)); rr.Code != http.StatusOK {
+		t.Fatalf("viewer player session itm-a expected 200, got %d %s", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(viewerTok, http.MethodGet, "/api/v1/player/items/itm-a/stream", nil); rr.Code != http.StatusOK || rr.Body.String() != "PAYLOAD_MOVIE_A_1234567890" {
+		t.Fatalf("viewer VOD stream itm-a failed: %d %q", rr.Code, rr.Body.String())
+	}
+	if rr := doReq(viewerTok, http.MethodPost, "/api/v1/player/items/itm-b/session", []byte(`{}`)); rr.Code != http.StatusForbidden {
+		t.Fatalf("viewer player session itm-b expected 403, got %d", rr.Code)
+	}
+
+	// 3. Viewer lists enabled Cinema Live TV channels (never leaking upstream token) & streams via Delivery Engine proxy.
+	tvRec := doReq(viewerTok, http.MethodGet, "/api/v1/cinema/livetv/channels", nil)
+	if tvRec.Code != http.StatusOK {
+		t.Fatalf("viewer /cinema/livetv/channels expected 200, got %d %s", tvRec.Code, tvRec.Body.String())
+	}
+	if strings.Contains(tvRec.Body.String(), "SUPER_SECRET_UPSTREAM_TOK") || strings.Contains(tvRec.Body.String(), "停用频道") {
+		t.Fatalf("cinema livetv response leaked upstream secret or disabled channel: %s", tvRec.Body.String())
+	}
+	var tvList struct {
+		Items []struct {
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			StreamURL string `json:"stream_url"`
+		} `json:"items"`
+		Total  int      `json:"total"`
+		Groups []string `json:"groups"`
+	}
+	if err := json.Unmarshal(tvRec.Body.Bytes(), &tvList); err != nil {
+		t.Fatal(err)
+	}
+	if tvList.Total != 1 || len(tvList.Items) != 1 || tvList.Items[0].ID != cctvID || tvList.Items[0].StreamURL != "/api/v1/cinema/livetv/channels/"+cctvID+"/stream" {
+		t.Fatalf("unexpected cinema livetv list: %+v", tvList)
+	}
+
+	streamRec := doReq(viewerTok, http.MethodGet, tvList.Items[0].StreamURL, nil)
+	if streamRec.Code != http.StatusOK {
+		t.Fatalf("cinema livetv stream expected 200, got %d %s", streamRec.Code, streamRec.Body.String())
+	}
+	if !strings.Contains(streamRec.Body.String(), hlsSrv.URL+"/live/seg001.ts") {
+		t.Fatalf("expected Delivery Engine to rewrite relative HLS segment URL, got:\n%s", streamRec.Body.String())
+	}
+	// Disabled channel must be rejected with 403.
+	if rr := doReq(viewerTok, http.MethodGet, "/api/v1/cinema/livetv/channels/"+offID+"/stream", nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("disabled channel stream expected 403, got %d", rr.Code)
+	}
+	// Verify delivery_traces recorded a proxy trace for the Live TV stream.
+	var traceCount int
+	if err := d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM delivery_traces WHERE work_id = ? AND decision = 'proxy'`, cctvID).Scan(&traceCount); err != nil || traceCount < 1 {
+		t.Fatalf("expected delivery_traces proxy record for channel %s, got count=%d err=%v", cctvID, traceCount, err)
+	}
+
+	// 4. Plain viewer gets 403 Forbidden on EVERY Console admin endpoint.
+	consoleEndpoints := []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/dashboard"},
+		{http.MethodPost, "/api/v1/libraries"},
+		{http.MethodDelete, "/api/v1/libraries/" + libA.ID},
+		{http.MethodPatch, "/api/v1/items/itm-a"},
+		{http.MethodDelete, "/api/v1/items/itm-a"},
+		{http.MethodGet, "/api/v1/plugins"},
+		{http.MethodGet, "/api/v1/users"},
+		{http.MethodGet, "/api/v1/roles"},
+		{http.MethodGet, "/api/v1/system/settings"},
+		{http.MethodGet, "/api/v1/livetv/sources"},
+		{http.MethodGet, "/api/v1/livetv/channels"},
+		{http.MethodGet, "/api/v1/acquisitions"},
+		{http.MethodGet, "/api/v1/delivery/traces"},
+		{http.MethodPost, "/api/v1/enrichment/run"},
+		{http.MethodGet, "/api/v1/virtual-mounts"},
+		{http.MethodGet, "/api/v1/notifications/channels"},
+		{http.MethodGet, "/api/v1/system/scheduler"},
+	}
+	for _, ep := range consoleEndpoints {
+		if rr := doReq(viewerTok, ep.method, ep.path, []byte(`{}`)); rr.Code != http.StatusForbidden {
+			t.Fatalf("plain viewer %s %s: expected 403 Forbidden, got %d (%s)", ep.method, ep.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 5. Jellyfin client tokens MUST STILL get 401 Unauthorized on ALL /api/v1/* routes (both Cinema & Console).
+	_, jfTok, err := authSvc.Authenticate(ctx, "familyviewer", "viewer123", "jellyfin", auth.ClientInfo{ClientName: "Infuse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ep := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/auth/me"},
+		{http.MethodGet, "/api/v1/libraries"},
+		{http.MethodGet, "/api/v1/items"},
+		{http.MethodGet, "/api/v1/cinema/livetv/channels"},
+		{http.MethodGet, "/api/v1/cinema/livetv/channels/" + cctvID + "/stream"},
+		{http.MethodPost, "/api/v1/player/items/itm-a/session"},
+		{http.MethodGet, "/api/v1/dashboard"},
+	} {
+		if rr := doReq(jfTok, ep.method, ep.path, []byte(`{}`)); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("jellyfin token on %s %s: expected 401 Unauthorized, got %d (%s)", ep.method, ep.path, rr.Code, rr.Body.String())
 		}
 	}
 }

@@ -746,16 +746,29 @@ func (s *Server) handleGetWork(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	sess := currentAdminSession(r)
 	sourcesOut := make([]workSourceView, 0, len(work.Sources))
 	for _, src := range work.Sources {
+		if sess != nil && src.LibraryID != "" && !sess.User.CanAccessLibrary(src.LibraryID) {
+			continue
+		}
 		sourcesOut = append(sourcesOut, formatWorkSourceView(src))
+	}
+	projectedItemID := ""
+	if s.db != nil {
+		var pid, plib string
+		if s.db.QueryRowContext(r.Context(), `SELECT id, COALESCE(library_id, '') FROM media_items WHERE work_id = ? AND missing = 0 ORDER BY updated_at DESC LIMIT 1`, work.ID).Scan(&pid, &plib) == nil {
+			if sess == nil || plib == "" || sess.User.CanAccessLibrary(plib) {
+				projectedItemID = pid
+			}
+		}
 	}
 	resp := map[string]any{
 		"work":              work,
 		"sources":           sourcesOut,
-		"projected_item_id": s.findProjectedItemID(r.Context(), work.ID),
+		"projected_item_id": projectedItemID,
 	}
-	if sess := currentAdminSession(r); sess != nil {
+	if sess != nil {
 		if st, sErr := s.workGraph.GetUserWorkState(r.Context(), sess.User.ID, work.ID); sErr == nil {
 			resp["user_state"] = st
 		}
@@ -1221,11 +1234,12 @@ func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	userID := ""
-	if sess := currentAdminSession(r); sess != nil {
+	sess := currentAdminSession(r)
+	if sess != nil {
 		userID = sess.User.ID
 	}
 	limit := parseQueryInt(r.URL.Query().Get("limit"), 24)
-	cols, err := s.collections.ListForUser(r.Context(), userID, limit)
+	cols, err := s.collections.ListForUserInLibraries(r.Context(), userID, allowedLibraryIDsForSession(sess), limit)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

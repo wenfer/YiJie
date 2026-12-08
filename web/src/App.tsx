@@ -6,7 +6,17 @@ import { useScrolled } from './hooks/useScrolled'
 import Sidebar from './layout/Sidebar'
 import BottomTabs from './layout/BottomTabs'
 import MorePage from './layout/MorePage'
-import { buildLocationPath, hasUserPerm, navMeta, parseLocationPath, type AdminUserInfo, type NavKey } from './layout/nav'
+import {
+  buildLocationPath,
+  canAccessConsole,
+  hasUserPerm,
+  isCinemaNav,
+  navMeta,
+  parseLocationPath,
+  type AdminUserInfo,
+  type NavKey
+} from './layout/nav'
+import { IconChevronLeft, IconGear, IconLogout } from './components/icons'
 import { SkeletonCard } from './components/Skeleton'
 import type { LibrariesBrowseState } from './pages/Libraries'
 import type { DiscoverBrowseState, FavoritesBrowseState } from './lib/discoverTypes'
@@ -145,6 +155,7 @@ const WatchOrganize = lazyWithRetry(() => import('./pages/WatchOrganize'))
 const ScraperConfig = lazyWithRetry(() => import('./pages/ScraperConfig'))
 const StrmPage = lazyWithRetry(() => import('./pages/StrmPage'))
 const LiveTVPage = lazyWithRetry(() => import('./pages/LiveTVPage'))
+const LiveTVWatchPage = lazyWithRetry(() => import('./pages/LiveTVWatchPage'))
 const PluginsPage = lazyWithRetry(() => import('./pages/PluginsPage'))
 const PlaybackProbe = lazyWithRetry(() => import('./pages/PlaybackProbe'))
 const UsersDevices = lazyWithRetry(() => import('./pages/UsersDevices'))
@@ -179,6 +190,7 @@ function LoginScreen({ onAuthed }: { onAuthed: (u?: AdminUserInfo | null) => voi
     <div className="auth-wrap page-enter">
       <h1 className="auth-brand">YiJie</h1>
       <div className="card">
+        <h2 className="login-title">登录 YiJie</h2>
         {err && <div className="alert err" role="alert">{err}</div>}
         <form onSubmit={doLogin}>
           <div style={{ marginBottom: 12 }}>
@@ -268,9 +280,9 @@ function Shell() {
   useEffect(() => {
     if (!authed) return
     if (currentUser && !hasUserPerm(currentUser, navMeta(nav).requiredPerm)) {
-      setNav('dashboard')
+      setNav('libraries')
       setDetailItemId('')
-      window.history.replaceState(null, '', '/admin/dashboard')
+      window.history.replaceState(null, '', '/libraries')
       return
     }
     const targetPath = buildLocationPath(nav, detailItemId)
@@ -361,9 +373,9 @@ function Shell() {
     }
     setAuthed(false)
     setCurrentUser(null)
-    setNav('dashboard')
+    setNav('libraries')
     setDetailItemId('')
-    window.history.replaceState(null, '', '/admin/dashboard')
+    window.history.replaceState(null, '', '/libraries')
   }
 
   if (loading) {
@@ -390,6 +402,11 @@ function Shell() {
       <LoginScreen
         onAuthed={(u) => {
           if (u) setCurrentUser(u)
+          if (u && !hasUserPerm(u, navMeta(nav).requiredPerm)) {
+            setNav('libraries')
+            setDetailItemId('')
+            window.history.replaceState(null, '', '/libraries')
+          }
           setAuthed(true)
           if (!u) checkState()
         }}
@@ -398,17 +415,51 @@ function Shell() {
   }
 
   const meta = navMeta(nav)
+  const inCinema = isCinemaNav(nav)
+  const isAdmin = canAccessConsole(currentUser)
 
   return (
     <div className="layout">
       <Sidebar nav={nav} currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />
       <div style={{ flex: 1, minWidth: 0 }}>
-        {/* 移动端毛玻璃吸顶顶栏：滚动后 Large Title 收缩为小标题 */}
-        <div className={`topbar ${scrolled ? 'scrolled' : ''}`} aria-hidden={!scrolled}>
-          <div className="topbar-inner">
-            <span className="topbar-title">{meta.title}</span>
+        {/* 移动端顶部栏（<900px）：提供当前模式标题、前后台切换与退出登录 */}
+        <header className={`mobile-topbar${scrolled ? ' scrolled' : ''}`}>
+          <div className="mobile-topbar-left">
+            <span className="mobile-topbar-brand">{inCinema ? 'YiJie' : '控制台'}</span>
+            {scrolled && <span className="mobile-topbar-title">· {meta.title}</span>}
           </div>
-        </div>
+          <div className="mobile-topbar-actions">
+            {inCinema && isAdmin && (
+              <button
+                type="button"
+                className="mobile-mode-btn"
+                onClick={() => navigate('dashboard')}
+              >
+                <IconGear size={16} />
+                <span>控制台</span>
+              </button>
+            )}
+            {!inCinema && (
+              <button
+                type="button"
+                className="mobile-mode-btn"
+                onClick={() => navigate('libraries')}
+              >
+                <IconChevronLeft size={16} />
+                <span>返回前台</span>
+              </button>
+            )}
+            <button
+              type="button"
+              className="sidebar-logout-btn"
+              aria-label="退出登录"
+              title="退出登录"
+              onClick={doLogout}
+            >
+              <IconLogout size={17} />
+            </button>
+          </div>
+        </header>
 
         <main className="main">
           <div key={nav} className="page-enter">
@@ -454,6 +505,12 @@ function Shell() {
                     onSelectGenreInDiscover={openDiscoverWithGenre}
                     initialState={favoritesStateRef.current}
                     onStateChange={handleFavoritesStateChange}
+                  />
+                )}
+                {nav === 'tv' && (
+                  <LiveTVWatchPage
+                    currentUser={currentUser}
+                    onNavigate={navigate}
                   />
                 )}
                 {nav === 'detail' && (

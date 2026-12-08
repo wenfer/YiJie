@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api, isAbortError, type AutonomyMode } from '../lib/api'
 import { useIntents } from '../hooks/useIntents'
 import { useToast } from '../hooks/useToast'
-import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
+import { type AdminUserInfo, type NavKey } from '../layout/nav'
 import {
   cardToFavoritePayload,
   resolveCardDetailTarget,
@@ -97,7 +97,6 @@ export default function Favorites({
   const scrollYRef = useRef(initialState?.scrollY || 0)
 
   const toast = useToast()
-  const canAccessLibraries = hasUserPerm(currentUser, 'admin.libraries')
 
   const emitState = useCallback(
     (scrollYVal: number) => {
@@ -419,7 +418,7 @@ export default function Favorites({
 
       <DiscoverDetailModal
         target={detailTarget}
-        canAccessLibraries={canAccessLibraries}
+        canAccessLibraries={Boolean(currentUser)}
         inLibraryBadgeText="已入库"
         allowDismiss={false}
         intent={detailIntent}

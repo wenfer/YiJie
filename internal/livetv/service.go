@@ -830,6 +830,16 @@ func (s *Service) ExportM3U(ctx context.Context, sourceID, group string, onlyEna
 
 // StreamChannel delivers a live TV channel stream via the Unified Delivery Engine (302 redirect or HTTP proxy).
 func (s *Service) StreamChannel(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID string) error {
+	return s.streamChannel(ctx, w, r, channelID, "", false)
+}
+
+// StreamChannelProxy delivers a live TV channel stream forced through the Delivery Engine HTTP proxy,
+// avoiding browser CORS blocks, rewriting relative HLS playlists, enforcing SSRF guard, and recording traces.
+func (s *Service) StreamChannelProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID, clientName string) error {
+	return s.streamChannel(ctx, w, r, channelID, clientName, true)
+}
+
+func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID, clientName string, forceProxy bool) error {
 	var sourceID, streamURL, hdrRaw, proxyMode, srcUA string
 	var chEn, srcEn int
 	err := s.db.QueryRowContext(ctx, `
@@ -845,8 +855,13 @@ func (s *Service) StreamChannel(ctx context.Context, w http.ResponseWriter, r *h
 		return errors.New("频道或所属直播源已停用")
 	}
 
+	effectiveMode := proxyMode
+	if forceProxy {
+		effectiveMode = delivery.ModeProxy
+	}
+
 	var headers map[string]string
-	if strings.EqualFold(strings.TrimSpace(proxyMode), delivery.ModeProxy) {
+	if forceProxy || strings.EqualFold(strings.TrimSpace(effectiveMode), delivery.ModeProxy) {
 		headers = make(map[string]string)
 		if strings.TrimSpace(srcUA) != "" {
 			headers["User-Agent"] = strings.TrimSpace(srcUA)
@@ -864,18 +879,22 @@ func (s *Service) StreamChannel(ctx context.Context, w http.ResponseWriter, r *h
 		}
 	}
 
-	clientName := strings.TrimSpace(r.Header.Get("X-YiJie-Client"))
-	if clientName == "" {
-		clientName = "LiveTV"
+	resolvedClient := strings.TrimSpace(clientName)
+	if resolvedClient == "" {
+		resolvedClient = strings.TrimSpace(r.Header.Get("X-YiJie-Client"))
+	}
+	if resolvedClient == "" {
+		resolvedClient = "LiveTV"
 	}
 
 	eng, _, _ := s.deliveryComponents()
 	return eng.DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
 		WorkID:     channelID,
 		SourceID:   sourceID,
-		ClientName: clientName,
+		ClientName: resolvedClient,
+		ForceProxy: forceProxy,
 		IsLive:     true,
-	}, streamURL, headers, proxyMode)
+	}, streamURL, headers, effectiveMode)
 }
 
 func escAttr(s string) string {

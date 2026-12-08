@@ -252,19 +252,19 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/setup/config-import", s.handleSetupConfigImport)
 	s.mux.HandleFunc("POST /api/v1/setup/complete", s.handleSetupComplete)
 
-	// Admin Auth
+	// Web Session Auth (Cinema + Console)
 	s.mux.HandleFunc("POST /api/v1/auth/login", s.handleLogin)
-	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requirePerm(auth.PermAdminAccess, s.handleLogout))
-	s.mux.HandleFunc("GET /api/v1/auth/me", s.requirePerm(auth.PermAdminAccess, s.handleMe))
+	s.mux.HandleFunc("POST /api/v1/auth/logout", s.requireWebSession(s.handleLogout))
+	s.mux.HandleFunc("GET /api/v1/auth/me", s.requireWebSession(s.handleMe))
 
-	// Dashboard & Metrics (FR-40 / NFR-09)
+	// Dashboard & Metrics (Console only)
 	s.mux.HandleFunc("GET /api/v1/dashboard", s.requirePerm(auth.PermAdminAccess, s.handleDashboard))
 	s.mux.HandleFunc("GET /api/v1/metrics", s.requirePerm(auth.PermAdminSettings, s.handlePrometheusMetrics))
 	s.mux.HandleFunc("GET /metrics", s.requirePerm(auth.PermAdminSettings, s.handlePrometheusMetrics))
 	s.mux.HandleFunc("POST /api/v1/alerts/{id}/ack", s.requirePerm(auth.PermAdminAccess, s.handleAckAlert))
 
-	// Libraries & Media Items (D04/D06/D14)
-	s.mux.HandleFunc("GET /api/v1/libraries", s.requireAnyPerm([]string{auth.PermAdminLibraries, auth.PermAdminUsers, auth.PermAdminOrganize}, s.handleListLibraries))
+	// Libraries & Media Items (Cinema read scoped by CanAccessLibrary; Console CRUD gated on admin.libraries)
+	s.mux.HandleFunc("GET /api/v1/libraries", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminLibraries, auth.PermAdminUsers, auth.PermAdminOrganize, auth.PermAdminAccess}, s.handleListLibraries))
 	s.mux.HandleFunc("POST /api/v1/libraries", s.requirePerm(auth.PermAdminLibraries, s.handleCreateLibrary))
 	s.mux.HandleFunc("PUT /api/v1/libraries/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleUpdateLibrary))
 	s.mux.HandleFunc("DELETE /api/v1/libraries/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleDeleteLibrary))
@@ -275,8 +275,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/libraries/{id}/scrape", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeLibrary))
 	s.mux.HandleFunc("POST /api/v1/libraries/{id}/cleanup-missing", s.requirePerm(auth.PermAdminLibraries, s.handleCleanupMissing))
 
-	s.mux.HandleFunc("GET /api/v1/items", s.requirePerm(auth.PermAdminLibraries, s.handleAdminItems))
-	s.mux.HandleFunc("GET /api/v1/items/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleAdminItemDetail))
+	s.mux.HandleFunc("GET /api/v1/items", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminLibraries, auth.PermAdminAccess}, s.handleAdminItems))
+	s.mux.HandleFunc("GET /api/v1/items/{id}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminLibraries, auth.PermAdminAccess}, s.handleAdminItemDetail))
 	s.mux.HandleFunc("PATCH /api/v1/items/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleEditItemMetadata))
 	s.mux.HandleFunc("DELETE /api/v1/items/{id}", s.requirePerm(auth.PermAdminLibraries, s.handleDeleteAdminItem))
 	s.mux.HandleFunc("POST /api/v1/items/{id}/probe", s.requirePerm(auth.PermAdminLibraries, s.handleReprobeItem))
@@ -289,43 +289,48 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/scrape/search", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeSearch))
 	s.mux.HandleFunc("POST /api/v1/scrape/test", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeTest))
 
-	// Theater Web Player (cookie-auth playback, HLS transcode, subtitles, thumbnails, progress)
-	s.mux.HandleFunc("POST /api/v1/player/items/{id}/session", s.requirePerm(auth.PermAdminAccess, s.handlePlayerSession))
-	s.mux.HandleFunc("GET /api/v1/player/items/{id}/stream", s.requirePerm(auth.PermAdminAccess, s.handlePlayerStream))
-	s.mux.HandleFunc("HEAD /api/v1/player/items/{id}/stream", s.requirePerm(auth.PermAdminAccess, s.handlePlayerStream))
-	s.mux.HandleFunc("GET /api/v1/player/items/{id}/master.m3u8", s.requirePerm(auth.PermAdminAccess, s.handlePlayerHLSMaster))
-	s.mux.HandleFunc("GET /api/v1/player/items/{id}/main.m3u8", s.requirePerm(auth.PermAdminAccess, s.handlePlayerHLSMain))
-	s.mux.HandleFunc("GET /api/v1/player/items/{id}/hls/{transcodeId}/{file}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerHLSSegment))
-	s.mux.HandleFunc("GET /api/v1/player/items/{id}/subtitles/{sourceId}/{index}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerSubtitle))
-	s.mux.HandleFunc("GET /api/v1/player/items/{id}/thumbnails/{index}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerThumbnail))
-	s.mux.HandleFunc("GET /api/v1/player/transcode/{playSessionId}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerTranscodeStatus))
-	s.mux.HandleFunc("POST /api/v1/player/progress", s.requirePerm(auth.PermAdminAccess, s.handlePlayerProgress))
-	s.mux.HandleFunc("POST /api/v1/player/stop", s.requirePerm(auth.PermAdminAccess, s.handlePlayerStop))
+	// Theater Web Player (Cinema cookie-auth playback, HLS transcode, subtitles, thumbnails, progress)
+	s.mux.HandleFunc("POST /api/v1/player/items/{id}/session", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerSession))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/stream", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerStream))
+	s.mux.HandleFunc("HEAD /api/v1/player/items/{id}/stream", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerStream))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/master.m3u8", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerHLSMaster))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/main.m3u8", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerHLSMain))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/hls/{transcodeId}/{file}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerHLSSegment))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/subtitles/{sourceId}/{index}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerSubtitle))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/thumbnails/{index}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerThumbnail))
+	s.mux.HandleFunc("GET /api/v1/player/transcode/{playSessionId}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerTranscodeStatus))
+	s.mux.HandleFunc("POST /api/v1/player/progress", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerProgress))
+	s.mux.HandleFunc("POST /api/v1/player/stop", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handlePlayerStop))
 
-	// Discover (Personalized recommendations, search, detail aggregation, safe image proxy)
-	s.mux.HandleFunc("GET /api/v1/discover/status", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverStatus))
-	s.mux.HandleFunc("GET /api/v1/discover/home", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverHome))
-	s.mux.HandleFunc("POST /api/v1/discover/sections/{sectionId}/refresh", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverRefreshSection))
-	s.mux.HandleFunc("GET /api/v1/discover/search", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverSearch))
-	s.mux.HandleFunc("GET /api/v1/discover/detail/{provider}/{mediaType}/{id}", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverDetail))
-	s.mux.HandleFunc("POST /api/v1/discover/feedback", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverSubmitFeedback))
-	s.mux.HandleFunc("DELETE /api/v1/discover/feedback", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverDeleteFeedback))
-	s.mux.HandleFunc("GET /api/v1/discover/favorites", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverListFavorites))
-	s.mux.HandleFunc("POST /api/v1/discover/favorites", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverAddFavorite))
-	s.mux.HandleFunc("DELETE /api/v1/discover/favorites", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverRemoveFavorite))
-	s.mux.HandleFunc("GET /api/v1/discover/image", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverImage))
+	// Discover (Cinema personalized recommendations, search, detail aggregation, safe image proxy)
+	s.mux.HandleFunc("GET /api/v1/discover/status", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverStatus))
+	s.mux.HandleFunc("GET /api/v1/discover/home", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverHome))
+	s.mux.HandleFunc("POST /api/v1/discover/sections/{sectionId}/refresh", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverRefreshSection))
+	s.mux.HandleFunc("GET /api/v1/discover/search", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverSearch))
+	s.mux.HandleFunc("GET /api/v1/discover/detail/{provider}/{mediaType}/{id}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverDetail))
+	s.mux.HandleFunc("POST /api/v1/discover/feedback", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverSubmitFeedback))
+	s.mux.HandleFunc("DELETE /api/v1/discover/feedback", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverDeleteFeedback))
+	s.mux.HandleFunc("GET /api/v1/discover/favorites", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverListFavorites))
+	s.mux.HandleFunc("POST /api/v1/discover/favorites", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverAddFavorite))
+	s.mux.HandleFunc("DELETE /api/v1/discover/favorites", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverRemoveFavorite))
+	s.mux.HandleFunc("GET /api/v1/discover/image", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverImage))
 
-	// M1 Declarative Kernel (Intents, Works, Acquisitions, Quality Profiles, Virtual Mounts, Delivery Traces)
-	s.mux.HandleFunc("GET /api/v1/intents", s.requirePerm(auth.PermAdminAccess, s.handleListIntents))
-	s.mux.HandleFunc("POST /api/v1/intents", s.requirePerm(auth.PermAdminAccess, s.handleCreateIntent))
+	// Cinema Live TV (read-only enabled channel catalog + unified Delivery Engine proxy stream)
+	s.mux.HandleFunc("GET /api/v1/cinema/livetv/channels", s.requireWebAnyPerm([]string{auth.PermMediaLiveTV, auth.PermAdminLiveTV, auth.PermAdminAccess}, s.handleCinemaListLiveChannels))
+	s.mux.HandleFunc("GET /api/v1/cinema/livetv/channels/{id}/stream", s.requireWebAnyPerm([]string{auth.PermMediaLiveTV, auth.PermAdminLiveTV, auth.PermAdminAccess}, s.handleCinemaStreamLiveChannel))
+	s.mux.HandleFunc("HEAD /api/v1/cinema/livetv/channels/{id}/stream", s.requireWebAnyPerm([]string{auth.PermMediaLiveTV, auth.PermAdminLiveTV, auth.PermAdminAccess}, s.handleCinemaStreamLiveChannel))
+
+	// M1 Declarative Kernel (Intents self-scoped in Cinema; Acquisitions/Admin mutations locked to Console)
+	s.mux.HandleFunc("GET /api/v1/intents", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleListIntents))
+	s.mux.HandleFunc("POST /api/v1/intents", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleCreateIntent))
 	s.mux.HandleFunc("POST /api/v1/intents/{id}/reconcile", s.requirePerm(auth.PermAdminOrganize, s.handleReconcileIntent))
 	s.mux.HandleFunc("POST /api/v1/intents/{id}/confirm", s.requirePerm(auth.PermAdminOrganize, s.handleConfirmIntent))
-	s.mux.HandleFunc("DELETE /api/v1/intents/{id}", s.requirePerm(auth.PermAdminAccess, s.handleDeleteIntent))
-	s.mux.HandleFunc("GET /api/v1/works", s.requirePerm(auth.PermAdminAccess, s.handleListWorks))
-	s.mux.HandleFunc("GET /api/v1/works/{id}", s.requirePerm(auth.PermAdminAccess, s.handleGetWork))
+	s.mux.HandleFunc("DELETE /api/v1/intents/{id}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDeleteIntent))
+	s.mux.HandleFunc("GET /api/v1/works", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleListWorks))
+	s.mux.HandleFunc("GET /api/v1/works/{id}", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleGetWork))
 	s.mux.HandleFunc("GET /api/v1/acquisitions", s.requirePerm(auth.PermAdminOrganize, s.handleListAcquisitions))
 	s.mux.HandleFunc("POST /api/v1/acquisitions/{id}/poll", s.requirePerm(auth.PermAdminOrganize, s.handlePollAcquisition))
-	s.mux.HandleFunc("GET /api/v1/quality-profiles", s.requirePerm(auth.PermAdminAccess, s.handleListQualityProfiles))
+	s.mux.HandleFunc("GET /api/v1/quality-profiles", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleListQualityProfiles))
 	s.mux.HandleFunc("POST /api/v1/quality-profiles", s.requirePerm(auth.PermAdminOrganize, s.handleCreateQualityProfile))
 	s.mux.HandleFunc("PUT /api/v1/quality-profiles/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleUpdateQualityProfile))
 	s.mux.HandleFunc("DELETE /api/v1/quality-profiles/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleDeleteQualityProfile))
@@ -340,7 +345,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/virtual-mounts/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleDeleteVirtualMount))
 	s.mux.HandleFunc("POST /api/v1/virtual-mounts/{id}/sync", s.requirePerm(auth.PermAdminOrganize, s.handleSyncVirtualMount))
 	s.mux.HandleFunc("GET /api/v1/delivery/traces", s.requirePerm(auth.PermAdminPlayback, s.handleListDeliveryTraces))
-	s.mux.HandleFunc("GET /api/v1/collections", s.requirePerm(auth.PermAdminAccess, s.handleListCollections))
+	s.mux.HandleFunc("GET /api/v1/collections", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleListCollections))
 	s.mux.HandleFunc("GET /api/v1/system/scheduler", s.requirePerm(auth.PermAdminAccess, s.handleGetSchedulerStatus))
 	s.mux.HandleFunc("POST /api/v1/system/scheduler/{id}/run", s.requirePerm(auth.PermAdminOrganize, s.handleRunSchedulerJob))
 
@@ -445,6 +450,57 @@ func currentAdminSession(r *http.Request) *auth.AuthSession {
 		return v
 	}
 	return nil
+}
+
+func (s *Server) requireWebSession(next http.HandlerFunc) http.HandlerFunc {
+	return s.requireWebAnyPerm(nil, next)
+}
+
+func (s *Server) requireWebAnyPerm(perms []string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		tok := extractAdminToken(r)
+		ip := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
+		sess, err := s.auth.ValidateToken(r.Context(), tok, ip)
+		if err != nil {
+			writeErr(w, http.StatusUnauthorized, "未登录或会话已失效")
+			return
+		}
+		if sess.TokenKind != "admin" {
+			// Jellyfin client tokens must NEVER be accepted on /api/v1/* Web portal routes.
+			writeErr(w, http.StatusUnauthorized, "请使用 Web 端会话重新登录")
+			return
+		}
+		if len(perms) == 0 {
+			if !sess.User.AllowsAdminPortal() && !sess.User.AllowsPlay() && !sess.User.AllowsLiveTV() {
+				writeErr(w, http.StatusForbidden, "当前角色无权访问 Web 端")
+				return
+			}
+		} else {
+			allowed := false
+			for _, p := range perms {
+				if sess.User.HasPermission(p) {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				writeErr(w, http.StatusForbidden, "当前角色缺少所需权限")
+				return
+			}
+		}
+		ctx := context.WithValue(r.Context(), adminSessionCtxKey, sess)
+		next(w, r.WithContext(ctx))
+	}
+}
+
+func allowedLibraryIDsForSession(sess *auth.AuthSession) []string {
+	if sess == nil || sess.User.IsAdmin() || sess.User.AllowAllLibraries {
+		return nil
+	}
+	if len(sess.User.AllowedLibraryIDs) == 0 {
+		return []string{}
+	}
+	return sess.User.AllowedLibraryIDs
 }
 
 func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {

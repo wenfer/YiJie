@@ -1030,7 +1030,7 @@ export default function Discover({
 
       <DiscoverDetailModal
         target={detailTarget}
-        canAccessLibraries={canAccessLibraries}
+        canAccessLibraries={Boolean(currentUser)}
         intent={detailIntent}
         defaultAutonomyMode={autonomyMode}
         onClose={() => setDetailTarget(null)}
