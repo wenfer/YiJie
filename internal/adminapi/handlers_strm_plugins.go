@@ -354,6 +354,10 @@ func parentVirtualDirPath(clean string) string {
 }
 
 func (s *Server) handleBrowsePluginDirs(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
 	id := r.PathValue("id")
 	target := cleanVirtualDirPath(r.URL.Query().Get("path"))
 	resp, err := s.plugins.ListDir(r.Context(), id, pluginv2.ListDirRequest{
@@ -399,6 +403,10 @@ func (s *Server) handleBrowsePluginDirs(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleStartPluginQRAuth(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
 	id := r.PathValue("id")
 	var req struct {
 		App string `json:"app"`
@@ -415,6 +423,10 @@ func (s *Server) handleStartPluginQRAuth(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handlePollPluginQRAuth(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
 	id := r.PathValue("id")
 	sessionID := strings.TrimSpace(r.URL.Query().Get("session_id"))
 	if sessionID == "" {
@@ -430,6 +442,10 @@ func (s *Server) handlePollPluginQRAuth(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleGetPluginLogs(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"lines": s.plugins.GetLogs(r.PathValue("id"))})
 }
 

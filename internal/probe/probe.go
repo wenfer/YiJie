@@ -1,5 +1,3 @@
-//go:build linux
-
 package probe
 
 import (
@@ -82,7 +80,7 @@ func IsBitmapSubtitleCodec(codec string) bool {
 	}
 }
 
-// ProbeSubtitleCodec inspects a container via ffprobe to return the codec_name of an embedded subtitle stream index (D25 / FR-52).
+// ProbeSubtitleCodec inspects a container via ffprobe to return the codec_name of an embedded subtitle stream index.
 func ProbeSubtitleCodec(ctx context.Context, ffprobeBin, filePath string, streamIdx int) string {
 	codec, _ := ProbeEmbeddedSubtitle(ctx, ffprobeBin, filePath, streamIdx)
 	return codec
@@ -134,16 +132,16 @@ func ProbeEmbeddedSubtitle(ctx context.Context, ffprobeBin, filePath string, str
 	return "", -1
 }
 
-// BackendStatus describes a hardware acceleration backend probe result (FR-46 / FR-48 / FR-57).
+// BackendStatus describes a hardware acceleration backend probe result.
 type BackendStatus struct {
 	Backend           string `json:"backend"` // QSV, VAAPI, NVENC, RKMPP
 	Requirement       string `json:"requirement"`
-	Tier              string `json:"tier"`            // verified, experimental (planned backends omitted per FR-57)
+	Tier              string `json:"tier"`            // verified, experimental
 	TierLabel         string `json:"tier_label"`      // 已验证 / 实验
-	DefaultEnabled    bool   `json:"default_enabled"` // experimental backends default disabled (FR-57)
+	DefaultEnabled    bool   `json:"default_enabled"` // experimental backends default disabled
 	Detected          bool   `json:"detected"`
-	UsableV01         bool   `json:"usable_v01"` // Always false for historical V0.1 boundary
-	UsableV02         bool   `json:"usable_v02"` // Verified by real ffmpeg execution (D23 / FR-48)
+	UsableV01         bool   `json:"usable_v01"` // Retained for JSON compatibility
+	UsableV02         bool   `json:"usable_v02"` // Verified by real ffmpeg execution
 	HEVC10BitTested   bool   `json:"hevc10bit_tested"`
 	HEVC10BitHWDecode   bool   `json:"hevc10bit_hw_decode"`
 	H264HWEncode        bool   `json:"h264_hw_encode"`
@@ -159,7 +157,7 @@ type BackendStatus struct {
 	CheckedAtUTC      string `json:"checked_at_utc"`
 }
 
-// BenchmarkResult summarizes a one-click 1080p HEVC 10-bit hardware vs software benchmark (D23 / FR-48).
+// BenchmarkResult summarizes a one-click 1080p HEVC 10-bit hardware vs software benchmark.
 type BenchmarkResult struct {
 	Backend           string  `json:"backend"`
 	DevicePath        string  `json:"device_path,omitempty"`
@@ -178,7 +176,7 @@ type BenchmarkResult struct {
 	CheckedAtUTC      string  `json:"checked_at_utc"`
 }
 
-// SystemProbeReport summarizes startup hardware and media tool probing (FR-46 / D23).
+// SystemProbeReport summarizes startup hardware and media tool probing.
 type SystemProbeReport struct {
 	OS              string          `json:"os"`
 	Arch            string          `json:"arch"`
@@ -445,7 +443,7 @@ func normalizeContainer(formatName, ext string) string {
 	return "mp4"
 }
 
-// DetectSystem probes media tools and runs real hardware backend capability checks for V0.2 (FR-46 / FR-48).
+// DetectSystem probes media tools and runs real hardware backend capability checks.
 func DetectSystem(ctx context.Context, ffprobeBin, ffmpegBin string) SystemProbeReport {
 	now := time.Now().UTC().Format(time.RFC3339)
 	report := SystemProbeReport{
@@ -588,7 +586,7 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 			return st
 		}
 		res := verifyBackendReal(ctx, ffPath, st, hdrFilters)
-		// FR-57: only VAAPI holds verified hardware baseline; QSV/NVENC/RKMPP/V4L2 remain experimental until reference TC-HW passes.
+		// Only VAAPI holds the verified hardware baseline; QSV/NVENC/RKMPP/V4L2 remain experimental.
 		if backend == "VAAPI" && res.UsableV02 {
 			res.Tier = "verified"
 			res.TierLabel = "已验证"
@@ -733,7 +731,7 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 	return st
 }
 
-// RunHardwareBenchmark executes a 1080p HEVC 10-bit hardware vs software benchmark and compares process CPU usage (D23 / FR-48).
+// RunHardwareBenchmark executes a 1080p HEVC 10-bit hardware vs software benchmark and compares process CPU usage.
 func RunHardwareBenchmark(ctx context.Context, ffmpegBin, backend, devicePath, preset string) BenchmarkResult {
 	now := time.Now().UTC().Format(time.RFC3339)
 	if ffmpegBin == "" {

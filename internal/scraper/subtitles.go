@@ -511,6 +511,9 @@ func normalizePreferredSubLang(raw string) string {
 
 func sanitizeSubtitleLang(raw string) string {
 	lower := strings.ToLower(strings.TrimSpace(raw))
+	if idx := strings.IndexAny(lower, `/\`); idx >= 0 {
+		lower = lower[:idx]
+	}
 	var b strings.Builder
 	for _, r := range lower {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {

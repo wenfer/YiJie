@@ -34,7 +34,7 @@ func TestLockoutAndPasswordRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5 failed logins trigger lockout (SEC-05).
+	// 5 failed logins trigger lockout.
 	for i := 0; i < 4; i++ {
 		if _, _, err := svc.Authenticate(ctx, "alice", "wrong", "jellyfin", ClientInfo{ClientName: "VidHub"}); err != ErrInvalidCredentials {
 			t.Fatalf("attempt %d: expected ErrInvalidCredentials, got %v", i+1, err)
@@ -62,7 +62,7 @@ func TestLockoutAndPasswordRevocation(t *testing.T) {
 		t.Fatalf("ValidateToken failed: %v", err)
 	}
 
-	// Password change revokes old token (SEC-06).
+	// Password change revokes old token.
 	if err := svc.ChangePassword(ctx, u.ID, "newsecret123"); err != nil {
 		t.Fatal(err)
 	}

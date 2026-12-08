@@ -144,7 +144,7 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 		t.Fatalf("imported plugin config mismatch: %+v", maskedDst)
 	}
 
-	// 4. D53 Unified Backup Bundle (DB snapshot + sanitized config + manifest)
+	// 4. Unified Backup Bundle (DB snapshot + sanitized config + manifest)
 	archive, uMan, err := svcSrc.ExportUnifiedBackup(ctx)
 	if err != nil {
 		t.Fatalf("ExportUnifiedBackup failed: %v", err)

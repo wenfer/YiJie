@@ -522,7 +522,6 @@ func (s *Server) handleConfirmIntent(w http.ResponseWriter, r *http.Request) {
 		CandidateIndex   *int   `json:"candidate_index"`
 		ResourceToken    string `json:"resource_token"`
 		TargetProviderID string `json:"target_provider_id"`
-		TargetDir        string `json:"target_dir"`
 		QualityProfileID string `json:"quality_profile_id"`
 	}
 	if r.Body != nil {

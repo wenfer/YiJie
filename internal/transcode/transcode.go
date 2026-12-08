@@ -1,5 +1,3 @@
-//go:build linux
-
 package transcode
 
 import (
@@ -34,7 +32,7 @@ var (
 	ErrFFmpegUnavailable = errors.New("未找到可用的 ffmpeg 可执行文件")
 )
 
-// SessionRequest defines parameters to start or reuse an on-demand HLS transcoding session (FR-48~52).
+// SessionRequest defines parameters to start or reuse an on-demand HLS transcoding session.
 type SessionRequest struct {
 	PlaySessionID       string
 	UserID              string
@@ -57,13 +55,13 @@ type SessionRequest struct {
 	AudioBitrate        int64  // resolved target audio bps
 	StartTicks            int64  // Jellyfin ticks (10,000,000 ticks/sec)
 	AudioStreamIndex      *int   // explicit container audio stream index (nil = default 0:a:0?)
-	SubtitleFile          string // external text subtitle path for burn-in (D25)
+	SubtitleFile          string // external text subtitle path for burn-in
 	SubtitleStreamIndex   int    // embedded subtitle stream index (<0 if none)
 	SubtitleRelativeIndex int    // 0-based subtitle-relative index for ffmpeg subtitles=:si= (-1 if unset)
 	SubtitleCodec         string // e.g., srt, ass, vtt, pgssub, dvd_subtitle
 	SubtitleMethod        string // "Encode" to burn in
-	VideoCodec          string // "" / "h264" (default HLS) or "av1" (D52 fMP4 experimental)
-	DynamicRange        string // "" / "SDR", "HDR10", "DOVI_P5", "DOVI_P8" (D52 tone-mapping)
+	VideoCodec          string // "" / "h264" (default HLS) or "av1" (experimental fMP4)
+	DynamicRange        string // "" / "SDR", "HDR10", "DOVI_P5", "DOVI_P8" (tone-mapping)
 	ForceBackend        string // optional explicit backend override
 }
 
@@ -122,7 +120,7 @@ func (s *activeSession) getStatus() string {
 	return st
 }
 
-// Manager orchestrates bounded ffmpeg HLS transcode processes, staged hardware->software fallback, and cleanup (D22/D24/D25).
+// Manager orchestrates bounded ffmpeg HLS transcode processes, staged hardware->software fallback, and cleanup.
 type Manager struct {
 	db     *sql.DB
 	cfg    *config.Manager
@@ -150,7 +148,7 @@ func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, l
 	}
 }
 
-// ActiveCount returns the number of currently running transcode processes (also used to throttle preview thumbnail tasks per FR-53).
+// ActiveCount returns the number of currently running transcode processes (also used to throttle preview thumbnail tasks).
 func (m *Manager) ActiveCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -563,7 +561,7 @@ func (m *Manager) GetSession(id string) (SessionInfo, bool) {
 	return cp, true
 }
 
-// ResolveSegmentPath safely locates a segment or playlist inside an active transcode session directory and updates throttle consumer position (FR-51 / D24).
+// ResolveSegmentPath safely locates a segment or playlist inside an active transcode session directory and updates throttle consumer position.
 func (m *Manager) ResolveSegmentPath(transcodeID, filename string) (string, error) {
 	m.mu.Lock()
 	s, ok := m.sessions[transcodeID]
@@ -707,7 +705,7 @@ func (m *Manager) StopSession(transcodeID string) bool {
 	return true
 }
 
-// StopByPlaySessionOrDevice handles DELETE /Videos/ActiveEncodings (FR-51), stopping matching processes and cleaning temp files.
+// StopByPlaySessionOrDevice handles DELETE /Videos/ActiveEncodings, stopping matching processes and cleaning temp files.
 func (m *Manager) StopByPlaySessionOrDevice(playSessionID, deviceID string) int {
 	return m.StopByPlaySessionOrDeviceForUser("", true, playSessionID, deviceID)
 }
@@ -998,7 +996,7 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 
 	args = append(args, "-i", req.InputPath)
 
-	// Subtitle burn-in configuration (D25 / FR-52).
+	// Subtitle burn-in configuration.
 	burnInText := req.SubtitleMethod == "Encode" && req.SubtitleFile != ""
 	burnInBitmap := req.SubtitleMethod == "Encode" && req.SubtitleFile == "" && req.SubtitleStreamIndex >= 0 && isBitmapSubtitleCodec(req.SubtitleCodec)
 	burnInEmbeddedText := req.SubtitleMethod == "Encode" && req.SubtitleFile == "" && req.SubtitleStreamIndex >= 0 && !burnInBitmap

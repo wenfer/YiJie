@@ -1,5 +1,3 @@
-//go:build linux
-
 package pluginmgr
 
 import (
@@ -8,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"yijie/internal/config"
@@ -69,7 +68,8 @@ func TestZipSlipRejectedAndUpgradeRollbackAndRestartCap(t *testing.T) {
 	if _, err := pm.InstallFromBinary(ctx, m1, binPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := pm.Enable(ctx, "example-v2", true); err != nil {
+	degraded := runtime.GOOS != "linux"
+	if err := pm.Enable(ctx, "example-v2", true, degraded); err != nil {
 		t.Fatalf("Enable v2.0.0 failed: %v", err)
 	}
 
@@ -93,7 +93,7 @@ func TestZipSlipRejectedAndUpgradeRollbackAndRestartCap(t *testing.T) {
 	}
 
 	// Admin confirms and re-enables restored old version -> must start cleanly!
-	if err := pm.Enable(ctx, "example-v2", true); err != nil {
+	if err := pm.Enable(ctx, "example-v2", true, degraded); err != nil {
 		t.Fatalf("re-enable restored v2.0.0 failed: %v", err)
 	}
 	cli, err := pm.GetClient("example-v2")

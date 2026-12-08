@@ -1,5 +1,3 @@
-//go:build linux
-
 package strm
 
 import (
@@ -117,7 +115,7 @@ func TestPluginV2LifecycleVirtualMountRedirectProxyAnd403Refresh(t *testing.T) {
 	if err := pm.Enable(ctx, "example-v2", false); err == nil {
 		t.Fatalf("expected risk confirmation required")
 	}
-	if err := pm.Enable(ctx, "example-v2", true); err != nil {
+	if err := pm.Enable(ctx, "example-v2", true, true); err != nil {
 		t.Fatalf("Enable failed: %v", err)
 	}
 
@@ -245,7 +243,7 @@ func TestStrmCronSchedulerAndValidation(t *testing.T) {
 	if _, err := pm.InstallFromBinary(ctx, manifest, binPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := pm.Enable(ctx, "example-v2", true); err != nil {
+	if err := pm.Enable(ctx, "example-v2", true, true); err != nil {
 		t.Fatal(err)
 	}
 

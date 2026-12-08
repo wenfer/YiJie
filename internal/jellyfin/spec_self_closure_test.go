@@ -1,5 +1,3 @@
-//go:build linux
-
 package jellyfin
 
 import (
@@ -15,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -61,20 +60,20 @@ func writeTestPosterPNG(t *testing.T, p string, w, h int) {
 
 func readSelfVmRSSBytes(t *testing.T) int64 {
 	t.Helper()
-	raw, err := os.ReadFile("/proc/self/status")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(line, "VmRSS:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				kb, _ := strconv.ParseInt(fields[1], 10, 64)
-				return kb * 1024
+	if raw, err := os.ReadFile("/proc/self/status"); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(line, "VmRSS:") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 {
+					kb, _ := strconv.ParseInt(fields[1], 10, 64)
+					return kb * 1024
+				}
 			}
 		}
 	}
-	return 0
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return int64(ms.Sys)
 }
 
 func TestJellyfinStandardSpecSelfClosureD07D08D19D20(t *testing.T) {

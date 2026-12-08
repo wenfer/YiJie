@@ -26,7 +26,7 @@ var (
 	httpURLRe      = regexp.MustCompile(`https?://[^\s"'<>\\]+`)
 )
 
-// RedactSensitive strips tokens, cookies, passwords, JSON secrets, HTTP headers, and query signatures (SEC-02 / V0.1-SEC-05).
+// RedactSensitive strips tokens, cookies, passwords, JSON secrets, HTTP headers, and query signatures.
 func RedactSensitive(s string) string {
 	if s == "" {
 		return ""
@@ -59,7 +59,7 @@ func RedactURLsInText(s string) string {
 	return httpURLRe.ReplaceAllStringFunc(s, RedactURL)
 }
 
-// Logger wraps slog.Logger with JSON formatting, adjustable log level, and file+stdout output (NFR-09).
+// Logger wraps slog.Logger with JSON formatting, adjustable log level, and file+stdout output.
 type Logger struct {
 	mu      sync.Mutex
 	level   *slog.LevelVar
@@ -130,7 +130,7 @@ func parseLevel(s string) slog.Level {
 	}
 }
 
-// EventStore persists local-only telemetry events and system alerts in SQLite (PRD 10.3, never uploaded externally).
+// EventStore persists local-only telemetry events and system alerts in SQLite (never uploaded externally).
 type EventStore struct {
 	db     *sql.DB
 	logger *slog.Logger
@@ -250,7 +250,7 @@ type PluginStatsSummary struct {
 	ByMethod       []PluginCallStat `json:"by_method"`
 }
 
-// GetPluginStats computes local plugin statistics from telemetry_events and plugins tables (V0.3 / FR-38).
+// GetPluginStats computes local plugin statistics from telemetry_events and plugins tables.
 func (s *EventStore) GetPluginStats(ctx context.Context) (PluginStatsSummary, error) {
 	summary := PluginStatsSummary{
 		ByMethod: []PluginCallStat{},

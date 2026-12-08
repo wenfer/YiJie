@@ -152,7 +152,7 @@ type ExportNotificationChannel struct {
 	RequiresSecretReentry bool     `json:"requires_secret_reentry"`
 }
 
-// CredentialPrompt instructs an administrator which redacted credentials must be re-entered after import (FR-54).
+// CredentialPrompt instructs an administrator which redacted credentials must be re-entered after import.
 type CredentialPrompt struct {
 	Key      string `json:"key"`      // e.g. "system:tmdb_api_key", "plugin:<id>:<field>", or "notification:<kind>:<name>"
 	Scope    string `json:"scope"`    // "system", "plugin", or "notification"
@@ -231,7 +231,7 @@ func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, eve
 	return &Service{db: db, cfg: cfg, plugins: plugins, events: events}
 }
 
-// Export generates a portable configuration bundle with SHA-256 checksum (FR-54).
+// Export generates a portable configuration bundle with SHA-256 checksum.
 // Sensitive credentials are redacted and listed in PendingCredentials so backups never leak plaintext secrets.
 func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	c := s.cfg.Get()
@@ -630,7 +630,7 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 	return rep
 }
 
-// Import validates preflight checks strictly BEFORE modifying any config or DB rows (FR-54: failure does not corrupt current config).
+// Import validates preflight checks strictly BEFORE modifying any config or DB rows so failure never corrupts current config.
 func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOptions) (*ImportReport, error) {
 	pre := s.Preflight(ctx, bundle, opts.ValidateDirs)
 	rep := &ImportReport{

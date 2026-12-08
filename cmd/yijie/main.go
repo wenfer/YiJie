@@ -1,5 +1,3 @@
-//go:build linux
-
 package main
 
 import (
@@ -12,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -52,7 +51,7 @@ func main() {
 			}
 			return
 		case "version":
-			fmt.Printf("%s %s (commit=%s, built=%s, Jellyfin compat %s, Linux-only)\n", config.AppName, config.AppVersion, config.GitCommit, config.BuildTime, config.JellyfinVer)
+			fmt.Printf("%s %s (commit=%s, built=%s, Jellyfin compat %s, %s/%s)\n", config.AppName, config.AppVersion, config.GitCommit, config.BuildTime, config.JellyfinVer, runtime.GOOS, runtime.GOARCH)
 			return
 		case "probe":
 			rep := probe.DetectSystem(context.Background(), "ffprobe", "ffmpeg")

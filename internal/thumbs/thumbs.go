@@ -20,7 +20,7 @@ import (
 
 var ErrThrottledByPlayback = errors.New("当前存在活跃转码播放任务，预览图生成已主动降速暂停")
 
-// ThumbnailRecord describes one generated preview or chapter thumbnail frame (D26 / FR-53).
+// ThumbnailRecord describes one generated preview or chapter thumbnail frame.
 type ThumbnailRecord struct {
 	ID          string `json:"id"`
 	ItemID      string `json:"item_id"`
@@ -36,7 +36,7 @@ type ThumbnailRecord struct {
 	CreatedAt   string `json:"created_at"`
 }
 
-// Service generates resumable, load-shedding preview & chapter JPEG thumbnails (FR-53).
+// Service generates resumable, load-shedding preview & chapter JPEG thumbnails.
 type Service struct {
 	db        *sql.DB
 	cfg       *config.Manager
@@ -53,7 +53,7 @@ func NewService(db *sql.DB, cfg *config.Manager, tm *transcode.Manager, events *
 	}
 }
 
-// GenerateItemThumbnails extracts evenly spaced preview or chapter JPEG thumbnails without duplicating already cached frames (FR-53).
+// GenerateItemThumbnails extracts evenly spaced preview or chapter JPEG thumbnails without duplicating already cached frames.
 func (s *Service) GenerateItemThumbnails(ctx context.Context, itemID, kind string, intervalSec int) ([]ThumbnailRecord, error) {
 	c := s.cfg.Get()
 	if !c.EnablePreviewThumbnails {
@@ -70,7 +70,7 @@ func (s *Service) GenerateItemThumbnails(ctx context.Context, itemID, kind strin
 		}
 	}
 
-	// FR-53: yield when live playback transcoding is active so playback quality is prioritized.
+	// Yield when live playback transcoding is active so playback quality is prioritized.
 	if s.transcode != nil && s.transcode.ActiveCount() > 0 {
 		return nil, ErrThrottledByPlayback
 	}

@@ -1,5 +1,3 @@
-//go:build linux
-
 package pluginmgr
 
 import (
@@ -17,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -557,8 +556,11 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		return err
 	}
 
-	// Use short /tmp runtime socket directory so unix domain socket paths stay strictly under Linux 108-byte sun_path limit.
-	sockDir, sErr := os.MkdirTemp("", "yj-p-*")
+	// Use short /tmp runtime socket directory so unix domain socket paths stay strictly under Unix sun_path limit (104 bytes on Darwin, 108 on Linux).
+	sockDir, sErr := os.MkdirTemp("/tmp", "yj-p-*")
+	if sErr != nil {
+		sockDir, sErr = os.MkdirTemp("", "yj-p-*")
+	}
 	if sErr != nil {
 		return sErr
 	}
@@ -650,7 +652,7 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		}
 		cmd.Env = cleanEnv
 		cmd.Dir = pluginDir
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGKILL}
+		cmd.SysProcAttr = pluginSysProcAttr()
 	}
 
 	stdout, _ := cmd.StdoutPipe()
@@ -858,6 +860,9 @@ func (m *Manager) markPluginError(ctx context.Context, pluginID, reason string) 
 }
 
 func (m *Manager) resolveSandboxHelper() string {
+	if runtime.GOOS != "linux" {
+		return ""
+	}
 	if m.sandboxHelperBin != "" {
 		return m.sandboxHelperBin
 	}

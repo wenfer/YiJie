@@ -124,7 +124,7 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, normalTok, err := authSvc.Authenticate(ctx, "normal", "pass1234", "jellyfin", auth.ClientInfo{})
+	_, normalTok, err := authSvc.Authenticate(ctx, "normal", "pass1234", "admin", auth.ClientInfo{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -179,12 +179,22 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if admExpRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on admin config-bundle/export, got %d: %s", admExpRec.Code, admExpRec.Body.String())
 	}
-	if !strings.Contains(admExpRec.Body.String(), "SECRET_TMDB_V03") {
-		t.Fatal("expected exported config bundle to preserve TMDB key without redaction")
+	if strings.Contains(admExpRec.Body.String(), "SECRET_TMDB_V03") {
+		t.Fatal("expected exported config bundle to redact TMDB key")
 	}
 	var exportedBundle cfgpkg.ConfigBundle
 	if err := json.Unmarshal(admExpRec.Body.Bytes(), &exportedBundle); err != nil {
 		t.Fatal(err)
+	}
+	hasTMDBPrompt := false
+	for _, p := range exportedBundle.PendingCredentials {
+		if p.Key == "system:tmdb_api_key" {
+			hasTMDBPrompt = true
+			break
+		}
+	}
+	if !hasTMDBPrompt {
+		t.Fatalf("expected PendingCredentials to prompt for system:tmdb_api_key, got %+v", exportedBundle.PendingCredentials)
 	}
 
 	// Setup endpoints reject once setup completed
@@ -195,7 +205,7 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 		t.Fatalf("expected 403 on setup/config-import after completion, got %d", setupImpRec.Code)
 	}
 
-	// Verify /api/v1/plugins/stats & /api/v1/plugins/missing/dirs RBAC & error handling
+	// Verify /api/v1/plugins/stats & /api/v1/plugins/missing/browse-dirs RBAC & error handling
 	statsReq := httptest.NewRequest("GET", "/api/v1/plugins/stats", nil)
 	statsReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
 	statsRec := httptest.NewRecorder()
@@ -203,12 +213,12 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if statsRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on plugins/stats, got %d", statsRec.Code)
 	}
-	dirsReq := httptest.NewRequest("GET", "/api/v1/plugins/missing/dirs?path=/", nil)
+	dirsReq := httptest.NewRequest("GET", "/api/v1/plugins/missing/browse-dirs?path=/", nil)
 	dirsReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
 	dirsRec := httptest.NewRecorder()
 	srv.ServeHTTP(dirsRec, dirsReq)
 	if dirsRec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for missing plugin dirs, got %d", dirsRec.Code)
+		t.Fatalf("expected 400 for missing plugin browse-dirs, got %d", dirsRec.Code)
 	}
 
 	// FR-57: experimental backends (qsv/nvenc/rkmpp) are rejected by default until explicitly enabled.
@@ -342,9 +352,9 @@ func makeTestPluginTarGz(t *testing.T, id, version string) []byte {
 		"id":               id,
 		"name":             "Upload Test Plugin",
 		"version":          version,
-		"contract_version": "1.2",
+		"contract_version": "2.0",
 		"entrypoint":       "test-plugin",
-		"capabilities":     []string{"L1.ListDir"},
+		"capabilities":     []string{"storage"},
 		"sandbox":          map[string]bool{"require_outbound_proxy": true},
 	})
 	_ = tw.WriteHeader(&tar.Header{Name: "manifest.json", Mode: 0o644, Size: int64(len(manifestBytes))})

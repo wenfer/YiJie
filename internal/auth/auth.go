@@ -283,7 +283,7 @@ func (s *Service) enforceSessionLimit(ctx context.Context, u User, client Client
 	return nil
 }
 
-// Authenticate verifies username/password with brute-force lockout protection (SEC-05) and issues a session token.
+// Authenticate verifies username/password with brute-force lockout protection and issues a session token.
 func (s *Service) Authenticate(ctx context.Context, username, password, tokenKind string, client ClientInfo) (*AuthSession, string, error) {
 	username = strings.TrimSpace(username)
 	if username == "" || password == "" {
@@ -319,7 +319,7 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 	u.Permissions = decodePermissionsJSON(permsJSON)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			// Perform dummy bcrypt work? Keep response consistent to avoid username enumeration (SEC-05).
+			// Keep response consistent to avoid username enumeration.
 			return nil, "", ErrInvalidCredentials
 		}
 		return nil, "", err
@@ -380,7 +380,7 @@ func (s *Service) Authenticate(ctx context.Context, username, password, tokenKin
 		return nil, "", ErrInvalidCredentials
 	}
 
-	// Re-check lockout atomically before issuing a token so concurrent failures don't race past lockout (V0.1-FUNC-06).
+	// Re-check lockout atomically before issuing a token so concurrent failures don't race past lockout.
 	s.authMu.Lock()
 	var curLock sql.NullString
 	if qErr := s.db.QueryRowContext(ctx, `SELECT locked_until FROM users WHERE id = ?`, u.ID).Scan(&curLock); qErr == nil && curLock.Valid && curLock.String != "" {
@@ -555,7 +555,7 @@ func (s *Service) ValidateToken(ctx context.Context, rawToken, remoteIP string) 
 	if lastAct, pErr := time.Parse(time.RFC3339Nano, lastActiveRaw); pErr != nil || now.Sub(lastAct) >= 60*time.Second {
 		needUpdate = true
 	}
-	// Debounce last_active_at writes so concurrent read endpoints stay pure SQLite read transactions (NFR-01).
+	// Debounce last_active_at writes so concurrent read endpoints stay pure SQLite read transactions.
 	if needUpdate {
 		_, _ = s.db.ExecContext(ctx,
 			`UPDATE auth_tokens SET last_active_at = ?, remote_ip = COALESCE(NULLIF(?, ''), remote_ip) WHERE id = ?`,
@@ -587,7 +587,7 @@ func (s *Service) RevokeAllUserTokens(ctx context.Context, userID string) error 
 	return err
 }
 
-// ChangePassword updates password hash and revokes existing sessions (SEC-06).
+// ChangePassword updates password hash and revokes existing sessions.
 func (s *Service) ChangePassword(ctx context.Context, userID, newPassword string) error {
 	if len(newPassword) < 4 {
 		return errors.New("password must be at least 4 characters")
@@ -753,7 +753,7 @@ var (
 )
 
 // ExtractJellyfinToken prioritizes Jellyfin 12.x standard headers/params (Authorization: MediaBrowser/Bearer, ?ApiKey=)
-// and preserves legacy X-Emby-* / ?api_key= only as trailing fallback (FR-13 / DEC-18).
+// and preserves legacy X-Emby-* / ?api_key= only as trailing fallback.
 func ExtractJellyfinToken(r *http.Request) string {
 	q := r.URL.Query()
 	for _, h := range []string{r.Header.Get("Authorization"), r.Header.Get("X-Emby-Authorization")} {
@@ -778,7 +778,7 @@ func ExtractJellyfinToken(r *http.Request) string {
 	return ""
 }
 
-// ExtractClientInfo parses client identity preferring Jellyfin 12.x standard Authorization headers (FR-42).
+// ExtractClientInfo parses client identity preferring Jellyfin 12.x standard Authorization headers.
 func ExtractClientInfo(r *http.Request, trustedProxies []string) ClientInfo {
 	info := ClientInfo{
 		UserAgent: r.UserAgent(),
@@ -818,7 +818,7 @@ func ExtractClientInfo(r *http.Request, trustedProxies []string) ClientInfo {
 	return info
 }
 
-// ExtractRemoteIP returns client IP, trusting X-Forwarded-For / X-Real-IP only when remote addr matches trustedProxies (FR-42).
+// ExtractRemoteIP returns client IP, trusting X-Forwarded-For / X-Real-IP only when remote addr matches trustedProxies.
 func ExtractRemoteIP(r *http.Request, trustedProxies []string) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

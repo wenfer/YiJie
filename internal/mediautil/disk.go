@@ -1,4 +1,4 @@
-//go:build linux
+//go:build unix
 
 package mediautil
 
@@ -10,5 +10,5 @@ func DiskFreeBytes(path string) (uint64, error) {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return 0, err
 	}
-	return st.Bavail * uint64(st.Bsize), nil
+	return uint64(st.Bavail) * uint64(st.Bsize), nil
 }

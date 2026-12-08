@@ -1,5 +1,3 @@
-//go:build linux
-
 package pluginmgr
 
 import (
@@ -8,6 +6,7 @@ import (
 	"errors"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -74,8 +73,18 @@ func TestV2FourSlotContractAndAdapters(t *testing.T) {
 	if _, err := mgr.InstallFromBinary(ctx, m, v2Bin); err != nil {
 		t.Fatalf("install v2 plugin failed: %v", err)
 	}
-	if err := mgr.Enable(ctx, m.ID, true); err != nil {
-		t.Fatalf("enable v2 plugin failed: %v", err)
+	if runtime.GOOS != "linux" {
+		// Non-Linux hosts have no 5-layer OS sandbox and must fail closed unless degraded mode is explicitly confirmed.
+		if err := mgr.Enable(ctx, m.ID, true); err == nil {
+			t.Fatalf("expected Enable to fail closed on %s without degraded confirmation", runtime.GOOS)
+		}
+		if err := mgr.Enable(ctx, m.ID, true, true); err != nil {
+			t.Fatalf("enable v2 plugin with degraded confirmation failed: %v", err)
+		}
+	} else {
+		if err := mgr.Enable(ctx, m.ID, true); err != nil {
+			t.Fatalf("enable v2 plugin failed: %v", err)
+		}
 	}
 
 	// Undeclared capability (auth.qrcode) rejected cleanly.
@@ -167,9 +176,11 @@ func TestSandboxDegradedAuditAndRealHelperLaunchD46(t *testing.T) {
 	mgr := NewManager(d.DB, cfg, events, nil)
 	defer mgr.ShutdownAll()
 
-	yijieBin := filepath.Join(tmp, "yijie")
-	buildBinary(t, "./cmd/yijie", yijieBin)
-	mgr.WithSandboxHelperBin(yijieBin)
+	if runtime.GOOS == "linux" {
+		yijieBin := filepath.Join(tmp, "yijie")
+		buildBinary(t, "./cmd/yijie", yijieBin)
+		mgr.WithSandboxHelperBin(yijieBin)
+	}
 
 	v2Bin := filepath.Join(tmp, "example-v2-plugin")
 	buildBinary(t, "./cmd/example-v2-plugin", v2Bin)
@@ -192,6 +203,10 @@ func TestSandboxDegradedAuditAndRealHelperLaunchD46(t *testing.T) {
 	if err := mgr.Enable(ctx, m.ID, true, true); err != nil {
 		t.Fatalf("expected degraded Enable to succeed when confirmed: %v", err)
 	}
+	ldDegraded, err := mgr.ListDir(ctx, m.ID, pluginv2.ListDirRequest{Path: "/"})
+	if err != nil || len(ldDegraded.Entries) == 0 {
+		t.Fatalf("degraded ListDir failed: %+v err=%v", ldDegraded, err)
+	}
 	var auditCnt, alertCnt int
 	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM telemetry_events WHERE event_name = 'sandbox_degraded_enable'`).Scan(&auditCnt)
 	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_alerts WHERE code = 'PLUGIN_SANDBOX_DEGRADED'`).Scan(&alertCnt)
@@ -200,12 +215,50 @@ func TestSandboxDegradedAuditAndRealHelperLaunchD46(t *testing.T) {
 	}
 	_ = mgr.Disable(ctx, m.ID)
 
-	mgr.WithSandboxHost(sandbox.ProbeHost())
-	if err := mgr.Enable(ctx, m.ID, true); err != nil {
-		t.Fatalf("expected strict 5-layer sandboxed plugin enable to succeed: %v", err)
+	if runtime.GOOS == "linux" {
+		mgr.WithSandboxHost(sandbox.ProbeHost())
+		if err := mgr.Enable(ctx, m.ID, true); err != nil {
+			t.Fatalf("expected strict 5-layer sandboxed plugin enable to succeed: %v", err)
+		}
+		ld, err := mgr.ListDir(ctx, m.ID, pluginv2.ListDirRequest{Path: "/"})
+		if err != nil || len(ld.Entries) == 0 {
+			t.Fatalf("sandboxed ListDir failed: %+v err=%v", ld, err)
+		}
 	}
-	ld, err := mgr.ListDir(ctx, m.ID, pluginv2.ListDirRequest{Path: "/"})
-	if err != nil || len(ld.Entries) == 0 {
-		t.Fatalf("sandboxed ListDir failed: %+v err=%v", ld, err)
+}
+
+func TestHandshakeAndSandboxPolicyValidation(t *testing.T) {
+	rec := &PluginRecord{
+		ID:           "demo-plugin",
+		Capabilities: []string{pluginv2.CapabilityCatalog, pluginv2.CapabilityStorage},
+	}
+	if err := validateHandshakeResponse(rec, &pluginv2.HandshakeResponse{
+		PluginID:        "wrong-id",
+		ContractVersion: pluginv2.ContractVersion,
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+	}); err == nil {
+		t.Fatalf("expected mismatched PluginID rejected")
+	}
+	if err := validateHandshakeResponse(rec, &pluginv2.HandshakeResponse{
+		PluginID:        "demo-plugin",
+		ContractVersion: pluginv2.ContractVersion,
+		Capabilities:    []string{pluginv2.CapabilityCatalog, pluginv2.CapabilityTransfer},
+	}); err == nil {
+		t.Fatalf("expected undeclared capability escalation rejected")
+	}
+	if err := validateHandshakeResponse(rec, &pluginv2.HandshakeResponse{
+		PluginID:        "demo-plugin",
+		ContractVersion: pluginv2.ContractVersion,
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+	}); err != nil {
+		t.Fatalf("expected valid capability subset accepted, got %v", err)
+	}
+
+	mgr := &Manager{sandboxHost: sandbox.HostReport{Level: sandbox.LevelNone}}
+	if err := mgr.validateSandboxLaunchPolicy("", false); err == nil {
+		t.Fatalf("expected degraded host without approval to fail closed")
+	}
+	if err := mgr.validateSandboxLaunchPolicy("", true); err != nil {
+		t.Fatalf("expected degraded host with explicit approval allowed, got %v", err)
 	}
 }

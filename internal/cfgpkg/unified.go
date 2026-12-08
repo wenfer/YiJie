@@ -26,7 +26,7 @@ const (
 	maxUnifiedArchiveRaw = 256 * 1024 * 1024
 )
 
-// UnifiedBackupManifest describes the contents and integrity digests of a D53 unified backup bundle.
+// UnifiedBackupManifest describes the contents and integrity digests of a unified backup bundle.
 type UnifiedBackupManifest struct {
 	Format         string `json:"format"`
 	FormatVersion  string `json:"format_version"`
@@ -41,7 +41,7 @@ type UnifiedBackupManifest struct {
 	ConfigSHA256   string `json:"config_sha256"`
 }
 
-// UnifiedPreflightReport summarizes compatibility, checksum, SQLite integrity, and pending refills (D53).
+// UnifiedPreflightReport summarizes compatibility, checksum, SQLite integrity, and pending refills.
 type UnifiedPreflightReport struct {
 	Valid              bool                   `json:"valid"`
 	Manifest           UnifiedBackupManifest  `json:"manifest"`
@@ -52,7 +52,7 @@ type UnifiedPreflightReport struct {
 	Errors             []string               `json:"errors,omitempty"`
 }
 
-// UnifiedRestoreReport summarizes the outcome of importing a unified backup bundle (D53).
+// UnifiedRestoreReport summarizes the outcome of importing a unified backup bundle.
 type UnifiedRestoreReport struct {
 	PreRestoreBackupPath string               `json:"pre_restore_backup_path,omitempty"`
 	StagedDBPath         string               `json:"staged_db_path"`
@@ -63,7 +63,7 @@ type UnifiedRestoreReport struct {
 }
 
 // ExportUnifiedBackup packages an online VACUUM INTO SQLite snapshot, a sanitized ConfigBundle,
-// and integrity manifest metadata into a single .tar.gz archive (D53 / DEC-17).
+// and integrity manifest metadata into a single .tar.gz archive.
 func (s *Service) ExportUnifiedBackup(ctx context.Context) ([]byte, *UnifiedBackupManifest, error) {
 	if s.db == nil || s.cfg == nil {
 		return nil, nil, errors.New("db/config service uninitialized")
@@ -241,7 +241,7 @@ func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byt
 }
 
 // RestoreUnifiedBackup verifies the archive, takes a pre-restore safety DB backup, applies sanitized config + refills,
-// and stages the verified SQLite snapshot into backups_dir ready for stop-and-swap (DEC-07 / DEC-17 / D53).
+// and stages the verified SQLite snapshot into backups_dir ready for stop-and-swap.
 func (s *Service) RestoreUnifiedBackup(ctx context.Context, archiveBytes []byte, opts ImportOptions) (*UnifiedRestoreReport, error) {
 	pre, err := s.PreflightUnifiedBackup(ctx, archiveBytes, opts.ValidateDirs)
 	if err != nil {

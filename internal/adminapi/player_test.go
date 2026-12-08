@@ -78,16 +78,16 @@ func TestAdminPlayerSessionStreamSubtitlesAndProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err = d.DB.ExecContext(ctx, `
-		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, video_codec, audio_codec, width, height, size_bytes, runtime_ticks, created_at)
-		VALUES('src-1', 'mov-1', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 6000000000, ?)
-	`, lib.ID, mediaFile, len(mediaPayload), now)
+		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, video_codec, audio_codec, width, height, size_bytes, runtime_ticks, created_at, updated_at)
+		VALUES('src-1', 'mov-1', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 6000000000, ?, ?)
+	`, lib.ID, mediaFile, len(mediaPayload), now, now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	_, err = d.DB.ExecContext(ctx, `
-		INSERT INTO external_subtitles(id, item_id, source_id, stream_index, file_path, language, title, codec, is_default, created_at)
-		VALUES('sub-100', 'mov-1', 'src-1', 100, ?, 'chi', '特效中字', 'ass', 1, ?)
-	`, subFile, now)
+		INSERT INTO external_subtitles(id, item_id, source_id, stream_index, file_path, language, title, codec, is_default)
+		VALUES('sub-100', 'mov-1', 'src-1', 100, ?, 'chi', '特效中字', 'ass', 1)
+	`, subFile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,10 +102,22 @@ func TestAdminPlayerSessionStreamSubtitlesAndProgress(t *testing.T) {
 		VALUES('ep-1', ?, 'ser-1', 'Episode', '第一集', 1, 1, 3000000000, ?, ?),
 		      ('ep-2', ?, 'ser-1', 'Episode', '第二集', 1, 2, 3000000000, ?, ?)
 	`, lib.ID, now, now, lib.ID, now, now)
-	_, _ = d.DB.ExecContext(ctx, `
-		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, video_codec, audio_codec, width, height, size_bytes, runtime_ticks, created_at)
-		VALUES('src-ep1', 'ep-1', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 3000000000, ?)
-	`, lib.ID, mediaFile, len(mediaPayload), now)
+	ep1File := filepath.Join(movieDir, "ep1.mp4")
+	ep2File := filepath.Join(movieDir, "ep2.mp4")
+	if err := os.WriteFile(ep1File, mediaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ep2File, mediaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, video_codec, audio_codec, width, height, size_bytes, runtime_ticks, created_at, updated_at)
+		VALUES('src-ep1', 'ep-1', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 3000000000, ?, ?),
+		      ('src-ep2', 'ep-2', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 3000000000, ?, ?)
+	`, lib.ID, ep1File, len(mediaPayload), now, now, lib.ID, ep2File, len(mediaPayload), now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, _ = d.DB.ExecContext(ctx, `
 		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
 		VALUES(?, 'ep-1', 1500000000, 1, 1, 0, ?, ?)

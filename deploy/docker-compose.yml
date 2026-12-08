@@ -7,7 +7,7 @@ services:
     #   dockerfile: deploy/Dockerfile
     container_name: yijie
     restart: unless-stopped
-    # DEC-18: 若需客户端使用 UDP 7359 局域网广播自动发现，请改用 network_mode: host 并注释 ports
+    # 若需客户端使用 UDP 7359 局域网广播自动发现，请改用 network_mode: host 并注释 ports
     # network_mode: host
     ports:
       - "8096:8096"
@@ -21,7 +21,7 @@ services:
       - ./config:/config
       - ./data:/data
       - /path/to/media:/media
-    # D45 / DEC-12: 在内核 >= 5.13 的 NAS 宿主机（TrueNAS/Unraid/fnOS 等）建议启用自定义 seccomp，
+    # 在内核 >= 5.13 的 NAS 宿主机（TrueNAS/Unraid/fnOS 等）建议启用自定义 seccomp，
     # 放行非特权 userns+netns、Landlock LSM 与 seccomp-bpf 以达到 strict 5 层插件沙箱：
     # security_opt:
     #   - seccomp:./seccomp-yijie-sandbox.json

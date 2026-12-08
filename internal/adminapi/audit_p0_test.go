@@ -125,9 +125,9 @@ func TestAuditP0PlayerMissingLocal404MultiSourceAndFavoritePreservation(t *testi
 		t.Fatal(err)
 	}
 	_, err = d.DB.ExecContext(ctx, `
-		INSERT INTO media_sources(id, item_id, library_id, work_id, source_kind, file_path, kind, container, video_codec, audio_codec, width, height, priority, health_state, created_at)
-		VALUES('src-local-missing', 'mov-p0', ?, ?, 'local', ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, 10, 'healthy', ?)
-	`, lib.ID, work.ID, missingFile, now)
+		INSERT INTO media_sources(id, item_id, library_id, work_id, source_kind, file_path, kind, container, video_codec, audio_codec, width, height, priority, health_state, created_at, updated_at)
+		VALUES('src-local-missing', 'mov-p0', ?, ?, 'local', ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, 10, 'healthy', ?, ?)
+	`, lib.ID, work.ID, missingFile, now, now)
 	if err != nil {
 		t.Fatal(err)
 	}
