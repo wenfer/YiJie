@@ -20,7 +20,6 @@ import {
   type DiscoverStatusResponse,
   type GenreOption
 } from '../lib/discoverTypes'
-import SegmentedControl from '../components/SegmentedControl'
 import Pagination from '../components/Pagination'
 import EmptyState from '../components/EmptyState'
 import { Skeleton } from '../components/Skeleton'
@@ -28,6 +27,7 @@ import { IconDiscover, IconPlayTriangle } from '../components/icons'
 import DiscoverCard from '../components/discover/DiscoverCard'
 import DiscoverSectionRail from '../components/discover/DiscoverSectionRail'
 import DiscoverDetailModal from '../components/discover/DiscoverDetailModal'
+import '../components/discover/discover-cinema.css'
 
 interface DiscoverProps {
   currentUser: AdminUserInfo | null
@@ -73,29 +73,30 @@ const YEAR_PRESETS: ReadonlyArray<YearPreset> = [
   { key: 'before-2000', label: '更早', to: 1999 }
 ]
 
-function PosterSkeletonItem() {
+function PosterSkeletonItem({ inRail = false }: { inRail?: boolean }) {
   return (
-    <div className="discover-skeleton-card" aria-hidden="true">
-      <div className="skeleton discover-skeleton-poster" />
-      <div className="discover-skeleton-meta">
-        <Skeleton style={{ width: '82%', marginBottom: 6 }} />
-        <Skeleton style={{ width: '56%', marginBottom: 0 }} />
-      </div>
+    <div
+      className={`cinema-skeleton-card${inRail ? ' cinema-poster-card is-rail-item' : ''}`}
+      aria-hidden="true"
+    >
+      <div className="skeleton cinema-skeleton-poster" />
+      <Skeleton style={{ width: '80%', marginBottom: 4 }} />
+      <Skeleton style={{ width: '52%', marginBottom: 0 }} />
     </div>
   )
 }
 
 function HomeSkeleton() {
   return (
-    <div role="status" aria-label="加载中">
+    <div className="cinema-section-stack" role="status" aria-label="加载中">
       {[0, 1].map((idx) => (
-        <div key={idx} className="card discover-section">
-          <div className="card-header">
+        <div key={idx} className="cinema-rail-section">
+          <div className="cinema-rail-head">
             <Skeleton variant="title" style={{ width: 120, marginBottom: 0 }} />
           </div>
-          <div className="discover-rail">
+          <div className="cinema-rail-scroller">
             {Array.from({ length: 7 }, (_, i) => (
-              <PosterSkeletonItem key={i} />
+              <PosterSkeletonItem key={i} inRail />
             ))}
           </div>
         </div>
@@ -106,7 +107,7 @@ function HomeSkeleton() {
 
 function ResultGridSkeleton() {
   return (
-    <div className="poster-wall-grid" role="status" aria-label="加载中">
+    <div className="cinema-poster-wall" role="status" aria-label="加载中">
       {Array.from({ length: 12 }, (_, i) => (
         <PosterSkeletonItem key={i} />
       ))}
@@ -137,6 +138,9 @@ export default function Discover({
   const [statusLoading, setStatusLoading] = useState(true)
   const [statusErr, setStatusErr] = useState('')
   const [degradedBannerDismissed, setDegradedBannerDismissed] = useState(false)
+  const [filtersOpen, setFiltersOpen] = useState(
+    Boolean(initialState?.genre || initialState?.yearKey || (initialState?.sort && initialState.sort !== 'recommended') || initialState?.hideInLibrary)
+  )
 
   const [homeMode, setHomeMode] = useState<DiscoverMode | null>(null)
   const [sections, setSections] = useState<DiscoverSection[]>([])
@@ -620,7 +624,7 @@ export default function Discover({
   }, [genre, genreOptions])
 
   const computedResultHeading = useMemo(() => {
-    if (searchApplied) return `「${searchApplied}」的搜索结果`
+    if (searchApplied) return `搜索「${searchApplied}」`
     if (resultTitle) return resultTitle
     if (selectedGenreName) return selectedGenreName
     return '筛选结果'
@@ -630,19 +634,176 @@ export default function Discover({
   const showDegradedBanner =
     effectiveMode === 'douban_only' && canAccessLibraries && !degradedBannerDismissed
   const showMediaTypeOnCards = mediaType === 'all' || mediaType === 'anime'
+  const activeFilterCount =
+    (genre ? 1 : 0) +
+    (yearKey ? 1 : 0) +
+    (sort !== 'recommended' ? 1 : 0) +
+    (hideInLibrary ? 1 : 0)
 
   return (
-    <div>
-      <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>发现</h1>
-        <div className="page-header-tabs">
-          <SegmentedControl
-            options={MEDIA_TABS}
-            value={mediaType}
-            onChange={handleTabChange}
-            ariaLabel="内容分类"
-          />
+    <div className="cinema-container">
+      <div className="cinema-page-subhead">
+        <div className="cinema-page-top-row">
+          <h1 tabIndex={-1} className="cinema-page-heading">发现</h1>
+          <div className="cinema-tabs-bar" role="tablist" aria-label="内容分类">
+            {MEDIA_TABS.map((t) => (
+              <button
+                key={t.value}
+                type="button"
+                role="tab"
+                aria-selected={mediaType === t.value}
+                className="cinema-tab-btn"
+                onClick={() => handleTabChange(t.value)}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
         </div>
+
+        {!showUnconfigured && (
+          <>
+            <div className="cinema-controls-row">
+              <form
+                className="cinema-inline-search"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const trimmed = search.trim()
+                  setSearchApplied(trimmed)
+                  setResultTitle('')
+                  setPage(1)
+                }}
+              >
+                <div className="cinema-inline-search-wrap">
+                  <input
+                    type="search"
+                    placeholder="搜索电影、剧集或动画"
+                    aria-label="搜索电影、剧集或动画"
+                    value={search}
+                    onCompositionStart={() => {
+                      isComposingRef.current = true
+                    }}
+                    onCompositionEnd={(e) => {
+                      isComposingRef.current = false
+                      setSearch(e.currentTarget.value)
+                    }}
+                    onChange={(e) => setSearch(e.target.value)}
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      className="cinema-inline-search-clear"
+                      aria-label="清除搜索"
+                      onClick={() => {
+                        setSearch('')
+                        setSearchApplied('')
+                        setPage(1)
+                      }}
+                    >
+                      ×
+                    </button>
+                  )}
+                </div>
+                <button type="submit" className="primary">
+                  搜索
+                </button>
+              </form>
+
+              <button
+                type="button"
+                className={`cinema-filter-toggle${activeFilterCount > 0 ? ' has-active' : ''}`}
+                aria-expanded={filtersOpen}
+                onClick={() => setFiltersOpen((v) => !v)}
+              >
+                <span>筛选</span>
+                {activeFilterCount > 0 && (
+                  <span className="cinema-filter-count">{activeFilterCount}</span>
+                )}
+              </button>
+
+              {hasResettableState && (
+                <button type="button" className="cinema-ghost-btn" onClick={handleResetFilters}>
+                  重置
+                </button>
+              )}
+            </div>
+
+            {filtersOpen && (
+              <div className="cinema-filter-drawer" role="region" aria-label="筛选条件">
+                <select
+                  aria-label="类型"
+                  value={genre}
+                  onChange={(e) => {
+                    setGenre(e.target.value)
+                    setResultTitle('')
+                    setPage(1)
+                  }}
+                >
+                  <option value="">全部类型</option>
+                  {genreOptions.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="年份"
+                  value={yearKey}
+                  onChange={(e) => {
+                    setYearKey(e.target.value)
+                    setResultTitle('')
+                    setPage(1)
+                  }}
+                >
+                  {YEAR_PRESETS.map((p) => (
+                    <option key={p.key || 'all'} value={p.key}>
+                      {p.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="排序"
+                  value={sort}
+                  disabled={Boolean(searchApplied)}
+                  onChange={(e) => {
+                    setSort(e.target.value as DiscoverSort)
+                    setResultTitle('')
+                    setPage(1)
+                  }}
+                >
+                  {SORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  aria-label="入库模式"
+                  value={autonomyMode}
+                  onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
+                >
+                  <option value="auto">自动入库</option>
+                  <option value="manual">手动选源</option>
+                </select>
+
+                <label className="cinema-check-pill">
+                  <input
+                    type="checkbox"
+                    checked={hideInLibrary}
+                    onChange={(e) => {
+                      setHideInLibrary(e.target.checked)
+                      setPage(1)
+                    }}
+                  />
+                  仅看未入库
+                </label>
+              </div>
+            )}
+          </>
+        )}
       </div>
 
       {showDegradedBanner && (
@@ -665,7 +826,7 @@ export default function Discover({
       )}
 
       {showUnconfigured ? (
-        <div className="card">
+        <div className="cinema-empty-surface">
           <EmptyState
             icon={<IconDiscover size={40} />}
             title="尚未配置数据源"
@@ -685,158 +846,32 @@ export default function Discover({
         </div>
       ) : (
         <>
-          <div className="card discover-toolbar-card">
-            <form
-              className="discover-search-bar"
-              onSubmit={(e) => {
-                e.preventDefault()
-                const trimmed = search.trim()
-                setSearchApplied(trimmed)
-                setResultTitle('')
-                setPage(1)
-              }}
-            >
-              <div className="discover-search-input-wrap">
-                <input
-                  type="search"
-                  placeholder="搜索电影、剧集或动画"
-                  aria-label="搜索电影、剧集或动画"
-                  value={search}
-                  onCompositionStart={() => {
-                    isComposingRef.current = true
-                  }}
-                  onCompositionEnd={(e) => {
-                    isComposingRef.current = false
-                    setSearch(e.currentTarget.value)
-                  }}
-                  onChange={(e) => setSearch(e.target.value)}
-                />
-                {search && (
-                  <button
-                    type="button"
-                    className="discover-search-clear"
-                    aria-label="清除搜索"
-                    onClick={() => {
-                      setSearch('')
-                      setSearchApplied('')
-                      setPage(1)
-                    }}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-              <button type="submit" className="primary">
-                搜索
-              </button>
-            </form>
-
-            <div className="discover-filter-row">
-              <select
-                aria-label="类型"
-                value={genre}
-                onChange={(e) => {
-                  setGenre(e.target.value)
-                  setResultTitle('')
-                  setPage(1)
-                }}
-              >
-                <option value="">全部类型</option>
-                {genreOptions.map((g) => (
-                  <option key={g.id} value={g.id}>
-                    {g.name}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="年份"
-                value={yearKey}
-                onChange={(e) => {
-                  setYearKey(e.target.value)
-                  setResultTitle('')
-                  setPage(1)
-                }}
-              >
-                {YEAR_PRESETS.map((p) => (
-                  <option key={p.key || 'all'} value={p.key}>
-                    {p.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="排序"
-                value={sort}
-                disabled={Boolean(searchApplied)}
-                onChange={(e) => {
-                  setSort(e.target.value as DiscoverSort)
-                  setResultTitle('')
-                  setPage(1)
-                }}
-              >
-                {SORT_OPTIONS.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="想看入库模式"
-                value={autonomyMode}
-                onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
-              >
-                <option value="auto">自动追更</option>
-                <option value="manual">手动选源</option>
-              </select>
-
-              <label className="row discover-hide-lib-toggle" style={{ gap: 6 }}>
-                <input
-                  type="checkbox"
-                  checked={hideInLibrary}
-                  onChange={(e) => {
-                    setHideInLibrary(e.target.checked)
-                    setPage(1)
-                  }}
-                />
-                仅看未入库
-              </label>
-
-              {hasResettableState && (
-                <button type="button" onClick={handleResetFilters}>
-                  重置
-                </button>
-              )}
-            </div>
-          </div>
-
           {intents.length > 0 && !isResultView && (
-            <section className="card discover-intents-strip" aria-label="我的想看与追更">
-              <div className="card-header" style={{ marginBottom: 8 }}>
-                <h2 style={{ margin: 0 }}>我的想看与追更</h2>
-                <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
-                  {intents.length} 部
-                </span>
+            <section className="cinema-intents-section" aria-label="想看与追更">
+              <div className="cinema-intents-head">
+                <h2>想看与追更</h2>
+                <span className="cinema-intents-count">{intents.length} 部</span>
               </div>
-              <div className="discover-intents-list">
+              <div className="cinema-intents-track">
                 {intents.slice(0, 12).map((it) => (
-                  <div key={it.id} className="discover-intent-chip">
-                    <div className="discover-intent-chip-main">
-                      <span className="discover-intent-chip-title" title={it.work_title || it.work_id}>
+                  <div key={it.id} className="cinema-intent-card">
+                    <div className="cinema-intent-info">
+                      <span className="cinema-intent-title" title={it.work_title || it.work_id}>
                         {it.work_title || it.work_id}
                       </span>
-                      <span className={intentStateTagClass(it.state)}>
-                        {intentStateLabel(it.state)}
-                      </span>
-                      {(it.total_episodes ?? 0) > 0 && (
-                        <span className="tag ok">
-                          已就绪 {it.fulfilled_episodes ?? 0}/{it.total_episodes} 集
+                      <div className="cinema-intent-meta">
+                        <span className={intentStateTagClass(it.state)}>
+                          {intentStateLabel(it.state)}
                         </span>
-                      )}
+                        {(it.total_episodes ?? 0) > 0 && (
+                          <span className="tag ok">
+                            {it.fulfilled_episodes ?? 0}/{it.total_episodes} 集
+                          </span>
+                        )}
+                      </div>
                     </div>
                     {it.projected_item_id && (
-                      <div className="discover-intent-chip-actions">
+                      <div className="cinema-intent-actions">
                         {onPlayItem && (
                           <button
                             type="button"
@@ -850,6 +885,7 @@ export default function Discover({
                         {canAccessLibraries && (
                           <button
                             type="button"
+                            className="cinema-ghost-btn"
                             onClick={() => {
                               emitBrowseState(window.scrollY)
                               onOpenLocalItem(it.projected_item_id!)
@@ -870,10 +906,10 @@ export default function Discover({
             homeLoading && sections.length === 0 ? (
               <HomeSkeleton />
             ) : homeErr && sections.length === 0 ? (
-              <div className="card">
+              <div className="cinema-empty-surface">
                 <EmptyState
                   icon={<IconDiscover size={40} />}
-                  title="暂时无法加载内容"
+                  title="内容加载失败"
                   description={homeErr || statusErr}
                   actions={
                     <>
@@ -897,7 +933,7 @@ export default function Discover({
                 />
               </div>
             ) : sections.length === 0 ? (
-              <div className="card">
+              <div className="cinema-empty-surface">
                 <EmptyState
                   icon={<IconDiscover size={40} />}
                   title="没有找到相关内容"
@@ -916,16 +952,18 @@ export default function Discover({
               </div>
             ) : (
               <div
+                className="cinema-section-stack"
                 style={{
                   opacity: homeLoading ? 0.65 : 1,
-                  transition: 'opacity 0.15s ease'
+                  transition: 'opacity 160ms ease'
                 }}
               >
-                {sections.map((section) => (
+                {sections.map((section, idx) => (
                   <DiscoverSectionRail
                     key={`${section.id}-${mediaType}`}
                     section={section}
                     activeTab={mediaType}
+                    belowFold={idx > 0}
                     refreshing={Boolean(refreshingSections[section.id])}
                     error={sectionErrors[section.id] || ''}
                     resolveIntent={resolveIntentForCard}
@@ -941,58 +979,60 @@ export default function Discover({
               </div>
             )
           ) : (
-            <div className="card">
-              <div className="card-header">
-                <div className="row" style={{ gap: 8 }}>
-                  <h2 style={{ margin: 0 }}>{computedResultHeading}</h2>
+            <section aria-label={computedResultHeading}>
+              <div className="cinema-result-header">
+                <div className="cinema-result-title-group">
+                  <h2>{computedResultHeading}</h2>
                   {!searchLoading && totalResults > 0 && (
-                    <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
-                      共 {totalResults} 部
-                    </span>
+                    <span className="cinema-intents-count">共 {totalResults} 部</span>
                   )}
                 </div>
-                <button type="button" onClick={handleBackToHome}>
-                  返回推荐
+                <button type="button" className="cinema-ghost-btn" onClick={handleBackToHome}>
+                  返回发现
                 </button>
               </div>
 
               {searchLoading && searchItems.length === 0 ? (
                 <ResultGridSkeleton />
               ) : searchErr ? (
-                <EmptyState
-                  icon={<IconDiscover size={40} />}
-                  title="暂时无法加载内容"
-                  description={searchErr}
-                  actions={
-                    <>
-                      <button type="button" className="primary" onClick={loadSearch}>
-                        重试
-                      </button>
-                      {canAccessLibraries && (
-                        <button type="button" onClick={() => onNavigate('scraper')}>
-                          检查刮削配置
+                <div className="cinema-empty-surface">
+                  <EmptyState
+                    icon={<IconDiscover size={40} />}
+                    title="内容加载失败"
+                    description={searchErr}
+                    actions={
+                      <>
+                        <button type="button" className="primary" onClick={loadSearch}>
+                          重试
                         </button>
-                      )}
-                    </>
-                  }
-                />
+                        {canAccessLibraries && (
+                          <button type="button" onClick={() => onNavigate('scraper')}>
+                            检查刮削配置
+                          </button>
+                        )}
+                      </>
+                    }
+                  />
+                </div>
               ) : searchItems.length === 0 ? (
-                <EmptyState
-                  icon={<IconDiscover size={40} />}
-                  title="没有找到相关内容"
-                  actions={
-                    <button type="button" onClick={handleResetFilters}>
-                      清空筛选
-                    </button>
-                  }
-                />
+                <div className="cinema-empty-surface">
+                  <EmptyState
+                    icon={<IconDiscover size={40} />}
+                    title="没有找到相关内容"
+                    actions={
+                      <button type="button" onClick={handleResetFilters}>
+                        重置
+                      </button>
+                    }
+                  />
+                </div>
               ) : (
                 <>
                   <div
-                    className="poster-wall-grid"
+                    className="cinema-poster-wall"
                     style={{
                       opacity: searchLoading ? 0.65 : 1,
-                      transition: 'opacity 0.15s ease'
+                      transition: 'opacity 160ms ease'
                     }}
                   >
                     {searchItems.map((card) => (
@@ -1023,7 +1063,7 @@ export default function Discover({
                   />
                 </>
               )}
-            </div>
+            </section>
           )}
         </>
       )}

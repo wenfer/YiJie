@@ -6,17 +6,21 @@ import { useScrolled } from './hooks/useScrolled'
 import Sidebar from './layout/Sidebar'
 import BottomTabs from './layout/BottomTabs'
 import MorePage from './layout/MorePage'
+import CinemaTopBar, { type CinemaTheme } from './layout/CinemaTopBar'
+import CinemaBottomTabs from './layout/CinemaBottomTabs'
+import QuickSearchModal from './layout/QuickSearchModal'
 import {
   buildLocationPath,
   canAccessConsole,
   hasUserPerm,
   isCinemaNav,
   navMeta,
+  navigateWithTransition,
   parseLocationPath,
   type AdminUserInfo,
   type NavKey
 } from './layout/nav'
-import { IconChevronLeft, IconGear, IconLogout } from './components/icons'
+import { IconChevronLeft, IconLogout } from './components/icons'
 import { SkeletonCard } from './components/Skeleton'
 import type { LibrariesBrowseState } from './pages/Libraries'
 import type { DiscoverBrowseState, FavoritesBrowseState } from './lib/discoverTypes'
@@ -93,7 +97,7 @@ class AppErrorBoundary extends React.Component<
         <div className="auth-wrap">
           <div className="card">
             <h2 style={{ marginTop: 0 }}>页面加载异常</h2>
-            <div className="alert err">{this.state.error.message || '前端渲染发生未知错误'}</div>
+            <div className="alert err">{this.state.error.message || '页面加载出错'}</div>
             <button
               type="button"
               className="primary"
@@ -124,7 +128,7 @@ class PageErrorBoundary extends React.Component<
       return (
         <div className="card">
           <h2 style={{ marginTop: 0 }}>页面渲染异常</h2>
-          <div className="alert err">{this.state.error.message || '当前视图发生未知错误'}</div>
+          <div className="alert err">{this.state.error.message || '页面显示出错'}</div>
           <div className="row" style={{ gap: 8 }}>
             <button
               type="button"
@@ -240,8 +244,25 @@ function Shell() {
   const [librariesResetNonce, setLibrariesResetNonce] = useState(0)
   const [playTarget, setPlayTarget] = useState<{ itemId: string; startFromZero?: boolean; sourceId?: string } | null>(null)
   const [detailRefreshNonce, setDetailRefreshNonce] = useState(0)
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false)
+  const [cinemaTheme, setCinemaTheme] = useState<CinemaTheme>(() => {
+    try {
+      return window.localStorage.getItem('yijie_cinema_theme') === 'light' ? 'light' : 'dark'
+    } catch {
+      return 'dark'
+    }
+  })
   const scrolled = useScrolled()
   const toast = useToast()
+
+  const handleChangeCinemaTheme = useCallback((next: CinemaTheme) => {
+    setCinemaTheme(next)
+    try {
+      window.localStorage.setItem('yijie_cinema_theme', next)
+    } catch {
+      // ignore storage errors
+    }
+  }, [])
 
   const checkState = useCallback(async () => {
     setLoading(true)
@@ -292,21 +313,27 @@ function Shell() {
     document.title = `${navMeta(nav).title} · YiJie`
   }, [authed, currentUser, nav, detailItemId])
 
-  const navigate = useCallback((key: NavKey, nextItemId = '') => {
-    const targetItemId = key === 'detail' ? nextItemId : ''
-    if (key === 'libraries') {
-      librariesBrowseRef.current = { ...librariesBrowseRef.current, viewMode: 'libraries' }
-      setLibrariesResetNonce((n) => n + 1)
-    }
-    setNav(key)
-    setDetailItemId(targetItemId)
-    const targetPath = buildLocationPath(key, targetItemId)
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, '', targetPath)
-    }
-    // 切换页面回到顶部，符合移动端页面切换直觉
-    window.scrollTo({ top: 0 })
-  }, [])
+  const navigate = useCallback(
+    (key: NavKey, nextItemId = '', transitionOpts?: { sourceEl?: HTMLElement | null; transitionName?: string }) => {
+      const targetItemId = key === 'detail' ? nextItemId : ''
+      if (key === 'libraries') {
+        librariesBrowseRef.current = { ...librariesBrowseRef.current, viewMode: 'libraries' }
+        setLibrariesResetNonce((n) => n + 1)
+      }
+      const applyUpdate = () => {
+        setNav(key)
+        setDetailItemId(targetItemId)
+      }
+      navigateWithTransition(applyUpdate, transitionOpts)
+      const targetPath = buildLocationPath(key, targetItemId)
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath)
+      }
+      // 切换页面回到顶部，符合移动端页面切换直觉
+      window.scrollTo({ top: 0 })
+    },
+    []
+  )
 
   const backFromDetail = useCallback((libraryId?: string) => {
     if (detailOriginRef.current === 'discover' || detailOriginRef.current === 'favorites') {
@@ -364,6 +391,43 @@ function Shell() {
     [navigate]
   )
 
+  const openDiscoverWithQuery = useCallback(
+    (query: string) => {
+      const trimmed = query.trim()
+      discoverStateRef.current = {
+        ...DEFAULT_DISCOVER_BROWSE_STATE,
+        search: trimmed,
+        searchApplied: trimmed,
+        forceResultView: Boolean(trimmed)
+      }
+      navigate('discover')
+    },
+    [navigate]
+  )
+
+  // Global `/` shortcut opens QuickSearchModal in Cinema mode without leaking `/` into the input
+  useEffect(() => {
+    if (!authed || !isCinemaNav(nav) || playTarget) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== '/' || e.metaKey || e.ctrlKey || e.altKey) return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      e.preventDefault()
+      e.stopPropagation()
+      window.requestAnimationFrame(() => setQuickSearchOpen(true))
+    }
+    window.addEventListener('keydown', onKeyDown, true)
+    return () => window.removeEventListener('keydown', onKeyDown, true)
+  }, [authed, nav, playTarget])
+
   const doLogout = async () => {
     try {
       await api('/api/v1/auth/logout', { method: 'POST' })
@@ -418,28 +482,162 @@ function Shell() {
   const inCinema = isCinemaNav(nav)
   const isAdmin = canAccessConsole(currentUser)
 
+  const theaterPlayerNode = playTarget ? (
+    <Suspense fallback={null}>
+      <TheaterPlayer
+        itemId={playTarget.itemId}
+        startFromZero={playTarget.startFromZero}
+        initialSourceId={playTarget.sourceId}
+        onClose={() => {
+          setPlayTarget(null)
+          setDetailRefreshNonce((n) => n + 1)
+        }}
+        onItemChange={(nextId) => {
+          setPlayTarget({ itemId: nextId })
+        }}
+      />
+    </Suspense>
+  ) : null
+
+  if (inCinema) {
+    return (
+      <div className="app-cinema" data-cinema-theme={cinemaTheme}>
+        <a href="#cinema-main" className="cinema-skip-link">
+          跳到主要内容
+        </a>
+        <div className="cinema-scroll-sentinel" aria-hidden="true" />
+
+        <CinemaTopBar
+          nav={nav}
+          scrolled={scrolled}
+          isOverHero={nav === 'libraries' || nav === 'detail'}
+          currentUser={currentUser}
+          cinemaTheme={cinemaTheme}
+          onChangeTheme={handleChangeCinemaTheme}
+          onNavigate={navigate}
+          onBackFromDetail={nav === 'detail' ? () => backFromDetail() : undefined}
+          onOpenSearch={() => setQuickSearchOpen(true)}
+          onLogout={doLogout}
+        />
+
+        <main id="cinema-main" className="cinema-main" tabIndex={-1}>
+          <div key={nav}>
+            <PageErrorBoundary key={nav}>
+              <Suspense
+                fallback={
+                  <div className="cinema-container" style={{ paddingTop: 24 }}>
+                    <SkeletonCard />
+                  </div>
+                }
+              >
+                {nav === 'libraries' && (
+                  <div className="cinema-container">
+                    <Libraries
+                      currentUser={currentUser}
+                      onSelectItem={(id: string) => {
+                        detailOriginRef.current = 'libraries'
+                        navigate('detail', id)
+                      }}
+                      onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
+                      onNavigate={navigate}
+                      initialBrowseState={librariesBrowseRef.current}
+                      resetNonce={librariesResetNonce}
+                      onBrowseStateChange={handleBrowseStateChange}
+                    />
+                  </div>
+                )}
+                {nav === 'discover' && (
+                  <div className="cinema-container">
+                    <Discover
+                      currentUser={currentUser}
+                      onNavigate={navigate}
+                      onOpenLocalItem={(id: string) => {
+                        detailOriginRef.current = 'discover'
+                        navigate('detail', id)
+                      }}
+                      onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
+                      initialState={discoverStateRef.current}
+                      onStateChange={handleDiscoverStateChange}
+                    />
+                  </div>
+                )}
+                {nav === 'favorites' && (
+                  <div className="cinema-container">
+                    <Favorites
+                      currentUser={currentUser}
+                      onNavigate={navigate}
+                      onOpenLocalItem={(id: string) => {
+                        detailOriginRef.current = 'favorites'
+                        navigate('detail', id)
+                      }}
+                      onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
+                      onSelectGenreInDiscover={openDiscoverWithGenre}
+                      initialState={favoritesStateRef.current}
+                      onStateChange={handleFavoritesStateChange}
+                    />
+                  </div>
+                )}
+                {nav === 'tv' && (
+                  <div className="cinema-container">
+                    <LiveTVWatchPage currentUser={currentUser} onNavigate={navigate} />
+                  </div>
+                )}
+                {nav === 'detail' && (
+                  <div className="cinema-container">
+                    <MediaDetail
+                      currentUser={currentUser}
+                      itemId={detailItemId}
+                      onBack={backFromDetail}
+                      onPlayItem={(id: string, opts?: { startFromZero?: boolean; sourceId?: string }) =>
+                        setPlayTarget({ itemId: id, startFromZero: opts?.startFromZero, sourceId: opts?.sourceId })
+                      }
+                      onSelectItem={(id: string) => navigate('detail', id)}
+                      refreshNonce={detailRefreshNonce}
+                      backLabel={
+                        detailOriginRef.current === 'discover'
+                          ? '← 返回发现'
+                          : detailOriginRef.current === 'favorites'
+                            ? '← 返回收藏'
+                            : '← 返回片库'
+                      }
+                    />
+                  </div>
+                )}
+              </Suspense>
+            </PageErrorBoundary>
+          </div>
+        </main>
+
+        <CinemaBottomTabs nav={nav} currentUser={currentUser} onNavigate={navigate} />
+
+        <QuickSearchModal
+          open={quickSearchOpen}
+          onClose={() => setQuickSearchOpen(false)}
+          onSelectItem={(id) => {
+            detailOriginRef.current = 'libraries'
+            navigate('detail', id)
+          }}
+          onPlayItem={(id) => setPlayTarget({ itemId: id })}
+          onSearchInDiscover={openDiscoverWithQuery}
+        />
+
+        {theaterPlayerNode}
+      </div>
+    )
+  }
+
   return (
     <div className="layout">
       <Sidebar nav={nav} currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />
       <div style={{ flex: 1, minWidth: 0 }}>
-        {/* 移动端顶部栏（<900px）：提供当前模式标题、前后台切换与退出登录 */}
+        {/* 移动端顶部栏（<900px）：控制台模式标题、返回前台与退出登录 */}
         <header className={`mobile-topbar${scrolled ? ' scrolled' : ''}`}>
           <div className="mobile-topbar-left">
-            <span className="mobile-topbar-brand">{inCinema ? 'YiJie' : '控制台'}</span>
+            <span className="mobile-topbar-brand">控制台</span>
             {scrolled && <span className="mobile-topbar-title">· {meta.title}</span>}
           </div>
           <div className="mobile-topbar-actions">
-            {inCinema && isAdmin && (
-              <button
-                type="button"
-                className="mobile-mode-btn"
-                onClick={() => navigate('dashboard')}
-              >
-                <IconGear size={16} />
-                <span>控制台</span>
-              </button>
-            )}
-            {!inCinema && (
+            {isAdmin && (
               <button
                 type="button"
                 className="mobile-mode-btn"
@@ -466,72 +664,6 @@ function Shell() {
             <PageErrorBoundary key={nav}>
               <Suspense fallback={<SkeletonCard />}>
                 {nav === 'dashboard' && <Dashboard />}
-                {nav === 'libraries' && (
-                  <Libraries
-                    currentUser={currentUser}
-                    onSelectItem={(id: string) => {
-                      detailOriginRef.current = 'libraries'
-                      navigate('detail', id)
-                    }}
-                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
-                    onNavigate={navigate}
-                    initialBrowseState={librariesBrowseRef.current}
-                    resetNonce={librariesResetNonce}
-                    onBrowseStateChange={handleBrowseStateChange}
-                  />
-                )}
-                {nav === 'discover' && (
-                  <Discover
-                    currentUser={currentUser}
-                    onNavigate={navigate}
-                    onOpenLocalItem={(id: string) => {
-                      detailOriginRef.current = 'discover'
-                      navigate('detail', id)
-                    }}
-                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
-                    initialState={discoverStateRef.current}
-                    onStateChange={handleDiscoverStateChange}
-                  />
-                )}
-                {nav === 'favorites' && (
-                  <Favorites
-                    currentUser={currentUser}
-                    onNavigate={navigate}
-                    onOpenLocalItem={(id: string) => {
-                      detailOriginRef.current = 'favorites'
-                      navigate('detail', id)
-                    }}
-                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
-                    onSelectGenreInDiscover={openDiscoverWithGenre}
-                    initialState={favoritesStateRef.current}
-                    onStateChange={handleFavoritesStateChange}
-                  />
-                )}
-                {nav === 'tv' && (
-                  <LiveTVWatchPage
-                    currentUser={currentUser}
-                    onNavigate={navigate}
-                  />
-                )}
-                {nav === 'detail' && (
-                  <MediaDetail
-                    currentUser={currentUser}
-                    itemId={detailItemId}
-                    onBack={backFromDetail}
-                    onPlayItem={(id: string, opts?: { startFromZero?: boolean; sourceId?: string }) =>
-                      setPlayTarget({ itemId: id, startFromZero: opts?.startFromZero, sourceId: opts?.sourceId })
-                    }
-                    onSelectItem={(id: string) => navigate('detail', id)}
-                    refreshNonce={detailRefreshNonce}
-                    backLabel={
-                      detailOriginRef.current === 'discover'
-                        ? '← 返回发现'
-                        : detailOriginRef.current === 'favorites'
-                          ? '← 返回收藏'
-                          : '← 返回媒体列表'
-                    }
-                  />
-                )}
                 {nav === 'acquisitions' && (
                   <AcquisitionsPage
                     onOpenLocalItem={(id: string) => {
@@ -556,22 +688,7 @@ function Shell() {
         </main>
       </div>
       <BottomTabs nav={nav} currentUser={currentUser} onNavigate={navigate} />
-      {playTarget && (
-        <Suspense fallback={null}>
-          <TheaterPlayer
-            itemId={playTarget.itemId}
-            startFromZero={playTarget.startFromZero}
-            initialSourceId={playTarget.sourceId}
-            onClose={() => {
-              setPlayTarget(null)
-              setDetailRefreshNonce((n) => n + 1)
-            }}
-            onItemChange={(nextId) => {
-              setPlayTarget({ itemId: nextId })
-            }}
-          />
-        </Suspense>
-      )}
+      {theaterPlayerNode}
     </div>
   )
 }

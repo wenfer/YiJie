@@ -1,5 +1,5 @@
 export type SubtitleSizePref = 'sm' | 'md' | 'lg'
-export type QualityPref = 'auto' | 'original' | '1080p' | '720p' | '480p'
+export type QualityPref = 'auto' | 'original' | '2160p' | '1080p' | '720p' | '480p'
 
 export interface PlayerPrefs {
   volume: number
@@ -33,7 +33,11 @@ export function loadPlayerPrefs(): PlayerPrefs {
           : 1,
       subtitleSize: p.subtitleSize === 'sm' || p.subtitleSize === 'lg' ? p.subtitleSize : 'md',
       quality:
-        p.quality === 'original' || p.quality === '1080p' || p.quality === '720p' || p.quality === '480p'
+        p.quality === 'original' ||
+        p.quality === '2160p' ||
+        p.quality === '1080p' ||
+        p.quality === '720p' ||
+        p.quality === '480p'
           ? p.quality
           : 'auto'
     }

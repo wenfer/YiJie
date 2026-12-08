@@ -6,6 +6,7 @@ import {
   IconFullscreen,
   IconPause,
   IconPlayTriangle,
+  IconSidebarToggle,
   IconTV,
   IconVolume,
   IconVolumeMute
@@ -47,6 +48,7 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
   const [muted, setMuted] = useState(false)
   const [volume, setVolume] = useState<number>(loadSavedVolume)
   const [isFullscreen, setIsFullscreen] = useState(false)
+  const [drawerCollapsed, setDrawerCollapsed] = useState(false)
   const [brokenLogos, setBrokenLogos] = useState<Record<string, boolean>>({})
 
   const stageRef = useRef<HTMLDivElement | null>(null)
@@ -203,7 +205,7 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
       // Only report native error when not actively managed by Hls.js
       if (!hlsRef.current) {
         setBuffering(false)
-        setStreamErr('无法播放当前频道信号流，请稍后重试或切换其他频道')
+        setStreamErr('当前频道无法播放，请重试或切换频道')
       }
     }
 
@@ -259,7 +261,7 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
             }
             destroyHls()
             setBuffering(false)
-            setStreamErr('频道信号连接中断或格式不受支持，可点击重新加载重试')
+            setStreamErr('播放中断或格式不支持，请重试')
           })
 
           hls.loadSource(streamUrl)
@@ -286,7 +288,7 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeChannel?.id, activeChannel?.stream_url, reloadNonce, destroyHls])
 
-  const togglePlay = () => {
+  const togglePlay = useCallback(() => {
     const v = videoRef.current
     if (!v) return
     if (v.paused) {
@@ -296,9 +298,9 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
     } else {
       v.pause()
     }
-  }
+  }, [])
 
-  const toggleFullscreen = async () => {
+  const toggleFullscreen = useCallback(async () => {
     const el = stageRef.current
     if (!el) return
     try {
@@ -310,21 +312,64 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
     } catch {
       // ignore fullscreen denial
     }
-  }
+  }, [])
 
-  const selectChannel = (ch: CinemaLiveChannel) => {
-    if (ch.id === activeChannelId) {
-      setReloadNonce((n) => n + 1)
-    } else {
-      setActiveChannelId(ch.id)
+  const selectChannel = useCallback(
+    (ch: CinemaLiveChannel) => {
+      if (ch.id === activeChannelId) {
+        setReloadNonce((n) => n + 1)
+      } else {
+        setActiveChannelId(ch.id)
+      }
+    },
+    [activeChannelId]
+  )
+
+  // Keyboard shortcuts for Live TV viewing: ArrowUp/ArrowDown zap, Space play/pause, M mute, F fullscreen
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return
+      const target = e.target as HTMLElement | null
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return
+      }
+      if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (filteredChannels.length === 0) return
+        e.preventDefault()
+        const idx = filteredChannels.findIndex((c) => c.id === activeChannelId)
+        const delta = e.key === 'ArrowUp' ? -1 : 1
+        const nextIdx =
+          idx < 0
+            ? 0
+            : (idx + delta + filteredChannels.length) % filteredChannels.length
+        setActiveChannelId(filteredChannels[nextIdx].id)
+      } else if (e.key === ' ' || e.code === 'Space') {
+        if (target?.tagName === 'BUTTON') return
+        e.preventDefault()
+        togglePlay()
+      } else if (e.key === 'm' || e.key === 'M') {
+        e.preventDefault()
+        setMuted((m) => !m)
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault()
+        void toggleFullscreen()
+      }
     }
-  }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [filteredChannels, activeChannelId, togglePlay, toggleFullscreen])
 
   if (loading && channels.length === 0) {
     return (
-      <div>
-        <div className="page-header">
-          <h1 style={{ margin: 0 }}>电视直播</h1>
+      <div className="cinema-container livetv-watch-page">
+        <div className="livetv-head-row">
+          <h1 tabIndex={-1} className="livetv-page-title">电视直播</h1>
         </div>
         <SkeletonCard />
       </div>
@@ -333,11 +378,11 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
 
   if (!loading && loadErr && channels.length === 0) {
     return (
-      <div>
-        <div className="page-header">
-          <h1 style={{ margin: 0 }}>电视直播</h1>
+      <div className="cinema-container livetv-watch-page">
+        <div className="livetv-head-row">
+          <h1 tabIndex={-1} className="livetv-page-title">电视直播</h1>
         </div>
-        <div className="card">
+        <div className="livetv-empty-panel">
           <div className="alert err">{loadErr}</div>
           <button type="button" className="primary" onClick={() => fetchChannels()}>
             重试
@@ -349,15 +394,15 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
 
   if (!loading && channels.length === 0) {
     return (
-      <div>
-        <div className="page-header">
-          <h1 style={{ margin: 0 }}>电视直播</h1>
+      <div className="cinema-container livetv-watch-page">
+        <div className="livetv-head-row">
+          <h1 tabIndex={-1} className="livetv-page-title">电视直播</h1>
         </div>
-        <div className="card">
+        <div className="livetv-empty-panel">
           <div className="empty-state">
             <IconTV size={40} />
-            <div style={{ marginTop: 8, fontWeight: 600, color: 'var(--text)' }}>
-              暂无可观看的直播频道
+            <div style={{ marginTop: 8, fontWeight: 600, color: 'var(--c-ink-1, var(--text))' }}>
+              暂无直播频道
             </div>
             {canManageLiveTV && onNavigate && (
               <div className="empty-state-actions">
@@ -377,12 +422,13 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
   }
 
   return (
-    <div className="livetv-watch-page">
-      <div className="page-header">
-        <h1 style={{ margin: 0 }}>电视直播</h1>
+    <div className="cinema-container livetv-watch-page">
+      <div className="livetv-head-row">
+        <h1 tabIndex={-1} className="livetv-page-title">电视直播</h1>
+        <span className="livetv-kbd-hint">↑ / ↓ 切台 · 空格 播放 · M 静音 · F 全屏</span>
       </div>
 
-      <div className="livetv-watch-grid">
+      <div className={`livetv-watch-grid${drawerCollapsed ? ' is-drawer-collapsed' : ''}`}>
         {/* 主播放舞台 */}
         <section className="livetv-player-col" aria-label="直播播放器">
           <div ref={stageRef} className="livetv-stage">
@@ -396,7 +442,7 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
             {buffering && !streamErr && (
               <div className="livetv-overlay" role="status" aria-label="正在缓冲直播流">
                 <span className="spinner" aria-hidden="true" />
-                <span>正在连接频道信号…</span>
+                <span>正在连接…</span>
               </div>
             )}
 
@@ -421,7 +467,7 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
             )}
           </div>
 
-          <div className="livetv-controlbar card">
+          <div className="livetv-controlbar">
             <div className="livetv-now-playing">
               <div className="livetv-now-title-row">
                 <span className="livetv-live-pill">
@@ -429,13 +475,15 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
                   LIVE
                 </span>
                 {activeChannel?.channel_number ? (
-                  <span className="livetv-ch-num">#{activeChannel.channel_number}</span>
+                  <span className="livetv-ch-num">
+                    {String(activeChannel.channel_number).padStart(2, '0')}
+                  </span>
                 ) : null}
                 <strong className="livetv-now-name">
                   {activeChannel ? activeChannel.name : '请选择频道'}
                 </strong>
                 {activeChannel?.group_title && (
-                  <span className="tag">{activeChannel.group_title}</span>
+                  <span className="livetv-now-group">{activeChannel.group_title}</span>
                 )}
               </div>
             </div>
@@ -485,10 +533,20 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
               <div className="livetv-controls-right">
                 <button
                   type="button"
+                  className="livetv-text-btn"
                   disabled={!activeChannel}
                   onClick={() => setReloadNonce((n) => n + 1)}
                 >
                   重新加载
+                </button>
+                <button
+                  type="button"
+                  className="livetv-text-btn livetv-drawer-toggle"
+                  aria-expanded={!drawerCollapsed}
+                  onClick={() => setDrawerCollapsed((c) => !c)}
+                >
+                  <IconSidebarToggle size={15} />
+                  <span>{drawerCollapsed ? '展开频道列表' : '收起频道列表'}</span>
                 </button>
                 <button
                   type="button"
@@ -505,100 +563,102 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
         </section>
 
         {/* 频道目录 */}
-        <aside className="livetv-directory card" aria-label="频道列表">
-          <div className="livetv-dir-head">
-            <h2 style={{ margin: 0 }}>频道目录</h2>
-            <span className="muted" style={{ fontSize: 12 }}>
-              {filteredChannels.length} / {channels.length}
-            </span>
-          </div>
+        {!drawerCollapsed && (
+          <aside className="livetv-directory" aria-label="频道列表">
+            <div className="livetv-dir-head">
+              <h2>频道列表</h2>
+              <span className="livetv-dir-count">
+                {filteredChannels.length} / {channels.length}
+              </span>
+            </div>
 
-          <input
-            type="search"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            placeholder="搜索频道名称或编号…"
-            aria-label="搜索频道"
-          />
+            <input
+              type="search"
+              className="livetv-dir-search"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="搜索频道名称或编号"
+              aria-label="搜索频道"
+            />
 
-          {groups.length > 0 && (
-            <div className="livetv-group-pills" role="tablist" aria-label="频道分组">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={selectedGroup === ''}
-                className={`livetv-group-pill${selectedGroup === '' ? ' active' : ''}`}
-                onClick={() => setSelectedGroup('')}
-              >
-                全部
-              </button>
-              {groups.map((g) => (
+            {groups.length > 0 && (
+              <div className="livetv-group-pills" role="tablist" aria-label="频道分组">
                 <button
-                  key={g}
                   type="button"
                   role="tab"
-                  aria-selected={selectedGroup === g}
-                  className={`livetv-group-pill${selectedGroup === g ? ' active' : ''}`}
-                  onClick={() => setSelectedGroup(g)}
+                  aria-selected={selectedGroup === ''}
+                  className={`livetv-group-pill${selectedGroup === '' ? ' active' : ''}`}
+                  onClick={() => setSelectedGroup('')}
                 >
-                  {g}
+                  全部
                 </button>
-              ))}
-            </div>
-          )}
-
-          {filteredChannels.length === 0 ? (
-            <div className="empty-state" style={{ padding: '24px 12px' }}>
-              没有匹配的频道
-            </div>
-          ) : (
-            <div className="livetv-channel-list" role="list">
-              {filteredChannels.map((ch) => {
-                const isActive = ch.id === activeChannelId
-                const showLogo = Boolean(ch.logo_url && !brokenLogos[ch.id])
-                return (
+                {groups.map((g) => (
                   <button
-                    key={ch.id}
+                    key={g}
                     type="button"
-                    role="listitem"
-                    className={`livetv-channel-item${isActive ? ' active' : ''}`}
-                    aria-current={isActive ? 'true' : undefined}
-                    onClick={() => selectChannel(ch)}
+                    role="tab"
+                    aria-selected={selectedGroup === g}
+                    className={`livetv-group-pill${selectedGroup === g ? ' active' : ''}`}
+                    onClick={() => setSelectedGroup(g)}
                   >
-                    <div className="livetv-channel-logo" aria-hidden="true">
-                      {showLogo ? (
-                        <img
-                          src={ch.logo_url}
-                          alt=""
-                          loading="lazy"
-                          onError={() =>
-                            setBrokenLogos((prev) => ({ ...prev, [ch.id]: true }))
-                          }
-                        />
-                      ) : (
-                        <IconTV size={18} />
-                      )}
-                    </div>
-                    <div className="livetv-channel-meta">
-                      <div className="livetv-channel-title">
-                        {ch.channel_number ? (
-                          <span className="livetv-channel-num">
-                            {String(ch.channel_number).padStart(2, '0')}
-                          </span>
-                        ) : null}
-                        <span className="livetv-channel-name">{ch.name}</span>
-                      </div>
-                      {ch.group_title && (
-                        <div className="livetv-channel-group">{ch.group_title}</div>
-                      )}
-                    </div>
-                    {isActive && <span className="livetv-playing-dot" aria-hidden="true" />}
+                    {g}
                   </button>
-                )
-              })}
-            </div>
-          )}
-        </aside>
+                ))}
+              </div>
+            )}
+
+            {filteredChannels.length === 0 ? (
+              <div className="empty-state" style={{ padding: '24px 12px' }}>
+                没有匹配的频道
+              </div>
+            ) : (
+              <div className="livetv-channel-list" role="list">
+                {filteredChannels.map((ch) => {
+                  const isActive = ch.id === activeChannelId
+                  const showLogo = Boolean(ch.logo_url && !brokenLogos[ch.id])
+                  return (
+                    <button
+                      key={ch.id}
+                      type="button"
+                      role="listitem"
+                      className={`livetv-channel-item${isActive ? ' active' : ''}`}
+                      aria-current={isActive ? 'true' : undefined}
+                      onClick={() => selectChannel(ch)}
+                    >
+                      <div className="livetv-channel-logo" aria-hidden="true">
+                        {showLogo ? (
+                          <img
+                            src={ch.logo_url}
+                            alt=""
+                            loading="lazy"
+                            onError={() =>
+                              setBrokenLogos((prev) => ({ ...prev, [ch.id]: true }))
+                            }
+                          />
+                        ) : (
+                          <IconTV size={18} />
+                        )}
+                      </div>
+                      <div className="livetv-channel-meta">
+                        <div className="livetv-channel-title">
+                          {ch.channel_number ? (
+                            <span className="livetv-channel-num">
+                              {String(ch.channel_number).padStart(2, '0')}
+                            </span>
+                          ) : null}
+                          <span className="livetv-channel-name">{ch.name}</span>
+                        </div>
+                        {ch.group_title && (
+                          <div className="livetv-channel-group">{ch.group_title}</div>
+                        )}
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            )}
+          </aside>
+        )}
       </div>
     </div>
   )

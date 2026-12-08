@@ -201,7 +201,7 @@ export default function ScraperConfig() {
                     type="password"
                     value={tmdbKey}
                     onChange={(e) => setTmdbKey(e.target.value)}
-                    placeholder="填入 TMDB API Key"
+                    placeholder="输入 API Key"
                   />
                 </label>
 
@@ -227,12 +227,12 @@ export default function ScraperConfig() {
 
             <section className="config-group">
               <div className="config-group-header">
-                <h3 className="config-group-title">豆瓣（Douban）</h3>
+                <h3 className="config-group-title">豆瓣</h3>
               </div>
               <div className="config-fields">
                 <label className="toggle-card">
                   <div>
-                    <div className="toggle-card-title">启用豆瓣刮削</div>
+                    <div className="toggle-card-title">启用豆瓣</div>
                   </div>
                   <input
                     type="checkbox"
@@ -275,20 +275,20 @@ export default function ScraperConfig() {
               <button type="button" onClick={() => testSource('tmdb')} disabled={testing !== ''}>
                 <span className="btn-content">
                   {testing === 'tmdb' && <span className="spinner" aria-hidden="true" />}
-                  {testing === 'tmdb' ? '测试中...' : '测试 TMDB'}
+                  {testing === 'tmdb' ? '测试中…' : '测试 TMDB'}
                 </span>
               </button>
               <button type="button" onClick={() => testSource('douban')} disabled={testing !== ''}>
                 <span className="btn-content">
                   {testing === 'douban' && <span className="spinner" aria-hidden="true" />}
-                  {testing === 'douban' ? '测试中...' : '测试豆瓣'}
+                  {testing === 'douban' ? '测试中…' : '测试豆瓣'}
                 </span>
               </button>
             </div>
             <button type="submit" className="primary" disabled={saving}>
               <span className="btn-content">
                 {saving && <span className="spinner" aria-hidden="true" />}
-                {saving ? '保存中...' : '保存配置'}
+                {saving ? '保存中…' : '保存配置'}
               </span>
             </button>
           </div>

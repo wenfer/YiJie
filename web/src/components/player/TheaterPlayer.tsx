@@ -65,13 +65,13 @@ function sourceSpecText(src: PlayerSource): string {
     rawRes === '2160p'
       ? '4K'
       : rawRes ||
-        (src.height >= 2160
+        (src.width >= 3600 || src.height >= 1800
           ? '4K'
           : src.height >= 1440
             ? '1440p'
-            : src.height >= 1080
+            : src.width >= 1800 || src.height >= 900
               ? '1080p'
-              : src.height >= 720
+              : src.width >= 1200 || src.height >= 600
                 ? '720p'
                 : src.height > 0
                   ? `${src.height}p`
@@ -336,7 +336,7 @@ export default function TheaterPlayer({
     if (!session.transcode_allowed) return 'direct'
     if (autoFallbackHls) return 'hls'
     if (subMode === 'burn') return 'hls'
-    if (quality === '1080p' || quality === '720p' || quality === '480p') return 'hls'
+    if (quality === '2160p' || quality === '1080p' || quality === '720p' || quality === '480p') return 'hls'
 
     const defaultAudio = session.audio_tracks.find((a) => a.is_default) || session.audio_tracks[0]
     if (defaultAudio && audioIndex >= 0 && audioIndex !== defaultAudio.index) {
@@ -425,7 +425,7 @@ export default function TheaterPlayer({
     }
     const preset = session.quality_presets.find((q) => q.id === quality)
     let endpoint = 'master.m3u8'
-    if (preset && (quality === '1080p' || quality === '720p' || quality === '480p')) {
+    if (preset && (quality === '2160p' || quality === '1080p' || quality === '720p' || quality === '480p')) {
       endpoint = 'main.m3u8'
       if (preset.max_bitrate) params.set('max_bitrate', String(preset.max_bitrate))
       if (preset.width) params.set('max_width', String(preset.width))
@@ -465,7 +465,7 @@ export default function TheaterPlayer({
               } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
                 hls.recoverMediaError()
               } else {
-                setErrorMsg('HLS 转码播放失败，请检查服务端转码日志或切换画质重试')
+                setErrorMsg('转码播放失败，请切换画质重试')
                 setBuffering(false)
               }
             }
@@ -769,7 +769,7 @@ export default function TheaterPlayer({
   }, [session?.next_episode_id, session?.seasons])
 
   const displayTitle = useMemo(() => {
-    if (!session) return '正在准备播放...'
+    if (!session) return '正在准备播放…'
     if (session.type === 'Episode' && session.series_title) {
       const sn = String(session.season_number || 0).padStart(2, '0')
       const en = String(session.episode_number || 0).padStart(2, '0')
@@ -894,7 +894,7 @@ export default function TheaterPlayer({
               setHlsStartTicks(Math.round(displayTimeRef.current * 10_000_000))
               setAutoFallbackHls(true)
             } else {
-              setErrorMsg('视频播放失败，请检查文件权限、网盘链接或服务端转码设置')
+              setErrorMsg('无法播放，请检查片源或转码设置')
               setBuffering(false)
             }
           }}
@@ -919,7 +919,7 @@ export default function TheaterPlayer({
                     setAutoFallbackHls(true)
                   }}
                 >
-                  切换兼容转码播放
+                  转码播放
                 </button>
               )}
               <button type="button" onClick={handleClose}>退出播放器</button>
@@ -957,7 +957,7 @@ export default function TheaterPlayer({
           <div className="theater-next-card" onClick={(e) => e.stopPropagation()}>
             <div className="theater-next-title">
               下一集：S{String(nextEpisodeInfo.season_number).padStart(2, '0')}E
-              {String(nextEpisodeInfo.episode_number).padStart(2, '0')} · {nextCountdown}秒后播放
+              {String(nextEpisodeInfo.episode_number).padStart(2, '0')} · {nextCountdown} 秒后播放
             </div>
             <button
               type="button"
@@ -1370,7 +1370,7 @@ export default function TheaterPlayer({
                   <div className="theater-popover" role="radiogroup" aria-label="音轨">
                     <div className="theater-popover-title">音轨</div>
                     {session.audio_tracks.length === 0 ? (
-                      <div className="theater-popover-title">无可用音轨信息</div>
+                      <div className="theater-popover-title">暂无音轨</div>
                     ) : (
                       session.audio_tracks.map((tr) => (
                         <button
@@ -1459,7 +1459,7 @@ export default function TheaterPlayer({
                                   setActivePopover(null)
                                 }}
                               >
-                                <span>{tr.is_bitmap ? tr.label : `${tr.label} · 特效烧录`}</span>
+                                <span>{tr.is_bitmap ? tr.label : `${tr.label} · 烧录字幕`}</span>
                                 {isBurnActive && <IconCheck size={16} />}
                               </button>
                             )}

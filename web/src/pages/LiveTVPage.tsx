@@ -74,7 +74,7 @@ function formatRefreshLabel(mins: number): string {
 }
 
 function formatSyncBadge(src: LiveSource, syncing: boolean) {
-  if (syncing) return <span className="tag">拉取中...</span>
+  if (syncing) return <span className="tag">拉取中…</span>
   if (src.last_status === 'ok') return <span className="tag ok">正常</span>
   if (src.last_status === 'error') return <span className="tag err">失败</span>
   return <span className="tag">未同步</span>
@@ -475,7 +475,7 @@ export default function LiveTVPage() {
   return (
     <div>
       <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>电视直播</h1>
+        <h1 style={{ margin: 0 }}>电视直播源</h1>
         <SegmentedControl
           className="page-header-tabs"
           options={[
@@ -484,7 +484,7 @@ export default function LiveTVPage() {
           ]}
           value={liveTab}
           onChange={setLiveTab}
-          ariaLabel="电视直播视图"
+          ariaLabel="电视直播源视图"
         />
         <div className="page-header-actions">
           <button type="button" onClick={exportM3U}>导出 M3U</button>
@@ -509,7 +509,7 @@ export default function LiveTVPage() {
                   <th className="col-nowrap">导入方式</th>
                   <th className="col-nowrap">频道数</th>
                   <th className="col-nowrap">自动拉取</th>
-                  <th className="col-nowrap">播放模式</th>
+                  <th className="col-nowrap">播放方式</th>
                   <th className="col-nowrap">状态</th>
                   <th className="col-actions">操作</th>
                 </tr>
@@ -528,8 +528,8 @@ export default function LiveTVPage() {
                     </td>
                     <td data-label="导入方式" className="col-nowrap">{SOURCE_TYPE_LABELS[src.source_type] || src.source_type}</td>
                     <td data-label="频道数" className="col-nowrap">{src.channel_count}</td>
-                    <td data-label="自动拉取" className="col-nowrap">{src.source_type === 'inline' ? '文本源' : formatRefreshLabel(src.refresh_interval_mins)}</td>
-                    <td data-label="播放模式" className="col-nowrap">{src.proxy_mode === 'proxy' ? '服务端代理' : '302 重定向'}</td>
+                    <td data-label="自动拉取" className="col-nowrap">{src.source_type === 'inline' ? '不自动更新' : formatRefreshLabel(src.refresh_interval_mins)}</td>
+                    <td data-label="播放方式" className="col-nowrap">{src.proxy_mode === 'proxy' ? '服务端中转' : '302 重定向'}</td>
                     <td data-label="状态" className="col-nowrap">
                       {formatSyncBadge(src, syncingId === src.id)}
                       {src.last_sync_at && (
@@ -544,7 +544,7 @@ export default function LiveTVPage() {
                           disabled={syncingId === src.id}
                           onClick={() => syncSource(src)}
                         >
-                          {syncingId === src.id ? '拉取中...' : '拉取频道'}
+                          {syncingId === src.id ? '拉取中…' : '拉取频道'}
                         </button>
                         <button type="button" onClick={() => openEditSource(src)}>编辑</button>
                         <button type="button" className="danger" onClick={() => deleteSource(src)}>删除</button>
@@ -786,7 +786,7 @@ export default function LiveTVPage() {
                     onChange={handleFilePicked}
                   />
                   <button type="button" onClick={() => fileInputRef.current?.click()}>
-                    选择本地文件读取
+                    选择文件
                   </button>
                 </div>
               </div>
@@ -803,7 +803,7 @@ export default function LiveTVPage() {
 
           <div className="settings-fields-2col">
             <label>
-              自动拉取更新周期
+              自动更新周期
               <select
                 value={srcRefreshMins}
                 onChange={(e) => setSrcRefreshMins(Number(e.target.value))}
@@ -815,13 +815,13 @@ export default function LiveTVPage() {
               </select>
             </label>
             <label>
-              播放流模式
+              播放方式
               <select
                 value={srcProxyMode}
                 onChange={(e) => setSrcProxyMode(e.target.value as 'redirect' | 'proxy')}
               >
                 <option value="redirect">302 重定向</option>
-                <option value="proxy">服务端代理</option>
+                <option value="proxy">服务端中转</option>
               </select>
             </label>
           </div>
@@ -846,7 +846,7 @@ export default function LiveTVPage() {
           </div>
 
           <label className="toggle-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px' }}>
-            <span>启用该直播源</span>
+            <span>启用直播源</span>
             <input
               type="checkbox"
               className="switch-input"
@@ -858,7 +858,7 @@ export default function LiveTVPage() {
           <div className="modal-footer">
             <button type="button" onClick={() => setSourceModalOpen(false)}>取消</button>
             <button type="submit" className="primary" disabled={srcSaving}>
-              {srcSaving ? '保存并拉取中...' : (editingSource ? '保存修改' : '导入并拉取频道')}
+              {srcSaving ? '保存并拉取中…' : (editingSource ? '保存修改' : '导入并拉取频道')}
             </button>
           </div>
         </form>
@@ -912,7 +912,7 @@ export default function LiveTVPage() {
             </div>
 
             <label>
-              播放流地址
+              播放地址
               <input
                 value={chStreamUrl}
                 onChange={(e) => setChStreamUrl(e.target.value)}
@@ -921,7 +921,7 @@ export default function LiveTVPage() {
             </label>
 
             <label className="toggle-card" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 12px' }}>
-              <span>启用该频道</span>
+              <span>启用频道</span>
               <input
                 type="checkbox"
                 className="switch-input"
@@ -933,7 +933,7 @@ export default function LiveTVPage() {
             <div className="modal-footer">
               <button type="button" onClick={() => setEditingChannel(null)}>取消</button>
               <button type="submit" className="primary" disabled={chSaving}>
-                {chSaving ? '保存中...' : '保存'}
+                {chSaving ? '保存中…' : '保存'}
               </button>
             </div>
           </form>

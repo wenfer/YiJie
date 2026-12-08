@@ -225,7 +225,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             remark: uRemark.trim()
           })
         })
-        toast.ok(`已更新「${editingUser.username}」的授权配置`)
+        toast.ok(`已更新「${editingUser.username}」`)
       } else {
         await api('/api/v1/users', {
           method: 'POST',
@@ -288,14 +288,14 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
   const revokeUserSessions = async (u: UserRecord) => {
     const ok = await confirm({
       title: `注销「${u.username}」的所有会话`,
-      message: '该用户当前所有端登录状态将立即失效，需重新登录。',
+      message: '该用户在所有设备上的登录将立即失效。',
       confirmLabel: '全部下线',
       destructive: true
     })
     if (!ok) return
     try {
       await api(`/api/v1/users/${u.id}/revoke-sessions`, { method: 'POST' })
-      toast.ok(`已清空「${u.username}」的所有登录会话`)
+      toast.ok(`已注销「${u.username}」的全部会话`)
       load()
     } catch (e: any) {
       toast.err(e.message)
@@ -305,7 +305,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
   const deleteUser = async (u: UserRecord) => {
     const ok = await confirm({
       title: `删除用户「${u.username}」`,
-      message: '该操作不可撤销，相关会话与个人播放记录授权将被清除。',
+      message: '删除后不可恢复，其会话、播放记录与权限将一并清除。',
       confirmLabel: '删除用户',
       destructive: true
     })
@@ -410,14 +410,14 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
   const revokeDevice = async (d: any) => {
     const ok = await confirm({
       title: `强制下线设备「${d.device_name || d.client_name || d.username}」`,
-      message: '该设备当前播放或管理令牌将立即失效。',
+      message: '该设备的登录状态将立即失效。',
       confirmLabel: '强制下线',
       destructive: true
     })
     if (!ok) return
     try {
       await api(`/api/v1/devices/${d.id}/revoke`, { method: 'POST' })
-      toast.ok('设备会话已注销')
+      toast.ok('已下线该设备')
       load()
     } catch (e: any) {
       toast.err(e.message)
@@ -433,7 +433,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         method: 'POST',
         body: JSON.stringify({ code: qcCode.trim(), user_id: qcUserId })
       })
-      toast.ok('QuickConnect 授权成功，客户端即将自动登录')
+      toast.ok('授权成功，客户端即将登录')
       setQcCode('')
       setTimeout(load, 1000)
     } catch (e: any) {
@@ -518,7 +518,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                         {allowsAllLibs ? (
                           <span className="tag ok">全部媒体库</span>
                         ) : allowedNames.length === 0 ? (
-                          <span className="tag err">未授权任何库</span>
+                          <span className="tag err">未授权</span>
                         ) : (
                           <div>
                             <span className="tag">限 {allowedNames.length} 个库</span>
@@ -534,7 +534,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                             <span className="tag ok">全权限</span>
                           ) : (
                             <>
-                              {effPerms.has('admin.access') && <span className="tag ok">管理后台</span>}
+                              {effPerms.has('admin.access') && <span className="tag ok">控制台</span>}
                               {effPerms.has('media.play') ? <span className="tag">可播放</span> : <span className="tag err">禁播放</span>}
                               {effPerms.has('media.transcode') && <span className="tag">可转码</span>}
                               {effPerms.has('media.download') && <span className="tag">可下载</span>}
@@ -557,7 +557,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                       </td>
                       <td data-label="操作" className="col-actions">
                         <div className="table-actions wrap-compact">
-                          <button type="button" className="tinted" onClick={() => openEditUserModal(u)}>授权配置</button>
+                          <button type="button" className="tinted" onClick={() => openEditUserModal(u)}>编辑</button>
                           <button
                             type="button"
                             onClick={() => {
@@ -571,7 +571,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                           <button type="button" disabled={u.id === currentUserId} onClick={() => toggleDisableUser(u)}>
                             {u.disabled ? '启用' : '禁用'}
                           </button>
-                          <button type="button" onClick={() => revokeUserSessions(u)}>踢下线</button>
+                          <button type="button" onClick={() => revokeUserSessions(u)}>强制下线</button>
                           <button type="button" className="danger" disabled={u.id === currentUserId} onClick={() => deleteUser(u)}>
                             删除
                           </button>
@@ -589,7 +589,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
       {tab === 'roles' && (
         <div className="card">
           <div className="card-header">
-            <h2 style={{ margin: 0 }}>角色与权限矩阵</h2>
+            <h2 style={{ margin: 0 }}>角色与权限</h2>
           </div>
           <div className="table-scroll">
             <table>
@@ -623,7 +623,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                             </span>
                           )
                         })}
-                        {(!r.permissions || r.permissions.length === 0) && <span className="muted">无任何权限</span>}
+                        {(!r.permissions || r.permissions.length === 0) && <span className="muted">无权限</span>}
                       </div>
                     </td>
                     <td data-label="操作" className="col-actions">
@@ -651,7 +651,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         <>
           <div className="card">
             <div className="card-header">
-              <h2>快速连接授权（QuickConnect）</h2>
+              <h2>QuickConnect 授权</h2>
             </div>
             <form onSubmit={authorizeQuickConnect} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
               <input
@@ -672,14 +672,14 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                   ))}
               </select>
               <button type="submit" className="primary" disabled={qcBusy}>
-                {qcBusy ? '授权中...' : '授权登录'}
+                {qcBusy ? '授权中…' : '授权登录'}
               </button>
             </form>
           </div>
 
           <div className="card">
             <div className="card-header" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <h2 style={{ margin: 0 }}>已连接客户端与会话</h2>
+              <h2 style={{ margin: 0 }}>已连接设备</h2>
               <div className="row" style={{ gap: 8 }}>
                 <select value={deviceUserFilter} onChange={(e) => setDeviceUserFilter(e.target.value)}>
                   <option value="">全部用户</option>
@@ -691,7 +691,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
               </div>
             </div>
             {filteredDevices.length === 0 ? (
-              <div className="empty-state">暂无活跃客户端会话</div>
+              <div className="empty-state">暂无在线设备</div>
             ) : (
               <div className="table-scroll">
                 <table>
@@ -730,7 +730,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
       <Modal
         open={userModalOpen}
-        title={editingUser ? `授权配置 · ${editingUser.username}` : '新增用户'}
+        title={editingUser ? `编辑用户 · ${editingUser.username}` : '新增用户'}
         width="min(640px, 100%)"
         maxHeight="90vh"
         dismissOnBackdrop={uName.trim() === '' && uRemark.trim() === '' && !editingUser}
@@ -829,7 +829,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             {!uAllowAllLibs && uRoleId !== 'admin' && (
               <div className="card" style={{ padding: 12, marginBottom: 0 }}>
                 {libraries.length === 0 ? (
-                  <div className="muted" style={{ fontSize: 13 }}>当前尚未创建任何媒体库。</div>
+                  <div className="muted" style={{ fontSize: 13 }}>暂无媒体库</div>
                 ) : (
                   <>
                     <div className="row" style={{ justifyContent: 'space-between', marginBottom: 8 }}>
@@ -886,7 +886,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
           <SwitchCard
             compact
-            title="允许在客户端删除媒体文件与目录"
+            title="允许删除媒体文件"
             checked={uRoleId === 'admin' ? true : uCanDelete}
             disabled={uRoleId === 'admin'}
             onChange={setUCanDelete}
@@ -894,8 +894,8 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
           <div className="modal-footer">
             <button type="button" onClick={() => setUserModalOpen(false)}>取消</button>
-            <LoadingButton type="submit" className="primary" loading={uSaving} loadingText="保存中...">
-              {editingUser ? '保存授权配置' : '确认创建'}
+            <LoadingButton type="submit" className="primary" loading={uSaving} loadingText="保存中…">
+              {editingUser ? '保存' : '确认创建'}
             </LoadingButton>
           </div>
         </form>
@@ -927,13 +927,13 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
               <input
                 value={rDesc}
                 onChange={(e) => setRDesc(e.target.value)}
-                placeholder="简述该角色的定位"
+                placeholder="可选，说明角色用途"
               />
             </label>
           </div>
 
           <div>
-            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>Web 管理端权限</div>
+            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>控制台权限</div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))', gap: 8 }}>
               {adminPerms.map((p) => (
                 <label
@@ -985,7 +985,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
           <div className="modal-footer">
             <button type="button" onClick={() => setRoleModalOpen(false)}>取消</button>
             <button type="submit" className="primary" disabled={rSaving}>
-              {rSaving ? '保存中...' : (editingRole ? '保存角色权限' : '创建角色')}
+              {rSaving ? '保存中…' : (editingRole ? '保存角色权限' : '创建角色')}
             </button>
           </div>
         </form>
@@ -1016,7 +1016,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
               <div className="modal-footer">
                 <button type="button" onClick={() => setPwUser(null)}>取消</button>
                 <button type="submit" className="primary" disabled={pwSaving}>
-                  {pwSaving ? '保存中...' : '确认修改'}
+                  {pwSaving ? '保存中…' : '确认修改'}
                 </button>
               </div>
             </form>

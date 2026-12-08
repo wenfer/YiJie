@@ -153,7 +153,7 @@ export default function StrmPage() {
 
   const removeMount = async (m: VirtualMount) => {
     const ok = await confirm({
-      title: `删除虚拟挂载「${m.name}」？`,
+      title: `删除虚拟挂载「${m.name}」`,
       message: '仅移除挂载配置，不会删除云端原始文件。',
       confirmLabel: '删除挂载',
       destructive: true
@@ -235,7 +235,7 @@ export default function StrmPage() {
 
   const deleteTask = async (t: any) => {
     const ok = await confirm({
-      title: `确认删除导出任务「${t.name}」？`,
+      title: `删除导出任务「${t.name}」`,
       confirmLabel: '删除任务',
       destructive: true
     })
@@ -251,7 +251,7 @@ export default function StrmPage() {
 
   const clearCache = async () => {
     const ok = await confirm({
-      title: '确认清空所有直链缓存？',
+      title: '清空直链缓存',
       confirmLabel: '清空缓存',
       destructive: true
     })
@@ -268,17 +268,17 @@ export default function StrmPage() {
   return (
     <div>
       <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>虚拟挂载与网盘</h1>
+        <h1 style={{ margin: 0 }}>网盘挂载</h1>
         <SegmentedControl
           className="page-header-tabs"
           options={[
-            { value: 'mounts', label: `虚拟挂载（原生直入） (${mounts.length})` },
+            { value: 'mounts', label: `虚拟挂载 (${mounts.length})` },
             { value: 'cache', label: `直链缓存 (${cache.length})` },
-            { value: 'strm', label: `.strm 兼容导出 (${tasks.length})` }
+            { value: 'strm', label: `.strm 导出 (${tasks.length})` }
           ]}
           value={tab}
           onChange={setTab}
-          ariaLabel="虚拟挂载与网盘视图"
+          ariaLabel="网盘挂载视图"
         />
         <div className="page-header-actions">
           <button type="button" onClick={load}>刷新</button>
@@ -298,7 +298,7 @@ export default function StrmPage() {
       {tab === 'mounts' && (
         <div className="card">
           <div className="card-header">
-            <h2>虚拟挂载（原生直入）</h2>
+            <h2>虚拟挂载</h2>
           </div>
           {mounts.length === 0 ? (
             <div className="empty-state">
@@ -311,7 +311,7 @@ export default function StrmPage() {
                   <tr>
                     <th className="col-title">挂载名称</th>
                     <th className="col-nowrap">存储插件</th>
-                    <th className="col-path">远端目录</th>
+                    <th className="col-path">网盘目录</th>
                     <th className="col-nowrap">目标媒体库</th>
                     <th className="col-text">同步状态</th>
                     <th className="col-actions">操作</th>
@@ -329,7 +329,7 @@ export default function StrmPage() {
                           )}
                         </td>
                         <td data-label="存储插件" className="col-nowrap"><code>{m.plugin_id}</code></td>
-                        <td data-label="远端目录" className="col-path"><code>{m.remote_path}</code></td>
+                        <td data-label="网盘目录" className="col-path"><code>{m.remote_path}</code></td>
                         <td data-label="目标媒体库" className="col-nowrap">
                           {libraryNameMap.get(libId) || libId || '-'}
                         </td>
@@ -364,7 +364,7 @@ export default function StrmPage() {
                               type="button"
                               className="tinted"
                               loading={busyKey === `sync:${m.id}`}
-                              loadingText="同步中..."
+                              loadingText="同步中…"
                               onClick={() => triggerSyncMount(m)}
                             >
                               立即同步
@@ -406,7 +406,7 @@ export default function StrmPage() {
                   <tr>
                     <th className="col-nowrap">插件</th>
                     <th className="col-path">文件 ID</th>
-                    <th className="col-nowrap">投递模式</th>
+                    <th className="col-nowrap">播放方式</th>
                     <th className="col-url">直链地址</th>
                     <th className="col-nowrap">状态</th>
                     <th className="col-nowrap">过期时间</th>
@@ -417,8 +417,8 @@ export default function StrmPage() {
                     <tr key={c.cache_key}>
                       <td data-label="插件" className="col-nowrap">{c.plugin_id}</td>
                       <td data-label="文件 ID" className="col-path"><code>{c.file_id}</code></td>
-                      <td data-label="投递模式" className="col-nowrap">
-                        {c.mode === 'proxy' ? '服务端代理' : c.mode === 'redirect' ? '302 重定向' : c.mode}
+                      <td data-label="播放方式" className="col-nowrap">
+                        {c.mode === 'proxy' ? '服务端中转' : c.mode === 'redirect' ? '302 重定向' : c.mode}
                       </td>
                       <td data-label="直链地址" className="col-url">
                         <code className="cell-ellipsis" title={c.url_masked || ''}>
@@ -443,18 +443,18 @@ export default function StrmPage() {
       {tab === 'strm' && (
         <div className="card">
           <div className="card-header">
-            <h2>.strm 兼容导出</h2>
+            <h2>.strm 导出</h2>
           </div>
           {tasks.length === 0 ? (
-            <div className="empty-state">暂无 .strm 兼容导出任务</div>
+            <div className="empty-state">暂无 .strm 导出任务</div>
           ) : (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label=".strm 兼容导出列表">
+            <div className="table-scroll" tabIndex={0} role="region" aria-label=".strm 导出列表">
               <table>
                 <thead>
                   <tr>
                     <th className="col-title">名称</th>
                     <th className="col-nowrap">插件</th>
-                    <th className="col-path">远端目录</th>
+                    <th className="col-path">网盘目录</th>
                     <th className="col-path">输出目录</th>
                     <th className="col-nowrap">定时规则</th>
                     <th className="col-nowrap">最近状态</th>
@@ -466,11 +466,11 @@ export default function StrmPage() {
                     <tr key={t.id}>
                       <td data-label="名称" className="col-title"><strong>{t.name}</strong></td>
                       <td data-label="插件" className="col-nowrap">{t.plugin_id}</td>
-                      <td data-label="远端目录" className="col-path"><code>{t.remote_path}</code></td>
+                      <td data-label="网盘目录" className="col-path"><code>{t.remote_path}</code></td>
                       <td data-label="输出目录" className="col-path"><code>{t.target_dir}</code></td>
                       <td data-label="定时规则" className="col-nowrap"><code>{t.cron_expr || '仅手动'}</code></td>
                       <td data-label="最近状态" className="col-nowrap">
-                        {t.last_status || '未运行'} {t.last_generated_count ? `(${t.last_generated_count})` : ''}
+                        {t.last_status ? syncStatusLabel(t.last_status) : '未运行'} {t.last_generated_count ? `(${t.last_generated_count})` : ''}
                       </td>
                       <td data-label="操作" className="col-actions">
                         <div className="table-actions">
@@ -556,7 +556,7 @@ export default function StrmPage() {
           </div>
 
           <label>
-            远端目录
+            网盘目录
             <div className="input-action-row">
               <input
                 value={mountRemotePath}
@@ -589,7 +589,7 @@ export default function StrmPage() {
           <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
             <div className="row" style={{ gap: 8 }}>
               <button type="button" onClick={() => setMountModalOpen(false)}>取消</button>
-              <LoadingButton type="submit" className="primary" loading={mountSaving} loadingText="创建中...">
+              <LoadingButton type="submit" className="primary" loading={mountSaving} loadingText="创建中…">
                 创建挂载
               </LoadingButton>
             </div>
@@ -602,7 +602,7 @@ export default function StrmPage() {
         pluginId={mountPluginId}
         initialPath={mountRemotePath}
         mode="plugin"
-        title="选择云端远端目录"
+        title="选择网盘目录"
         onSelect={(dir) => setMountRemotePath(dir)}
         onClose={() => setMountRemotePickerOpen(false)}
       />
@@ -640,7 +640,7 @@ export default function StrmPage() {
 
           <div className="settings-fields-2col">
             <label>
-              网盘远端目录
+              网盘目录
               <div className="input-action-row">
                 <input
                   value={remotePath}
@@ -693,7 +693,7 @@ export default function StrmPage() {
           </label>
 
           <label>
-            定时调度
+            定时规则
             <input
               value={cronExpr}
               onChange={(e) => setCronExpr(e.target.value)}
@@ -704,7 +704,7 @@ export default function StrmPage() {
           <div className="modal-footer">
             <button type="button" onClick={() => setModalOpen(false)}>取消</button>
             <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中...' : editingTask ? '保存修改' : '创建任务'}
+              {saving ? '保存中…' : editingTask ? '保存修改' : '创建任务'}
             </button>
           </div>
         </form>
@@ -724,7 +724,7 @@ export default function StrmPage() {
         pluginId={pluginId}
         initialPath={remotePath}
         mode="plugin"
-        title="选择网盘远端目录"
+        title="选择网盘目录"
         onSelect={(dir) => setRemotePath(dir)}
         onClose={() => setRemotePickerOpen(false)}
       />

@@ -6,7 +6,7 @@ import {
   type SchedulerStatusResponse
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
-import { organizeModeLabel, organizeStatusLabel } from '../lib/labels'
+import { organizeModeLabel, organizeStatusLabel, playMethodLabel } from '../lib/labels'
 import { formatShortDateTime } from '../lib/format'
 import { Skeleton, SkeletonStats } from '../components/Skeleton'
 import LoadingButton from '../components/LoadingButton'
@@ -95,7 +95,7 @@ export default function Dashboard() {
         <div className="stat-box">
           <div className="stat-label">剧集</div>
           <div className="stat-val">{stats.series}</div>
-          <div className="stat-sub">含 {stats.episodes} 个分集</div>
+          <div className="stat-sub">含 {stats.episodes} 集</div>
         </div>
         <div className="stat-box">
           <div className="stat-label">活跃播放</div>
@@ -133,7 +133,7 @@ export default function Dashboard() {
               <thead>
                 <tr>
                   <th className="col-nowrap">用户</th>
-                  <th className="col-title">条目</th>
+                  <th className="col-title">影片</th>
                   <th className="col-title">客户端 / 设备</th>
                   <th className="col-nowrap">IP</th>
                   <th className="col-nowrap">方式</th>
@@ -144,10 +144,10 @@ export default function Dashboard() {
                 {active_sessions.map((s: any) => (
                   <tr key={s.play_session_id}>
                     <td data-label="用户" className="col-nowrap">{s.username}</td>
-                    <td data-label="条目" className="col-title">{s.title}</td>
+                    <td data-label="影片" className="col-title">{s.title}</td>
                     <td data-label="客户端 / 设备" className="col-title">{s.client_name} / {s.device_name}</td>
                     <td data-label="IP" className="col-nowrap">{s.remote_ip}</td>
-                    <td data-label="方式" className="col-nowrap">{s.play_method}</td>
+                    <td data-label="方式" className="col-nowrap">{playMethodLabel(s.play_method)}</td>
                     <td data-label="最近活跃" className="col-nowrap">{s.last_activity_at}</td>
                   </tr>
                 ))}
@@ -195,21 +195,21 @@ export default function Dashboard() {
       {scheduler && (scheduler.jobs.length > 0 || scheduler.rate_budgets.length > 0) && (
         <div className="card" style={{ marginTop: 12 }}>
           <div className="card-header">
-            <h2 style={{ margin: 0 }}>内核调度与风控预算</h2>
+            <h2 style={{ margin: 0 }}>定时任务与限流</h2>
           </div>
 
           {scheduler.rate_budgets.length > 0 && (
-            <div className="summary-strip" aria-label="网盘风控预算" style={{ marginBottom: 12 }}>
+            <div className="summary-strip" aria-label="网盘限流状态" style={{ marginBottom: 12 }}>
               {scheduler.rate_budgets.map((rb) => {
                 const inBackoff = Boolean(rb.backoff_until && new Date(rb.backoff_until).getTime() > Date.now())
                 return (
                   <span key={rb.provider_id} className="summary-strip-item">
                     <code>{rb.provider_id}</code>
                     <span className={`tag ${inBackoff || rb.tokens_remaining <= 0 ? 'err' : rb.consecutive_429 > 0 ? 'warn' : 'ok'}`}>
-                      令牌 {rb.tokens_remaining}/{rb.capacity}
+                      余量 {rb.tokens_remaining}/{rb.capacity}
                     </span>
                     {inBackoff && (
-                      <span className="tag warn">退避至 {formatShortDateTime(rb.backoff_until)}</span>
+                      <span className="tag warn">限流至 {formatShortDateTime(rb.backoff_until)}</span>
                     )}
                     {rb.consecutive_429 > 0 && (
                       <span className="tag err">429 × {rb.consecutive_429}</span>
@@ -221,7 +221,7 @@ export default function Dashboard() {
           )}
 
           {scheduler.jobs.length > 0 && (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="内核调度任务">
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="定时任务">
               <table>
                 <thead>
                   <tr>
@@ -268,7 +268,7 @@ export default function Dashboard() {
                             className="tinted"
                             disabled={job.running}
                             loading={runningJobId === job.id}
-                            loadingText="运行中..."
+                            loadingText="运行中…"
                             onClick={() => triggerJob(job.id, job.name)}
                           >
                             立即运行

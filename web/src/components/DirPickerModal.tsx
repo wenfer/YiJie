@@ -171,7 +171,7 @@ export default function DirPickerModal({
         <div className="dir-picker-list">
           {loading ? (
             <div style={{ padding: 16, color: 'var(--text-secondary)', fontSize: 13 }}>
-              正在读取目录...
+              正在读取目录…
             </div>
           ) : entries.length === 0 ? (
             <div style={{ padding: 16, color: 'var(--text-secondary)', fontSize: 13 }}>

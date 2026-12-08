@@ -22,10 +22,10 @@ interface CapabilityMeta {
 }
 
 const V2_CAPABILITY_META: Record<string, CapabilityMeta> = {
-  catalog: { label: 'Catalog', title: '片单与权威元数据', className: 'tag cap-catalog' },
-  storage: { label: 'Storage', title: '云端虚拟存储与取流', className: 'tag cap-storage' },
-  resolver: { label: 'Resolver', title: '外部资源候选解析', className: 'tag cap-resolver' },
-  transfer: { label: 'Transfer', title: '转存与下载桥接', className: 'tag cap-transfer' },
+  catalog: { label: 'Catalog', title: '片单与元数据', className: 'tag cap-catalog' },
+  storage: { label: 'Storage', title: '云端存储与播放', className: 'tag cap-storage' },
+  resolver: { label: 'Resolver', title: '资源检索与解析', className: 'tag cap-resolver' },
+  transfer: { label: 'Transfer', title: '转存与下载', className: 'tag cap-transfer' },
   'auth.qrcode': { label: 'QRAuth', title: '扫码认证', className: 'tag cap-qrauth' }
 }
 
@@ -129,7 +129,7 @@ export default function PluginsPage() {
     setQrSessionId('')
     setQrImage('')
     setQrState('loading')
-    setQrMessage('正在获取二维码...')
+    setQrMessage('正在获取二维码…')
     try {
       const res = await api(`/api/v1/plugins/${selected.id}/auth/qr/start`, {
         method: 'POST',
@@ -163,7 +163,7 @@ export default function PluginsPage() {
         if (st === 'confirmed') {
           window.clearInterval(timer)
           setCfgVals((prev) => ({ ...prev, [qrFieldKey]: '********' }))
-          toast.ok(`插件 ${selected.name} 扫码登录成功，凭据已保存`)
+          toast.ok(`「${selected.name}」扫码登录成功`)
           load()
           window.setTimeout(() => {
             setQrFieldKey('')
@@ -173,7 +173,7 @@ export default function PluginsPage() {
         }
       } catch (e: any) {
         if (!stopped) {
-          setQrErr(e.message || '轮询扫码状态失败')
+          setQrErr(e.message || '获取扫码状态失败')
         }
       }
     }, 2000)
@@ -199,7 +199,7 @@ export default function PluginsPage() {
       return
     }
     if (!isSupportedPluginArchive(f.name)) {
-      setInstallErr('仅支持 .tar.gz、.tgz 或 .zip 格式的插件安装包')
+      setInstallErr('仅支持 .tar.gz、.tgz、.zip 格式')
       return
     }
     setInstallFile(f)
@@ -212,7 +212,7 @@ export default function PluginsPage() {
     try {
       if (installMode === 'upload') {
         if (!installFile) {
-          setInstallErr('请选择需要上传的插件压缩包')
+          setInstallErr('请选择插件包')
           return
         }
         const form = new FormData()
@@ -221,7 +221,7 @@ export default function PluginsPage() {
       } else {
         const trimmed = archivePath.trim()
         if (!trimmed) {
-          setInstallErr('请输入插件安装包路径')
+          setInstallErr('请输入插件包路径')
           return
         }
         await api('/api/v1/plugins/install', {
@@ -232,7 +232,7 @@ export default function PluginsPage() {
       setInstallOpen(false)
       setInstallFile(null)
       setArchivePath('')
-      toast.ok('插件安装成功，请按需配置参数后启用')
+      toast.ok('安装成功，配置后即可启用')
       load()
     } catch (e: any) {
       setInstallErr(e.message)
@@ -275,7 +275,7 @@ export default function PluginsPage() {
         method: 'PUT',
         body: JSON.stringify(cfgVals)
       })
-      toast.ok(`插件 ${selected.name} 配置已加密保存`)
+      toast.ok(`已保存「${selected.name}」配置`)
     } catch (e: any) {
       setDetailErr(e.message)
     } finally {
@@ -449,7 +449,7 @@ export default function PluginsPage() {
                             onClick={async () => {
                               const ok = await confirm({
                                 title: `卸载插件「${p.name}」`,
-                                message: '卸载后插件将停止服务并从系统中移除。',
+                                message: '卸载后将停止并移除该插件。',
                                 confirmLabel: '卸载插件',
                                 destructive: true
                               })
@@ -499,7 +499,7 @@ export default function PluginsPage() {
             <FileDropzone
               accept=".tar.gz,.tgz,.zip"
               file={installFile}
-              title="点击选择或拖拽插件包到此处"
+              title="点击或拖拽上传插件包"
               subtitle=".tar.gz / .tgz / .zip，最大 256 MB"
               formatSize={formatBytes}
               onFileSelect={onSelectInstallFile}
@@ -519,8 +519,8 @@ export default function PluginsPage() {
           <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
             <div className="row" style={{ gap: 8 }}>
               <button type="button" onClick={() => setInstallOpen(false)}>取消</button>
-              <LoadingButton type="submit" className="primary" loading={installing} loadingText="安装中...">
-                开始安装
+              <LoadingButton type="submit" className="primary" loading={installing} loadingText="安装中…">
+                安装
               </LoadingButton>
             </div>
           </div>
@@ -538,7 +538,7 @@ export default function PluginsPage() {
           <>
             <div className="plugin-perm-list">
               <div className="plugin-perm-row">
-                <span className="plugin-perm-label">能力槽位</span>
+                <span className="plugin-perm-label">插件能力</span>
                 <div className="tag-group">
                   {getV2Capabilities(enableTarget.capabilities).length > 0
                     ? getV2Capabilities(enableTarget.capabilities).map((c) => renderCapabilityBadge(c))
@@ -591,7 +591,7 @@ export default function PluginsPage() {
                   onChange={(e) => setRiskConfirm(e.target.checked)}
                   style={{ width: 'auto' }}
                 />
-                <span>确认授权以上权限并承担插件风险</span>
+                <span>已知悉上述权限并确认启用</span>
               </label>
 
               {sandboxInfo && sandboxInfo.level !== 'strict' && (
@@ -603,7 +603,7 @@ export default function PluginsPage() {
                     style={{ width: 'auto' }}
                   />
                   <span>
-                    当前环境隔离受限，确认继续运行
+                    当前沙箱隔离受限，仍要启用
                   </span>
                 </label>
               )}
@@ -616,7 +616,7 @@ export default function PluginsPage() {
                   type="button"
                   className="primary"
                   loading={enabling}
-                  loadingText="启用中..."
+                  loadingText="启用中…"
                   disabled={!riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
                   onClick={confirmEnable}
                 >
@@ -677,7 +677,7 @@ export default function PluginsPage() {
                 )}
 
                 {(selected.config_schema || []).length === 0 ? (
-                  <div className="empty-state">该插件无需配置参数</div>
+                  <div className="empty-state">无需配置</div>
                 ) : (
                   (selected.config_schema || []).map((f: any) => {
                     const val = cfgVals[f.key] ?? f.default ?? ''
@@ -723,7 +723,7 @@ export default function PluginsPage() {
                                   <button
                                     type="button"
                                     disabled={selected.status !== 'running'}
-                                    title={selected.status !== 'running' ? '请先启用插件后再扫码' : '使用手机扫码自动获取'}
+                                    title={selected.status !== 'running' ? '请先启用插件' : '扫码获取'}
                                     onClick={() => startQRLogin(f.key)}
                                   >
                                     扫码获取
@@ -733,7 +733,7 @@ export default function PluginsPage() {
                                   <button
                                     type="button"
                                     disabled={selected.status !== 'running'}
-                                    title={selected.status !== 'running' ? '请先启用插件并完成登录配置' : '浏览云端目录'}
+                                    title={selected.status !== 'running' ? '请先启用插件' : '浏览云端目录'}
                                     onClick={() => setCfgRemoteDirKey(f.key)}
                                   >
                                     浏览目录
@@ -767,7 +767,7 @@ export default function PluginsPage() {
                   <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
                     <div className="row" style={{ gap: 8 }}>
                       <button type="button" onClick={() => setSelected(null)}>取消</button>
-                      <LoadingButton type="submit" className="primary" loading={savingCfg} loadingText="保存中...">
+                      <LoadingButton type="submit" className="primary" loading={savingCfg} loadingText="保存中…">
                         保存配置
                       </LoadingButton>
                     </div>
@@ -793,7 +793,7 @@ export default function PluginsPage() {
                   <FileDropzone
                     accept=".tar.gz,.tgz,.zip"
                     file={upgradeFile}
-                    title="点击或拖拽选择新版本插件包"
+                    title="点击或拖拽上传升级包"
                     formatSize={formatBytes}
                     onFileSelect={(f) => {
                       if (f && !isSupportedPluginArchive(f.name)) {
@@ -818,8 +818,8 @@ export default function PluginsPage() {
                 <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
                   <div className="row" style={{ gap: 8 }}>
                     <button type="button" onClick={() => setSelected(null)}>取消</button>
-                    <LoadingButton type="submit" className="primary" loading={upgrading} loadingText="升级中...">
-                      执行升级
+                    <LoadingButton type="submit" className="primary" loading={upgrading} loadingText="升级中…">
+                      升级
                     </LoadingButton>
                   </div>
                 </div>
@@ -840,7 +840,7 @@ export default function PluginsPage() {
 
       <Modal
         open={Boolean(selected && qrFieldKey)}
-        title="扫码自动配置"
+        title="扫码登录"
         width="min(420px, 100%)"
         onClose={() => setQrFieldKey('')}
       >
@@ -848,7 +848,7 @@ export default function PluginsPage() {
           <>
             {isPan115Selected && (
               <div className="row" style={{ justifyContent: 'space-between' }}>
-                <span className="muted" style={{ fontSize: 12 }}>登录端类型</span>
+                <span className="muted" style={{ fontSize: 12 }}>登录设备</span>
                 <select
                   value={qrApp}
                   onChange={(e) => {
@@ -858,7 +858,7 @@ export default function PluginsPage() {
                   }}
                   style={{ width: 170, minHeight: 34, height: 34 }}
                 >
-                  <option value="web">Web 网页端（推荐）</option>
+                  <option value="web">网页端（推荐）</option>
                   <option value="tv">TV 端</option>
                   <option value="android">Android 端</option>
                   <option value="ios">iOS 端</option>
@@ -871,14 +871,14 @@ export default function PluginsPage() {
 
             <div className="qr-auth-box">
               {qrLoading ? (
-                <div className="muted" style={{ padding: '48px 0' }}>正在生成二维码...</div>
+                <div className="muted" style={{ padding: '48px 0' }}>正在生成二维码…</div>
               ) : qrImage ? (
                 <img src={qrImage} alt="登录二维码" className="qr-auth-img" />
               ) : (
                 <div className="muted" style={{ padding: '48px 0' }}>二维码暂不可用</div>
               )}
               <span className={`tag ${qrState === 'confirmed' ? 'ok' : qrState === 'expired' || qrState === 'canceled' || qrState === 'failed' ? 'err' : qrState === 'scanned' ? 'warn' : ''}`}>
-                {qrMessage || '等待扫码...'}
+                {qrMessage || '等待扫码…'}
               </span>
             </div>
 

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import { api, listDeliveryTraces, type DeliveryTrace } from '../lib/api'
 import { formatShortDateTime } from '../lib/format'
-import { deliveryDecisionLabel, deliveryDecisionTagClass } from '../lib/labels'
+import { deliveryDecisionLabel, deliveryDecisionTagClass, transcodeSessionStatusLabel } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
 import SegmentedControl from '../components/SegmentedControl'
@@ -44,9 +44,9 @@ function utilBarClass(pct: number): string {
 }
 
 function effectiveModeLabel(mode?: string): string {
-  if (mode === 'hw_full') return '全硬件'
+  if (mode === 'hw_full') return '硬件编解码'
   if (mode === 'hw_upload') return '硬件编码'
-  return '软解'
+  return '软件转码'
 }
 
 function parseNonNegInt(raw: string, fallback: number): number {
@@ -262,10 +262,10 @@ export default function PlaybackProbe() {
         />
         <div className="page-header-actions">
           <button type="button" onClick={() => loadAll(true)} disabled={loading}>
-            {loading ? '探测中...' : '重新探测'}
+            {loading ? '探测中…' : '重新探测'}
           </button>
           <button type="button" className="primary" onClick={runBenchmark} disabled={benchLoading}>
-            {benchLoading ? '实测中...' : '硬解测试'}
+            {benchLoading ? '测试中…' : '转码测试'}
           </button>
         </div>
       </div>
@@ -281,7 +281,7 @@ export default function PlaybackProbe() {
             模式 <span className={`tag ${probe.transcode_mode === 'on_demand_hls_v02' ? 'ok' : 'warn'}`}>{probe.transcode_mode === 'on_demand_hls_v02' ? '按需 HLS' : '仅直放'}</span>
           </span>
           <span className="summary-strip-item">
-            硬解 <strong>{usableBackends.length > 0 ? usableBackends.join(' / ') : '仅软解'}</strong>
+            硬件加速 <strong>{usableBackends.length > 0 ? usableBackends.join(' / ') : '仅软解'}</strong>
           </span>
           <span className="summary-strip-item">
             ffmpeg <span className={`tag ${probe.ffmpeg_found ? 'ok' : 'warn'}`} title={probe.ffmpeg_found ? probe.ffmpeg_version : probe.ffmpeg_error}>{probe.ffmpeg_found ? shortToolVersion(probe.ffmpeg_version) : '缺失'}</span>
@@ -391,8 +391,8 @@ export default function PlaybackProbe() {
           <div className="card">
             <div className="card-header">
               <div>
-                <h2>取流诊断</h2>
-                <div className="muted" style={{ fontSize: 12 }}>保留最近 5 条取流诊断记录</div>
+                <h2>播放链路</h2>
+                <div className="muted" style={{ fontSize: 12 }}>仅显示最近 5 条</div>
               </div>
               <form
                 className="row"
@@ -410,20 +410,20 @@ export default function PlaybackProbe() {
                   style={{ width: 180 }}
                 />
                 <button type="submit" disabled={tracesLoading}>
-                  {tracesLoading ? '查询中...' : '刷新'}
+                  {tracesLoading ? '查询中…' : '刷新'}
                 </button>
               </form>
             </div>
             {traces.length === 0 ? (
-              <div className="empty-state">暂无取流路由记录</div>
+              <div className="empty-state">暂无记录</div>
             ) : (
-              <div className="table-scroll" tabIndex={0} role="region" aria-label="取流诊断轨迹">
+              <div className="table-scroll" tabIndex={0} role="region" aria-label="播放链路记录">
                 <table>
                   <thead>
                     <tr>
                       <th className="col-nowrap">时间</th>
                       <th className="col-nowrap">客户端</th>
-                      <th className="col-nowrap">路由决策</th>
+                      <th className="col-nowrap">播放方式</th>
                       <th className="col-nowrap">上游状态</th>
                       <th className="col-nowrap">耗时</th>
                       <th className="col-text">回退原因</th>
@@ -435,7 +435,7 @@ export default function PlaybackProbe() {
                       <tr key={tr.id}>
                         <td data-label="时间" className="col-nowrap">{formatShortDateTime(tr.created_at)}</td>
                         <td data-label="客户端" className="col-nowrap">{tr.client_name || '-'}</td>
-                        <td data-label="路由决策" className="col-nowrap">
+                        <td data-label="播放方式" className="col-nowrap">
                           <span className={deliveryDecisionTagClass(tr.decision)}>
                             {deliveryDecisionLabel(tr.decision)}
                           </span>
@@ -473,7 +473,7 @@ export default function PlaybackProbe() {
 
           <div className="card">
             <div className="card-header">
-              <h2>转码会话与回退记录</h2>
+              <h2>转码会话</h2>
               <button type="button" onClick={loadSessions}>刷新</button>
             </div>
             {sessions.length === 0 ? <div className="empty-state">暂无转码记录</div> : (
@@ -499,7 +499,7 @@ export default function PlaybackProbe() {
                           <td data-label="格式" className="col-nowrap">{s.format}</td>
                           <td data-label="分辨率 / 码率" className="col-nowrap">{resLabel} · {brMbps}</td>
                           <td data-label="请求/实际后端" className="col-nowrap">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
-                          <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : s.status === 'running' ? '运行中' : s.status}</span></td>
+                          <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : transcodeSessionStatusLabel(s.status)}</span></td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
                               {s.status === 'running' ? <button type="button" className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}
@@ -571,7 +571,7 @@ export default function PlaybackProbe() {
                       <th className="col-nowrap">后端</th>
                       <th className="col-nowrap">设备节点</th>
                       <th className="col-nowrap">设备检测</th>
-                      <th className="col-tags">实测能力</th>
+                      <th className="col-tags">加速能力</th>
                       <th className="col-wide">诊断说明</th>
                     </tr>
                   </thead>
@@ -587,13 +587,13 @@ export default function PlaybackProbe() {
                         <td data-label="设备节点" className="col-nowrap"><code>{h.device_path || '-'}</code></td>
                         <td data-label="设备检测" className="col-nowrap">
                           <span className={`tag ${h.detected ? 'ok' : 'warn'}`}>
-                            {h.detected ? '已检测' : '未可用'}
+                            {h.detected ? '已检测' : '未检测到'}
                           </span>
                         </td>
-                        <td data-label="实测能力" className="col-tags">
+                        <td data-label="加速能力" className="col-tags">
                           <div className="tag-group">
                             <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
-                              {h.usable_v02 ? (h.hevc10bit_hw_decode ? '全硬解可用' : '硬编可用') : '软解回退'}
+                              {h.usable_v02 ? (h.hevc10bit_hw_decode ? '硬解 + 硬编' : '仅硬编') : '仅软解'}
                             </span>
                             {h.av1_hw_encode && <span className="tag ok">AV1</span>}
                             {h.hdr_tonemap_supported && <span className="tag">HDR 映射</span>}
@@ -662,7 +662,7 @@ export default function PlaybackProbe() {
                   </label>
                   <label className="toggle-card">
                     <div>
-                      <div className="toggle-card-title">允许其他硬件加速后端</div>
+                      <div className="toggle-card-title">启用实验性硬件加速</div>
                     </div>
                     <input
                       type="checkbox"
@@ -732,7 +732,7 @@ export default function PlaybackProbe() {
             </div>
 
             <div className="form-footer" style={{ justifyContent: 'flex-end' }}>
-              <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中...">
+              <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中…">
                 保存转码配置
               </LoadingButton>
             </div>

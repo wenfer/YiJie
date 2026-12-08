@@ -179,9 +179,9 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     setEnriching(true)
     try {
       const res = await runEnrichmentBatch()
-      const summary = `渐进富化完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
+      const summary = `信息补全完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
       if (res.failed > 0 && res.enriched === 0) {
-        toast.err(`渐进富化失败：${res.failed}/${res.processed} 项处理失败（跳过 ${res.skipped}）`)
+        toast.err(`信息补全失败：${res.failed}/${res.processed} 项失败（跳过 ${res.skipped}）`)
       } else if (res.failed > 0) {
         toast.show(summary, 'info', 4500)
       } else {
@@ -189,7 +189,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
       }
       await loadAll()
     } catch (e: any) {
-      toast.err(e?.message || '执行渐进富化失败')
+      toast.err(e?.message || '补全信息失败')
     } finally {
       setEnriching(false)
     }
@@ -234,10 +234,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
         intent.id,
         selectedProfile ? { quality_profile_id: selectedProfile } : undefined
       )
-      toast.ok(`调谐完成：${intentStateLabel(res.intent.state)}`)
+      toast.ok(`已更新状态：${intentStateLabel(res.intent.state)}`)
       await loadAll()
     } catch (e: any) {
-      toast.err(e?.message || '调谐失败')
+      toast.err(e?.message || '匹配失败')
     } finally {
       setBusyKey('')
     }
@@ -245,7 +245,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
   const handleDeleteIntent = async (intent: WorkIntent) => {
     const ok = await confirm({
-      title: `删除意图「${intent.work_title || intent.work_id}」？`,
+      title: `删除「${intent.work_title || intent.work_id}」`,
       confirmLabel: '删除',
       destructive: true
     })
@@ -253,7 +253,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     setBusyKey(`delete-intent:${intent.id}`)
     try {
       await deleteIntent(intent.id)
-      toast.ok('已删除意图')
+      toast.ok('已删除')
       await loadAll()
     } catch (e: any) {
       toast.err(e?.message || '删除失败')
@@ -270,7 +270,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
       toast.ok(`任务状态：${acquisitionStateLabel(res.task.state)} (${res.task.progress_pct}%)`)
       await loadAll()
     } catch (e: any) {
-      toast.err(e?.message || '轮询状态失败')
+      toast.err(e?.message || '刷新状态失败')
     } finally {
       setBusyKey('')
     }
@@ -370,8 +370,8 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
   const handleDeleteProfile = async (p: QualityProfile) => {
     const ok = await confirm({
-      title: `删除画质策略「${p.name}」？`,
-      message: '正在被意图引用的策略无法删除。',
+      title: `删除画质策略「${p.name}」`,
+      message: '正被想看或追更使用的策略无法删除。',
       confirmLabel: '删除策略',
       destructive: true
     })
@@ -397,7 +397,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
         <SegmentedControl
           className="page-header-tabs"
           options={[
-            { value: 'confirm', label: `待确认与意图 (${awaitingIntents.length}/${intents.length})` },
+            { value: 'confirm', label: `待确认与想看 (${awaitingIntents.length}/${intents.length})` },
             { value: 'tasks', label: `入库执行 (${tasks.length})` },
             { value: 'profiles', label: `画质策略 (${profiles.length})` }
           ]}
@@ -409,13 +409,13 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
           <LoadingButton
             type="button"
             loading={enriching}
-            loadingText="富化中..."
+            loadingText="补全中…"
             onClick={handleTriggerEnrichment}
           >
-            执行渐进富化
+            补全媒体信息
           </LoadingButton>
           <button type="button" onClick={loadAll} disabled={loading}>
-            {loading ? '刷新中...' : '刷新'}
+            {loading ? '刷新中…' : '刷新'}
           </button>
           {tab === 'profiles' && (
             <button type="button" className="primary" onClick={openCreateProfileModal}>
@@ -429,7 +429,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
       <div className="summary-strip" aria-label="入库摘要">
         <span className="summary-strip-item">
-          待人工确认{' '}
+          待确认{' '}
           <span className={`tag ${awaitingIntents.length > 0 ? 'warn' : 'ok'}`}>
             {awaitingIntents.length}
           </span>
@@ -450,7 +450,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
             <>
               <div className="card">
                 <div className="card-header">
-                  <h2>待人工确认队列</h2>
+                  <h2>待确认</h2>
                 </div>
                 {awaitingIntents.length === 0 ? (
                   <div className="empty-state">暂无待确认候选</div>
@@ -518,7 +518,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               <LoadingButton
                                 type="button"
                                 loading={busyKey === `reconcile:${intent.id}`}
-                                loadingText="调谐中..."
+                                loadingText="解析中…"
                                 onClick={() => handleReconcile(intent)}
                               >
                                 重新解析
@@ -542,7 +542,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
                           {candidates.length === 0 ? (
                             <div className="muted" style={{ marginTop: 10 }}>
-                              当前无可用候选资源，可点击「重新解析」再次检索。
+                              暂无候选资源，可点击「重新解析」重试。
                             </div>
                           ) : (
                             <div
@@ -611,7 +611,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                               type="button"
                                               className="primary"
                                               loading={busyKey === confirmKey}
-                                              loadingText="提交中..."
+                                              loadingText="提交中…"
                                               onClick={() => handleConfirmCandidate(intent, idx, sc)}
                                             >
                                               确认入库
@@ -634,12 +634,12 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
               <div className="card">
                 <div className="card-header">
-                  <h2>全部想看与追更意图</h2>
+                  <h2>想看与追更</h2>
                 </div>
                 {intents.length === 0 ? (
-                  <div className="empty-state">暂无意图记录</div>
+                  <div className="empty-state">暂无记录</div>
                 ) : (
-                  <div className="table-scroll" tabIndex={0} role="region" aria-label="全部意图">
+                  <div className="table-scroll" tabIndex={0} role="region" aria-label="想看与追更列表">
                     <table>
                       <thead>
                         <tr>
@@ -670,7 +670,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               </td>
                               <td data-label="类型 / 模式" className="col-nowrap">
                                 {it.intent_type === 'subscribe' ? '追更' : '想看'} ·{' '}
-                                {it.autonomy_mode === 'auto' ? '自动追更' : '手动选源'}
+                                {it.autonomy_mode === 'auto' ? '自动入库' : '手动选源'}
                               </td>
                               <td data-label="画质策略" className="col-nowrap">
                                 {profiles.length > 0 && it.state !== 'fulfilled' ? (
@@ -735,10 +735,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                       type="button"
                                       className="tinted"
                                       loading={busyKey === `reconcile:${it.id}`}
-                                      loadingText="调谐中..."
+                                      loadingText="匹配中…"
                                       onClick={() => handleReconcile(it)}
                                     >
-                                      调谐
+                                      重新匹配
                                     </LoadingButton>
                                   )}
                                   <button
@@ -775,10 +775,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                     <thead>
                       <tr>
                         <th className="col-title">作品 / 候选</th>
-                        <th className="col-nowrap">执行链路</th>
+                        <th className="col-nowrap">使用插件</th>
                         <th className="col-nowrap">状态</th>
                         <th className="col-nowrap">进度</th>
-                        <th className="col-text">挂载结果</th>
+                        <th className="col-text">结果</th>
                         <th className="col-nowrap">更新时间</th>
                         <th className="col-actions">操作</th>
                       </tr>
@@ -796,7 +796,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 </div>
                               )}
                             </td>
-                            <td data-label="执行链路" className="col-nowrap">
+                            <td data-label="使用插件" className="col-nowrap">
                               <div className="tag-group">
                                 {t.resolver_plugin_id && <span className="tag">{t.resolver_plugin_id}</span>}
                                 {t.transfer_plugin_id && <span className="tag">{t.transfer_plugin_id}</span>}
@@ -816,7 +816,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 <span className="muted" style={{ fontSize: 12 }}>{pct}%</span>
                               </div>
                             </td>
-                            <td data-label="挂载结果" className="col-text">
+                            <td data-label="结果" className="col-text">
                               {t.bound_source_id ? (
                                 <code>{t.bound_source_id}</code>
                               ) : t.error_detail ? (
@@ -836,7 +836,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                   type="button"
                                   className="tinted"
                                   loading={busyKey === `poll:${t.id}`}
-                                  loadingText="轮询中..."
+                                  loadingText="刷新中…"
                                   onClick={() => handlePollTask(t)}
                                 >
                                   刷新状态
@@ -972,7 +972,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
               />
             </label>
             <label>
-              策略标识 (ID)
+              策略标识（ID）
               <input
                 value={pfId}
                 onChange={(e) => setPfId(e.target.value)}
@@ -1032,7 +1032,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
           <div className="form-grid">
             <label>
-              最小体积 (MB)
+              最小体积（MB）
               <input
                 type="number"
                 min={0}
@@ -1042,7 +1042,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
               />
             </label>
             <label>
-              最大体积 (MB)
+              最大体积（MB）
               <input
                 type="number"
                 min={0}
@@ -1052,7 +1052,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
               />
             </label>
             <label>
-              最低置信度 (0–1)
+              最低置信度（0–1）
               <input
                 type="number"
                 min={0}
@@ -1105,7 +1105,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
           <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
             <div className="row" style={{ gap: 8 }}>
               <button type="button" onClick={() => setProfileModalOpen(false)}>取消</button>
-              <LoadingButton type="submit" className="primary" loading={pfSaving} loadingText="保存中...">
+              <LoadingButton type="submit" className="primary" loading={pfSaving} loadingText="保存中…">
                 保存策略
               </LoadingButton>
             </div>

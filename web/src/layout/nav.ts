@@ -99,7 +99,7 @@ export function isCinemaNav(key: NavKey): boolean {
 
 export const NAV_ITEMS: NavItem[] = [
   // ---- 前台观影面（Cinema） ----
-  { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true, group: 'cinema', surface: 'cinema' },
+  { key: 'libraries', label: '片库', shortLabel: '片库', title: '片库', icon: IconLibrary, tab: true, group: 'cinema', surface: 'cinema' },
   { key: 'discover', label: '发现', title: '发现', icon: IconDiscover, tab: true, group: 'cinema', surface: 'cinema' },
   { key: 'favorites', label: '收藏', title: '收藏', icon: IconHeart, tab: true, group: 'cinema', surface: 'cinema' },
   {
@@ -118,7 +118,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true, requiredPerm: 'admin.access', group: 'console_ops', surface: 'console' },
   { key: 'acquisitions', label: '入库任务', shortLabel: '入库', title: '入库任务', icon: IconInbox, tab: true, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
   { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
-  { key: 'strm', label: '虚拟挂载与网盘', title: '虚拟挂载与网盘', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
+  { key: 'strm', label: '网盘挂载', title: '网盘挂载', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
   { key: 'livetv', label: '电视直播源', title: '电视直播源', icon: IconTV, requiredPerm: 'admin.livetv', group: 'console_storage', surface: 'console' },
   { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
   { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle, requiredPerm: 'admin.plugins', group: 'console_storage', surface: 'console' },
@@ -200,4 +200,61 @@ export function buildLocationPath(nav: NavKey, itemId = ''): string {
     return `/${nav}`
   }
   return `/admin/${nav}`
+}
+
+let viewTransitionActive = false
+
+/**
+ * 渐进增强视图切换：支持 View Transitions 且未开启降低动效时平滑过渡，
+ * 捕获 skipped/AbortError 拒绝并在过渡结束后清理临时 view-transition-name。
+ */
+export function navigateWithTransition(
+  updateDOM: () => void,
+  opts?: { sourceEl?: HTMLElement | null; transitionName?: string }
+): void {
+  const doc = document as Document & {
+    startViewTransition?: (cb: () => void) => {
+      ready?: Promise<void>
+      updateCallbackDone?: Promise<void>
+      finished?: Promise<void>
+    }
+  }
+  const prefersReduced =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+
+  if (viewTransitionActive || typeof doc.startViewTransition !== 'function' || prefersReduced) {
+    updateDOM()
+    return
+  }
+
+  const el = opts?.sourceEl ?? null
+  const name = opts?.transitionName ?? ''
+  if (el && name) {
+    el.style.viewTransitionName = name
+  }
+
+  viewTransitionActive = true
+  const cleanup = () => {
+    viewTransitionActive = false
+    if (el && name && el.style.viewTransitionName === name) {
+      el.style.viewTransitionName = ''
+    }
+  }
+
+  try {
+    const vt = doc.startViewTransition(() => {
+      updateDOM()
+    })
+    vt.ready?.catch(() => {})
+    vt.updateCallbackDone?.catch(() => {})
+    if (vt.finished) {
+      vt.finished.catch(() => {}).finally(cleanup)
+    } else {
+      cleanup()
+    }
+  } catch {
+    cleanup()
+    updateDOM()
+  }
 }

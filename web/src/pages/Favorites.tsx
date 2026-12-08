@@ -12,13 +12,13 @@ import {
   type DiscoverMediaTab,
   type FavoritesBrowseState
 } from '../lib/discoverTypes'
-import SegmentedControl from '../components/SegmentedControl'
 import Pagination from '../components/Pagination'
 import EmptyState from '../components/EmptyState'
 import { Skeleton } from '../components/Skeleton'
 import { IconHeart } from '../components/icons'
 import DiscoverCard from '../components/discover/DiscoverCard'
 import DiscoverDetailModal from '../components/discover/DiscoverDetailModal'
+import '../components/discover/discover-cinema.css'
 
 interface FavoritesProps {
   currentUser: AdminUserInfo | null
@@ -46,14 +46,12 @@ const SCOPE_OPTIONS: ReadonlyArray<{ value: 'uncollected' | 'all'; label: string
 
 function FavoritesGridSkeleton() {
   return (
-    <div className="poster-wall-grid" role="status" aria-label="加载中">
+    <div className="cinema-poster-wall" role="status" aria-label="加载中">
       {Array.from({ length: 10 }, (_, i) => (
-        <div key={i} className="discover-skeleton-card" aria-hidden="true">
-          <div className="skeleton discover-skeleton-poster" />
-          <div className="discover-skeleton-meta">
-            <Skeleton style={{ width: '82%', marginBottom: 6 }} />
-            <Skeleton style={{ width: '56%', marginBottom: 0 }} />
-          </div>
+        <div key={i} className="cinema-skeleton-card" aria-hidden="true">
+          <div className="skeleton cinema-skeleton-poster" />
+          <Skeleton style={{ width: '80%', marginBottom: 4 }} />
+          <Skeleton style={{ width: '52%', marginBottom: 0 }} />
         </div>
       ))}
     </div>
@@ -248,102 +246,118 @@ export default function Favorites({
   const showMediaTypeOnCards = mediaType === 'all' || mediaType === 'anime'
 
   return (
-    <div>
-      <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>收藏</h1>
-        <div className="page-header-tabs">
-          <SegmentedControl
-            options={MEDIA_TABS}
-            value={mediaType}
-            onChange={(nextTab) => {
-              setMediaType(nextTab)
-              setPage(1)
-            }}
-            ariaLabel="收藏分类"
-          />
-        </div>
-      </div>
-
-      <div className="card discover-toolbar-card">
-        <form
-          className="discover-search-bar"
-          onSubmit={(e) => {
-            e.preventDefault()
-            setSearchApplied(search.trim())
-            setPage(1)
-          }}
-        >
-          <div className="discover-search-input-wrap">
-            <input
-              type="search"
-              placeholder="搜索收藏影片"
-              aria-label="搜索收藏影片"
-              value={search}
-              onCompositionStart={() => {
-                isComposingRef.current = true
-              }}
-              onCompositionEnd={(e) => {
-                isComposingRef.current = false
-                setSearch(e.currentTarget.value)
-              }}
-              onChange={(e) => setSearch(e.target.value)}
-            />
-            {search && (
+    <div className="cinema-container">
+      <div className="cinema-page-subhead">
+        <div className="cinema-page-top-row">
+          <h1 tabIndex={-1} className="cinema-page-heading">收藏</h1>
+          <div className="cinema-tabs-bar" role="tablist" aria-label="收藏分类">
+            {MEDIA_TABS.map((t) => (
               <button
+                key={t.value}
                 type="button"
-                className="discover-search-clear"
-                aria-label="清除搜索"
+                role="tab"
+                aria-selected={mediaType === t.value}
+                className="cinema-tab-btn"
                 onClick={() => {
-                  setSearch('')
-                  setSearchApplied('')
+                  setMediaType(t.value)
                   setPage(1)
                 }}
               >
-                ×
+                {t.label}
               </button>
-            )}
+            ))}
           </div>
-          <button type="submit" className="primary">
-            搜索
-          </button>
-        </form>
+        </div>
 
-        <div className="discover-filter-row" style={{ justifyContent: 'space-between' }}>
-          <div className="row" style={{ gap: 8 }}>
-            <SegmentedControl
-              variant="radio"
-              options={SCOPE_OPTIONS}
-              value={includeInLibrary ? 'all' : 'uncollected'}
-              onChange={(v) => {
-                setIncludeInLibrary(v === 'all')
-                setPage(1)
-              }}
-              ariaLabel="入库状态筛选"
-            />
-            <select
-              aria-label="想看入库模式"
-              value={autonomyMode}
-              onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
-            >
-              <option value="auto">自动追更</option>
-              <option value="manual">手动选源</option>
-            </select>
+        <div className="cinema-controls-row">
+          <form
+            className="cinema-inline-search"
+            onSubmit={(e) => {
+              e.preventDefault()
+              setSearchApplied(search.trim())
+              setPage(1)
+            }}
+          >
+            <div className="cinema-inline-search-wrap">
+              <input
+                type="search"
+                placeholder="搜索收藏影片"
+                aria-label="搜索收藏影片"
+                value={search}
+                onCompositionStart={() => {
+                  isComposingRef.current = true
+                }}
+                onCompositionEnd={(e) => {
+                  isComposingRef.current = false
+                  setSearch(e.currentTarget.value)
+                }}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+              {search && (
+                <button
+                  type="button"
+                  className="cinema-inline-search-clear"
+                  aria-label="清除搜索"
+                  onClick={() => {
+                    setSearch('')
+                    setSearchApplied('')
+                    setPage(1)
+                  }}
+                >
+                  ×
+                </button>
+              )}
+            </div>
+            <button type="submit" className="primary">
+              搜索
+            </button>
+          </form>
+
+          <div className="cinema-scope-pills" role="radiogroup" aria-label="入库状态筛选">
+            {SCOPE_OPTIONS.map((opt) => {
+              const checked = (includeInLibrary ? 'all' : 'uncollected') === opt.value
+              return (
+                <button
+                  key={opt.value}
+                  type="button"
+                  role="radio"
+                  aria-checked={checked}
+                  className="cinema-scope-pill"
+                  onClick={() => {
+                    setIncludeInLibrary(opt.value === 'all')
+                    setPage(1)
+                  }}
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
           </div>
+
+          <select
+            aria-label="入库模式"
+            value={autonomyMode}
+            onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
+          >
+            <option value="auto">自动入库</option>
+            <option value="manual">手动选源</option>
+          </select>
+
           {hasFilters && (
-            <button type="button" onClick={handleReset}>
+            <button type="button" className="cinema-ghost-btn" onClick={handleReset}>
               重置
             </button>
           )}
         </div>
       </div>
 
-      <div className="card">
-        {loading && items.length === 0 ? (
-          <FavoritesGridSkeleton />
-        ) : err ? (
+      {loading && items.length === 0 ? (
+        <FavoritesGridSkeleton />
+      ) : err ? (
+        <div className="cinema-empty-surface">
           <EmptyState
             icon={<IconHeart size={40} />}
-            title="暂时无法加载收藏"
+            title="收藏加载失败"
             description={err}
             actions={
               <button type="button" className="primary" onClick={loadFavorites}>
@@ -351,8 +365,10 @@ export default function Favorites({
               </button>
             }
           />
-        ) : items.length === 0 ? (
-          hasFilters ? (
+        </div>
+      ) : items.length === 0 ? (
+        <div className="cinema-empty-surface">
+          {hasFilters ? (
             <EmptyState
               icon={<IconHeart size={40} />}
               title="没有找到相关内容"
@@ -372,49 +388,49 @@ export default function Favorites({
                 </button>
               }
             />
-          )
-        ) : (
-          <>
-            <div
-              className="poster-wall-grid"
-              style={{
-                opacity: loading ? 0.65 : 1,
-                transition: 'opacity 0.15s ease'
-              }}
-            >
-              {items.map((card) => (
-                <DiscoverCard
-                  key={card.canonical_key}
-                  card={card}
-                  intent={resolveIntentForCard(card)}
-                  showMediaType={showMediaTypeOnCards}
-                  allowDismiss={false}
-                  inLibraryBadgeText="已入库"
-                  onOpen={(c) => {
-                    const next = resolveCardDetailTarget(c)
-                    if (next) setDetailTarget(next)
-                  }}
-                  onToggleFavorite={(c) => handleToggleFavorite(c)}
-                  onCreateIntent={handleQuickCreateIntent}
-                  onPlayLocalItem={onPlayItem}
-                />
-              ))}
-            </div>
+          )}
+        </div>
+      ) : (
+        <>
+          <div
+            className="cinema-poster-wall"
+            style={{
+              opacity: loading ? 0.65 : 1,
+              transition: 'opacity 160ms ease'
+            }}
+          >
+            {items.map((card) => (
+              <DiscoverCard
+                key={card.canonical_key}
+                card={card}
+                intent={resolveIntentForCard(card)}
+                showMediaType={showMediaTypeOnCards}
+                allowDismiss={false}
+                inLibraryBadgeText="已入库"
+                onOpen={(c) => {
+                  const next = resolveCardDetailTarget(c)
+                  if (next) setDetailTarget(next)
+                }}
+                onToggleFavorite={(c) => handleToggleFavorite(c)}
+                onCreateIntent={handleQuickCreateIntent}
+                onPlayLocalItem={onPlayItem}
+              />
+            ))}
+          </div>
 
-            <Pagination
-              page={page}
-              totalPages={totalPages}
-              totalItems={totalResults}
-              pageSize={PAGE_SIZE}
-              itemUnit="部"
-              onPageChange={(nextPage) => {
-                setPage(nextPage)
-                window.scrollTo({ top: 0 })
-              }}
-            />
-          </>
-        )}
-      </div>
+          <Pagination
+            page={page}
+            totalPages={totalPages}
+            totalItems={totalResults}
+            pageSize={PAGE_SIZE}
+            itemUnit="部"
+            onPageChange={(nextPage) => {
+              setPage(nextPage)
+              window.scrollTo({ top: 0 })
+            }}
+          />
+        </>
+      )}
 
       <DiscoverDetailModal
         target={detailTarget}

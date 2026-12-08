@@ -217,13 +217,73 @@ export function deliveryDecisionLabel(d?: string): string {
     case 'direct':
       return '本地直放'
     case 'redirect_302':
-      return '302 直链'
+      return '302 重定向'
     case 'proxy':
       return '服务端中转'
     case 'transcode':
-      return '转码交付'
+      return '转码播放'
     default:
       return d || '-'
+  }
+}
+
+export function playMethodLabel(m?: string): string {
+  switch (m) {
+    case 'DirectPlay':
+      return '直放'
+    case 'Transcode':
+      return '转码'
+    case 'DirectStream':
+      return '直连流'
+    default:
+      return m || '-'
+  }
+}
+
+export function sourceKindLabel(k?: string): string {
+  switch (k) {
+    case 'local':
+      return '本地'
+    case 'live':
+      return '直播'
+    case 'virtual':
+    case 'virtual_strm':
+    case 'http_strm':
+      return '云端'
+    default:
+      return k || '-'
+  }
+}
+
+export function probeStatusLabel(s?: string): string {
+  switch (s) {
+    case 'ok':
+    case 'completed':
+      return '已探测'
+    case 'pending':
+      return '待探测'
+    case 'failed':
+    case 'error':
+      return '失败'
+    case 'skipped':
+      return '已跳过'
+    default:
+      return s || '-'
+  }
+}
+
+export function transcodeSessionStatusLabel(s?: string): string {
+  switch (s) {
+    case 'running':
+      return '运行中'
+    case 'stopped':
+      return '已停止'
+    case 'completed':
+      return '已完成'
+    case 'failed':
+      return '失败'
+    default:
+      return s || '未知'
   }
 }
 

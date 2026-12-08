@@ -130,7 +130,7 @@ export default function SetupWizard({ onDone }: Props) {
       if (!rep.valid) {
         setErr(`配置包预检失败：${(rep.errors || []).join('；')}`)
       } else {
-        setBundleNotice(`预检通过（${rep.libraries_count} 个媒体库 / ${rep.watch_dirs_count} 个监控目录），可导入后继续创建管理员`)
+        setBundleNotice(`预检通过（${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录）`)
       }
     } catch (e: any) { setErr(e.message) }
   }
@@ -143,7 +143,7 @@ export default function SetupWizard({ onDone }: Props) {
         method: 'POST',
         body: JSON.stringify({ bundle, validate_dirs: false, refills: bundleRefills })
       })
-      setBundleNotice(`已导入配置包（${rep.libraries_applied} 个媒体库、覆盖 ${rep.refilled_count ?? 0} 项凭据），请继续完成管理员设置`)
+      setBundleNotice(`已导入配置（${rep.libraries_applied} 个媒体库，补充 ${rep.refilled_count ?? 0} 项凭据），请继续设置管理员`)
     } catch (e: any) { setErr(e.message) }
   }
 
@@ -197,7 +197,7 @@ export default function SetupWizard({ onDone }: Props) {
                           type="password"
                           value={bundleRefills[pc.key] || ''}
                           onChange={(e) => setBundleRefills({ ...bundleRefills, [pc.key]: e.target.value })}
-                          placeholder="未随备份导出，留空将不配置"
+                          placeholder="留空跳过"
                         />
                       </label>
                     ))}
@@ -250,7 +250,7 @@ export default function SetupWizard({ onDone }: Props) {
               {mediaDirs.map((dir, idx) => (
                 <div key={idx} className="row" style={{ alignItems: 'flex-end', gap: 8 }}>
                   <label style={{ flex: 1 }}>
-                    {idx === 0 ? '媒体目录绝对路径（如 /media）' : `附加媒体目录 #${idx + 1}`}
+                    {idx === 0 ? '媒体目录（如 /media）' : `附加媒体目录 #${idx + 1}`}
                     <div className="row" style={{ marginTop: 4, gap: 8, flexWrap: 'nowrap' }}>
                       <input
                         value={dir}
@@ -305,7 +305,7 @@ export default function SetupWizard({ onDone }: Props) {
         {step === 3 && (
           <div>
             {probing ? (
-              <p>正在探测设备与 ffprobe...</p>
+              <p>正在检测硬件与 ffprobe…</p>
             ) : probe ? (
               <div>
                 <div className="row" style={{ marginBottom: 10 }}>
@@ -330,7 +330,7 @@ export default function SetupWizard({ onDone }: Props) {
                           <td data-label="设备节点" className="col-nowrap"><code>{h.device_path || '-'}</code></td>
                           <td data-label="状态" className="col-nowrap">
                             <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
-                              {h.usable_v02 ? '实测可用' : h.detected ? '检测到节点（未就绪）' : '未可用'}
+                              {h.usable_v02 ? '可用' : h.detected ? '未就绪' : '不可用'}
                             </span>
                           </td>
                           <td data-label="说明" className="col-wide">
@@ -363,7 +363,7 @@ export default function SetupWizard({ onDone }: Props) {
                   aria-busy={probing || !probeDone}
                   onClick={() => setStep(4)}
                 >
-                  {probing || !probeDone ? '探测中...' : '下一步'}
+                  {probing || !probeDone ? '探测中…' : '下一步'}
                 </button>
               </div>
             </div>
@@ -386,7 +386,7 @@ export default function SetupWizard({ onDone }: Props) {
             <div className="row" style={{ marginTop: 16, justifyContent: 'space-between' }}>
               <button onClick={() => setStep(3)}>上一步</button>
               <button className="primary" disabled={submitting} onClick={complete}>
-                {submitting ? '正在提交...' : '完成初始化'}
+                {submitting ? '正在提交…' : '完成初始化'}
               </button>
             </div>
           </div>

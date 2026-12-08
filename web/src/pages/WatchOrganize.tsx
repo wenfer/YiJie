@@ -142,7 +142,7 @@ export default function WatchOrganize() {
   const deleteDir = async (d: any) => {
     const ok = await confirm({
       title: `删除监控目录「${d.name}」`,
-      message: '移除后将停止对该目录的新增文件扫描。',
+      message: '删除后不再监控该目录。',
       confirmLabel: '删除目录',
       destructive: true
     })
@@ -174,7 +174,7 @@ export default function WatchOrganize() {
   const runAction = async (id: string, action: 'execute' | 'rollback') => {
     try {
       await api(`/api/v1/organize/tasks/${id}/${action}`, { method: 'POST' })
-      toast.ok(action === 'execute' ? '整理执行成功' : '已安全回滚')
+      toast.ok(action === 'execute' ? '已执行整理' : '已回滚')
       load()
     } catch (e: any) { toast.err(e.message) }
   }
@@ -203,7 +203,7 @@ export default function WatchOrganize() {
         })
       })
       setConfirmTask(null)
-      toast.ok('已人工确认，可执行整理')
+      toast.ok('已确认，可执行整理')
       load()
     } catch (e: any) {
       toast.err(e.message)
@@ -256,7 +256,7 @@ export default function WatchOrganize() {
               <thead>
                 <tr>
                   <th className="col-title">名称</th>
-                  <th className="col-path">源路径</th>
+                  <th className="col-path">源目录</th>
                   <th className="col-path">目标目录</th>
                   <th className="col-nowrap">方式</th>
                   <th className="col-nowrap">状态</th>
@@ -269,7 +269,7 @@ export default function WatchOrganize() {
                   return (
                     <tr key={d.id}>
                       <td data-label="名称" className="col-title"><strong>{d.name}</strong></td>
-                      <td data-label="源路径" className="col-path"><code>{d.source_path}</code></td>
+                      <td data-label="源目录" className="col-path"><code>{d.source_path}</code></td>
                       <td data-label="目标目录" className="col-path">
                         {d.target_root_path ? (
                           <div className="tag-group">
@@ -357,7 +357,7 @@ export default function WatchOrganize() {
             </select>
             {pendingCount > 0 && (
               <button type="button" className="primary" onClick={executeAllPending}>
-                执行全部待处理 ({pendingCount})
+                全部执行 ({pendingCount})
               </button>
             )}
           </div>
@@ -394,7 +394,7 @@ export default function WatchOrganize() {
                         <div className="table-actions">
                           {t.status === 'needs_confirm' && (
                             <button type="button" onClick={() => { setConfirmTask(t); setConfirmTitle(t.parsed_title); setConfirmYear(t.parsed_year ? String(t.parsed_year) : ''); setConfirmType(t.parsed_type === 'Episode' ? 'Episode' : 'Movie') }}>
-                              指定条目
+                              手动确认
                             </button>
                           )}
                           {(t.status === 'pending' || t.status === 'failed') && (
@@ -439,7 +439,7 @@ export default function WatchOrganize() {
           </label>
 
           <label>
-            监控源路径
+            源目录
             <div className="input-action-row">
               <input
                 value={sourcePath}
@@ -452,7 +452,7 @@ export default function WatchOrganize() {
           </label>
 
           <label>
-            输出目录
+            目标目录
             <div className="input-action-row">
               <input
                 value={targetRoot}
@@ -509,7 +509,7 @@ export default function WatchOrganize() {
 
           <div className="modal-footer">
             <button type="button" onClick={() => setModalOpen(false)}>取消</button>
-            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中...">
+            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中…">
               保存
             </LoadingButton>
           </div>
@@ -531,7 +531,7 @@ export default function WatchOrganize() {
             <form onSubmit={submitConfirm} className="config-fields" style={{ gap: 14 }}>
               <div>
                 <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
-                  片源类型
+                  类型
                 </span>
                 <SegmentedControl
                   variant="radio"
@@ -542,7 +542,7 @@ export default function WatchOrganize() {
                   ]}
                   value={confirmType}
                   onChange={setConfirmType}
-                  ariaLabel="片源类型"
+                  ariaLabel="类型"
                 />
               </div>
 
@@ -560,7 +560,7 @@ export default function WatchOrganize() {
               <div className="modal-footer">
                 <button type="button" onClick={() => setConfirmTask(null)}>取消</button>
                 <button type="submit" className="primary" disabled={confirmSaving}>
-                  {confirmSaving ? '确认中...' : '确认'}
+                  {confirmSaving ? '确认中…' : '确认'}
                 </button>
               </div>
             </form>
@@ -572,7 +572,7 @@ export default function WatchOrganize() {
         open={pickerTarget !== null}
         initialPath={pickerTarget === 'source' ? sourcePath : targetRoot}
         mode="system"
-        title={pickerTarget === 'source' ? '选择监控源目录' : '选择整理目标根目录'}
+        title={pickerTarget === 'source' ? '选择源目录' : '选择目标目录'}
         onSelect={(dir) => {
           if (pickerTarget === 'source') setSourcePath(dir)
           else if (pickerTarget === 'target') setTargetRoot(dir)

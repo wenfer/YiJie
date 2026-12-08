@@ -89,7 +89,7 @@ function CastAvatar({ person }: { person: PersonCredit }) {
 export default function DiscoverDetailModal({
   target,
   canAccessLibraries,
-  inLibraryBadgeText = '已在库中',
+  inLibraryBadgeText = '已入库',
   allowDismiss = true,
   intent,
   defaultAutonomyMode = 'auto',
@@ -289,7 +289,7 @@ export default function DiscoverDetailModal({
           </div>
         ) : err ? (
           <EmptyState
-            title="暂时无法加载详情"
+            title="详情加载失败"
             description={err}
             actions={
               target ? (
@@ -301,7 +301,7 @@ export default function DiscoverDetailModal({
           />
         ) : detail ? (
           <>
-            <div className={`discover-detail-hero${heroBgUrl ? ' has-bg' : ''}`}>
+            <div className={`discover-detail-hero cinema-detail-hero-sheet${heroBgUrl ? ' has-bg' : ''}`}>
               {heroBgUrl && (
                 <div className="discover-detail-hero-bg" aria-hidden="true">
                   <div
@@ -317,6 +317,9 @@ export default function DiscoverDetailModal({
                   <img
                     src={detail.poster_url}
                     alt={detail.title}
+                    width={160}
+                    height={240}
+                    decoding="async"
                     className="discover-detail-poster"
                     onError={() => setPosterFailed(true)}
                   />
@@ -328,39 +331,16 @@ export default function DiscoverDetailModal({
                 )}
 
                 <div className="discover-detail-meta">
-                  <div className="media-meta-strip">
-                    <span className="tag">{detail.media_type === 'tv' ? '剧集' : '电影'}</span>
+                  <div className="cinema-detail-meta-strip">
+                    <span className="cinema-source-filament is-inline">
+                      {detail.media_type === 'tv' ? '剧集' : '电影'}
+                    </span>
                     {detail.year ? <span>{detail.year}</span> : null}
-                    {detail.release_date ? (
-                      <>
-                        <span className="media-meta-dot">·</span>
-                        <span>{detail.release_date}</span>
-                      </>
-                    ) : null}
-                    {detail.runtime_minutes ? (
-                      <>
-                        <span className="media-meta-dot">·</span>
-                        <span>{detail.runtime_minutes} 分钟</span>
-                      </>
-                    ) : null}
-                    {detail.seasons_count ? (
-                      <>
-                        <span className="media-meta-dot">·</span>
-                        <span>共 {detail.seasons_count} 季</span>
-                      </>
-                    ) : null}
-                    {detail.episodes_count ? (
-                      <>
-                        <span className="media-meta-dot">·</span>
-                        <span>{detail.episodes_count} 集</span>
-                      </>
-                    ) : null}
-                    {detail.official_rating ? (
-                      <>
-                        <span className="media-meta-dot">·</span>
-                        <span>{detail.official_rating}</span>
-                      </>
-                    ) : null}
+                    {detail.release_date ? <span>{detail.release_date}</span> : null}
+                    {detail.runtime_minutes ? <span>{detail.runtime_minutes} 分钟</span> : null}
+                    {detail.seasons_count ? <span>共 {detail.seasons_count} 季</span> : null}
+                    {detail.episodes_count ? <span>{detail.episodes_count} 集</span> : null}
+                    {detail.official_rating ? <span>{detail.official_rating}</span> : null}
                     {intent ? (
                       <>
                         <span className={intentStateTagClass(intent.state)}>
@@ -368,7 +348,7 @@ export default function DiscoverDetailModal({
                         </span>
                         {(intent.total_episodes ?? 0) > 0 && (
                           <span className="tag ok">
-                            已就绪 {intent.fulfilled_episodes ?? 0}/{intent.total_episodes} 集
+                            已入库 {intent.fulfilled_episodes ?? 0}/{intent.total_episodes} 集
                           </span>
                         )}
                       </>
@@ -380,16 +360,18 @@ export default function DiscoverDetailModal({
                   {(tmdbRating > 0 || doubanRating > 0 || reasonText) && (
                     <div className="tag-group">
                       {tmdbRating > 0 && (
-                        <span className="tag discover-rating-tmdb">
-                          TMDB ★ {tmdbRating.toFixed(1)}
+                        <span className="cinema-detail-rating-chip">
+                          <span>TMDB</span>
+                          <strong>{tmdbRating.toFixed(1)}</strong>
                         </span>
                       )}
                       {doubanRating > 0 && (
-                        <span className="tag ok">
-                          豆瓣 ★ {doubanRating.toFixed(1)}
+                        <span className="cinema-detail-rating-chip is-douban">
+                          <span>豆瓣</span>
+                          <strong>{doubanRating.toFixed(1)}</strong>
                         </span>
                       )}
-                      {reasonText && <span className="tag">{reasonText}</span>}
+                      {reasonText && <span className="cinema-detail-rating-chip">{reasonText}</span>}
                     </div>
                   )}
 
@@ -427,7 +409,7 @@ export default function DiscoverDetailModal({
               <h3>剧情简介</h3>
               {overview ? (
                 <>
-                  <p className={`media-detail-plot${!overviewExpanded && isLongOverview ? ' is-clamped' : ''}`}>
+                  <p className={`media-detail-plot cinema-detail-plot-copy${!overviewExpanded && isLongOverview ? ' is-clamped' : ''}`}>
                     {overview}
                   </p>
                   {isLongOverview && (
@@ -546,7 +528,7 @@ export default function DiscoverDetailModal({
                         onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
                         className="discover-intent-mode"
                       >
-                        <option value="auto">自动追更</option>
+                        <option value="auto">自动入库</option>
                         <option value="manual">手动选源</option>
                       </select>
                       <button
@@ -557,7 +539,7 @@ export default function DiscoverDetailModal({
                       >
                         <IconBookmark size={14} />
                         <span>
-                          {intentBusy ? '提交中...' : detail.media_type === 'tv' ? '追更' : '想看'}
+                          {intentBusy ? '添加中…' : detail.media_type === 'tv' ? '追更' : '想看'}
                         </span>
                       </button>
                     </div>

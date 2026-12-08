@@ -29,7 +29,7 @@ const CHANNEL_KIND_OPTIONS: ReadonlyArray<{ value: NotificationChannelKind; labe
 
 const NOTIFICATION_EVENTS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'intent.fulfilled', label: '入库完成' },
-  { key: 'intent.awaiting_confirm', label: '待人工确认' },
+  { key: 'intent.awaiting_confirm', label: '待确认' },
   { key: 'intent.failed', label: '入库失败' },
   { key: 'source.mounted', label: '新片源挂载' }
 ]
@@ -231,7 +231,7 @@ export default function SettingsPage() {
 
   const handleDeleteChannel = async (ch: NotificationChannel) => {
     const ok = await confirm({
-      title: `删除通知渠道「${ch.name}」？`,
+      title: `删除通知渠道「${ch.name}」`,
       confirmLabel: '删除渠道',
       destructive: true
     })
@@ -331,7 +331,7 @@ export default function SettingsPage() {
         a.click()
         URL.revokeObjectURL(url)
       } catch {}
-      toast.ok(`统一备份包已生成（Schema v${res.manifest?.schema_version}）`)
+      toast.ok('完整备份已生成')
       const b = await api('/api/v1/system/backups').catch(() => null)
       if (b) setBackups(b)
     } catch (e: any) { toast.err(e.message) }
@@ -349,7 +349,7 @@ export default function SettingsPage() {
       if (!rep.valid) {
         toast.err(`预检未通过：${(rep.errors || []).join('；')}`)
       } else {
-        toast.ok(`预检通过：数据库完整，Schema v${rep.manifest?.schema_version}`)
+        toast.ok('预检通过，备份文件完整')
       }
     } catch (e: any) { toast.err(e.message) }
   }
@@ -361,7 +361,7 @@ export default function SettingsPage() {
         body: JSON.stringify({ archive_base64: unifiedBase64, validate_dirs: validateDirs, refills })
       })
       setUnifiedRestoreRep(rep)
-      toast.ok(rep.message || '统一备份包已导入')
+      toast.ok(rep.message || '备份已恢复')
       load()
     } catch (e: any) { toast.err(e.message) }
   }
@@ -512,24 +512,24 @@ export default function SettingsPage() {
                 onChange={setEnableUdpDiscovery}
               />
               <SwitchCard
-                title="QuickConnect 快速连接"
+                title="QuickConnect 登录"
                 checked={enableQuickConnect}
                 onChange={setEnableQuickConnect}
               />
               <label>
-                已播完判定阈值 (%)
+                已播完判定阈值（%）
                 <input type="number" min={1} max={100} value={playedThresholdPct} onChange={(e) => setPlayedThresholdPct(e.target.value)} />
               </label>
               <label>
-                继续观看最小进度 (%)
+                继续观看最小进度（%）
                 <input type="number" min={0} max={99} value={resumeMinPct} onChange={(e) => setResumeMinPct(e.target.value)} />
               </label>
               <label>
-                直链最大缓存 TTL (秒)
+                直链缓存时长（秒）
                 <input type="number" min={30} value={directLinkTTL} onChange={(e) => setDirectLinkTTL(e.target.value)} />
               </label>
               <label>
-                插件调用超时 (秒)
+                插件调用超时（秒）
                 <input type="number" min={1} value={pluginTimeoutSec} onChange={(e) => setPluginTimeoutSec(e.target.value)} />
               </label>
               <label>
@@ -544,7 +544,7 @@ export default function SettingsPage() {
           </details>
 
           <div className="form-footer" style={{ justifyContent: 'flex-end' }}>
-            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中...">
+            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中…">
               保存设置
             </LoadingButton>
           </div>
@@ -641,7 +641,7 @@ export default function SettingsPage() {
                             type="button"
                             className="tinted"
                             loading={chBusyKey === `test:${ch.id}`}
-                            loadingText="发送中..."
+                            loadingText="发送中…"
                             onClick={() => handleTestChannel(ch)}
                           >
                             发送测试
@@ -701,13 +701,13 @@ export default function SettingsPage() {
               </div>
 
               <label>
-                目标地址 (Endpoint URL)
+                推送地址
                 <input
                   value={chEndpoint}
                   onChange={(e) => setChEndpoint(e.target.value)}
                   placeholder={
                     editingChannel
-                      ? '留空保持原有加密地址'
+                      ? '留空则保持不变'
                       : CHANNEL_KIND_OPTIONS.find((o) => o.value === chKind)?.endpointPlaceholder || 'https://...'
                   }
                   required={!editingChannel}
@@ -720,7 +720,7 @@ export default function SettingsPage() {
                   type="password"
                   value={chSecret}
                   onChange={(e) => setChSecret(e.target.value)}
-                  placeholder={editingChannel ? '留空保持原有密钥' : '可选，用于 Webhook/飞书签名'}
+                  placeholder={editingChannel ? '留空则保持不变' : '可选，用于 Webhook/飞书签名'}
                 />
               </label>
 
@@ -751,7 +751,7 @@ export default function SettingsPage() {
               <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
                 <div className="row" style={{ gap: 8 }}>
                   <button type="button" onClick={() => setChModalOpen(false)}>取消</button>
-                  <LoadingButton type="submit" className="primary" loading={chSaving} loadingText="保存中...">
+                  <LoadingButton type="submit" className="primary" loading={chSaving} loadingText="保存中…">
                     保存渠道
                   </LoadingButton>
                 </div>
@@ -767,10 +767,10 @@ export default function SettingsPage() {
           <div>
             <h2>备份与迁移</h2>
             <div className="muted" style={{ fontSize: 12 }}>
-              v2.0 配置包包含媒体库、监控整理、画质策略与虚拟挂载；通知渠道地址/密钥与插件凭据不随包导出，恢复后需重新填写。
+              包含媒体库、监控整理、画质策略与虚拟挂载；密钥与凭据不随包导出，恢复后需重新填写。
             </div>
           </div>
-          <button type="button" className="primary" onClick={exportUnifiedBackup}>导出统一备份包 (.tar.gz)</button>
+          <button type="button" className="primary" onClick={exportUnifiedBackup}>导出完整备份 (.tar.gz)</button>
         </div>
 
         <div className="config-fields">
@@ -788,7 +788,7 @@ export default function SettingsPage() {
                 onChange={(e) => setValidateDirs(e.target.checked)}
                 style={{ width: 'auto', minHeight: 'auto' }}
               />
-              导入前校验目录路径存在
+              校验目录是否存在
             </label>
           </div>
 
@@ -822,7 +822,7 @@ export default function SettingsPage() {
           <div className="config-fields" style={{ marginTop: 14, gap: 16 }}>
             <section className="config-group">
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <h3 className="config-group-title">纯 JSON 配置包迁移</h3>
+                <h3 className="config-group-title">仅配置迁移（JSON）</h3>
                 <button type="button" onClick={exportConfigBundle}>导出配置包 (JSON)</button>
               </div>
               <div className="config-fields">
@@ -830,7 +830,7 @@ export default function SettingsPage() {
                   rows={4}
                   value={bundleText}
                   onChange={(e) => setBundleText(e.target.value)}
-                  placeholder="粘贴或通过上方文件框选择 yijie-config-bundle.json..."
+                  placeholder="粘贴或上传配置文件内容"
                   style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
                 />
                 <div className="row">
@@ -852,7 +852,7 @@ export default function SettingsPage() {
 
                 {pendingCreds.length > 0 && (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>可选覆盖凭据：</div>
+                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>补充凭据（可选）</div>
                     <div className="form-grid">
                       {pendingCreds.map((pc: any) => (
                         <label key={pc.key}>
@@ -861,7 +861,7 @@ export default function SettingsPage() {
                             type="password"
                             value={refills[pc.key] || ''}
                             onChange={(e) => setRefills({ ...refills, [pc.key]: e.target.value })}
-                            placeholder={pc.hint || '未随备份导出，留空将不配置'}
+                            placeholder={pc.hint || '留空则不填写'}
                           />
                         </label>
                       ))}
@@ -874,7 +874,7 @@ export default function SettingsPage() {
                     导入完成：媒体库 {importRep.libraries_applied}｜监控 {importRep.watch_dirs_applied}
                     {typeof importRep.quality_profiles_applied === 'number' ? `｜画质策略 ${importRep.quality_profiles_applied}` : ''}
                     {typeof importRep.virtual_mounts_applied === 'number' ? `｜虚拟挂载 ${importRep.virtual_mounts_applied}` : ''}
-                    ｜覆盖凭据 {importRep.refilled_count ?? 0}
+                    ｜补充凭据 {importRep.refilled_count ?? 0}
                   </div>
                 )}
               </div>
@@ -909,7 +909,7 @@ export default function SettingsPage() {
                           <td data-label="修改时间" className="col-nowrap">{b.modified_at}</td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
-                              <button type="button" onClick={() => verifyRestoreBackup(b.name)}>标记重启恢复</button>
+                              <button type="button" onClick={() => verifyRestoreBackup(b.name)}>重启时恢复</button>
                             </div>
                           </td>
                         </tr>

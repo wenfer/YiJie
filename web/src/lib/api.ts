@@ -666,3 +666,42 @@ export async function listCinemaLiveChannels(
     groups: Array.isArray(res?.groups) ? res.groups : []
   }
 }
+
+/* ============================================================
+ * Cinema Home Spotlight & Continue Watching
+ * ============================================================ */
+
+export interface CinemaSpotlightItem {
+  id: string
+  work_id?: string
+  library_id?: string
+  title: string
+  type: string
+  year?: number
+  overview?: string
+  community_rating?: number
+  genres?: string[]
+  series_id?: string
+  series_name?: string
+  season_number?: number
+  episode_number?: number
+  runtime_ticks?: number
+  position_ticks?: number
+  progress_pct?: number
+  has_poster?: boolean
+  has_backdrop?: boolean
+  source_summary?: string
+}
+
+export interface CinemaResumeResponse {
+  spotlight: CinemaSpotlightItem[]
+  resume: CinemaSpotlightItem[]
+}
+
+export async function getCinemaResume(signal?: AbortSignal): Promise<CinemaResumeResponse> {
+  const res = await api<CinemaResumeResponse>('/api/v1/cinema/resume', { signal })
+  return {
+    spotlight: Array.isArray(res?.spotlight) ? res.spotlight : [],
+    resume: Array.isArray(res?.resume) ? res.resume : []
+  }
+}
