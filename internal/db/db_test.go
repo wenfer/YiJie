@@ -146,3 +146,38 @@ func TestScheduleAndApplyPendingRestoreOnStartup(t *testing.T) {
 		t.Fatalf("expected pending restore marker removed, stat err=%v", err)
 	}
 }
+
+func TestMigration011DiscoverSchemaAndIndexes(t *testing.T) {
+	tmp := t.TempDir()
+	d, err := Open(filepath.Join(tmp, "yijie.db"))
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	ver, err := CurrentSchemaVersion(context.Background(), d.DB)
+	if err != nil || ver < 11 {
+		t.Fatalf("expected schema version >= 11, got %d err=%v", ver, err)
+	}
+
+	for _, tbl := range []string{"discover_user_feedback", "discover_cache", "discover_id_map", "discover_favorites"} {
+		var name string
+		if err := d.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, tbl).Scan(&name); err != nil {
+			t.Fatalf("expected table %s to exist: %v", tbl, err)
+		}
+	}
+	for _, idx := range []string{
+		"idx_media_items_tmdb_id",
+		"idx_media_items_douban_id",
+		"idx_media_items_imdb_id",
+		"idx_user_item_data_user_updated",
+		"idx_discover_feedback_user_action",
+		"idx_discover_cache_expires",
+		"idx_discover_favorites_user_created",
+	} {
+		var name string
+		if err := d.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&name); err != nil {
+			t.Fatalf("expected index %s to exist: %v", idx, err)
+		}
+	}
+}

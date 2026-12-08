@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/exec"
@@ -54,7 +55,8 @@ type SessionRequest struct {
 	CapHeight           int    // non-upscaling max height when source dimensions are unknown
 	VideoBitrate        int64  // resolved target video bps
 	AudioBitrate        int64  // resolved target audio bps
-	StartTicks          int64  // Jellyfin ticks (10,000,000 ticks/sec)
+	StartTicks            int64  // Jellyfin ticks (10,000,000 ticks/sec)
+	AudioStreamIndex      *int   // explicit container audio stream index (nil = default 0:a:0?)
 	SubtitleFile          string // external text subtitle path for burn-in (D25)
 	SubtitleStreamIndex   int    // embedded subtitle stream index (<0 if none)
 	SubtitleRelativeIndex int    // 0-based subtitle-relative index for ffmpeg subtitles=:si= (-1 if unset)
@@ -96,6 +98,7 @@ type SessionInfo struct {
 
 type activeSession struct {
 	info                SessionInfo
+	audioStreamIndex    int
 	subtitleFile        string
 	subtitleStreamIndex int
 	subtitleCodec       string
@@ -176,6 +179,26 @@ func (m *Manager) ListActive() []SessionInfo {
 	return out
 }
 
+// ActiveFFmpegPIDs returns PIDs of currently running FFmpeg transcode processes.
+func (m *Manager) ActiveFFmpegPIDs() []int {
+	m.mu.Lock()
+	sessions := make([]*activeSession, 0, len(m.sessions))
+	for _, s := range m.sessions {
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+
+	var pids []int
+	for _, s := range sessions {
+		s.mu.Lock()
+		if s.info.Status == "running" && s.pid > 0 {
+			pids = append(pids, s.pid)
+		}
+		s.mu.Unlock()
+	}
+	return pids
+}
+
 // StartOrReuse starts (or reuses/seeks) an on-demand HLS transcoding session with concurrency cap, low-disk guard, and hardware->software fallback.
 func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (SessionInfo, error) {
 	c := m.cfg.Get()
@@ -220,6 +243,11 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		}
 	}
 
+	wantAudioIdx := -1
+	if req.AudioStreamIndex != nil && *req.AudioStreamIndex >= 0 {
+		wantAudioIdx = *req.AudioStreamIndex
+	}
+
 	// Reuse matching active session or stop superseded session on Seek / ABR variant switch.
 	m.mu.Lock()
 	for id, s := range m.sessions {
@@ -231,6 +259,7 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 			s.info.Bitrate == req.MaxBitrate &&
 			s.info.TargetWidth == req.TargetWidth &&
 			s.info.TargetHeight == req.TargetHeight &&
+			s.audioStreamIndex == wantAudioIdx &&
 			s.info.SubtitleMethod == req.SubtitleMethod &&
 			s.subtitleFile == req.SubtitleFile &&
 			s.subtitleStreamIndex == req.SubtitleStreamIndex &&
@@ -400,7 +429,13 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		return nil, err
 	}
 
+	audioIdx := -1
+	if req.AudioStreamIndex != nil && *req.AudioStreamIndex >= 0 {
+		audioIdx = *req.AudioStreamIndex
+	}
+
 	as := &activeSession{
+		audioStreamIndex:    audioIdx,
 		subtitleFile:        req.SubtitleFile,
 		subtitleStreamIndex: req.SubtitleStreamIndex,
 		subtitleCodec:       req.SubtitleCodec,
@@ -987,6 +1022,11 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	} else if req.CapWidth > 0 && req.CapHeight > 0 && (req.SourceWidth <= 0 || req.SourceHeight <= 0) {
 		scaleExpr = fmt.Sprintf("scale='min(iw,%d)':'min(ih,%d)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=bilinear", req.CapWidth, req.CapHeight)
 	}
+	audioMap := "0:a:0?"
+	if req.AudioStreamIndex != nil && *req.AudioStreamIndex >= 0 {
+		audioMap = fmt.Sprintf("0:%d?", *req.AudioStreamIndex)
+	}
+
 	if burnInBitmap {
 		prefix := ""
 		if dynRange != "" {
@@ -1001,7 +1041,7 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		} else if stage == "rkmpp" || stage == "rkmpp_upload" {
 			filterGraph = fmt.Sprintf("[0:v:0][0:%d]overlay,%sformat=nv12[v]", req.SubtitleStreamIndex, prefix)
 		}
-		args = append(args, "-filter_complex", filterGraph, "-map", "[v]", "-map", "0:a:0?")
+		args = append(args, "-filter_complex", filterGraph, "-map", "[v]", "-map", audioMap)
 	} else {
 		switch stage {
 		case "vaapi":
@@ -1057,7 +1097,7 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		if len(vfParts) > 0 {
 			args = append(args, "-vf", strings.Join(vfParts, ","))
 		}
-		args = append(args, "-map", "0:v:0", "-map", "0:a:0?")
+		args = append(args, "-map", "0:v:0", "-map", audioMap)
 	}
 
 	preset := strings.ToLower(strings.TrimSpace(c.TranscodePreset))
@@ -1169,6 +1209,58 @@ func cpuToneMapFilter() string {
 func isBitmapSubtitleCodec(codec string) bool {
 	c := strings.ToLower(strings.TrimSpace(codec))
 	return c == "pgssub" || c == "hdmv_pgs_subtitle" || c == "dvd_subtitle" || c == "dvdsub" || c == "dvbsub" || c == "dvb_subtitle"
+}
+
+// ExtractEmbeddedSubtitleVTT extracts a text-based embedded subtitle stream into WebVTT without transcoding video.
+func ExtractEmbeddedSubtitleVTT(ctx context.Context, ffBin, inputPath string, streamIndex int) ([]byte, error) {
+	if streamIndex < 0 || strings.TrimSpace(inputPath) == "" {
+		return nil, errors.New("invalid embedded subtitle stream parameters")
+	}
+	if strings.TrimSpace(ffBin) == "" {
+		ffBin = "ffmpeg"
+	}
+	binPath, err := exec.LookPath(ffBin)
+	if err != nil {
+		return nil, ErrFFmpegUnavailable
+	}
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	args := []string{"-v", "error"}
+	lowerPath := strings.ToLower(strings.TrimSpace(inputPath))
+	if strings.HasPrefix(lowerPath, "http://") || strings.HasPrefix(lowerPath, "https://") {
+		args = append(args, "-rw_timeout", "6000000")
+	}
+	args = append(args,
+		"-i", inputPath,
+		"-map", fmt.Sprintf("0:%d", streamIndex),
+		"-c:s", "webvtt",
+		"-f", "webvtt",
+		"pipe:1",
+	)
+	cmd := exec.CommandContext(cctx, binPath, args...)
+	var stderr bytes.Buffer
+	cmd.Stderr = &limitedWriter{buf: &stderr, maxBytes: 8 * 1024}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	const maxSubtitleBytes = 10 << 20
+	data, readErr := io.ReadAll(io.LimitReader(stdout, maxSubtitleBytes+1))
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return nil, readErr
+	}
+	if len(data) > maxSubtitleBytes {
+		return nil, errors.New("subtitle stream exceeds 10 MiB limit")
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("extract subtitle vtt failed: %v (%s)", waitErr, clipMsg(stderr.String()))
+	}
+	return data, nil
 }
 
 var ffmpegFilterEscaper = strings.NewReplacer(

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"yijie/internal/config"
@@ -33,6 +34,12 @@ type DoubanProvider struct {
 	limiter    *rateLimiter
 	baseURL    string
 	suggestURL string
+
+	cbMu       sync.Mutex
+	cbUntil    time.Time
+	cbReason   string
+	cbCooldown time.Duration
+	nowFn      func() time.Time
 }
 
 func NewDoubanProvider(cfg *config.Manager, client *http.Client) *DoubanProvider {
@@ -46,6 +53,8 @@ func NewDoubanProvider(cfg *config.Manager, client *http.Client) *DoubanProvider
 		limiter:    newRateLimiter(1200 * time.Millisecond),
 		baseURL:    defaultDoubanBaseURL,
 		suggestURL: defaultDoubanSuggestURL,
+		cbCooldown: 15 * time.Minute,
+		nowFn:      time.Now,
 	}
 	if client == nil {
 		client = NewProxyHTTPClient(20*time.Second, func() string { return p.readCfg().ScrapeProxyURL })

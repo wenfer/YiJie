@@ -172,6 +172,34 @@ func (s *Service) WithSleep(fn func(context.Context, time.Duration) error) { s.s
 func (s *Service) IsAutoScrapeStopped() bool                              { return s.autoStop.Load() }
 func (s *Service) ResumeAutoScrape()                                      { s.autoStop.Store(false) }
 
+// TMDBProvider returns the shared TMDBProvider instance managed by this scraper service (if registered).
+func (s *Service) TMDBProvider() *TMDBProvider {
+	if s == nil {
+		return nil
+	}
+	if p, ok := s.providers["tmdb"].(*TMDBProvider); ok {
+		return p
+	}
+	if p, ok := s.provider.(*TMDBProvider); ok {
+		return p
+	}
+	return nil
+}
+
+// DoubanProvider returns the shared DoubanProvider instance managed by this scraper service (if registered).
+func (s *Service) DoubanProvider() *DoubanProvider {
+	if s == nil {
+		return nil
+	}
+	if p, ok := s.providers["douban"].(*DoubanProvider); ok {
+		return p
+	}
+	if p, ok := s.provider.(*DoubanProvider); ok {
+		return p
+	}
+	return nil
+}
+
 func (s *Service) resolveProviders(requested string, manualAll bool) []Provider {
 	if s.customProvider && s.provider != nil {
 		return []Provider{s.provider}
@@ -1094,6 +1122,17 @@ func NewTMDBProvider(cfg *config.Manager, client *http.Client) *TMDBProvider {
 	return p
 }
 
+func NewTMDBProviderWithEndpoints(cfg *config.Manager, client *http.Client, baseURL, imgBase string) *TMDBProvider {
+	p := NewTMDBProvider(cfg, client)
+	if strings.TrimSpace(baseURL) != "" {
+		p.baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	}
+	if strings.TrimSpace(imgBase) != "" {
+		p.imgBase = strings.TrimRight(strings.TrimSpace(imgBase), "/")
+	}
+	return p
+}
+
 func (p *TMDBProvider) Name() string { return "tmdb" }
 
 func (p *TMDBProvider) readCfg() config.Config {
@@ -1122,6 +1161,40 @@ func (p *TMDBProvider) effectiveImgBase() string {
 		return custom
 	}
 	return p.imgBase
+}
+
+// EffectiveImgBaseRoot returns the TMDB image base URL with any trailing size segment (/w500, /original, etc.) stripped.
+func (p *TMDBProvider) EffectiveImgBaseRoot() string {
+	return StripTMDBImageSizeSuffix(p.effectiveImgBase())
+}
+
+// StripTMDBImageSizeSuffix removes a trailing /w<digits> or /original segment from a TMDB image base URL.
+func StripTMDBImageSizeSuffix(base string) string {
+	b := strings.TrimRight(strings.TrimSpace(base), "/")
+	if b == "" {
+		return "https://image.tmdb.org/t/p"
+	}
+	idx := strings.LastIndex(b, "/")
+	if idx <= 0 {
+		return b
+	}
+	last := b[idx+1:]
+	if strings.EqualFold(last, "original") {
+		return b[:idx]
+	}
+	if len(last) >= 2 && (last[0] == 'w' || last[0] == 'W') {
+		allDigits := true
+		for i := 1; i < len(last); i++ {
+			if last[i] < '0' || last[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			return b[:idx]
+		}
+	}
+	return b
 }
 
 // TestProvider executes a live search against the requested provider using a config snapshot (without mutating persisted config).

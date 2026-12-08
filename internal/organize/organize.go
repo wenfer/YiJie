@@ -21,6 +21,7 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/crypto"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/mediautil"
 	"yijie/internal/telemetry"
@@ -103,6 +104,8 @@ type Service struct {
 	cfg        *config.Manager
 	libSvc     *library.Service
 	events     *telemetry.EventStore
+	workGraph  *kernel.WorkGraph
+	eventBus   *kernel.EventBus
 	now        func() time.Time
 	freeFn     func(path string) (uint64, error)
 	onNewItems func(ctx context.Context, itemIDs []string)
@@ -126,6 +129,27 @@ func (s *Service) WithClock(fn func() time.Time)               { s.now = fn }
 func (s *Service) WithFreeSpaceFn(fn func(string) (uint64, error)) { s.freeFn = fn }
 func (s *Service) SetOnNewItems(fn func(ctx context.Context, itemIDs []string)) {
 	s.onNewItems = fn
+}
+
+// SetWorkGraph attaches the canonical WorkGraph for local organize intake mounting.
+func (s *Service) SetWorkGraph(wg *kernel.WorkGraph) {
+	s.mu.Lock()
+	s.workGraph = wg
+	s.mu.Unlock()
+}
+
+// SetEventBus attaches the kernel EventBus for TopicSourceMounted emissions on organize completion.
+func (s *Service) SetEventBus(bus *kernel.EventBus) {
+	s.mu.Lock()
+	s.eventBus = bus
+	s.mu.Unlock()
+}
+
+func (s *Service) kernelDeps() (*kernel.WorkGraph, *kernel.EventBus) {
+	s.mu.Lock()
+	wg, bus := s.workGraph, s.eventBus
+	s.mu.Unlock()
+	return wg, bus
 }
 
 func (s *Service) CreateWatchDir(ctx context.Context, wd WatchDir) (*WatchDir, error) {
@@ -642,7 +666,131 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 			s.onNewItems(ctx, sum.NewItemIDs)
 		}
 	}
+	s.syncOrganizedTargetToWorkGraph(ctx, t, targetLibID, targetRoot, tgtInfo)
 	return s.GetTask(ctx, taskID)
+}
+
+func (s *Service) syncOrganizedTargetToWorkGraph(ctx context.Context, t *OrganizeTask, targetLibID, targetRoot string, tgtInfo os.FileInfo) {
+	wg, bus := s.kernelDeps()
+	if wg == nil && bus == nil {
+		return
+	}
+
+	var existingSrcID, existingItemID, existingWorkID string
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT id, COALESCE(item_id,''), COALESCE(work_id,'') FROM media_sources WHERE file_path = ? AND missing = 0 LIMIT 1`,
+		t.TargetPath,
+	).Scan(&existingSrcID, &existingItemID, &existingWorkID)
+
+	if existingWorkID != "" {
+		// Already linked in WorkGraph (e.g. by libSvc.ScanLibrary).
+		return
+	}
+
+	if wg == nil {
+		if bus != nil && existingSrcID != "" {
+			bus.Publish(kernel.TopicSourceMounted, kernel.SourceMountedEvent{
+				SourceID:   existingSrcID,
+				WorkID:     existingWorkID,
+				ProviderID: "local",
+				SourceKind: kernel.SourceKindLocal,
+				ItemID:     existingItemID,
+				LibraryID:  targetLibID,
+				Priority:   120,
+			})
+		}
+		return
+	}
+
+	parsed := mediautil.ParseFilename(t.TargetPath)
+	title := strings.TrimSpace(parsed.Title)
+	if title == "" {
+		title = strings.TrimSpace(t.ParsedTitle)
+	}
+	if title == "" {
+		title = strings.TrimSuffix(filepath.Base(t.TargetPath), filepath.Ext(t.TargetPath))
+	}
+	year := parsed.Year
+	if year == 0 {
+		year = t.ParsedYear
+	}
+
+	var (
+		workKind     = kernel.WorkKindMovie
+		parentWorkID string
+		seasonNum    int
+		episodeNum   int
+	)
+	if strings.EqualFold(t.ParsedType, "Episode") || strings.EqualFold(parsed.Type, "Episode") {
+		workKind = kernel.WorkKindEpisode
+		seasonNum = parsed.Season
+		if seasonNum == 0 {
+			seasonNum = t.ParsedSeason
+		}
+		episodeNum = parsed.Episode
+		if episodeNum == 0 {
+			episodeNum = t.ParsedEpisode
+		}
+		if parent, pErr := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+			Kind: kernel.WorkKindSeries,
+			CanonicalKeys: kernel.CanonicalKeys{
+				TMDB:     parsed.TMDBID,
+				IMDB:     parsed.IMDBID,
+				LocalKey: "local:series:" + strings.ToLower(title),
+			},
+			Title: title,
+			Year:  year,
+		}); pErr == nil {
+			parentWorkID = parent.ID
+		}
+	}
+
+	keys := kernel.CanonicalKeys{
+		TMDB:     parsed.TMDBID,
+		IMDB:     parsed.IMDBID,
+		LocalKey: "local:" + t.TargetPath,
+	}
+	work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+		Kind:          workKind,
+		ParentWorkID:  parentWorkID,
+		CanonicalKeys: keys,
+		Title:         title,
+		Year:          year,
+		SeasonNumber:  seasonNum,
+		EpisodeNumber: episodeNum,
+	})
+	if err != nil {
+		return
+	}
+
+	var sizeBytes int64
+	if tgtInfo != nil {
+		sizeBytes = tgtInfo.Size()
+	}
+	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(t.TargetPath)), ".")
+	_, err = wg.MountSource(ctx, kernel.MountSourceInput{
+		ID:         existingSrcID,
+		WorkID:     work.ID,
+		LibraryID:  targetLibID,
+		ProviderID: "local",
+		SourceKind: kernel.SourceKindLocal,
+		RemoteRef:  t.TargetPath,
+		RootPath:   targetRoot,
+		FilePath:   t.TargetPath,
+		TechProfile: kernel.TechProfile{
+			Container: ext,
+			SizeBytes: sizeBytes,
+		},
+		Priority:    120,
+		HealthState: kernel.HealthHealthy,
+	})
+	if err != nil {
+		return
+	}
+	if existingItemID != "" {
+		_, _ = s.db.ExecContext(ctx, `UPDATE media_items SET work_id = ?, updated_at = ? WHERE id = ?`,
+			work.ID, s.now().UTC().Format(time.RFC3339Nano), existingItemID)
+	}
 }
 
 // RollbackTask safely reverts a single completed organize task (FR-06 / DEC-01).
@@ -766,6 +914,12 @@ func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTas
 	if s.libSvc != nil && targetLibID != "" {
 		if sum, sErr := s.libSvc.ScanLibrary(ctx, targetLibID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
 			s.onNewItems(ctx, sum.NewItemIDs)
+		}
+	}
+	if wg, _ := s.kernelDeps(); wg != nil {
+		var srcID string
+		if err := s.db.QueryRowContext(ctx, `SELECT id FROM media_sources WHERE file_path = ? AND missing = 0 LIMIT 1`, t.TargetPath).Scan(&srcID); err == nil && srcID != "" {
+			_ = wg.UnmountSource(ctx, srcID, false)
 		}
 	}
 	return s.GetTask(ctx, taskID)

@@ -1,0 +1,922 @@
+package kernel
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// IntentType differentiates one-time acquisition wants from ongoing series subscriptions.
+type IntentType string
+
+const (
+	IntentWant      IntentType = "want"
+	IntentSubscribe IntentType = "subscribe"
+)
+
+// AutonomyMode controls whether high-confidence candidates auto-transfer or pause for approval.
+type AutonomyMode string
+
+const (
+	AutonomyAuto   AutonomyMode = "auto"
+	AutonomyManual AutonomyMode = "manual"
+)
+
+// IntentState represents the declarative lifecycle state of a WorkIntent.
+type IntentState string
+
+const (
+	IntentStateWanted          IntentState = "wanted"
+	IntentStateResolving       IntentState = "resolving"
+	IntentStateAwaitingConfirm IntentState = "awaiting_confirm"
+	IntentStateAcquiring       IntentState = "acquiring"
+	IntentStateFulfilled       IntentState = "fulfilled"
+	IntentStateFailed          IntentState = "failed"
+)
+
+// AcquisitionState tracks an individual transfer execution task.
+type AcquisitionState string
+
+const (
+	AcqStatePending   AcquisitionState = "pending"
+	AcqStateRunning   AcquisitionState = "running"
+	AcqStateCompleted AcquisitionState = "completed"
+	AcqStateFailed    AcquisitionState = "failed"
+	AcqStateCancelled AcquisitionState = "cancelled"
+)
+
+// ErrRateLimited indicates a provider budget cooldown prevented immediate upstream execution.
+var ErrRateLimited = errors.New("kernel: provider rate limited")
+
+// WorkIntent stores a user's declarative desired state for a canonical Work.
+type WorkIntent struct {
+	ID                string            `json:"id"`
+	UserID            string            `json:"user_id"`
+	WorkID            string            `json:"work_id"`
+	IntentType        IntentType        `json:"intent_type"`
+	AutonomyMode      AutonomyMode      `json:"autonomy_mode"`
+	QualityProfileID  string            `json:"quality_profile_id"`
+	TargetProviderID  string            `json:"target_provider_id,omitempty"`
+	TargetLibraryID   string            `json:"target_library_id,omitempty"`
+	TargetSeason      int               `json:"target_season,omitempty"`
+	TargetEpisodes    []int             `json:"target_episodes,omitempty"`
+	FulfilledEpisodes int               `json:"fulfilled_episodes,omitempty"`
+	TotalEpisodes     int               `json:"total_episodes,omitempty"`
+	State             IntentState       `json:"state"`
+	LastReason        string            `json:"last_reason,omitempty"`
+	Candidates        []ScoredCandidate `json:"candidates,omitempty"`
+	CreatedAt         string            `json:"created_at"`
+	UpdatedAt         string            `json:"updated_at"`
+}
+
+// AcquisitionTask records a single transfer attempt spawned by a WorkIntent.
+type AcquisitionTask struct {
+	ID               string           `json:"id"`
+	IntentID         string           `json:"intent_id"`
+	WorkID           string           `json:"work_id"`
+	ResolverPluginID string           `json:"resolver_plugin_id,omitempty"`
+	TransferPluginID string           `json:"transfer_plugin_id,omitempty"`
+	ExternalTaskID   string           `json:"external_task_id,omitempty"`
+	Candidate        Candidate        `json:"candidate"`
+	TargetProviderID string           `json:"target_provider_id,omitempty"`
+	State            AcquisitionState `json:"state"`
+	ProgressPct      int              `json:"progress_pct"`
+	BoundSourceID    string           `json:"bound_source_id,omitempty"`
+	ErrorDetail      string           `json:"error_detail,omitempty"`
+	CreatedAt        string           `json:"created_at"`
+	UpdatedAt        string           `json:"updated_at"`
+}
+
+// ResolveRequest passes canonical Work identity and quality preferences to a CandidateResolver.
+type ResolveRequest struct {
+	Work          Work
+	SeasonNumber  int
+	EpisodeNumber int
+	Quality       QualityProfile
+}
+
+// CandidateResolver decouples the kernel Reconciler from external resolver plugin implementations.
+type CandidateResolver interface {
+	ResolveCandidates(ctx context.Context, req ResolveRequest) ([]Candidate, error)
+}
+
+// TransferSubmitRequest requests a TransferSubmitter to acquire a selected candidate for WorkID.
+type TransferSubmitRequest struct {
+	IntentID         string
+	WorkID           string
+	Candidate        Candidate
+	TargetProviderID string
+	TargetLibraryID  string
+}
+
+// TransferMountedAsset describes the resulting storage location produced by a completed transfer.
+type TransferMountedAsset struct {
+	ProviderID  string
+	SourceKind  SourceKind
+	RemoteRef   string
+	FilePath    string
+	RootPath    string
+	StrmTarget  string
+	TechProfile TechProfile
+	Priority    int
+}
+
+// TransferSubmitResult is returned by TransferSubmitter.SubmitTransfer.
+type TransferSubmitResult struct {
+	TransferPluginID string
+	ExternalTaskID   string
+	TargetProviderID string
+	ImmediateSource  *TransferMountedAsset
+}
+
+// TransferStatusResult is returned by TransferSubmitter.GetTransferStatus.
+type TransferStatusResult struct {
+	State        AcquisitionState
+	ProgressPct  int
+	ErrorDetail  string
+	MountedAsset *TransferMountedAsset
+}
+
+// TransferSubmitter decouples the kernel Reconciler from external transfer/download plugins.
+type TransferSubmitter interface {
+	SubmitTransfer(ctx context.Context, req TransferSubmitRequest) (*TransferSubmitResult, error)
+	GetTransferStatus(ctx context.Context, transferPluginID, externalTaskID string) (*TransferStatusResult, error)
+	CancelTransfer(ctx context.Context, transferPluginID, externalTaskID string) error
+}
+
+// CreateIntentInput specifies desired state parameters for CreateIntent.
+type CreateIntentInput struct {
+	UserID           string
+	WorkID           string
+	IntentType       IntentType
+	AutonomyMode     AutonomyMode
+	QualityProfileID string
+	TargetProviderID string
+	TargetLibraryID  string
+	TargetSeason     int
+	TargetEpisodes   []int
+	TotalEpisodes    int
+}
+
+// ListIntentsFilter filters WorkIntent queries.
+type ListIntentsFilter struct {
+	UserID string
+	WorkID string
+	State  IntentState
+	Limit  int
+	Offset int
+}
+
+// ReconcileResult summarizes the outcome of a ReconcileIntent pass.
+type ReconcileResult struct {
+	Intent     *WorkIntent      `json:"intent"`
+	Task       *AcquisitionTask `json:"task,omitempty"`
+	Source     *MediaSource     `json:"source,omitempty"`
+	Candidates []ScoredCandidate `json:"candidates,omitempty"`
+}
+
+// ReconcilerConfig supplies optional pluggable adapters to the Reconciler.
+type ReconcilerConfig struct {
+	Resolver CandidateResolver
+	Transfer TransferSubmitter
+	Budget   *RateBudget
+}
+
+// Reconciler drives declarative WorkIntent transitions using pluggable resolver and transfer adapters.
+type Reconciler struct {
+	db       *sql.DB
+	graph    *WorkGraph
+	bus      *EventBus
+	resolver CandidateResolver
+	transfer TransferSubmitter
+	budget   *RateBudget
+	nowFn    func() time.Time
+}
+
+// NewReconciler creates a declarative intent Reconciler.
+func NewReconciler(db *sql.DB, graph *WorkGraph, bus *EventBus, cfg ReconcilerConfig) *Reconciler {
+	return &Reconciler{
+		db:       db,
+		graph:    graph,
+		bus:      bus,
+		resolver: cfg.Resolver,
+		transfer: cfg.Transfer,
+		budget:   cfg.Budget,
+		nowFn:    func() time.Time { return time.Now().UTC() },
+	}
+}
+
+func (r *Reconciler) nowRFC3339() string {
+	return r.nowFn().UTC().Format(time.RFC3339Nano)
+}
+
+// StartEventListener subscribes to TopicSourceMounted on the EventBus so any open intent
+// for a Work automatically transitions to fulfilled when a playable source is mounted externally.
+// Call the returned stop function (or cancel ctx) to detach cleanly.
+func (r *Reconciler) StartEventListener(ctx context.Context) func() {
+	if r.bus == nil {
+		return func() {}
+	}
+	ch, unsub := r.bus.Subscribe(TopicSourceMounted, 64)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case evt, ok := <-ch:
+				if !ok {
+					return
+				}
+				payload, ok := evt.Payload.(SourceMountedEvent)
+				if !ok || payload.WorkID == "" {
+					continue
+				}
+				_ = r.fulfillOpenIntentsForWork(ctx, payload.WorkID, "source mounted: "+payload.SourceID)
+			}
+		}
+	}()
+	return func() {
+		unsub()
+		<-done
+	}
+}
+
+func (r *Reconciler) fulfillOpenIntentsForWork(ctx context.Context, workID, reason string) error {
+	intents, err := r.ListIntents(ctx, ListIntentsFilter{WorkID: workID, Limit: 100})
+	if err != nil {
+		return err
+	}
+	for _, it := range intents {
+		if it.State == IntentStateFulfilled {
+			continue
+		}
+		if _, err := r.graph.BestPlayableSource(ctx, workID); err == nil {
+			_ = r.updateIntentState(ctx, it.ID, it.UserID, it.WorkID, it.State, IntentStateFulfilled, reason, nil)
+		}
+	}
+	// If this work is a child episode/season of a series, refresh any parent series subscription progress.
+	if w, err := r.graph.GetWork(ctx, workID); err == nil && w.ParentWorkID != "" {
+		parentID := w.ParentWorkID
+		if pw, pErr := r.graph.GetWork(ctx, parentID); pErr == nil && pw.Kind == WorkKindSeason && pw.ParentWorkID != "" {
+			parentID = pw.ParentWorkID
+		}
+		parentIntents, pErr := r.ListIntents(ctx, ListIntentsFilter{WorkID: parentID, Limit: 50})
+		if pErr == nil {
+			for _, pit := range parentIntents {
+				if pit.IntentType == IntentSubscribe {
+					_, _, _ = r.refreshSeriesSubscriptionProgress(ctx, &pit, reason)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// CreateIntent creates or updates a user's declarative Want / Subscribe intent for a Work.
+func (r *Reconciler) CreateIntent(ctx context.Context, in CreateIntentInput) (*WorkIntent, error) {
+	if strings.TrimSpace(in.UserID) == "" || strings.TrimSpace(in.WorkID) == "" {
+		return nil, fmt.Errorf("%w: user_id and work_id are required", ErrInvalidInput)
+	}
+	if in.IntentType == "" {
+		in.IntentType = IntentWant
+	}
+	if in.IntentType != IntentWant && in.IntentType != IntentSubscribe {
+		return nil, fmt.Errorf("%w: invalid intent_type %q", ErrInvalidInput, in.IntentType)
+	}
+	if in.AutonomyMode == "" {
+		in.AutonomyMode = AutonomyManual
+	}
+	if in.AutonomyMode != AutonomyAuto && in.AutonomyMode != AutonomyManual {
+		return nil, fmt.Errorf("%w: invalid autonomy_mode %q", ErrInvalidInput, in.AutonomyMode)
+	}
+	profileID := strings.TrimSpace(in.QualityProfileID)
+	if profileID == "" {
+		profileID = "balanced_1080p"
+	}
+
+	if _, err := r.graph.GetWork(ctx, in.WorkID); err != nil {
+		return nil, err
+	}
+
+	now := r.nowRFC3339()
+	targetEps := normalizePositiveInts(in.TargetEpisodes)
+	targetEpsJSON, _ := json.Marshal(targetEps)
+	totalEps := in.TotalEpisodes
+	if totalEps <= 0 && len(targetEps) > 0 {
+		totalEps = len(targetEps)
+	}
+
+	var existingID, prevState string
+	err := r.db.QueryRowContext(ctx,
+		`SELECT id, state FROM work_intents WHERE user_id = ? AND work_id = ?`,
+		in.UserID, in.WorkID,
+	).Scan(&existingID, &prevState)
+
+	if err == nil && existingID != "" {
+		nextState := IntentState(prevState)
+		if nextState == IntentStateFailed {
+			nextState = IntentStateWanted
+		}
+		_, err = r.db.ExecContext(ctx, `
+			UPDATE work_intents SET
+				intent_type = ?,
+				autonomy_mode = ?,
+				quality_profile_id = ?,
+				target_provider_id = CASE WHEN ? != '' THEN ? ELSE target_provider_id END,
+				target_library_id = CASE WHEN ? != '' THEN ? ELSE target_library_id END,
+				target_season = CASE WHEN ? > 0 THEN ? ELSE target_season END,
+				target_episodes_json = CASE WHEN ? != '[]' THEN ? ELSE target_episodes_json END,
+				total_episodes = CASE WHEN ? > 0 THEN ? ELSE total_episodes END,
+				state = ?,
+				updated_at = ?
+			WHERE id = ?
+		`, string(in.IntentType), string(in.AutonomyMode), profileID,
+			in.TargetProviderID, in.TargetProviderID,
+			in.TargetLibraryID, in.TargetLibraryID,
+			in.TargetSeason, in.TargetSeason,
+			string(targetEpsJSON), string(targetEpsJSON),
+			totalEps, totalEps,
+			string(nextState), now, existingID)
+		if err != nil {
+			return nil, fmt.Errorf("update work_intents: %w", err)
+		}
+		intent, err := r.GetIntent(ctx, existingID)
+		if err != nil {
+			return nil, err
+		}
+		r.emitIntentChanged(intent, IntentState(prevState), "intent updated")
+		return intent, nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	intentID := newKernelID("int")
+	_, err = r.db.ExecContext(ctx, `
+		INSERT INTO work_intents(
+			id, user_id, work_id, intent_type, autonomy_mode, quality_profile_id,
+			target_provider_id, target_library_id, target_season, target_episodes_json,
+			fulfilled_episodes, total_episodes, state, last_reason, candidates_json, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, '', '[]', ?, ?)
+	`, intentID, in.UserID, in.WorkID, string(in.IntentType), string(in.AutonomyMode), profileID,
+		in.TargetProviderID, in.TargetLibraryID, in.TargetSeason, string(targetEpsJSON),
+		totalEps, string(IntentStateWanted), now, now)
+	if err != nil {
+		return nil, fmt.Errorf("insert work_intents: %w", err)
+	}
+
+	intent, err := r.GetIntent(ctx, intentID)
+	if err != nil {
+		return nil, err
+	}
+	r.emitIntentChanged(intent, "", "intent created")
+	return intent, nil
+}
+
+// GetIntent loads a WorkIntent by ID.
+func (r *Reconciler) GetIntent(ctx context.Context, intentID string) (*WorkIntent, error) {
+	it, err := scanIntentRow(r.db.QueryRowContext(ctx, selectIntentBaseQuery+` WHERE id = ?`, intentID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: intent %s", ErrNotFound, intentID)
+		}
+		return nil, err
+	}
+	return it, nil
+}
+
+// ListIntents lists WorkIntents matching the provided filter.
+func (r *Reconciler) ListIntents(ctx context.Context, f ListIntentsFilter) ([]WorkIntent, error) {
+	var where []string
+	var args []any
+	if f.UserID != "" {
+		where = append(where, "user_id = ?")
+		args = append(args, f.UserID)
+	}
+	if f.WorkID != "" {
+		where = append(where, "work_id = ?")
+		args = append(args, f.WorkID)
+	}
+	if f.State != "" {
+		where = append(where, "state = ?")
+		args = append(args, string(f.State))
+	}
+	q := selectIntentBaseQuery
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY updated_at DESC, id ASC"
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	q += " LIMIT ? OFFSET ?"
+	args = append(args, limit, max(0, f.Offset))
+
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []WorkIntent
+	for rows.Next() {
+		it, err := scanIntentRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *it)
+	}
+	return out, rows.Err()
+}
+
+const selectIntentBaseQuery = `
+SELECT id, user_id, work_id, intent_type, autonomy_mode, quality_profile_id,
+       target_provider_id, target_library_id, target_season, target_episodes_json,
+       fulfilled_episodes, total_episodes, state, last_reason, candidates_json, created_at, updated_at
+FROM work_intents`
+
+func scanIntentRow(row interface{ Scan(dest ...any) error }) (*WorkIntent, error) {
+	var it WorkIntent
+	var itType, mode, state, targetEpsJSON, candsJSON string
+	if err := row.Scan(
+		&it.ID, &it.UserID, &it.WorkID, &itType, &mode, &it.QualityProfileID,
+		&it.TargetProviderID, &it.TargetLibraryID, &it.TargetSeason, &targetEpsJSON,
+		&it.FulfilledEpisodes, &it.TotalEpisodes, &state, &it.LastReason, &candsJSON,
+		&it.CreatedAt, &it.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	it.IntentType = IntentType(itType)
+	it.AutonomyMode = AutonomyMode(mode)
+	it.State = IntentState(state)
+	_ = json.Unmarshal([]byte(targetEpsJSON), &it.TargetEpisodes)
+	_ = json.Unmarshal([]byte(candsJSON), &it.Candidates)
+	return &it, nil
+}
+
+// ReconcileIntent compares desired state against actual mounted sources for intentID:
+//  1. If a healthy playable source is already mounted on the Work, auto-fulfills immediately.
+//  2. Otherwise resolves candidates via CandidateResolver and scores them with QualityProfile.
+//  3. In auto mode with an eligible high-confidence top candidate, submits transfer automatically.
+//  4. In manual mode or when no candidate passes confidence/quality gates, pauses in awaiting_confirm.
+func (r *Reconciler) ReconcileIntent(ctx context.Context, intentID string) (*ReconcileResult, error) {
+	intent, err := r.GetIntent(ctx, intentID)
+	if err != nil {
+		return nil, err
+	}
+	work, err := r.graph.GetWork(ctx, intent.WorkID)
+	if err != nil {
+		return nil, err
+	}
+
+	// Series subscriptions use episode-gap reconciliation.
+	if intent.IntentType == IntentSubscribe && work.Kind == WorkKindSeries {
+		sRes, err := r.ReconcileSeriesSubscription(ctx, intent.ID)
+		if err != nil {
+			return nil, err
+		}
+		out := &ReconcileResult{
+			Intent:     sRes.Intent,
+			Candidates: sRes.Intent.Candidates,
+		}
+		if len(sRes.CreatedTasks) > 0 {
+			out.Task = sRes.CreatedTasks[0]
+		}
+		return out, nil
+	}
+
+	// Step 1: Auto-fulfill if a healthy playable source is already mounted.
+	if src, err := r.graph.BestPlayableSource(ctx, work.ID); err == nil && src != nil {
+		if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateFulfilled, "playable source already mounted", nil); err != nil {
+			return nil, err
+		}
+		updated, err := r.GetIntent(ctx, intent.ID)
+		if err != nil {
+			return nil, err
+		}
+		return &ReconcileResult{Intent: updated, Source: src}, nil
+	}
+
+	if r.resolver == nil {
+		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateFailed, "no candidate resolver configured", nil)
+		return nil, fmt.Errorf("%w: candidate resolver not configured", ErrInvalidInput)
+	}
+
+	profile, err := GetQualityProfile(ctx, r.db, intent.QualityProfileID)
+	if err != nil {
+		def := DefaultQualityProfile()
+		profile = &def
+	}
+
+	// Step 2: Transition to resolving and fetch candidates.
+	prevState := intent.State
+	if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, prevState, IntentStateResolving, "resolving candidates", nil); err != nil {
+		return nil, err
+	}
+
+	candidates, err := r.resolver.ResolveCandidates(ctx, ResolveRequest{
+		Work:          *work,
+		SeasonNumber:  work.SeasonNumber,
+		EpisodeNumber: work.EpisodeNumber,
+		Quality:       *profile,
+	})
+	if err != nil {
+		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateFailed, "resolve failed: "+err.Error(), nil)
+		return nil, err
+	}
+
+	ranked := RankCandidates(*profile, candidates)
+	if len(ranked) == 0 {
+		if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateFailed, "no candidates found", ranked); err != nil {
+			return nil, err
+		}
+		updated, err := r.GetIntent(ctx, intent.ID)
+		return &ReconcileResult{Intent: updated, Candidates: ranked}, err
+	}
+
+	// Step 3: Decide between automatic transfer and human confirmation pause.
+	top := ranked[0]
+	if intent.AutonomyMode == AutonomyAuto && top.Eligible {
+		task, src, err := r.submitCandidateTransfer(ctx, intent, top.Candidate, ranked)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := r.GetIntent(ctx, intent.ID)
+		return &ReconcileResult{
+			Intent:     updated,
+			Task:       task,
+			Source:     src,
+			Candidates: ranked,
+		}, err
+	}
+
+	reason := "awaiting manual selection"
+	if intent.AutonomyMode == AutonomyAuto && !top.Eligible {
+		reason = "top candidate rejected by policy: " + strings.Join(top.RejectReasons, ", ")
+	}
+	if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateAwaitingConfirm, reason, ranked); err != nil {
+		return nil, err
+	}
+	updated, err := r.GetIntent(ctx, intent.ID)
+	return &ReconcileResult{Intent: updated, Candidates: ranked}, err
+}
+
+// ConfirmCandidate approves a specific candidate from an intent's scored list and starts transfer.
+func (r *Reconciler) ConfirmCandidate(ctx context.Context, intentID, candidateID string) (*AcquisitionTask, error) {
+	intent, err := r.GetIntent(ctx, intentID)
+	if err != nil {
+		return nil, err
+	}
+	var chosen *Candidate
+	for i := range intent.Candidates {
+		if intent.Candidates[i].Candidate.CandidateID == candidateID {
+			c := intent.Candidates[i].Candidate
+			chosen = &c
+			break
+		}
+	}
+	if chosen == nil {
+		return nil, fmt.Errorf("%w: candidate %s not found on intent %s", ErrNotFound, candidateID, intentID)
+	}
+	task, _, err := r.submitCandidateTransfer(ctx, intent, *chosen, intent.Candidates)
+	return task, err
+}
+
+func (r *Reconciler) submitCandidateTransfer(ctx context.Context, intent *WorkIntent, cand Candidate, ranked []ScoredCandidate) (*AcquisitionTask, *MediaSource, error) {
+	if r.transfer == nil {
+		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateFailed, "no transfer submitter configured", ranked)
+		return nil, nil, fmt.Errorf("%w: transfer submitter not configured", ErrInvalidInput)
+	}
+
+	targetProvider := intent.TargetProviderID
+	if targetProvider == "" {
+		targetProvider = cand.ProviderHint
+	}
+	if r.budget != nil && targetProvider != "" {
+		if ok, retryAfter := r.budget.Allow(targetProvider); !ok {
+			return nil, nil, fmt.Errorf("%w: provider %s retry after %s", ErrRateLimited, targetProvider, retryAfter)
+		}
+	}
+
+	res, err := r.transfer.SubmitTransfer(ctx, TransferSubmitRequest{
+		IntentID:         intent.ID,
+		WorkID:           intent.WorkID,
+		Candidate:        cand,
+		TargetProviderID: targetProvider,
+		TargetLibraryID:  intent.TargetLibraryID,
+	})
+	if err != nil {
+		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateFailed, "transfer submit failed: "+err.Error(), ranked)
+		return nil, nil, err
+	}
+
+	if res.TargetProviderID != "" {
+		targetProvider = res.TargetProviderID
+	}
+
+	now := r.nowRFC3339()
+	taskID := newKernelID("acq")
+	candJSON, _ := json.Marshal(cand)
+	_, err = r.db.ExecContext(ctx, `
+		INSERT INTO acquisition_tasks(
+			id, intent_id, work_id, resolver_plugin_id, transfer_plugin_id, external_task_id,
+			candidate_json, target_provider_id, state, progress_pct, bound_source_id, error_detail,
+			created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?)
+	`, taskID, intent.ID, intent.WorkID, cand.ResolverPluginID, res.TransferPluginID, res.ExternalTaskID,
+		string(candJSON), targetProvider, string(AcqStateRunning), now, now)
+	if err != nil {
+		return nil, nil, fmt.Errorf("insert acquisition_tasks: %w", err)
+	}
+
+	if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateAcquiring, "transfer submitted: "+taskID, ranked); err != nil {
+		return nil, nil, err
+	}
+
+	task, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	r.emitAcquisitionUpdated(task)
+
+	if res.ImmediateSource != nil {
+		completedTask, src, err := r.CompleteAcquisition(ctx, taskID, *res.ImmediateSource)
+		return completedTask, src, err
+	}
+	return task, nil, nil
+}
+
+// PollAcquisition queries the TransferSubmitter for the current status of taskID.
+// When the transfer reports completion with a mounted asset, it calls CompleteAcquisition automatically.
+func (r *Reconciler) PollAcquisition(ctx context.Context, taskID string) (*AcquisitionTask, error) {
+	task, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	if task.State == AcqStateCompleted || task.State == AcqStateFailed || task.State == AcqStateCancelled {
+		return task, nil
+	}
+	if r.transfer == nil {
+		return nil, fmt.Errorf("%w: transfer submitter not configured", ErrInvalidInput)
+	}
+	if r.budget != nil && task.TargetProviderID != "" {
+		if ok, retryAfter := r.budget.Allow(task.TargetProviderID); !ok {
+			return nil, fmt.Errorf("%w: provider %s retry after %s", ErrRateLimited, task.TargetProviderID, retryAfter)
+		}
+	}
+
+	st, err := r.transfer.GetTransferStatus(ctx, task.TransferPluginID, task.ExternalTaskID)
+	if err != nil {
+		return nil, err
+	}
+	if r.budget != nil && task.TargetProviderID != "" {
+		r.budget.RecordSuccess(task.TargetProviderID)
+	}
+
+	if st.State == AcqStateCompleted && st.MountedAsset != nil {
+		completed, _, err := r.CompleteAcquisition(ctx, taskID, *st.MountedAsset)
+		return completed, err
+	}
+
+	now := r.nowRFC3339()
+	pct := st.ProgressPct
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE acquisition_tasks SET state = ?, progress_pct = ?, error_detail = ?, updated_at = ? WHERE id = ?
+	`, string(st.State), pct, st.ErrorDetail, now, taskID)
+	if err != nil {
+		return nil, err
+	}
+
+	if st.State == AcqStateFailed || st.State == AcqStateCancelled {
+		if intent, iErr := r.GetIntent(ctx, task.IntentID); iErr == nil {
+			reason := st.ErrorDetail
+			if reason == "" {
+				reason = "acquisition " + string(st.State)
+			}
+			_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateFailed, reason, nil)
+		}
+	}
+
+	updated, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, err
+	}
+	r.emitAcquisitionUpdated(updated)
+	return updated, nil
+}
+
+// CompleteAcquisition binds the transfer result directly as a MediaSource carrying the known work_id
+// with zero filename re-guessing, marks the acquisition task completed, and fulfills the intent.
+func (r *Reconciler) CompleteAcquisition(ctx context.Context, taskID string, asset TransferMountedAsset) (*AcquisitionTask, *MediaSource, error) {
+	task, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	intent, err := r.GetIntent(ctx, task.IntentID)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	sourceKind := asset.SourceKind
+	if sourceKind == "" {
+		sourceKind = SourceKindVirtual
+	}
+	providerID := asset.ProviderID
+	if providerID == "" {
+		providerID = task.TargetProviderID
+	}
+	if providerID == "" {
+		providerID = task.TransferPluginID
+	}
+
+	tp := asset.TechProfile
+	if tp.Resolution == "" {
+		tp.Resolution = task.Candidate.Resolution
+	}
+	if tp.VideoCodec == "" {
+		tp.VideoCodec = task.Candidate.Codec
+	}
+	if tp.HDR == "" {
+		tp.HDR = task.Candidate.HDR
+	}
+	if tp.SizeBytes == 0 {
+		tp.SizeBytes = task.Candidate.SizeBytes
+	}
+	if len(tp.SubtitleTags) == 0 && len(task.Candidate.SubtitleTags) > 0 {
+		tp.SubtitleTags = append([]string(nil), task.Candidate.SubtitleTags...)
+	}
+
+	src, err := r.graph.MountSource(ctx, MountSourceInput{
+		WorkID:      task.WorkID,
+		LibraryID:   intent.TargetLibraryID,
+		ProviderID:  providerID,
+		SourceKind:  sourceKind,
+		RemoteRef:   asset.RemoteRef,
+		RootPath:    asset.RootPath,
+		FilePath:    asset.FilePath,
+		StrmTarget:  asset.StrmTarget,
+		TechProfile: tp,
+		Priority:    asset.Priority,
+		HealthState: HealthHealthy,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("mount acquired source for work %s: %w", task.WorkID, err)
+	}
+
+	now := r.nowRFC3339()
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE acquisition_tasks SET
+			state = ?,
+			progress_pct = 100,
+			bound_source_id = ?,
+			error_detail = '',
+			updated_at = ?
+		WHERE id = ?
+	`, string(AcqStateCompleted), src.ID, now, taskID)
+	if err != nil {
+		return nil, src, err
+	}
+
+	if err := r.markIntentAfterAcquisitionComplete(ctx, intent, task, src.ID); err != nil {
+		return nil, src, err
+	}
+
+	updatedTask, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, src, err
+	}
+	r.emitAcquisitionUpdated(updatedTask)
+	return updatedTask, src, nil
+}
+
+// GetAcquisitionTask loads an AcquisitionTask by ID.
+func (r *Reconciler) GetAcquisitionTask(ctx context.Context, taskID string) (*AcquisitionTask, error) {
+	t, err := scanAcquisitionTaskRow(r.db.QueryRowContext(ctx, selectAcquisitionTaskBaseQuery+` WHERE id = ?`, taskID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: acquisition task %s", ErrNotFound, taskID)
+		}
+		return nil, err
+	}
+	return t, nil
+}
+
+// ListAcquisitionTasks returns acquisition tasks for an intent (or all recent tasks if intentID is empty).
+func (r *Reconciler) ListAcquisitionTasks(ctx context.Context, intentID string) ([]AcquisitionTask, error) {
+	q := selectAcquisitionTaskBaseQuery
+	var args []any
+	if intentID != "" {
+		q += ` WHERE intent_id = ?`
+		args = append(args, intentID)
+	}
+	q += ` ORDER BY created_at DESC LIMIT 100`
+	rows, err := r.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AcquisitionTask
+	for rows.Next() {
+		t, err := scanAcquisitionTaskRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *t)
+	}
+	return out, rows.Err()
+}
+
+const selectAcquisitionTaskBaseQuery = `
+SELECT id, intent_id, work_id, resolver_plugin_id, transfer_plugin_id, external_task_id,
+       candidate_json, target_provider_id, state, progress_pct, bound_source_id, error_detail,
+       created_at, updated_at
+FROM acquisition_tasks`
+
+func scanAcquisitionTaskRow(row interface{ Scan(dest ...any) error }) (*AcquisitionTask, error) {
+	var t AcquisitionTask
+	var candJSON, stateStr string
+	if err := row.Scan(
+		&t.ID, &t.IntentID, &t.WorkID, &t.ResolverPluginID, &t.TransferPluginID, &t.ExternalTaskID,
+		&candJSON, &t.TargetProviderID, &stateStr, &t.ProgressPct, &t.BoundSourceID, &t.ErrorDetail,
+		&t.CreatedAt, &t.UpdatedAt,
+	); err != nil {
+		return nil, err
+	}
+	t.State = AcquisitionState(stateStr)
+	_ = json.Unmarshal([]byte(candJSON), &t.Candidate)
+	return &t, nil
+}
+
+func (r *Reconciler) updateIntentState(ctx context.Context, intentID, userID, workID string, prevState, nextState IntentState, reason string, candidates []ScoredCandidate) error {
+	now := r.nowRFC3339()
+	if candidates != nil {
+		raw, _ := json.Marshal(candidates)
+		_, err := r.db.ExecContext(ctx, `
+			UPDATE work_intents SET state = ?, last_reason = ?, candidates_json = ?, updated_at = ? WHERE id = ?
+		`, string(nextState), reason, string(raw), now, intentID)
+		if err != nil {
+			return err
+		}
+	} else {
+		_, err := r.db.ExecContext(ctx, `
+			UPDATE work_intents SET state = ?, last_reason = ?, updated_at = ? WHERE id = ?
+		`, string(nextState), reason, now, intentID)
+		if err != nil {
+			return err
+		}
+	}
+	if r.bus != nil {
+		r.bus.Publish(TopicIntentChanged, IntentChangedEvent{
+			IntentID:  intentID,
+			UserID:    userID,
+			WorkID:    workID,
+			PrevState: prevState,
+			State:     nextState,
+			Reason:    reason,
+		})
+	}
+	return nil
+}
+
+func (r *Reconciler) emitIntentChanged(intent *WorkIntent, prevState IntentState, reason string) {
+	if r.bus == nil || intent == nil {
+		return
+	}
+	r.bus.Publish(TopicIntentChanged, IntentChangedEvent{
+		IntentID:  intent.ID,
+		UserID:    intent.UserID,
+		WorkID:    intent.WorkID,
+		PrevState: prevState,
+		State:     intent.State,
+		Reason:    reason,
+	})
+}
+
+func (r *Reconciler) emitAcquisitionUpdated(task *AcquisitionTask) {
+	if r.bus == nil || task == nil {
+		return
+	}
+	r.bus.Publish(TopicAcquisitionUpdated, AcquisitionUpdatedEvent{
+		TaskID:        task.ID,
+		IntentID:      task.IntentID,
+		WorkID:        task.WorkID,
+		State:         task.State,
+		ProgressPct:   task.ProgressPct,
+		BoundSourceID: task.BoundSourceID,
+		ErrorDetail:   task.ErrorDetail,
+	})
+}

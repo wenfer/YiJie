@@ -18,6 +18,7 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/crypto"
+	"yijie/internal/kernel"
 	"yijie/internal/mediautil"
 	"yijie/internal/probe"
 	"yijie/internal/telemetry"
@@ -156,11 +157,42 @@ var ErrScanInProgress = errors.New("媒体库正在扫描中")
 
 // Service manages media libraries, scanning, items, sources, and subtitles (D04).
 type Service struct {
-	db       *sql.DB
-	cfg      *config.Manager
-	events   *telemetry.EventStore
-	scanMu   sync.Mutex
-	scanning map[string]bool
+	db        *sql.DB
+	cfg       *config.Manager
+	events    *telemetry.EventStore
+	kernelMu  sync.RWMutex
+	workGraph *kernel.WorkGraph
+	eventBus  *kernel.EventBus
+	scanMu    sync.Mutex
+	scanning  map[string]bool
+}
+
+// SetWorkGraph attaches the canonical WorkGraph for local intake syncing.
+func (s *Service) SetWorkGraph(wg *kernel.WorkGraph) {
+	s.kernelMu.Lock()
+	s.workGraph = wg
+	s.kernelMu.Unlock()
+}
+
+// SetEventBus attaches the kernel EventBus for TopicSourceMounted / TopicSourceRemoved emissions.
+func (s *Service) SetEventBus(bus *kernel.EventBus) {
+	s.kernelMu.Lock()
+	s.eventBus = bus
+	s.kernelMu.Unlock()
+}
+
+func (s *Service) getWorkGraph() *kernel.WorkGraph {
+	s.kernelMu.RLock()
+	wg := s.workGraph
+	s.kernelMu.RUnlock()
+	return wg
+}
+
+func (s *Service) getEventBus() *kernel.EventBus {
+	s.kernelMu.RLock()
+	bus := s.eventBus
+	s.kernelMu.RUnlock()
+	return bus
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *Service {
@@ -634,12 +666,14 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 		}
 
 		batchHadErr := false
+		batchItemIDs := make([]string, 0, len(prepared))
 		for _, prep := range prepared {
 			itemID, isNew, uErr := s.upsertPreparedMediaFile(ctx, exec, lib, prep, scanCtx)
 			if uErr != nil {
 				batchHadErr = true
 				continue
 			}
+			batchItemIDs = append(batchItemIDs, itemID)
 			if isNew {
 				summary.Added++
 				summary.NewItemIDs = append(summary.NewItemIDs, itemID)
@@ -651,20 +685,41 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 		if !batchHadErr && len(chunk) > 0 {
 			_, _ = exec.ExecContext(ctx, `UPDATE libraries SET last_scan_checkpoint = ? WHERE id = ?`, chunk[len(chunk)-1].file.filePath, libraryID)
 		}
+		committed := true
 		if batchTx != nil {
 			if cErr := batchTx.Commit(); cErr != nil {
 				_ = batchTx.Rollback()
+				committed = false
+			}
+		}
+		if committed && (s.getWorkGraph() != nil || s.getEventBus() != nil) {
+			seenBatch := make(map[string]bool, len(batchItemIDs))
+			for _, id := range batchItemIDs {
+				if id != "" && !seenBatch[id] {
+					seenBatch[id] = true
+					_, _ = s.SyncItemToWorkGraph(ctx, id)
+				}
 			}
 		}
 	}
 
 	// Mark missing sources ONLY for roots that were actually accessible (prevent mount disconnect wipe!).
 	if len(inaccessibleRoots) == 0 {
+		type removedSrc struct {
+			sourceID string
+			workID   string
+		}
+		var removed []removedSrc
 		if tx, txErr := s.db.BeginTx(ctx, nil); txErr == nil {
 			for fp, ex := range existing {
 				if !seenPaths[fp] && !ex.missing {
-					_, _ = tx.ExecContext(ctx, `UPDATE media_sources SET missing = 1, updated_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), ex.id)
+					var workID sql.NullString
+					_ = tx.QueryRowContext(ctx, `SELECT work_id FROM media_sources WHERE id = ?`, ex.id).Scan(&workID)
+					_, _ = tx.ExecContext(ctx, `UPDATE media_sources SET missing = 1, health_state = 'unavailable', updated_at = ? WHERE id = ?`, time.Now().UTC().Format(time.RFC3339Nano), ex.id)
 					summary.Missing++
+					if workID.Valid && workID.String != "" {
+						removed = append(removed, removedSrc{sourceID: ex.id, workID: workID.String})
+					}
 					var aliveCount int
 					_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_sources WHERE item_id = ? AND missing = 0`, ex.itemID).Scan(&aliveCount)
 					if aliveCount == 0 {
@@ -672,7 +727,20 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 					}
 				}
 			}
-			_ = tx.Commit()
+			if tx.Commit() == nil {
+				if bus := s.getEventBus(); bus != nil {
+					for _, rm := range removed {
+						var rem int
+						_ = s.db.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_sources WHERE work_id = ? AND missing = 0`, rm.workID).Scan(&rem)
+						bus.Publish(kernel.TopicSourceRemoved, kernel.SourceRemovedEvent{
+							SourceID:  rm.sourceID,
+							WorkID:    rm.workID,
+							Hard:      false,
+							Remaining: rem,
+						})
+					}
+				}
+			}
 		}
 	}
 

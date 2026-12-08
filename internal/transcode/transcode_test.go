@@ -429,3 +429,26 @@ func TestD25BitmapPGSSubtitleAndChineseTextBurnInPixelVerified(t *testing.T) {
 		t.Fatalf("expected seg_00000.ts for Chinese SRT burn-in: %v", err)
 	}
 }
+
+func TestBuildFFmpegArgsAudioStreamSelection(t *testing.T) {
+	c := config.DefaultConfig()
+	argsDefault := BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{
+		InputPath: "/tmp/movie.mkv",
+		Format:    "ts",
+	}, c, "software")
+	joinedDefault := strings.Join(argsDefault, " ")
+	if !strings.Contains(joinedDefault, "-map 0:v:0 -map 0:a:0?") {
+		t.Fatalf("expected default audio map 0:a:0?, got: %s", joinedDefault)
+	}
+
+	idx := 2
+	argsExplicit := BuildFFmpegArgs("ffmpeg", "/tmp/out", SessionRequest{
+		InputPath:        "/tmp/movie.mkv",
+		Format:           "ts",
+		AudioStreamIndex: &idx,
+	}, c, "software")
+	joinedExplicit := strings.Join(argsExplicit, " ")
+	if !strings.Contains(joinedExplicit, "-map 0:v:0 -map 0:2?") {
+		t.Fatalf("expected explicit audio map 0:2?, got: %s", joinedExplicit)
+	}
+}

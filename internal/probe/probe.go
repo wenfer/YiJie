@@ -26,6 +26,62 @@ type MediaInfo struct {
 	RuntimeTicks int64  `json:"runtime_ticks"`
 }
 
+// AudioStreamInfo describes a single audio stream inside a media container.
+type AudioStreamInfo struct {
+	Index         int    `json:"index"`
+	RelativeIndex int    `json:"relative_index"`
+	Codec         string `json:"codec"`
+	Channels      int    `json:"channels"`
+	ChannelLayout string `json:"channel_layout,omitempty"`
+	Language      string `json:"language,omitempty"`
+	Title         string `json:"title,omitempty"`
+	Bitrate       int64  `json:"bitrate,omitempty"`
+	IsDefault     bool   `json:"is_default"`
+}
+
+// SubtitleStreamInfo describes an embedded subtitle stream inside a media container.
+type SubtitleStreamInfo struct {
+	Index         int    `json:"index"`
+	RelativeIndex int    `json:"relative_index"`
+	Codec         string `json:"codec"`
+	Language      string `json:"language,omitempty"`
+	Title         string `json:"title,omitempty"`
+	IsDefault     bool   `json:"is_default"`
+	IsBitmap      bool   `json:"is_bitmap"`
+}
+
+// ChapterInfo describes a container chapter marker.
+type ChapterInfo struct {
+	Title    string  `json:"title,omitempty"`
+	StartSec float64 `json:"start_sec"`
+	EndSec   float64 `json:"end_sec"`
+}
+
+// DetailedMediaInfo contains full stream & chapter details for player track/chapter selection.
+type DetailedMediaInfo struct {
+	Container       string               `json:"container"`
+	VideoCodec      string               `json:"video_codec"`
+	AudioCodec      string               `json:"audio_codec"`
+	Width           int                  `json:"width"`
+	Height          int                  `json:"height"`
+	Bitrate         int64                `json:"bitrate"`
+	RuntimeTicks    int64                `json:"runtime_ticks"`
+	DynamicRange    string               `json:"dynamic_range,omitempty"`
+	AudioStreams    []AudioStreamInfo    `json:"audio_streams"`
+	SubtitleStreams []SubtitleStreamInfo `json:"subtitle_streams"`
+	Chapters        []ChapterInfo        `json:"chapters"`
+}
+
+// IsBitmapSubtitleCodec reports whether a subtitle codec is image-based (cannot be exported as text WebVTT).
+func IsBitmapSubtitleCodec(codec string) bool {
+	switch strings.ToLower(strings.TrimSpace(codec)) {
+	case "hdmv_pgs_subtitle", "pgssub", "dvd_subtitle", "dvdsub", "vobsub", "dvb_subtitle", "dvbsub", "xsub":
+		return true
+	default:
+		return false
+	}
+}
+
 // ProbeSubtitleCodec inspects a container via ffprobe to return the codec_name of an embedded subtitle stream index (D25 / FR-52).
 func ProbeSubtitleCodec(ctx context.Context, ffprobeBin, filePath string, streamIdx int) string {
 	codec, _ := ProbeEmbeddedSubtitle(ctx, ffprobeBin, filePath, streamIdx)
@@ -210,6 +266,169 @@ func ProbeMedia(ctx context.Context, ffprobeBin, filePath string) (*MediaInfo, e
 		}
 	}
 	return info, nil
+}
+
+// ProbeDetailed inspects streams (audio/subtitle tracks), dynamic range, and chapters for theater player UI.
+func ProbeDetailed(ctx context.Context, ffprobeBin, inputPath string) (*DetailedMediaInfo, error) {
+	if strings.TrimSpace(inputPath) == "" {
+		return nil, fmt.Errorf("empty input path")
+	}
+	if ffprobeBin == "" {
+		ffprobeBin = "ffprobe"
+	}
+	binPath, err := exec.LookPath(ffprobeBin)
+	if err != nil {
+		return nil, fmt.Errorf("ffprobe unavailable: %w", err)
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	args := []string{
+		"-v", "quiet",
+		"-print_format", "json",
+		"-show_format",
+		"-show_streams",
+		"-show_chapters",
+	}
+	lowerPath := strings.ToLower(strings.TrimSpace(inputPath))
+	if strings.HasPrefix(lowerPath, "http://") || strings.HasPrefix(lowerPath, "https://") {
+		args = append(args, "-rw_timeout", "6000000")
+	}
+	args = append(args, inputPath)
+
+	out, err := exec.CommandContext(pctx, binPath, args...).Output()
+	if err != nil {
+		return nil, fmt.Errorf("ffprobe failed: %w", err)
+	}
+
+	var parsed struct {
+		Format struct {
+			FormatName string `json:"format_name"`
+			Duration   string `json:"duration"`
+			BitRate    string `json:"bit_rate"`
+		} `json:"format"`
+		Streams []struct {
+			Index         int               `json:"index"`
+			CodecType     string            `json:"codec_type"`
+			CodecName     string            `json:"codec_name"`
+			Width         int               `json:"width"`
+			Height        int               `json:"height"`
+			Channels      int               `json:"channels"`
+			ChannelLayout string            `json:"channel_layout"`
+			BitRate       string            `json:"bit_rate"`
+			ColorTransfer string            `json:"color_transfer"`
+			Tags          map[string]string `json:"tags"`
+			Disposition   struct {
+				Default int `json:"default"`
+			} `json:"disposition"`
+			SideDataList []struct {
+				SideDataType string `json:"side_data_type"`
+				DVProfile    int    `json:"dv_profile"`
+			} `json:"side_data_list"`
+		} `json:"streams"`
+		Chapters []struct {
+			StartTime string            `json:"start_time"`
+			EndTime   string            `json:"end_time"`
+			Tags      map[string]string `json:"tags"`
+		} `json:"chapters"`
+	}
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return nil, fmt.Errorf("parse ffprobe json: %w", err)
+	}
+
+	info := &DetailedMediaInfo{
+		Container: normalizeContainer(parsed.Format.FormatName, filepath.Ext(inputPath)),
+	}
+	if parsed.Format.Duration != "" {
+		if sec, err := strconv.ParseFloat(parsed.Format.Duration, 64); err == nil && sec > 0 {
+			info.RuntimeTicks = int64(sec * 10_000_000)
+		}
+	}
+	if parsed.Format.BitRate != "" {
+		if br, err := strconv.ParseInt(parsed.Format.BitRate, 10, 64); err == nil {
+			info.Bitrate = br
+		}
+	}
+
+	audioRel := 0
+	subRel := 0
+	for _, s := range parsed.Streams {
+		switch s.CodecType {
+		case "video":
+			if info.VideoCodec == "" {
+				info.VideoCodec = s.CodecName
+				info.Width = s.Width
+				info.Height = s.Height
+				for _, sd := range s.SideDataList {
+					if strings.Contains(strings.ToLower(sd.SideDataType), "dovi") || sd.DVProfile > 0 {
+						if sd.DVProfile == 5 {
+							info.DynamicRange = "DOVI_P5"
+						} else {
+							info.DynamicRange = "DOVI_P8"
+						}
+						break
+					}
+				}
+				if info.DynamicRange == "" && strings.EqualFold(s.ColorTransfer, "smpte2084") {
+					info.DynamicRange = "HDR10"
+				}
+			}
+		case "audio":
+			if info.AudioCodec == "" {
+				info.AudioCodec = s.CodecName
+			}
+			var br int64
+			if s.BitRate != "" {
+				br, _ = strconv.ParseInt(s.BitRate, 10, 64)
+			}
+			info.AudioStreams = append(info.AudioStreams, AudioStreamInfo{
+				Index:         s.Index,
+				RelativeIndex: audioRel,
+				Codec:         s.CodecName,
+				Channels:      s.Channels,
+				ChannelLayout: s.ChannelLayout,
+				Language:      tagCI(s.Tags, "language"),
+				Title:         tagCI(s.Tags, "title"),
+				Bitrate:       br,
+				IsDefault:     s.Disposition.Default != 0 || audioRel == 0,
+			})
+			audioRel++
+		case "subtitle":
+			info.SubtitleStreams = append(info.SubtitleStreams, SubtitleStreamInfo{
+				Index:         s.Index,
+				RelativeIndex: subRel,
+				Codec:         s.CodecName,
+				Language:      tagCI(s.Tags, "language"),
+				Title:         tagCI(s.Tags, "title"),
+				IsDefault:     s.Disposition.Default != 0,
+				IsBitmap:      IsBitmapSubtitleCodec(s.CodecName),
+			})
+			subRel++
+		}
+	}
+
+	for _, ch := range parsed.Chapters {
+		st, err1 := strconv.ParseFloat(ch.StartTime, 64)
+		et, err2 := strconv.ParseFloat(ch.EndTime, 64)
+		if err1 != nil || err2 != nil || et <= st {
+			continue
+		}
+		info.Chapters = append(info.Chapters, ChapterInfo{
+			Title:    tagCI(ch.Tags, "title"),
+			StartSec: st,
+			EndSec:   et,
+		})
+	}
+	return info, nil
+}
+
+func tagCI(tags map[string]string, key string) string {
+	for k, v := range tags {
+		if strings.EqualFold(k, key) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
 func normalizeContainer(formatName, ext string) string {
