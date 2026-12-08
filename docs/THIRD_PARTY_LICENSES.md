@@ -1,6 +1,4 @@
-# yijie 第三方依赖与许可清单（D33 / RK-04）
-
-> 用途：供发布法务/合规评审（重点确认外部媒体工具 `RK-04` 分发边界）。
+# YiJie 第三方依赖与开源许可说明
 
 ## 1. Go 后端依赖（`go 1.27.4`，静态链接至 `yijie` 主程序，均无 GPL 传染条款）
 
@@ -22,9 +20,9 @@
 | `vite` / `@vitejs/plugin-react`（构建期） | `^8.4.1` / `^6.3.0` | MIT |
 | `typescript`（构建期） | `^7.0.2` | Apache-2.0 |
 
-## 3. 外部媒体处理工具分发边界（RK-04）
+## 3. 外部媒体处理工具分发边界
 
 | 组件 | 获取与调用方式 | 许可证与合规说明 |
 |---|---|---|
-| `ffmpeg` / `ffprobe` / `jellyfin-ffmpeg` | **独立外部进程执行（`exec.Command`），不静态/动态链接入 `yijie` 二进制** | `ffmpeg`（启用 `libx264`/non-free/GPL 编解码器时）适用 GPLv3 / LGPL。裸机二进制 `yijie` 不内嵌 `ffmpeg`；Docker 容器若内置 Debian `ffmpeg` 或 `jellyfin-ffmpeg`，须在发布镜像与文档中附带对应源码获取指引及 GPL/LGPL 声明，并经法务最终签认关闭 `RK-04`。 |
+| `ffmpeg` / `ffprobe` / `jellyfin-ffmpeg` | **独立外部进程执行（`exec.Command`），不静态/动态链接入 `yijie` 二进制** | `ffmpeg`（启用 `libx264`/non-free/GPL 编解码器时）适用 GPLv3 / LGPL。裸机二进制 `yijie` 不内嵌 `ffmpeg`；Docker 容器若内置 Debian `ffmpeg` 或 `jellyfin-ffmpeg`，须在发布镜像与文档中附带对应源码获取指引及 GPL/LGPL 声明。 |
 | `fonts-noto-cjk` | Docker 容器内置字体包 | SIL Open Font License 1.1（OFL-1.1），允许随容器镜像分发。 |

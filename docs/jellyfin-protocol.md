@@ -1,13 +1,13 @@
-# yijie D01 Jellyfin 12.4.0（12.x）兼容协议基线
+# YiJie Jellyfin 12.4.0 兼容协议基线
 
-> 基线版本号：对外报告 `12.4.0`（对齐官方 Jellyfin `12.x`）｜参考来源：Jellyfin OpenAPI 12.x 规范与 PRD 7.5
+> 对外报告版本：`12.4.0`（对齐 Jellyfin `12.x` 规范）。
 
-## 1. 全局编码与鉴权约定（FR-13）
+## 1. 全局编码与鉴权约定
 
-1. **客户端服务器类型约定（DEC-18 / DEC-21）**：所有客户端必须以 **Jellyfin 服务器类型**添加 `yijie`；上游 Jellyfin 12.0+ 已正式移除 `/emby/*` 与 `/mediabrowser/*` 路由前缀，本服务仅将 `/emby/*` 作为可选 P2 历史兜底别名，不承诺 Emby 协议兼容。
-2. **UDP 局域网发现（7359/udp，DEC-18）**：Docker 部署如需客户端广播自动发现，必须配置 `network_mode: host`（bridge 模式下广播包无法跨网段送达）。
+1. **客户端服务器类型约定**：所有客户端以 **Jellyfin 服务器类型**添加 YiJie；上游 Jellyfin 12.0+ 已移除 `/emby/*` 与 `/mediabrowser/*` 路由前缀，本服务仅将 `/emby/*` 作为可选 P2 历史兜底别名，不承诺 Emby 协议兼容。
+2. **UDP 局域网发现（`7359/udp`）**：Docker 部署如需客户端广播自动发现，必须配置 `network_mode: host`（bridge 模式下广播包无法跨网段送达）。
 3. **JSON 命名**：所有 Jellyfin 接口响应使用 `PascalCase`。
-4. **ID 格式**：32 位无横线小写十六进制 GUID（基于稳定路径/命名空间确定性生成，如 `md5`/`sha256` 截断为 128-bit hex）。
+4. **ID 格式**：32 位无横线小写十六进制 GUID（基于稳定路径/命名空间确定性生成）。
 5. **时间与日期**：
    - 时长/播放进度：`ticks`（1 秒 = `10,000,000` ticks）。
    - 日期时间：ISO 8601 UTC（如 `2026-12-01T00:00:00.0000000Z`）。
@@ -19,7 +19,7 @@
 8. **Token 提取顺序（12.4 标准优先，兼容兜底）**：
    - 首选标准 Header：`Authorization: MediaBrowser Client="...", Device="...", DeviceId="...", Version="...", Token="..."`（及 `Authorization: Bearer ...`）
    - 备选标准 Query（适用于外部直链播放/图片下载）：`?ApiKey=...`
-   - 历史兼容兜底（上游 Jellyfin 12.0+ 默认已禁用）：`X-Emby-Authorization`、`X-Emby-Token`、`?api_key=`
+   - 历史兼容兜底：`X-Emby-Authorization`、`X-Emby-Token`、`?api_key=`
 9. **客户端识别**：解析 `Authorization`（及兜底 `X-Emby-Authorization`）中的 `Client`、`Device`、`DeviceId`、`Version`，结合 `User-Agent` 记录连接客户端类型。
 
 ## 2. 接口清单（P0 / P1 / P2）
@@ -51,7 +51,7 @@
 - `GET /Videos/{itemId}/{mediaSourceId}/Subtitles/{index}/Stream.{format}`
 - `POST /UserFavoriteItems/{itemId}`、`DELETE /UserFavoriteItems/{itemId}`（及 `/Users/{userId}/FavoriteItems/{itemId}`）
 - `GET /Branding/Configuration`、`GET /Branding/Css`
-- `GET /QuickConnect/Enabled`（返回 `false`）
+- `GET /QuickConnect/Enabled`、`POST /QuickConnect/Initiate`、`GET /QuickConnect/Connect`
 - `GET /Sessions`
 - `GET /System/Endpoint`
 - `DELETE /Videos/ActiveEncodings`（返回 `204`）

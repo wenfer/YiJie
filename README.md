@@ -1,29 +1,26 @@
 # YiJie（亦界）
 
-面向 NAS 与家庭影院的轻量级媒体管理与 Jellyfin 兼容流媒体服务端 —— 基于 Go 单二进制、SQLite 与内嵌 React 管理端构建，原生支持 `linux/amd64` 与 `linux/arm64` 多架构容器化部署。
+面向个人与家庭混合存储影音场景的**单二进制、零信任沙箱化「声明式媒体内核（Declarative Media Kernel）」** —— 基于 Go 单二进制、SQLite 与内嵌 React 双面应用构建，原生支持 `linux/amd64` 与 `linux/arm64` 多架构容器化部署。
 
 ---
 
 ## 核心特性
 
+- **作品中心与声明式自动入库闭环**
+  - 以标准作品身份（`Canonical Work`）解耦逻辑作品与底层存储位置，跨本地硬盘与云端网盘自动合并多版本片源，观看进度、收藏与追更意图独立沉淀。
+  - 支持从发现、想看/追更（`Intent`）到策略化选优入库、零误差绑定挂载的完整生命周期调谐。
 - **Jellyfin 12.4.0 协议兼容**
-  - 原生兼容 Infuse、VidHub、Jellyfin 官方客户端、Swiftfin、Findroid、SenPlayer 等第三方播放器（支持可选 `/emby/*` 路径别名）。
+  - 原生兼容 Infuse、VidHub、Jellyfin 官方客户端、Swiftfin、Findroid、SenPlayer 等第三方播放器（支持可选 `/emby/*` 历史路径别名）。
   - 支持 UDP `7359` 局域网广播发现与 QuickConnect 授权码快速登录。
-- **智能刮削与目录整理**
-  - 内置强化版文件名解析引擎，自动清洗分辨率、编码、字幕组、剧集标识等混淆词提取规范片名与年份。
-  - 支持 TMDB 多候选查询、放宽年份检索及豆瓣元数据回退，并支持目录监控、自动整理归档与重命名。
-- **STRM 与网盘插件体系**
-  - 容器镜像在 `/usr/local/share/yijie/` 预置了 `openlist-plugin`（OpenList 桥接）与 `pan115-plugin`（115 网盘扫码/凭证接入）二进制文件，可在 Web 管理端插件页面按需安装与启用，支持远程目录浏览、STRM 生成与直链播放。
-  - 支持插件隔离运行，配合自定义 seccomp 配置可在 Linux 宿主机启用 5 层 OS 沙箱约束与出站代理校验。
-- **直播源（IPTV / Live TV）管理**
-  - 支持导入 M3U / M3U8 / TXT 格式直播源并自动拉取/同步电视频道列表，直接通过 Jellyfin Live TV 接口向客户端输出频道与播放流。
-- **多用户与 RBAC 权限管理**
-  - 支持自定义角色与精细化权限配置、按用户授权可访问媒体库、并发会话数量限制与账号有效期控制。
-  - 管理端接口（`/api/v1/*`）与播放器端接口（Jellyfin 协议）采用严格 Token 隔离。
-- **播放与硬件转码**
-  - 支持源文件/网盘直连播放与自适应 HLS 转码，集成 FFmpeg / FFprobe 探测，支持 VAAPI / QSV / NVENC / RKMPP 等硬件加速后端（需映射 `/dev/dri` 或对应设备）。
-- **现代化 Web 管理端**
-  - 单二进制内嵌静态资源并预压缩，适配桌面端与移动端响应布局，支持系统深浅色模式自适应、交互式初始化向导与统一配置打包备份/恢复。
+- **智能刮削与本地整理**
+  - 内置文件名解析引擎，自动清洗分辨率、编码、字幕组、剧集标识等混淆词提取规范片名与年份；支持 TMDB / 豆瓣元数据刮削与本地目录监控、可逆硬链/移动整理。
+- **`yijie.plugin.v2` 四槽沙箱插件体系**
+  - 通过 Catalog / Storage / Resolver / Transfer 四槽正交契约对接外部片单源、网盘存储（如维护于独立仓库 [wenfer/YiJie-plugins](https://github.com/wenfer/YiJie-plugins) 的 115 / OpenList 插件）、资源解析与入库执行。
+  - 云端片源以虚拟存储源原生同步入库并支持直链 302 / 服务端中转；插件运行于独立进程与 Linux 5 层 OS 沙箱及 UDS 出站白名单代理之中。
+- **直播源（Live TV）与统一交付引擎**
+  - 支持导入 M3U / M3U8 / TXT 直播源并通过 Jellyfin Live TV 接口输出；本地直放、网盘 302/中转（含 403 自动降级）、直播转流与自适应硬件转码统一收敛于 Delivery Engine，支持 VAAPI / QSV / NVENC / RKMPP 硬件加速与全链路诊断。
+- **多用户权限与双面 Web 体验**
+  - 支持 1–5 人家庭轻量多用户与精细化权限隔离，管理端接口（`/api/v1/*`）与播放器端接口严格 Token 隔离；单二进制内嵌预压缩 Web 应用，清晰隔离「观影面（Cinema）」与「运维面（Console）」。
 
 ---
 
@@ -192,8 +189,9 @@ make cross-build
 
 ## 相关文档
 
-- [API 接入规范（Jellyfin 兼容 & 管理端 API）](docs/api-integration.md)
-- [Jellyfin 协议兼容清单](docs/D01-jellyfin-protocol.md)
-- [插件 SDK 开发指南](docs/plugin-sdk.md)
-- [故障恢复与备份迁移指南](docs/recovery-guide.md)
-- [第三方开源许可说明](docs/THIRD_PARTY_LICENSES.md)
+- [产品宪法](docs/CONSTITUTION.md)
+- [内核架构与 v2 插件蓝图](docs/KERNEL_ARCHITECTURE.md)
+- [`yijie.plugin.v2` 插件开发指南](docs/plugin-v2-sdk.md)
+- [Jellyfin 12.4.0 协议兼容基线](docs/jellyfin-protocol.md)
+- [备份、升级保护与恢复指南](docs/recovery-guide.md)
+- [第三方依赖与开源许可说明](docs/THIRD_PARTY_LICENSES.md)
