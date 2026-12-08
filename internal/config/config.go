@@ -21,7 +21,7 @@ const (
 
 // Build metadata injected at link time via -ldflags -X.
 var (
-	AppVersion = "0.5.0-dev"
+	AppVersion = "0.5.0"
 	GitCommit  = "dev"
 	BuildTime  = "unknown"
 )
