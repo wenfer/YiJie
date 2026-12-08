@@ -3,7 +3,9 @@ package kernel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -517,5 +519,223 @@ func TestReconcilerSourceRemovedDowngradesFulfilledIntent(t *testing.T) {
 	}
 	if finalIntent.LastReason != "source_removed" {
 		t.Fatalf("expected last_reason=source_removed, got %q", finalIntent.LastReason)
+	}
+}
+
+type noopMetadataEnricher struct{}
+
+func (noopMetadataEnricher) EnrichWork(_ context.Context, w Work) (*MetadataPatch, error) {
+	return &MetadataPatch{
+		Title: w.Title,
+		Metadata: map[string]any{
+			"enriched_by": "stress_test",
+		},
+	}, nil
+}
+
+func TestConcurrentSQLiteWritesNoBusy(t *testing.T) {
+	ctx := context.Background()
+	d := openAuditTestDB(t)
+	bus := NewEventBus()
+	defer bus.Close()
+	wg := NewWorkGraph(d.DB, bus)
+	enr := NewEnrichmentPipeline(d.DB, wg, bus, nil, noopMetadataEnricher{}, nil)
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := d.DB.ExecContext(ctx, `
+		INSERT INTO libraries(id, name, type, paths_json, created_at, updated_at)
+		VALUES('lib-stress', 'Stress', 'movie', '[]', ?, ?)
+	`, now, now)
+	if err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+
+	const workers = 12
+	const opsPerWorker = 10
+	errCh := make(chan error, workers*opsPerWorker*3)
+	var group sync.WaitGroup
+
+	// Concurrent writers: UpsertWork + MountSource + EnrichmentPipeline + readers.
+	for g := 0; g < workers; g++ {
+		group.Add(1)
+		go func(workerID int) {
+			defer group.Done()
+			for i := 0; i < opsPerWorker; i++ {
+				w, uErr := wg.UpsertWork(ctx, UpsertWorkInput{
+					Kind:          WorkKindMovie,
+					Title:         fmt.Sprintf("Concurrent Movie %d-%d", workerID, i),
+					Year:          2025,
+					CanonicalKeys: CanonicalKeys{TMDB: fmt.Sprintf("9%02d%03d", workerID, i)},
+				})
+				if uErr != nil {
+					errCh <- fmt.Errorf("worker %d upsert %d: %w", workerID, i, uErr)
+					continue
+				}
+				if _, mErr := wg.MountSource(ctx, MountSourceInput{
+					WorkID:     w.ID,
+					LibraryID:  "lib-stress",
+					ProviderID: "pan115",
+					SourceKind: SourceKindVirtual,
+					RemoteRef:  fmt.Sprintf("/Movies/c_%d_%d.mkv", workerID, i),
+					FilePath:   fmt.Sprintf("virtual://pan115/Movies/c_%d_%d.mkv", workerID, i),
+				}); mErr != nil {
+					errCh <- fmt.Errorf("worker %d mount %d: %w", workerID, i, mErr)
+				}
+			}
+		}(g)
+	}
+	for r := 0; r < 3; r++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for i := 0; i < 8; i++ {
+				if _, eErr := enr.EnrichPendingBatch(ctx, 15); eErr != nil {
+					errCh <- fmt.Errorf("enrich batch: %w", eErr)
+				}
+				if _, lErr := wg.ListWorks(ctx, ListWorksFilter{Limit: 50}); lErr != nil {
+					errCh <- fmt.Errorf("list works: %w", lErr)
+				}
+			}
+		}()
+	}
+
+	group.Wait()
+	close(errCh)
+
+	var errs []error
+	for e := range errCh {
+		errs = append(errs, e)
+	}
+	if len(errs) > 0 {
+		t.Fatalf("expected 0 SQLITE_BUSY/write errors under concurrency, got %d (first: %v)", len(errs), errs[0])
+	}
+}
+
+func TestNoDuplicateOrphanStubOnVirtualMountAndAcquisition(t *testing.T) {
+	ctx := context.Background()
+	d := openAuditTestDB(t)
+	bus := NewEventBus()
+	defer bus.Close()
+	wg := NewWorkGraph(d.DB, bus)
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := d.DB.ExecContext(ctx, `
+		INSERT INTO libraries(id, name, type, paths_json, created_at, updated_at)
+		VALUES('lib-movies', '电影', 'movie', '[]', ?, ?)
+	`, now, now)
+	if err != nil {
+		t.Fatalf("insert library: %v", err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO users(id, username, password_hash, role, created_at, updated_at)
+		VALUES('u-dune', 'dune', 'hash', 'admin', ?, ?)
+	`, now, now)
+	if err != nil {
+		t.Fatalf("insert user: %v", err)
+	}
+
+	// Step 1: VirtualMount syncs "/Movies/Dune.2021.1080p.mkv" (parsed English title "Dune", year 2021, no tmdb_id).
+	vmWork, err := wg.UpsertWork(ctx, UpsertWorkInput{
+		Kind:  WorkKindMovie,
+		Title: "Dune",
+		Year:  2021,
+		CanonicalKeys: CanonicalKeys{
+			LocalKey: "virtual:example-v2-plugin:/Movies/Dune.2021.1080p.mkv",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertWork virtual mount: %v", err)
+	}
+	vmSrc, err := wg.MountSource(ctx, MountSourceInput{
+		WorkID:     vmWork.ID,
+		LibraryID:  "lib-movies",
+		ProviderID: "example-v2-plugin",
+		SourceKind: SourceKindVirtual,
+		RemoteRef:  "/Movies/Dune.2021.1080p.mkv",
+		FilePath:   "virtual://example-v2-plugin/Movies/Dune.2021.1080p.mkv",
+	})
+	if err != nil {
+		t.Fatalf("MountSource virtual mount: %v", err)
+	}
+	// Mark user favorite on the initial virtual mount item so we also test state migration.
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO user_item_data(user_id, item_id, is_favorite, updated_at)
+		VALUES('u-dune', ?, 1, ?)
+	`, vmSrc.ItemID, now)
+	if err != nil {
+		t.Fatalf("insert user_item_data: %v", err)
+	}
+
+	// Step 2: Acquisition acquires "沙丘" (tmdb_id=438631, Chinese title only, no OriginalTitle)
+	// and mounts the SAME (provider_id, remote_ref) into lib-movies.
+	acqWork, err := wg.UpsertWork(ctx, UpsertWorkInput{
+		Kind:          WorkKindMovie,
+		Title:         "沙丘",
+		Year:          2021,
+		CanonicalKeys: CanonicalKeys{TMDB: "438631"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertWork acquisition: %v", err)
+	}
+	acqSrc, err := wg.MountSource(ctx, MountSourceInput{
+		WorkID:     acqWork.ID,
+		LibraryID:  "lib-movies",
+		ProviderID: "example-v2-plugin",
+		SourceKind: SourceKindVirtual,
+		RemoteRef:  "/Movies/Dune.2021.1080p.mkv",
+		FilePath:   "virtual://example-v2-plugin/Movies/Dune.2021.1080p.mkv",
+	})
+	if err != nil {
+		t.Fatalf("MountSource acquisition: %v", err)
+	}
+
+	// Verify ONLY ONE playable media_items and ONE media_works exist (zero orphan 0-source stubs).
+	var itemCount, workCount, srcCount int
+	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE library_id = 'lib-movies'`).Scan(&itemCount)
+	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_works`).Scan(&workCount)
+	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_sources WHERE item_id = ? AND missing = 0`, acqSrc.ItemID).Scan(&srcCount)
+	if itemCount != 1 {
+		t.Fatalf("expected exactly 1 media_items (no orphan stub), got %d", itemCount)
+	}
+	if workCount != 1 {
+		t.Fatalf("expected exactly 1 media_works after orphan cleanup, got %d", workCount)
+	}
+	if srcCount != 1 {
+		t.Fatalf("expected 1 playable source attached to surviving item %s, got %d", acqSrc.ItemID, srcCount)
+	}
+
+	// Verify user favorite survived item merge.
+	var fav int
+	if err := d.DB.QueryRowContext(ctx, `SELECT is_favorite FROM user_item_data WHERE user_id = 'u-dune' AND item_id = ?`, acqSrc.ItemID).Scan(&fav); err != nil || fav != 1 {
+		t.Fatalf("expected migrated is_favorite=1 on %s, got fav=%d err=%v", acqSrc.ItemID, fav, err)
+	}
+
+	// Step 3: UpsertWork with OriginalTitle matching an existing Work merges directly (no 2nd Work).
+	wOrig, err := wg.UpsertWork(ctx, UpsertWorkInput{
+		Kind:  WorkKindMovie,
+		Title: "Interstellar",
+		Year:  2014,
+		CanonicalKeys: CanonicalKeys{
+			LocalKey: "virtual:example-v2-plugin:/Movies/Interstellar.2014.mkv",
+		},
+	})
+	if err != nil {
+		t.Fatalf("UpsertWork Interstellar: %v", err)
+	}
+	wEnriched, err := wg.UpsertWork(ctx, UpsertWorkInput{
+		Kind:          WorkKindMovie,
+		Title:         "星际穿越",
+		OriginalTitle: "Interstellar",
+		Year:          2014,
+		CanonicalKeys: CanonicalKeys{TMDB: "157336"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertWork 星际穿越: %v", err)
+	}
+	if wEnriched.ID != wOrig.ID {
+		t.Fatalf("expected title+year merge into existing work %s, got new work %s", wOrig.ID, wEnriched.ID)
+	}
+	if wEnriched.CanonicalKeys.TMDB != "157336" {
+		t.Fatalf("expected merged tmdb_id=157336, got %q", wEnriched.CanonicalKeys.TMDB)
 	}
 }

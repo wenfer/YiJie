@@ -224,19 +224,27 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if libName := strings.TrimSpace(req.LibraryName); libName != "" && len(boundDirs) > 0 {
-		libType := library.LibraryType(req.LibraryType)
-		if libType != library.TypeMovie && libType != library.TypeSeries && libType != library.TypeOther {
-			libType = library.TypeMovie
-		}
-		if lib, lErr := s.lib.CreateLibrary(r.Context(), libName, libType, boundDirs); lErr == nil {
-			_, _ = s.tasks.Start(context.Background(), "scan:"+lib.ID, "library_scan", func(ctx context.Context, _ func(string)) error {
-				sum, err := s.lib.ScanLibrary(ctx, lib.ID, false)
-				if err == nil && s.onLibraryChanged != nil && sum != nil {
-					s.onLibraryChanged(lib.ID, sum.NewItemIDs)
-				}
-				return err
-			})
+	if len(boundDirs) > 0 && s.lib != nil &&
+		(strings.TrimSpace(req.LibraryName) != "" || strings.TrimSpace(req.LibraryType) != "" || strings.TrimSpace(req.MediaPath) != "") {
+		existingLibs, _ := s.lib.ListLibraries(r.Context())
+		if len(existingLibs) == 0 {
+			libName := strings.TrimSpace(req.LibraryName)
+			if libName == "" {
+				libName = "电影"
+			}
+			libType := library.LibraryType(req.LibraryType)
+			if libType != library.TypeMovie && libType != library.TypeSeries && libType != library.TypeOther {
+				libType = library.TypeMovie
+			}
+			if lib, lErr := s.lib.CreateLibrary(r.Context(), libName, libType, boundDirs); lErr == nil && s.tasks != nil {
+				_, _ = s.tasks.Start(context.Background(), "scan:"+lib.ID, "library_scan", func(ctx context.Context, _ func(string)) error {
+					sum, err := s.lib.ScanLibrary(ctx, lib.ID, false)
+					if err == nil && s.onLibraryChanged != nil && sum != nil {
+						s.onLibraryChanged(lib.ID, sum.NewItemIDs)
+					}
+					return err
+				})
+			}
 		}
 	}
 

@@ -447,7 +447,7 @@ func normalizeContainer(formatName, ext string) string {
 func DetectSystem(ctx context.Context, ffprobeBin, ffmpegBin string) SystemProbeReport {
 	now := time.Now().UTC().Format(time.RFC3339)
 	report := SystemProbeReport{
-		OS:            "linux",
+		OS:            runtime.GOOS,
 		Arch:          runtime.GOARCH,
 		TranscodeMode: "disabled_ffmpeg_missing",
 		CheckedAtUTC:  now,

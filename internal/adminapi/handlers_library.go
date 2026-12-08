@@ -24,6 +24,9 @@ func (s *Server) handleListLibraries(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if list == nil {
+		list = []library.Library{}
+	}
 	writeJSON(w, http.StatusOK, list)
 }
 

@@ -410,7 +410,11 @@ func main() {
 
 	go func() {
 		slog.Info("yijie server started", "listen", cfg.ListenAddr, "server_id", cfg.ServerID, "jellyfin_compat", config.JellyfinVer)
-		fmt.Printf("%s listening on http://0.0.0.0%s (Web Admin: /, Jellyfin API: /*)\n", config.AppName, cfg.ListenAddr)
+		listenURL := "http://" + cfg.ListenAddr
+		if strings.HasPrefix(cfg.ListenAddr, ":") {
+			listenURL = "http://0.0.0.0" + cfg.ListenAddr
+		}
+		fmt.Printf("%s listening on %s (Web Admin: /, Jellyfin API: /*)\n", config.AppName, listenURL)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			slog.Error("http server error", "err", err.Error())
 			stop()

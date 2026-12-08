@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -18,6 +19,7 @@ import (
 	"yijie/internal/discover"
 	"yijie/internal/kernel"
 	"yijie/internal/library"
+	"yijie/internal/probe"
 	"yijie/internal/scraper"
 	"yijie/internal/telemetry"
 )
@@ -271,5 +273,75 @@ func TestAuditP0DiscoverDetailAcceptsPluginProvider(t *testing.T) {
 	srv.ServeHTTP(badRec, badReq)
 	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), "不支持的数据源") {
 		t.Fatalf("expected 400 for unknown provider, got %d %s", badRec.Code, badRec.Body.String())
+	}
+}
+
+func TestAuditLiveQASetupWizardLibraryEmptyJSONAndProbeOS(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Events: events})
+
+	// 1. Verify probe.DetectSystem reports real runtime.GOOS (not hardcoded "linux").
+	rep := probe.DetectSystem(ctx, "", "")
+	if rep.OS != runtime.GOOS {
+		t.Fatalf("expected SystemProbeReport.OS=%q, got %q", runtime.GOOS, rep.OS)
+	}
+
+	// 2. Complete setup with media_path (omitting library_name/type) -> must auto-create default "电影" library.
+	mediaDir := filepath.Join(tmp, "movies")
+	if err := os.MkdirAll(mediaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	setupBody, _ := json.Marshal(map[string]any{
+		"language":   "zh-CN",
+		"username":   "qaadmin",
+		"password":   "secret123",
+		"media_path": mediaDir,
+	})
+	setupReq := httptest.NewRequest("POST", "/api/v1/setup/complete", bytes.NewReader(setupBody))
+	setupRec := httptest.NewRecorder()
+	srv.ServeHTTP(setupRec, setupReq)
+	if setupRec.Code != http.StatusOK {
+		t.Fatalf("setup/complete failed: %d %s", setupRec.Code, setupRec.Body.String())
+	}
+	var setupOut struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(setupRec.Body.Bytes(), &setupOut)
+
+	libs, err := libSvc.ListLibraries(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(libs) != 1 || libs[0].Name != "电影" || libs[0].Type != library.TypeMovie {
+		t.Fatalf("expected auto-created default movie library '电影', got %+v", libs)
+	}
+
+	// 3. Delete the library and verify GET /api/v1/libraries returns literal JSON [] (never null).
+	if err := libSvc.DeleteLibrary(ctx, libs[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	listReq := httptest.NewRequest("GET", "/api/v1/libraries", nil)
+	listReq.Header.Set("Authorization", "Bearer "+setupOut.Token)
+	listRec := httptest.NewRecorder()
+	srv.ServeHTTP(listRec, listReq)
+	if listRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/libraries failed: %d %s", listRec.Code, listRec.Body.String())
+	}
+	if strings.TrimSpace(listRec.Body.String()) != "[]" {
+		t.Fatalf("expected literal [] for empty libraries list, got %q", listRec.Body.String())
 	}
 }

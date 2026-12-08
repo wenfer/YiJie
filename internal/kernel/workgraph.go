@@ -276,7 +276,7 @@ func (g *WorkGraph) UpsertWork(ctx context.Context, in UpsertWorkInput) (*Work, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	existing, err := g.findExistingWorkTx(ctx, tx, in.ID, in.Kind, parentID, in.SeasonNumber, in.EpisodeNumber, keys)
+	existing, err := g.findExistingWorkTx(ctx, tx, in.ID, in.Kind, parentID, in.SeasonNumber, in.EpisodeNumber, keys, title, origTitle, in.Year)
 	if err != nil {
 		return nil, err
 	}
@@ -419,7 +419,27 @@ func (g *WorkGraph) UpsertWork(ctx context.Context, in UpsertWorkInput) (*Work, 
 	return g.GetWork(ctx, workID)
 }
 
-func (g *WorkGraph) findExistingWorkTx(ctx context.Context, tx *sql.Tx, explicitID string, kind WorkKind, parentID string, season, episode int, keys CanonicalKeys) (*Work, error) {
+func canonicalKeysConflict(a, b CanonicalKeys) bool {
+	if a.TMDB != "" && b.TMDB != "" && a.TMDB != b.TMDB {
+		return true
+	}
+	if a.IMDB != "" && b.IMDB != "" && a.IMDB != b.IMDB {
+		return true
+	}
+	if a.Douban != "" && b.Douban != "" && a.Douban != b.Douban {
+		return true
+	}
+	if a.Bangumi != "" && b.Bangumi != "" && a.Bangumi != b.Bangumi {
+		return true
+	}
+	return false
+}
+
+func normalizeWorkTitleMatch(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+}
+
+func (g *WorkGraph) findExistingWorkTx(ctx context.Context, tx *sql.Tx, explicitID string, kind WorkKind, parentID string, season, episode int, keys CanonicalKeys, title, origTitle string, year int) (*Work, error) {
 	if id := strings.TrimSpace(explicitID); id != "" {
 		w, err := scanWorkRow(tx.QueryRowContext(ctx, selectWorkBaseQuery+` WHERE id = ?`, id))
 		if err == nil {
@@ -475,6 +495,42 @@ func (g *WorkGraph) findExistingWorkTx(ctx context.Context, tx *sql.Tx, explicit
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
+		}
+	}
+
+	// Title + Year fallback for top-level works when external IDs haven't been linked yet
+	// (e.g. a virtual mount synced "Dune (2021)" before an acquisition brought tmdb_id + original_title="Dune").
+	if year > 0 && (kind == WorkKindMovie || kind == WorkKindSeries) {
+		normTitle := normalizeWorkTitleMatch(title)
+		normOrig := normalizeWorkTitleMatch(origTitle)
+		if normTitle != "" || normOrig != "" {
+			rows, qErr := tx.QueryContext(ctx,
+				selectWorkBaseQuery+` WHERE kind = ? AND year = ? AND season_number = 0 AND episode_number = 0`,
+				string(kind), year)
+			if qErr != nil {
+				return nil, qErr
+			}
+			var matched *Work
+			for rows.Next() {
+				cand, sErr := scanWorkRow(rows)
+				if sErr != nil {
+					continue
+				}
+				if canonicalKeysConflict(cand.CanonicalKeys, keys) {
+					continue
+				}
+				candTitle := normalizeWorkTitleMatch(cand.Title)
+				candOrig := normalizeWorkTitleMatch(cand.OriginalTitle)
+				if (normTitle != "" && (normTitle == candTitle || normTitle == candOrig)) ||
+					(normOrig != "" && (normOrig == candTitle || normOrig == candOrig)) {
+					matched = cand
+					break
+				}
+			}
+			_ = rows.Close()
+			if matched != nil {
+				return matched, nil
+			}
 		}
 	}
 	return nil, nil
@@ -598,12 +654,19 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 		}
 	}
 
-	// Deduplicate existing mounted source by explicit ID, (work_id, provider_id, remote_ref), or file_path.
+	// Deduplicate existing mounted source by explicit ID, (work_id, provider_id, remote_ref),
+	// (provider_id, remote_ref) across works, or file_path.
 	sourceID := strings.TrimSpace(in.ID)
 	if sourceID == "" {
 		_ = tx.QueryRowContext(ctx,
 			`SELECT id FROM media_sources WHERE work_id = ? AND provider_id = ? AND remote_ref = ? LIMIT 1`,
 			in.WorkID, providerID, remoteRef,
+		).Scan(&sourceID)
+	}
+	if sourceID == "" && providerID != "" && remoteRef != "" {
+		_ = tx.QueryRowContext(ctx,
+			`SELECT id FROM media_sources WHERE provider_id = ? AND remote_ref = ? LIMIT 1`,
+			providerID, remoteRef,
 		).Scan(&sourceID)
 	}
 	if sourceID == "" {
@@ -614,6 +677,25 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	}
 	if sourceID == "" {
 		sourceID = newKernelID("src")
+	}
+
+	var oldItemID, oldLibraryID, oldWorkID string
+	var exists int
+	if scanErr := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(item_id, ''), COALESCE(library_id, ''), COALESCE(work_id, '') FROM media_sources WHERE id = ?`,
+		sourceID,
+	).Scan(&oldItemID, &oldLibraryID, &oldWorkID); scanErr == nil {
+		exists = 1
+	}
+
+	// If this source is moving across works and no explicit library was provided on this call,
+	// preserve projection in the source's existing library so it remains visible under the new Work.
+	if libraryID == "" && oldLibraryID != "" && oldWorkID != "" && oldWorkID != in.WorkID {
+		libraryID = oldLibraryID
+		itemID, err = g.ensureProjectedItemTx(ctx, tx, work, libraryID, in.TechProfile.RuntimeTicks, now)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	tp := in.TechProfile
@@ -630,8 +712,6 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 		libArg = libraryID
 	}
 
-	var exists int
-	_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_sources WHERE id = ?`, sourceID).Scan(&exists)
 	if exists > 0 {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE media_sources SET
@@ -683,6 +763,12 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 		return nil, fmt.Errorf("upsert media_sources: %w", err)
 	}
 
+	// Clean up orphaned 0-source media_items stub and unreferenced media_works when a source
+	// was reassigned from an older stub item/work (e.g. filename-parsed virtual mount merged into enriched acquisition).
+	if exists > 0 {
+		g.cleanupOrphanedStubAfterReassignTx(ctx, tx, oldItemID, itemID, oldWorkID, in.WorkID, now)
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -703,6 +789,50 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 		})
 	}
 	return src, nil
+}
+
+func (g *WorkGraph) cleanupOrphanedStubAfterReassignTx(ctx context.Context, tx *sql.Tx, oldItemID, newItemID, oldWorkID, newWorkID, now string) {
+	if oldItemID != "" && newItemID != "" && oldItemID != newItemID {
+		var remSources, childItems int
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_sources WHERE item_id = ? AND missing = 0`, oldItemID).Scan(&remSources)
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE parent_id = ? OR series_id = ? OR season_id = ?`, oldItemID, oldItemID, oldItemID).Scan(&childItems)
+		if remSources == 0 && childItems == 0 {
+			_, _ = tx.ExecContext(ctx, `
+				INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+				SELECT user_id, ?, position_ticks, played, play_count, is_favorite, last_played_at, ?
+				FROM user_item_data WHERE item_id = ?
+				ON CONFLICT(user_id, item_id) DO UPDATE SET
+					position_ticks = CASE WHEN user_item_data.position_ticks > 0 THEN user_item_data.position_ticks ELSE excluded.position_ticks END,
+					played = CASE WHEN user_item_data.played = 1 OR excluded.played = 1 THEN 1 ELSE 0 END,
+					play_count = MAX(user_item_data.play_count, excluded.play_count),
+					is_favorite = CASE WHEN user_item_data.is_favorite = 1 OR excluded.is_favorite = 1 THEN 1 ELSE 0 END,
+					updated_at = excluded.updated_at
+			`, newItemID, now, oldItemID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM media_items WHERE id = ?`, oldItemID)
+		}
+	}
+
+	if oldWorkID != "" && newWorkID != "" && oldWorkID != newWorkID {
+		var remSources, remItems, childWorks, remIntents int
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_sources WHERE work_id = ?`, oldWorkID).Scan(&remSources)
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_items WHERE work_id = ?`, oldWorkID).Scan(&remItems)
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM media_works WHERE parent_work_id = ?`, oldWorkID).Scan(&childWorks)
+		_ = tx.QueryRowContext(ctx, `SELECT COUNT(1) FROM work_intents WHERE work_id = ?`, oldWorkID).Scan(&remIntents)
+		if remSources == 0 && remItems == 0 && childWorks == 0 && remIntents == 0 {
+			_, _ = tx.ExecContext(ctx, `
+				INSERT INTO user_work_state(user_id, work_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+				SELECT user_id, ?, position_ticks, played, play_count, is_favorite, last_played_at, ?
+				FROM user_work_state WHERE work_id = ?
+				ON CONFLICT(user_id, work_id) DO UPDATE SET
+					position_ticks = CASE WHEN user_work_state.position_ticks > 0 THEN user_work_state.position_ticks ELSE excluded.position_ticks END,
+					played = CASE WHEN user_work_state.played = 1 OR excluded.played = 1 THEN 1 ELSE 0 END,
+					play_count = MAX(user_work_state.play_count, excluded.play_count),
+					is_favorite = CASE WHEN user_work_state.is_favorite = 1 OR excluded.is_favorite = 1 THEN 1 ELSE 0 END,
+					updated_at = excluded.updated_at
+			`, newWorkID, now, oldWorkID)
+			_, _ = tx.ExecContext(ctx, `DELETE FROM media_works WHERE id = ?`, oldWorkID)
+		}
+	}
 }
 
 func mapLegacySourceFields(sk SourceKind, providerID, remoteRef, strmTarget string) (legacyKind, pluginID, pluginFileID, target string) {

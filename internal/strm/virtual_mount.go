@@ -347,21 +347,33 @@ func (s *Service) mountVirtualEntry(ctx context.Context, wg *kernel.WorkGraph, m
 	if strings.EqualFold(parsed.Type, "Episode") {
 		workKind = kernel.WorkKindEpisode
 	}
-	keys := kernel.CanonicalKeys{
-		TMDB:     parsed.TMDBID,
-		IMDB:     parsed.IMDBID,
-		LocalKey: fmt.Sprintf("virtual:%s:%s", mount.PluginID, entry.RemoteRef),
-	}
-	work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
-		Kind:          workKind,
-		CanonicalKeys: keys,
-		Title:         title,
-		Year:          parsed.Year,
-		SeasonNumber:  parsed.Season,
-		EpisodeNumber: parsed.Episode,
-	})
-	if err != nil {
-		return err
+	// If this (provider_id, remote_ref) is already mounted onto a Work (e.g. an enriched
+	// Acquisition Work with TMDB metadata), reuse that Work instead of creating a duplicate
+	// filename-parsed stub Work.
+	var workID string
+	_ = s.db.QueryRowContext(ctx,
+		`SELECT COALESCE(work_id, '') FROM media_sources WHERE provider_id = ? AND remote_ref = ? AND work_id != '' LIMIT 1`,
+		mount.PluginID, entry.RemoteRef,
+	).Scan(&workID)
+
+	if workID == "" {
+		keys := kernel.CanonicalKeys{
+			TMDB:     parsed.TMDBID,
+			IMDB:     parsed.IMDBID,
+			LocalKey: fmt.Sprintf("virtual:%s:%s", mount.PluginID, entry.RemoteRef),
+		}
+		work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+			Kind:          workKind,
+			CanonicalKeys: keys,
+			Title:         title,
+			Year:          parsed.Year,
+			SeasonNumber:  parsed.Season,
+			EpisodeNumber: parsed.Episode,
+		})
+		if err != nil {
+			return err
+		}
+		workID = work.ID
 	}
 
 	tp := kernel.TechProfile{
@@ -385,8 +397,8 @@ func (s *Service) mountVirtualEntry(ctx context.Context, wg *kernel.WorkGraph, m
 		}
 	}
 
-	_, err = wg.MountSource(ctx, kernel.MountSourceInput{
-		WorkID:      work.ID,
+	_, err := wg.MountSource(ctx, kernel.MountSourceInput{
+		WorkID:      workID,
 		LibraryID:   mount.TargetLibraryID,
 		ProviderID:  mount.PluginID,
 		SourceKind:  kernel.SourceKindVirtual,
