@@ -417,6 +417,7 @@ function Shell() {
                 {nav === 'dashboard' && <Dashboard />}
                 {nav === 'libraries' && (
                   <Libraries
+                    currentUser={currentUser}
                     onSelectItem={(id: string) => {
                       detailOriginRef.current = 'libraries'
                       navigate('detail', id)
@@ -457,6 +458,7 @@ function Shell() {
                 )}
                 {nav === 'detail' && (
                   <MediaDetail
+                    currentUser={currentUser}
                     itemId={detailItemId}
                     onBack={backFromDetail}
                     onPlayItem={(id: string, opts?: { startFromZero?: boolean; sourceId?: string }) =>

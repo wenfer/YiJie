@@ -1,15 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import {
-  api,
-  createIntent,
-  deleteIntent,
-  isAbortError,
-  listIntents,
-  type AutonomyMode,
-  type CreateIntentPayload,
-  type WorkIntent
-} from '../lib/api'
-import { intentStateLabel } from '../lib/labels'
+import { api, isAbortError, type AutonomyMode } from '../lib/api'
+import { useIntents } from '../hooks/useIntents'
 import { useToast } from '../hooks/useToast'
 import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
 import {
@@ -90,12 +81,17 @@ export default function Favorites({
   const [loading, setLoading] = useState(true)
   const [err, setErr] = useState('')
   const [detailTarget, setDetailTarget] = useState<DiscoverDetailTarget | null>(null)
-  const [intents, setIntents] = useState<WorkIntent[]>([])
-  const [intentKeyMap, setIntentKeyMap] = useState<Record<string, string>>({})
-  const [autonomyMode, setAutonomyMode] = useState<AutonomyMode>('auto')
 
   const abortRef = useRef<AbortController | null>(null)
-  const intentsAbortRef = useRef<AbortController | null>(null)
+  const {
+    autonomyMode,
+    setAutonomyMode,
+    resolveIntentForCard,
+    resolveIntentForTarget,
+    submitIntent: handleSubmitIntent,
+    quickCreateIntent: handleQuickCreateIntent,
+    removeIntent: handleDeleteIntent
+  } = useIntents()
   const isComposingRef = useRef(false)
   const restoredScrollRef = useRef(false)
   const scrollYRef = useRef(initialState?.scrollY || 0)
@@ -164,28 +160,10 @@ export default function Favorites({
     }
   }, [mediaType, searchApplied, includeInLibrary, page])
 
-  const loadIntents = useCallback(async () => {
-    intentsAbortRef.current?.abort()
-    const controller = new AbortController()
-    intentsAbortRef.current = controller
-    try {
-      const list = await listIntents(controller.signal)
-      if (controller.signal.aborted) return
-      setIntents(list)
-    } catch {
-      // ignore if intent API is temporarily unavailable
-    }
-  }, [])
-
   useEffect(() => {
     loadFavorites()
     return () => abortRef.current?.abort()
   }, [loadFavorites])
-
-  useEffect(() => {
-    loadIntents()
-    return () => intentsAbortRef.current?.abort()
-  }, [loadIntents])
 
   useEffect(() => {
     if (restoredScrollRef.current) return
@@ -214,102 +192,9 @@ export default function Favorites({
     return () => window.clearTimeout(timer)
   }, [search, searchApplied])
 
-  const resolveIntentForCard = useCallback(
-    (card: DiscoverCardData): WorkIntent | undefined => {
-      const mappedId = card.canonical_key ? intentKeyMap[card.canonical_key] : ''
-      if (mappedId) {
-        const hit = intents.find((it) => it.id === mappedId)
-        if (hit) return hit
-      }
-      const targetKind = card.media_type === 'tv' ? 'series' : 'movie'
-      const normTitle = (card.title || '').trim().toLowerCase()
-      return intents.find((it) => {
-        const kindMatch = !it.work_kind || it.work_kind === targetKind
-        if (card.tmdb_id && it.tmdb_id && card.tmdb_id === it.tmdb_id && kindMatch) return true
-        if (card.douban_id && it.douban_id && card.douban_id === it.douban_id && kindMatch) return true
-        if (normTitle && it.work_title && it.work_title.trim().toLowerCase() === normTitle && kindMatch) {
-          return true
-        }
-        return false
-      })
-    },
-    [intents, intentKeyMap]
-  )
-
-  const detailIntent = useMemo(() => {
-    if (!detailTarget) return undefined
-    if (detailTarget.fallbackCard) {
-      const hit = resolveIntentForCard(detailTarget.fallbackCard)
-      if (hit) return hit
-    }
-    const targetKind = detailTarget.mediaType === 'tv' ? 'series' : 'movie'
-    return intents.find((it) => {
-      const kindMatch = !it.work_kind || it.work_kind === targetKind
-      if (detailTarget.provider === 'tmdb' && it.tmdb_id === detailTarget.id && kindMatch) return true
-      if (detailTarget.provider === 'douban' && it.douban_id === detailTarget.id && kindMatch) return true
-      return false
-    })
-  }, [detailTarget, intents, resolveIntentForCard])
-
-  const handleSubmitIntent = useCallback(
-    async (payload: CreateIntentPayload, canonicalKey = ''): Promise<WorkIntent | null> => {
-      try {
-        const res = await createIntent(payload)
-        const nextIntent = res.intent
-        setIntents((prev) => {
-          const rest = prev.filter((it) => it.id !== nextIntent.id && it.work_id !== nextIntent.work_id)
-          return [nextIntent, ...rest]
-        })
-        if (canonicalKey) {
-          setIntentKeyMap((prev) => ({ ...prev, [canonicalKey]: nextIntent.id }))
-        }
-        const actionWord = payload.intent_type === 'subscribe' ? '追更' : '想看'
-        toast.ok(`已加入${actionWord} · ${intentStateLabel(nextIntent.state)}`)
-        return nextIntent
-      } catch (e: any) {
-        toast.err(e?.message || '加入想看失败')
-        return null
-      }
-    },
-    [toast]
-  )
-
-  const handleQuickCreateIntent = useCallback(
-    (card: DiscoverCardData) => {
-      const isSeries = card.media_type === 'tv'
-      void handleSubmitIntent(
-        {
-          title: card.title,
-          original_title: card.original_title || undefined,
-          year: card.year || undefined,
-          kind: isSeries ? 'series' : 'movie',
-          tmdb_id: card.tmdb_id || undefined,
-          douban_id: card.douban_id || undefined,
-          poster_url: card.poster_url || undefined,
-          overview: card.overview || undefined,
-          intent_type: isSeries ? 'subscribe' : 'want',
-          autonomy_mode: autonomyMode,
-          auto_reconcile: true
-        },
-        card.canonical_key
-      )
-    },
-    [autonomyMode, handleSubmitIntent]
-  )
-
-  const handleDeleteIntent = useCallback(
-    async (intentId: string): Promise<boolean> => {
-      try {
-        await deleteIntent(intentId)
-        setIntents((prev) => prev.filter((it) => it.id !== intentId))
-        toast.ok('已取消想看')
-        return true
-      } catch (e: any) {
-        toast.err(e?.message || '操作失败')
-        return false
-      }
-    },
-    [toast]
+  const detailIntent = useMemo(
+    () => resolveIntentForTarget(detailTarget),
+    [detailTarget, resolveIntentForTarget]
   )
 
   const handleToggleFavorite = async (card: DiscoverCardData, desiredNext?: boolean): Promise<boolean> => {

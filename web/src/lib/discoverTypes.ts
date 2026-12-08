@@ -4,7 +4,7 @@ export type DiscoverMediaTab = 'all' | 'movie' | 'tv' | 'anime'
 
 export type DiscoverItemMediaType = 'movie' | 'tv'
 
-export type DiscoverProvider = 'tmdb' | 'douban'
+export type DiscoverProvider = 'tmdb' | 'douban' | (string & {})
 
 export type DiscoverSort = 'recommended' | 'rating' | 'newest' | 'trending'
 
@@ -32,6 +32,8 @@ export interface DiscoverCard {
   media_type: DiscoverItemMediaType
   tmdb_id?: string
   douban_id?: string
+  imdb_id?: string
+  bangumi_id?: string
   title: string
   original_title?: string
   year?: number
@@ -191,6 +193,8 @@ export interface FavoritePayload {
   media_type: DiscoverItemMediaType
   tmdb_id?: string
   douban_id?: string
+  imdb_id?: string
+  bangumi_id?: string
   title: string
   original_title?: string
   year?: number
@@ -210,6 +214,8 @@ export function cardToFavoritePayload(card: DiscoverCard): FavoritePayload {
     media_type: card.media_type,
     tmdb_id: card.tmdb_id,
     douban_id: card.douban_id,
+    imdb_id: card.imdb_id,
+    bangumi_id: card.bangumi_id,
     title: card.title,
     original_title: card.original_title,
     year: card.year,
@@ -258,17 +264,27 @@ export interface DiscoverDetailTarget {
 }
 
 export function resolveCardDetailTarget(card: DiscoverCard): DiscoverDetailTarget | null {
-  const provider: DiscoverProvider = card.provider === 'douban' ? 'douban' : 'tmdb'
+  const rawProvider = (card.provider || '').trim()
+  const provider: DiscoverProvider = rawProvider || 'tmdb'
   const mediaType: DiscoverItemMediaType = card.media_type === 'tv' ? 'tv' : 'movie'
-  let id = provider === 'douban' ? (card.douban_id || '') : (card.tmdb_id || '')
+
+  let id = ''
+  if (provider === 'douban') {
+    id = card.douban_id || ''
+  } else if (provider === 'tmdb') {
+    id = card.tmdb_id || ''
+  } else if (provider.startsWith('plugin:')) {
+    id = card.tmdb_id || card.douban_id || card.bangumi_id || card.imdb_id || ''
+  }
+
   if (!id && card.canonical_key) {
     const parts = card.canonical_key.split(':')
-    if (parts.length === 3 && parts[2]) {
-      id = parts[2]
+    if (parts.length >= 3 && parts[parts.length - 1]) {
+      id = parts[0] === 'plugin' ? parts.slice(3).join(':') || parts[parts.length - 1] : parts[2]
     }
   }
   if (!id) {
-    id = card.tmdb_id || card.douban_id || ''
+    id = card.tmdb_id || card.douban_id || card.bangumi_id || card.imdb_id || card.canonical_key || ''
   }
   if (!id) return null
   return {

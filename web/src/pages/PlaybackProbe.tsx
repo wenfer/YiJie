@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api, listDeliveryTraces, type DeliveryTrace } from '../lib/api'
+import { formatShortDateTime } from '../lib/format'
 import { deliveryDecisionLabel, deliveryDecisionTagClass } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
@@ -58,20 +59,6 @@ function shortToolVersion(raw?: string): string {
   const m = raw.match(/version\s+([^\s]+)/i)
   if (m?.[1]) return m[1]
   return raw.replace(/\s*Copyright[\s\S]*$/i, '').trim() || raw
-}
-
-function formatTraceTime(raw?: string): string {
-  if (!raw) return '-'
-  const d = new Date(raw)
-  if (Number.isNaN(d.getTime())) return raw
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  })
 }
 
 function upstreamStatusClass(status: number): string {
@@ -443,7 +430,7 @@ export default function PlaybackProbe() {
                   <tbody>
                     {traces.map((tr) => (
                       <tr key={tr.id}>
-                        <td data-label="时间" className="col-nowrap">{formatTraceTime(tr.created_at)}</td>
+                        <td data-label="时间" className="col-nowrap">{formatShortDateTime(tr.created_at)}</td>
                         <td data-label="客户端" className="col-nowrap">{tr.client_name || '-'}</td>
                         <td data-label="路由决策" className="col-nowrap">
                           <span className={deliveryDecisionTagClass(tr.decision)}>

@@ -17,6 +17,7 @@
 | 包名 | 版本（`web/package.json`） | 许可证 |
 |---|---|---|
 | `react` / `react-dom` | `^19.3.1` | MIT |
+| `hls.js` | `^1.7.4` | Apache-2.0 |
 | `vite` / `@vitejs/plugin-react`（构建期） | `^8.4.1` / `^6.3.0` | MIT |
 | `typescript`（构建期） | `^7.0.2` | Apache-2.0 |
 

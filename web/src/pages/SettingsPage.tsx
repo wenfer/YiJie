@@ -11,6 +11,7 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
+import { formatShortDateTime } from '../lib/format'
 import { taskStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
@@ -39,20 +40,6 @@ function channelKindLabel(kind: string): string {
 
 function eventLabel(key: string): string {
   return NOTIFICATION_EVENTS.find((e) => e.key === key)?.label || key
-}
-
-function formatNotifyTime(raw?: string): string {
-  if (!raw) return '-'
-  const d = new Date(raw)
-  if (Number.isNaN(d.getTime())) return raw
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  })
 }
 
 function parseNumber(raw: string, fallback: number, float = false): number {
@@ -646,7 +633,7 @@ export default function SettingsPage() {
                         </div>
                       </td>
                       <td data-label="最近发送" className="col-text">
-                        <div>{formatNotifyTime(ch.last_sent_at)}</div>
+                        <div>{formatShortDateTime(ch.last_sent_at)}</div>
                         {ch.last_error && (
                           <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 4 }}>
                             {ch.last_error}

@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, getWorkDetail, isAbortError, type WorkSource } from '../lib/api'
+import { formatBytes } from '../lib/format'
+import { hasUserPerm, type AdminUserInfo } from '../layout/nav'
 import { useToast } from '../hooks/useToast'
 import { mediaTypeLabel, scrapeStatusLabel } from '../lib/labels'
 import Modal from '../components/Modal'
@@ -9,6 +11,7 @@ import { IconLibrary, IconPlayTriangle } from '../components/icons'
 import { formatTime } from '../components/player/playerPrefs'
 
 interface Props {
+  currentUser?: AdminUserInfo | null
   itemId: string
   onBack: (libraryId?: string) => void
   onPlayItem?: (itemId: string, opts?: { startFromZero?: boolean; sourceId?: string }) => void
@@ -23,25 +26,32 @@ interface NormalizedSourceOption {
   isLocal: boolean
   specLabel: string
   sizeBytes?: number
+  degraded?: boolean
 }
 
 function normalizeSourceOption(src: any): NormalizedSourceOption {
   const sk = src.source_kind || (src.kind === 'local' ? 'local' : src.kind === 'live' ? 'live' : 'virtual')
   const isLocal = sk === 'local'
-  const originLabel = isLocal ? '本地' : sk === 'live' ? '直播' : '云端'
+  let originLabel = isLocal ? '本地' : sk === 'live' ? '直播' : '云端'
+  if (!isLocal && sk === 'virtual' && src.provider_id && src.provider_id !== 'virtual' && src.provider_id !== 'http') {
+    originLabel = `云端 · ${src.provider_id}`
+  }
+  const rawRes = typeof src.resolution === 'string' ? src.resolution.trim() : ''
   const res =
-    src.resolution ||
-    (src.height >= 2160
+    rawRes === '2160p'
       ? '4K'
-      : src.height >= 1440
-        ? '1440p'
-        : src.height >= 1080
-          ? '1080p'
-          : src.height >= 720
-            ? '720p'
-            : src.height > 0
-              ? `${src.height}p`
-              : '')
+      : rawRes ||
+        (src.height >= 2160
+          ? '4K'
+          : src.height >= 1440
+            ? '1440p'
+            : src.height >= 1080
+              ? '1080p'
+              : src.height >= 720
+                ? '720p'
+                : src.height > 0
+                  ? `${src.height}p`
+                  : '')
   const codec = src.video_codec ? String(src.video_codec).toUpperCase() : ''
   const parts = [res, src.hdr ? 'HDR' : '', codec].filter(Boolean)
   const specLabel = parts.join(' ') || src.label || (src.container ? String(src.container).toUpperCase() : '默认版本')
@@ -50,7 +60,8 @@ function normalizeSourceOption(src: any): NormalizedSourceOption {
     originLabel,
     isLocal,
     specLabel,
-    sizeBytes: src.size_bytes
+    sizeBytes: src.size_bytes,
+    degraded: src.health_state === 'degraded'
   }
 }
 
@@ -91,18 +102,6 @@ function formatRatingInput(raw: string | number | null | undefined, treatZeroAsE
   const n = normalizeRatingNumber(raw)
   if (n === null || (treatZeroAsEmpty && n === 0)) return ''
   return String(n)
-}
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '-'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let val = bytes
-  let idx = 0
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024
-    idx++
-  }
-  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`
 }
 
 function baseNameOfPath(p?: string): string {
@@ -196,7 +195,8 @@ function buildLiveNFOXml(params: {
   return lines.join('\n')
 }
 
-export default function MediaDetail({ itemId, onBack, onPlayItem, onSelectItem, refreshNonce = 0, backLabel = '← 返回媒体列表' }: Props) {
+export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, onSelectItem, refreshNonce = 0, backLabel = '← 返回媒体列表' }: Props) {
+  const canManageLibraries = hasUserPerm(currentUser, 'admin.libraries')
   const [item, setItem] = useState<any>(null)
   const [title, setTitle] = useState('')
   const [originalTitle, setOriginalTitle] = useState('')
@@ -756,18 +756,6 @@ export default function MediaDetail({ itemId, onBack, onPlayItem, onSelectItem, 
               )}
             </>
           )}
-          <button type="button" onClick={() => setScrapeModalOpen(true)}>重新刮削</button>
-          <button type="button" onClick={() => { setNfoModalTab('edit'); setNfoModalOpen(true) }}>编辑 NFO</button>
-          <button
-            type="button"
-            className="danger"
-            onClick={() => {
-              setDeleteFolder(false)
-              setDeleteOpen(true)
-            }}
-          >
-            删除媒体
-          </button>
         </div>
       </div>
 
@@ -903,13 +891,6 @@ export default function MediaDetail({ itemId, onBack, onPlayItem, onSelectItem, 
                   </span>
                 </div>
               )}
-
-              {(item.nfo_path || item.nfo_target_path) && (
-                <div className="media-info-item media-info-wide">
-                  <span className="media-info-label">NFO 目标路径</span>
-                  <span className="media-info-val"><code>{item.nfo_path || item.nfo_target_path}</code></span>
-                </div>
-              )}
             </div>
           </div>
         </div>
@@ -981,113 +962,147 @@ export default function MediaDetail({ itemId, onBack, onPlayItem, onSelectItem, 
         </div>
       )}
 
-      <div className="card">
-        <div className="card-header">
-          <h2 style={{ margin: 0 }}>媒体文件与探测信息</h2>
-          <button type="button" disabled={probing} onClick={reprobeItem}>
-            <span className="btn-content">
-              {probing && <span className="spinner" aria-hidden="true" />}
-              {probing ? '探测中...' : '重新探测媒体流'}
-            </span>
-          </button>
-        </div>
-        <div className="table-scroll">
-          <table>
-            <thead>
-              <tr>
-                <th className="col-nowrap">类型</th>
-                <th className="col-path">路径</th>
-                <th className="col-nowrap">容器 / 编码</th>
-                <th className="col-nowrap">分辨率</th>
-                <th className="col-nowrap">大小</th>
-                <th className="col-nowrap">探测状态</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(item.sources || []).map((s: any) => (
-                <tr key={s.id}>
-                  <td data-label="类型" className="col-nowrap">{s.kind}</td>
-                  <td data-label="路径" className="col-path"><code>{s.file_path}</code></td>
-                  <td data-label="容器 / 编码" className="col-nowrap">{s.container} / {s.video_codec || '-'} / {s.audio_codec || '-'}</td>
-                  <td data-label="分辨率" className="col-nowrap">{s.width ? `${s.width}x${s.height}` : '-'}</td>
-                  <td data-label="大小" className="col-nowrap">{formatBytes(s.size_bytes)}</td>
-                  <td data-label="探测状态" className="col-nowrap"><span className="tag">{s.probe_status}</span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <div className="media-aux-grid">
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-header">
-            <h2 style={{ margin: 0 }}>外挂字幕</h2>
-            <button type="button" className="tinted" onClick={openSubModal}>搜索匹配字幕</button>
-          </div>
-          {(item.subtitles || []).length === 0 ? (
-            <div className="empty-state" style={{ padding: '18px 12px' }}>
-              暂无外挂字幕
+      {canManageLibraries && (
+      <details className="card cinema-admin-panel">
+        <summary className="cinema-admin-panel-summary">
+          <span>库管理操作</span>
+          <span className="muted" style={{ fontSize: 12 }}>刮削、NFO、片源探测、字幕与缩略图</span>
+        </summary>
+        <div className="cinema-admin-panel-body">
+          <div className="row" style={{ gap: 8, flexWrap: 'wrap', justifyContent: 'space-between' }}>
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <button type="button" onClick={() => setScrapeModalOpen(true)}>重新刮削</button>
+              <button type="button" onClick={() => { setNfoModalTab('edit'); setNfoModalOpen(true) }}>编辑 NFO</button>
+              <button type="button" disabled={probing} onClick={reprobeItem}>
+                <span className="btn-content">
+                  {probing && <span className="spinner" aria-hidden="true" />}
+                  {probing ? '探测中...' : '重新探测媒体流'}
+                </span>
+              </button>
             </div>
-          ) : (
-            <div className="media-sub-list">
-              {(item.subtitles || []).map((sub: any) => (
-                <div key={sub.id} className="media-sub-item">
-                  <div className="media-sub-item-info">
-                    <div className="media-sub-filename" title={sub.file_path}>{baseNameOfPath(sub.file_path) || sub.title}</div>
-                    <div className="tag-group">
-                      <span className="tag ok">{sub.language || 'und'}</span>
-                      <span className="tag">{String(sub.codec || '').toUpperCase()}</span>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="danger"
-                    style={{ minHeight: 34, padding: '4px 10px' }}
-                    disabled={subDeletingId !== ''}
-                    onClick={() => deleteSubtitle(sub)}
-                  >
-                    <span className="btn-content">
-                      {subDeletingId === sub.id && <span className="spinner spinner-sm" aria-hidden="true" />}
-                      {subDeletingId === sub.id ? '删除中' : '删除'}
-                    </span>
-                  </button>
-                </div>
-              ))}
+            <button
+              type="button"
+              className="danger"
+              onClick={() => {
+                setDeleteFolder(false)
+                setDeleteOpen(true)
+              }}
+            >
+              删除媒体
+            </button>
+          </div>
+
+          {(item.nfo_path || item.nfo_target_path) && (
+            <div className="inset-panel" style={{ fontSize: 12 }}>
+              <span className="muted">NFO 目标路径：</span>
+              <code>{item.nfo_path || item.nfo_target_path}</code>
             </div>
           )}
-        </div>
 
-        <div className="card" style={{ marginBottom: 0 }}>
-          <div className="card-header">
-            <h2 style={{ margin: 0 }}>预览与章节缩略图</h2>
-          </div>
-          <div className="media-info-grid" style={{ borderTop: 'none', paddingTop: 0, marginBottom: 12 }}>
-            <div className="media-info-item">
-              <span className="media-info-label">进度预览图</span>
-              <span className="media-info-val"><strong>{previewThumbs}</strong> 张</span>
+          <div className="card" style={{ marginBottom: 0 }}>
+            <div className="card-header">
+              <h2 style={{ margin: 0 }}>媒体文件与探测信息</h2>
             </div>
-            <div className="media-info-item">
-              <span className="media-info-label">章节缩略图</span>
-              <span className="media-info-val"><strong>{chapterThumbs}</strong> 张</span>
+            <div className="table-scroll">
+              <table>
+                <thead>
+                  <tr>
+                    <th className="col-nowrap">类型</th>
+                    <th className="col-path">路径</th>
+                    <th className="col-nowrap">容器 / 编码</th>
+                    <th className="col-nowrap">分辨率</th>
+                    <th className="col-nowrap">大小</th>
+                    <th className="col-nowrap">探测状态</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {(item.sources || []).map((s: any) => (
+                    <tr key={s.id}>
+                      <td data-label="类型" className="col-nowrap">{s.kind}</td>
+                      <td data-label="路径" className="col-path"><code>{s.file_path}</code></td>
+                      <td data-label="容器 / 编码" className="col-nowrap">{s.container} / {s.video_codec || '-'} / {s.audio_codec || '-'}</td>
+                      <td data-label="分辨率" className="col-nowrap">{s.width ? `${s.width}x${s.height}` : '-'}</td>
+                      <td data-label="大小" className="col-nowrap">{formatBytes(s.size_bytes)}</td>
+                      <td data-label="探测状态" className="col-nowrap"><span className="tag">{s.probe_status}</span></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           </div>
-          <div className="row" style={{ gap: 8 }}>
-            <button type="button" disabled={thumbGenerating !== ''} onClick={() => generateThumbnails('preview')}>
-              <span className="btn-content">
-                {thumbGenerating === 'preview' && <span className="spinner" aria-hidden="true" />}
-                {thumbGenerating === 'preview' ? '生成中...' : '生成预览图'}
-              </span>
-            </button>
-            <button type="button" disabled={thumbGenerating !== ''} onClick={() => generateThumbnails('chapter')}>
-              <span className="btn-content">
-                {thumbGenerating === 'chapter' && <span className="spinner" aria-hidden="true" />}
-                {thumbGenerating === 'chapter' ? '生成中...' : '生成章节图'}
-              </span>
-            </button>
+
+          <div className="media-aux-grid">
+            <div className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header">
+                <h2 style={{ margin: 0 }}>外挂字幕</h2>
+                <button type="button" className="tinted" onClick={openSubModal}>搜索匹配字幕</button>
+              </div>
+              {(item.subtitles || []).length === 0 ? (
+                <div className="empty-state" style={{ padding: '18px 12px' }}>
+                  暂无外挂字幕
+                </div>
+              ) : (
+                <div className="media-sub-list">
+                  {(item.subtitles || []).map((sub: any) => (
+                    <div key={sub.id} className="media-sub-item">
+                      <div className="media-sub-item-info">
+                        <div className="media-sub-filename" title={sub.file_path}>{baseNameOfPath(sub.file_path) || sub.title}</div>
+                        <div className="tag-group">
+                          <span className="tag ok">{sub.language || 'und'}</span>
+                          <span className="tag">{String(sub.codec || '').toUpperCase()}</span>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="danger"
+                        style={{ minHeight: 34, padding: '4px 10px' }}
+                        disabled={subDeletingId !== ''}
+                        onClick={() => deleteSubtitle(sub)}
+                      >
+                        <span className="btn-content">
+                          {subDeletingId === sub.id && <span className="spinner spinner-sm" aria-hidden="true" />}
+                          {subDeletingId === sub.id ? '删除中' : '删除'}
+                        </span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            <div className="card" style={{ marginBottom: 0 }}>
+              <div className="card-header">
+                <h2 style={{ margin: 0 }}>预览与章节缩略图</h2>
+              </div>
+              <div className="media-info-grid" style={{ borderTop: 'none', paddingTop: 0, marginBottom: 12 }}>
+                <div className="media-info-item">
+                  <span className="media-info-label">进度预览图</span>
+                  <span className="media-info-val"><strong>{previewThumbs}</strong> 张</span>
+                </div>
+                <div className="media-info-item">
+                  <span className="media-info-label">章节缩略图</span>
+                  <span className="media-info-val"><strong>{chapterThumbs}</strong> 张</span>
+                </div>
+              </div>
+              <div className="row" style={{ gap: 8 }}>
+                <button type="button" disabled={thumbGenerating !== ''} onClick={() => generateThumbnails('preview')}>
+                  <span className="btn-content">
+                    {thumbGenerating === 'preview' && <span className="spinner" aria-hidden="true" />}
+                    {thumbGenerating === 'preview' ? '生成中...' : '生成预览图'}
+                  </span>
+                </button>
+                <button type="button" disabled={thumbGenerating !== ''} onClick={() => generateThumbnails('chapter')}>
+                  <span className="btn-content">
+                    {thumbGenerating === 'chapter' && <span className="spinner" aria-hidden="true" />}
+                    {thumbGenerating === 'chapter' ? '生成中...' : '生成章节图'}
+                  </span>
+                </button>
+              </div>
+            </div>
           </div>
         </div>
-      </div>
+      </details>
+      )}
       </div>
 
       <Modal

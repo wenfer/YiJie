@@ -201,7 +201,6 @@ export interface ConfirmIntentPayload {
   candidate_index?: number
   resource_token?: string
   target_provider_id?: string
-  target_dir?: string
   quality_profile_id?: string
 }
 

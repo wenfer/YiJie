@@ -7,6 +7,7 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { organizeModeLabel, organizeStatusLabel } from '../lib/labels'
+import { formatShortDateTime } from '../lib/format'
 import { Skeleton, SkeletonStats } from '../components/Skeleton'
 import LoadingButton from '../components/LoadingButton'
 
@@ -15,20 +16,6 @@ function formatInterval(sec: number): string {
   if (sec % 3600 === 0) return `每 ${sec / 3600} 小时`
   if (sec % 60 === 0) return `每 ${sec / 60} 分钟`
   return `每 ${sec} 秒`
-}
-
-function formatShortTime(raw?: string): string {
-  if (!raw) return '-'
-  const d = new Date(raw)
-  if (Number.isNaN(d.getTime())) return raw
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  })
 }
 
 export default function Dashboard() {
@@ -222,7 +209,7 @@ export default function Dashboard() {
                       令牌 {rb.tokens_remaining}/{rb.capacity}
                     </span>
                     {inBackoff && (
-                      <span className="tag warn">退避至 {formatShortTime(rb.backoff_until)}</span>
+                      <span className="tag warn">退避至 {formatShortDateTime(rb.backoff_until)}</span>
                     )}
                     {rb.consecutive_429 > 0 && (
                       <span className="tag err">429 × {rb.consecutive_429}</span>
@@ -265,7 +252,7 @@ export default function Dashboard() {
                         )}
                       </td>
                       <td data-label="最近执行" className="col-nowrap">
-                        {formatShortTime(job.last_run_at)}
+                        {formatShortDateTime(job.last_run_at)}
                       </td>
                       <td data-label="耗时 / 次数" className="col-nowrap">
                         {job.last_duration_ms} ms · {job.run_count} 次

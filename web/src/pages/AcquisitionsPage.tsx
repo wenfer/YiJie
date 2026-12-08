@@ -24,6 +24,7 @@ import {
   intentStateTagClass,
   mediaTypeLabel
 } from '../lib/labels'
+import { formatBytes, formatShortDateTime } from '../lib/format'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import SegmentedControl from '../components/SegmentedControl'
@@ -41,32 +42,6 @@ interface PluginSummary {
   name: string
   status?: string
   capabilities?: string[]
-}
-
-function formatBytes(bytes?: number): string {
-  if (!bytes || bytes <= 0) return '-'
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let idx = 0
-  let v = bytes
-  while (v >= 1024 && idx < units.length - 1) {
-    v /= 1024
-    idx++
-  }
-  return `${v >= 10 || idx === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`
-}
-
-function formatTime(raw?: string): string {
-  if (!raw) return '-'
-  const d = new Date(raw)
-  if (Number.isNaN(d.getTime())) return raw
-  return d.toLocaleString('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false
-  })
 }
 
 function hasCapability(p: PluginSummary, cap: string): boolean {
@@ -726,7 +701,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 )}
                               </td>
                               <td data-label="更新时间" className="col-nowrap">
-                                {formatTime(it.updated_at)}
+                                {formatShortDateTime(it.updated_at)}
                               </td>
                               <td data-label="操作" className="col-actions">
                                 <div className="table-actions">
@@ -845,7 +820,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               )}
                             </td>
                             <td data-label="更新时间" className="col-nowrap">
-                              {formatTime(t.updated_at)}
+                              {formatShortDateTime(t.updated_at)}
                             </td>
                             <td data-label="操作" className="col-actions">
                               <div className="table-actions">

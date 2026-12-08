@@ -3623,3 +3623,47 @@ ul.series-episodes-grid {
   flex-wrap: wrap;
   gap: 6px;
 }
+
+/* Collapsible Cinema Admin Controls (AGENTS.md §4) */
+.cinema-admin-details {
+  margin-top: 8px;
+  border-top: 1px solid var(--glass-hairline);
+  padding-top: 8px;
+}
+
+.cinema-admin-details > summary {
+  cursor: pointer;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--text-secondary);
+  list-style: none;
+}
+
+.cinema-admin-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cinema-admin-details-body {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cinema-admin-panel-summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: var(--text-sm);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.cinema-admin-panel-body {
+  margin-top: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { api } from '../lib/api'
+import { formatBytes } from '../lib/format'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { pluginStatusLabel } from '../lib/labels'
@@ -8,18 +9,6 @@ import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
 import FileDropzone from '../components/FileDropzone'
 import LoadingButton from '../components/LoadingButton'
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B'
-  const units = ['B', 'KB', 'MB', 'GB']
-  let idx = 0
-  let v = bytes
-  while (v >= 1024 && idx < units.length - 1) {
-    v /= 1024
-    idx++
-  }
-  return `${v >= 10 || idx === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[idx]}`
-}
 
 function isSupportedPluginArchive(filename: string): boolean {
   const lower = filename.toLowerCase().trim()
@@ -44,7 +33,7 @@ function getV2Capabilities(raw?: unknown): string[] {
   if (!Array.isArray(raw)) return []
   return raw
     .map((c) => String(c || '').trim().toLowerCase())
-    .filter((c) => Boolean(c) && !c.startsWith('l2.'))
+    .filter(Boolean)
 }
 
 function renderCapabilityBadge(cap: string) {

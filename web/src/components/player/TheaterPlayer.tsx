@@ -53,23 +53,29 @@ function sourceOriginText(src: PlayerSource): { text: string; isLocal: boolean }
   const sk = src.source_kind || (src.kind === 'local' ? 'local' : src.kind === 'live' ? 'live' : 'virtual')
   if (sk === 'local') return { text: '本地', isLocal: true }
   if (sk === 'live') return { text: '直播', isLocal: false }
+  if (src.provider_id && src.provider_id !== 'virtual' && src.provider_id !== 'http') {
+    return { text: `云端 · ${src.provider_id}`, isLocal: false }
+  }
   return { text: '云端', isLocal: false }
 }
 
 function sourceSpecText(src: PlayerSource): string {
+  const rawRes = typeof src.resolution === 'string' ? src.resolution.trim() : ''
   const res =
-    src.resolution ||
-    (src.height >= 2160
+    rawRes === '2160p'
       ? '4K'
-      : src.height >= 1440
-        ? '1440p'
-        : src.height >= 1080
-          ? '1080p'
-          : src.height >= 720
-            ? '720p'
-            : src.height > 0
-              ? `${src.height}p`
-              : '')
+      : rawRes ||
+        (src.height >= 2160
+          ? '4K'
+          : src.height >= 1440
+            ? '1440p'
+            : src.height >= 1080
+              ? '1080p'
+              : src.height >= 720
+                ? '720p'
+                : src.height > 0
+                  ? `${src.height}p`
+                  : '')
   const codec = src.video_codec ? src.video_codec.toUpperCase() : ''
   const parts = [res, src.hdr ? 'HDR' : '', codec].filter(Boolean)
   return parts.join(' ') || src.label || src.container?.toUpperCase() || '默认版本'

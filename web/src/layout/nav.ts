@@ -84,13 +84,13 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'libraries', label: '媒体库', title: '媒体库', icon: IconLibrary, tab: true, requiredPerm: 'admin.libraries', group: 'cinema', surface: 'cinema' },
   { key: 'discover', label: '发现', title: '发现', icon: IconDiscover, tab: true, requiredPerm: 'admin.access', group: 'cinema', surface: 'cinema' },
   { key: 'favorites', label: '收藏', title: '收藏', icon: IconHeart, tab: false, requiredPerm: 'admin.access', group: 'cinema', surface: 'cinema' },
-  { key: 'livetv', label: '电视直播', title: '电视直播', icon: IconTV, tab: false, requiredPerm: 'admin.livetv', group: 'cinema', surface: 'cinema' },
 
   // ---- 运维面（Console） ----
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true, requiredPerm: 'admin.access', group: 'console_ops', surface: 'console' },
   { key: 'acquisitions', label: '入库任务', shortLabel: '入库', title: '入库任务', icon: IconInbox, tab: false, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
   { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, tab: false, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
   { key: 'strm', label: '虚拟挂载与网盘', title: '虚拟挂载与网盘', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
+  { key: 'livetv', label: '电视直播源', title: '电视直播源', icon: IconTV, requiredPerm: 'admin.livetv', group: 'console_storage', surface: 'console' },
   { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
   { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle, requiredPerm: 'admin.plugins', group: 'console_storage', surface: 'console' },
   { key: 'playback', label: '播放与诊断', shortLabel: '诊断', title: '播放与诊断', icon: IconPlay, tab: true, requiredPerm: 'admin.playback', group: 'console_system', surface: 'console' },

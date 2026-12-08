@@ -3,7 +3,7 @@ import { api, isAbortError, listCollections, type SmartCollection } from '../lib
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { mediaTypeLabel, scanStatusLabel, scrapeStatusLabel } from '../lib/labels'
-import type { NavKey } from '../layout/nav'
+import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
@@ -24,6 +24,7 @@ export interface LibrariesBrowseState {
 }
 
 interface Props {
+  currentUser?: AdminUserInfo | null
   onSelectItem: (id: string) => void
   onPlayItem?: (id: string) => void
   onNavigate?: (key: NavKey) => void
@@ -49,7 +50,10 @@ function scanIntervalLabel(mins?: number): string {
   return `每 ${mins} 分钟`
 }
 
-export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initialBrowseState, onBrowseStateChange, resetNonce }: Props) {
+export default function Libraries({ currentUser, onSelectItem, onPlayItem, onNavigate, initialBrowseState, onBrowseStateChange, resetNonce }: Props) {
+  const canManageLibraries = hasUserPerm(currentUser, 'admin.libraries')
+  const canManageOrganize = hasUserPerm(currentUser, 'admin.organize')
+  const canReadSettings = hasUserPerm(currentUser, 'admin.settings')
   const [viewMode, setViewMode] = useState<ViewMode>(initialBrowseState?.viewMode || 'libraries')
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
@@ -109,8 +113,8 @@ export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initia
 
   const loadAuxMeta = async () => {
     const [nc, sys, cols] = await Promise.all([
-      api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null),
-      api('/api/v1/system/settings').catch(() => null),
+      canManageOrganize ? api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null) : Promise.resolve(null),
+      canReadSettings ? api('/api/v1/system/settings').catch(() => null) : Promise.resolve(null),
       listCollections().catch(() => [] as SmartCollection[])
     ])
     if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
@@ -547,11 +551,13 @@ export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initia
           ariaLabel="视图切换"
         />
         <div className="page-header-actions">
-          <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
+          {canManageLibraries && (
+            <button type="button" className="primary" onClick={openCreateModal}>+ 新建媒体库</button>
+          )}
         </div>
       </div>
 
-      {needsConfirmCount > 0 && (
+      {canManageOrganize && needsConfirmCount > 0 && (
         <div className="alert warn row" style={{ justifyContent: 'space-between' }}>
           <span><strong>{needsConfirmCount}</strong> 条整理任务待确认</span>
           {onNavigate && (
@@ -694,14 +700,6 @@ export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initia
                       <span className="tag">{scanIntervalLabel(l.scan_interval_mins)}</span>
                     </div>
 
-                    {(l.paths || []).length > 0 && (
-                      <ul className="path-list-compact">
-                        {(l.paths || []).map((p: string) => (
-                          <li key={p}><code>{p}</code></li>
-                        ))}
-                      </ul>
-                    )}
-
                     {isLibScraping(l.id) && (
                       <div className="loading-banner loading-banner-compact" role="status" aria-live="polite">
                         <span className="spinner spinner-sm" aria-hidden="true" />
@@ -709,18 +707,32 @@ export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initia
                       </div>
                     )}
 
-                    <div className="library-card-actions">
-                      <button type="button" onClick={() => scanLib(l.id)}>扫描</button>
-                      <button type="button" disabled={isLibScraping(l.id)} onClick={() => scrapeLib(l.id)}>
-                        <span className="btn-content">
-                          {isLibScraping(l.id) && <span className="spinner spinner-sm" aria-hidden="true" />}
-                          {isLibScraping(l.id) ? '刮削中...' : '刮削'}
-                        </span>
-                      </button>
-                      <button type="button" onClick={() => openEditModal(l)}>编辑</button>
-                      <button type="button" onClick={() => cleanupMissing(l.id)}>清理缺失</button>
-                      <button type="button" className="danger" onClick={() => deleteLib(l)}>删除</button>
-                    </div>
+                    {canManageLibraries && (
+                      <details className="cinema-admin-details">
+                        <summary>库管理操作</summary>
+                        <div className="cinema-admin-details-body">
+                          {(l.paths || []).length > 0 && (
+                            <ul className="path-list-compact">
+                              {(l.paths || []).map((p: string) => (
+                                <li key={p}><code>{p}</code></li>
+                              ))}
+                            </ul>
+                          )}
+                          <div className="library-card-actions">
+                            <button type="button" onClick={() => scanLib(l.id)}>扫描</button>
+                            <button type="button" disabled={isLibScraping(l.id)} onClick={() => scrapeLib(l.id)}>
+                              <span className="btn-content">
+                                {isLibScraping(l.id) && <span className="spinner spinner-sm" aria-hidden="true" />}
+                                {isLibScraping(l.id) ? '刮削中...' : '刮削'}
+                              </span>
+                            </button>
+                            <button type="button" onClick={() => openEditModal(l)}>编辑</button>
+                            <button type="button" onClick={() => cleanupMissing(l.id)}>清理缺失</button>
+                            <button type="button" className="danger" onClick={() => deleteLib(l)}>删除</button>
+                          </div>
+                        </div>
+                      </details>
+                    )}
                   </div>
                 </article>
               )
@@ -744,7 +756,7 @@ export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initia
                 onChange={setItemsDisplayMode}
                 ariaLabel="媒体展示形式"
               />
-              {activeLib && (
+              {canManageLibraries && activeLib && (
                 <>
                   <button type="button" onClick={() => scanLib(activeLib.id)}>扫描</button>
                   <button type="button" disabled={isLibScraping(activeLib.id)} onClick={() => scrapeLib(activeLib.id)}>
