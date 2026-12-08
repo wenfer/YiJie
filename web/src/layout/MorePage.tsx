@@ -12,6 +12,8 @@ interface MorePageProps {
 /** 移动端「更多」页：收纳次级导航 + 退出登录（设计方案 2.2） */
 export default function MorePage({ currentUser, onNavigate, onLogout }: MorePageProps) {
   const visibleItems = MORE_ITEMS.filter((it) => hasUserPerm(currentUser, it.requiredPerm))
+  const cinemaItems = visibleItems.filter((it) => it.surface === 'cinema')
+  const consoleItems = visibleItems.filter((it) => it.surface !== 'cinema')
   return (
     <div className="more-list page-enter">
       <h1 className="page-title" style={{ marginBottom: 4 }}>更多</h1>
@@ -20,9 +22,27 @@ export default function MorePage({ currentUser, onNavigate, onLogout }: MorePage
           <strong>{currentUser.username}</strong> · {currentUser.role_name || userRoleLabel(currentUser.role_id || currentUser.role)}
         </div>
       )}
-      {visibleItems.length > 0 && (
+      {cinemaItems.length > 0 && (
         <div className="more-group glass">
-          {visibleItems.map((it) => (
+          <div className="sidebar-section-label is-cinema" style={{ paddingTop: 4 }}>观影面</div>
+          {cinemaItems.map((it) => (
+            <button
+              key={it.key}
+              type="button"
+              className="more-item"
+              onClick={() => onNavigate(it.key)}
+            >
+              <it.icon size={26} />
+              {it.label}
+              <IconChevron className="more-chevron" size={16} />
+            </button>
+          ))}
+        </div>
+      )}
+      {consoleItems.length > 0 && (
+        <div className="more-group glass">
+          <div className="sidebar-section-label" style={{ paddingTop: 4 }}>运维面</div>
+          {consoleItems.map((it) => (
             <button
               key={it.key}
               type="button"

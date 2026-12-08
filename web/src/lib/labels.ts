@@ -137,3 +137,81 @@ export function userRoleLabel(r?: string): string {
       return r || '-'
   }
 }
+
+export function intentStateLabel(s?: string): string {
+  switch (s) {
+    case 'wanted':
+    case 'resolving':
+      return '待入库'
+    case 'awaiting_confirm':
+      return '待确认'
+    case 'acquiring':
+      return '入库中'
+    case 'fulfilled':
+      return '已可播'
+    case 'failed':
+      return '入库失败'
+    default:
+      return s || '未知'
+  }
+}
+
+export function intentStateTagClass(s?: string): string {
+  switch (s) {
+    case 'fulfilled':
+      return 'tag ok'
+    case 'awaiting_confirm':
+    case 'acquiring':
+      return 'tag warn'
+    case 'failed':
+      return 'tag err'
+    default:
+      return 'tag'
+  }
+}
+
+export function acquisitionStateLabel(s?: string): string {
+  switch (s) {
+    case 'pending':
+      return '排队中'
+    case 'running':
+      return '执行中'
+    case 'completed':
+      return '已完成'
+    case 'failed':
+      return '失败'
+    case 'cancelled':
+      return '已取消'
+    default:
+      return s || '未知'
+  }
+}
+
+export function deliveryDecisionLabel(d?: string): string {
+  switch (d) {
+    case 'direct':
+      return '本地直放'
+    case 'redirect_302':
+      return '302 直链'
+    case 'proxy':
+      return '服务端中转'
+    case 'transcode':
+      return '转码交付'
+    default:
+      return d || '-'
+  }
+}
+
+export function deliveryDecisionTagClass(d?: string): string {
+  switch (d) {
+    case 'direct':
+    case 'redirect_302':
+      return 'tag ok'
+    case 'proxy':
+      return 'tag warn'
+    case 'transcode':
+      return 'tag'
+    default:
+      return 'tag'
+  }
+}

@@ -1,0 +1,815 @@
+/* 全屏影院播放器（按需懒加载，不进入后台首屏 CSS） */
+
+dialog.theater-dialog {
+  position: fixed;
+  inset: 0;
+  width: 100vw;
+  height: 100dvh;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: #000;
+  color: #fff;
+  overflow: hidden;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+dialog.theater-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog.theater-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.92);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.theater-shell {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: #000;
+}
+
+.theater-shell.controls-hidden {
+  cursor: none;
+}
+
+.theater-video {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  background: #000;
+}
+
+.theater-loading-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  background: rgba(0, 0, 0, 0.48);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.theater-error-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding: 24px;
+  background: rgba(8, 10, 14, 0.86);
+  z-index: 8;
+  text-align: center;
+}
+
+.theater-error-msg {
+  max-width: 460px;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.theater-error-actions {
+  display: flex;
+  gap: 10px;
+}
+
+/* 字幕层：合成层 translate 位移，不触发重排 */
+.theater-subtitle-layer {
+  position: absolute;
+  left: 6%;
+  right: 6%;
+  bottom: 92px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  pointer-events: none;
+  z-index: 5;
+  text-align: center;
+}
+
+.theater-shell.controls-hidden:not(:focus-within) .theater-subtitle-layer {
+  translate: 0 56px;
+}
+
+.theater-subtitle-cue {
+  display: inline-block;
+  max-width: min(920px, 100%);
+  padding: 4px 12px;
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.62);
+  color: #fff;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.9);
+}
+
+.theater-subtitle-layer.size-sm .theater-subtitle-cue {
+  font-size: clamp(14px, 1.8vw, 18px);
+}
+
+.theater-subtitle-layer.size-md .theater-subtitle-cue {
+  font-size: clamp(18px, 2.3vw, 24px);
+}
+
+.theater-subtitle-layer.size-lg .theater-subtitle-cue {
+  font-size: clamp(22px, 2.9vw, 31px);
+}
+
+/* 顶部栏 */
+.theater-topbar {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: max(14px, env(safe-area-inset-top)) 20px 28px;
+  background: linear-gradient(to bottom, rgba(0, 0, 0, 0.78), rgba(0, 0, 0, 0));
+  z-index: 6;
+}
+
+.theater-shell.controls-hidden:not(:focus-within) .theater-topbar {
+  opacity: 0;
+  translate: 0 -8px;
+  pointer-events: none;
+}
+
+.theater-topbar-left,
+.theater-topbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.theater-title {
+  margin: 0;
+  font-size: clamp(14px, 1.6vw, 18px);
+  font-weight: 700;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 播放器图标/文字按钮 */
+.theater-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-inline-size: 38px;
+  min-block-size: 38px;
+  padding: 6px 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.theater-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.theater-btn[aria-pressed='true'],
+.theater-btn[aria-expanded='true'] {
+  background: rgba(59, 130, 246, 0.85);
+  border-color: rgba(147, 197, 253, 0.65);
+}
+
+.theater-btn:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+.theater-btn-ghost {
+  background: transparent;
+}
+
+@media (pointer: coarse) {
+  .theater-btn {
+    min-inline-size: 44px;
+    min-block-size: 44px;
+  }
+}
+
+/* 底部控制区 */
+.theater-bottombar {
+  position: absolute;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  padding: 36px 20px max(16px, env(safe-area-inset-bottom));
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.86) 0%, rgba(0, 0, 0, 0.55) 65%, rgba(0, 0, 0, 0) 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 6;
+}
+
+.theater-shell.controls-hidden:not(:focus-within) .theater-bottombar {
+  opacity: 0;
+  translate: 0 8px;
+  pointer-events: none;
+}
+
+/* 进度条与缩略图预览 */
+.theater-timeline-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: 28px;
+}
+
+.theater-buffer-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.22);
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.theater-buffer-fill {
+  width: 100%;
+  height: 100%;
+  background: rgba(255, 255, 255, 0.34);
+  transform-origin: left;
+  transform: scaleX(var(--buffer-scale, 0));
+}
+
+.theater-chapter-tick {
+  position: absolute;
+  top: 50%;
+  width: 3px;
+  height: 9px;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.82);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* 原生 Range Slider（Chrome/Safari/Firefox 独立块，Modern Web Guidance） */
+.theater-scrubber,
+.theater-volume-slider {
+  --slider-track-size: 5px;
+  --slider-thumb-size: 14px;
+  --slider-track-radius: 999px;
+  --slider-thumb-radius: 50%;
+  --slider-track-color: transparent;
+  --slider-fill-color: #3b82f6;
+  --slider-thumb-color: #fff;
+  --attr-min: 0;
+  --attr-max: 100;
+  --control-value: 0;
+  --slider-progress: calc(progress(var(--control-value), var(--attr-min), var(--attr-max)) * 100%);
+
+  appearance: none;
+  position: relative;
+  z-index: 2;
+  inline-size: 100%;
+  block-size: 28px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.theater-volume-slider {
+  --slider-track-size: 4px;
+  --slider-thumb-size: 12px;
+  --slider-track-color: rgba(255, 255, 255, 0.28);
+  --slider-fill-color: #fff;
+  inline-size: 84px;
+}
+
+@supports not (opacity: progress(1, 0, 100)) {
+  .theater-scrubber,
+  .theater-volume-slider {
+    --slider-progress: calc(
+      (var(--control-value) - var(--attr-min)) / max(var(--attr-max) - var(--attr-min), 0.001) * 100%
+    );
+  }
+}
+
+.theater-scrubber::-webkit-slider-runnable-track,
+.theater-volume-slider::-webkit-slider-runnable-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: linear-gradient(
+    to right,
+    var(--slider-fill-color) var(--slider-progress),
+    var(--slider-track-color) var(--slider-progress)
+  );
+}
+
+.theater-scrubber::-webkit-slider-thumb,
+.theater-volume-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  margin-block-start: calc((var(--slider-track-size) - var(--slider-thumb-size)) / 2);
+  border: 0;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.5);
+}
+
+.theater-scrubber::-moz-range-track,
+.theater-volume-slider::-moz-range-track {
+  block-size: var(--slider-track-size);
+  border: 0;
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-track-color);
+}
+
+.theater-scrubber::-moz-range-progress,
+.theater-volume-slider::-moz-range-progress {
+  block-size: var(--slider-track-size);
+  border-radius: var(--slider-track-radius);
+  background: var(--slider-fill-color);
+}
+
+.theater-scrubber::-moz-range-thumb,
+.theater-volume-slider::-moz-range-thumb {
+  inline-size: var(--slider-thumb-size);
+  block-size: var(--slider-thumb-size);
+  border: 0;
+  border-radius: var(--slider-thumb-radius);
+  background: var(--slider-thumb-color);
+}
+
+.theater-scrubber:focus-visible,
+.theater-volume-slider:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+/* 悬停缩略图预览框 */
+.theater-hover-preview {
+  position: absolute;
+  bottom: 36px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  padding: 5px;
+  border-radius: 10px;
+  background: rgba(15, 18, 24, 0.92);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+  pointer-events: none;
+  z-index: 9;
+}
+
+.theater-hover-preview img {
+  width: 160px;
+  height: 90px;
+  object-fit: cover;
+  border-radius: 6px;
+  display: block;
+}
+
+.theater-hover-meta {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.92);
+  white-space: nowrap;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 底部操作行 */
+.theater-controls-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.theater-controls-left,
+.theater-controls-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.theater-volume-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.theater-time-display {
+  margin-left: 6px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.88);
+  white-space: nowrap;
+}
+
+/* 浮动卡片：跳过片头 / 下一集倒计时 / 播放信息 */
+.theater-skip-intro {
+  position: absolute;
+  right: 24px;
+  bottom: 112px;
+  z-index: 7;
+  padding: 9px 16px;
+  border: 1px solid rgba(255, 255, 255, 0.32);
+  border-radius: 999px;
+  background: rgba(17, 24, 39, 0.84);
+  backdrop-filter: blur(12px);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.theater-skip-intro:hover {
+  background: #2563eb;
+  border-color: #60a5fa;
+}
+
+.theater-skip-intro:focus-visible,
+.theater-next-btn:focus-visible,
+.theater-menu-item:focus-visible,
+.theater-chip-btn:focus-visible,
+.theater-episode-row:focus-visible {
+  outline: 2px solid #60a5fa;
+  outline-offset: 2px;
+}
+
+.theater-next-card {
+  position: absolute;
+  right: 24px;
+  bottom: 112px;
+  z-index: 7;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(15, 18, 24, 0.9);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.55);
+}
+
+.theater-next-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.theater-next-btn {
+  min-height: 34px;
+  padding: 4px 12px;
+}
+
+.theater-stats-overlay {
+  position: absolute;
+  top: 66px;
+  right: 20px;
+  z-index: 8;
+  min-width: 240px;
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 12px;
+  background: rgba(15, 18, 24, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(14px);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.theater-stats-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.theater-stats-label {
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.theater-stats-val {
+  margin: 0;
+  color: #fff;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 底部控制弹出菜单 & 选集侧边抽屉 */
+.theater-popover-anchor {
+  position: relative;
+}
+
+.theater-popover {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  right: 0;
+  min-width: 220px;
+  max-width: min(320px, 88vw);
+  max-height: 60vh;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 12px;
+  background: rgba(18, 22, 29, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(16px);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.65);
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.theater-popover-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.theater-popover-title {
+  padding: 4px 8px;
+  font-size: 11px;
+  font-weight: 700;
+  color: rgba(255, 255, 255, 0.55);
+}
+
+.theater-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-block-size: 36px;
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.92);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.theater-menu-item:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.theater-menu-item.active {
+  color: #60a5fa;
+  font-weight: 700;
+  background: rgba(59, 130, 246, 0.14);
+}
+
+.theater-source-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.theater-source-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 16px;
+  flex-shrink: 0;
+}
+
+.theater-source-pill.is-local {
+  background: rgba(52, 199, 89, 0.24);
+  color: #4cd964;
+}
+
+.theater-source-pill.is-cloud {
+  background: rgba(10, 132, 255, 0.24);
+  color: #60a5fa;
+}
+
+.theater-menu-section {
+  border-top: 1px solid rgba(255, 255, 255, 0.1);
+  margin-top: 4px;
+  padding-top: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.theater-chip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 2px 6px;
+}
+
+.theater-chip-label {
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.72);
+}
+
+.theater-chip-group {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.theater-offset-val {
+  font-size: 12px;
+  min-width: 38px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.theater-chip-btn {
+  min-block-size: 32px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: rgba(255, 255, 255, 0.06);
+  color: #fff;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.theater-chip-btn.active {
+  background: #2563eb;
+  border-color: #60a5fa;
+}
+
+@media (pointer: coarse) {
+  .theater-chip-btn,
+  .theater-menu-item {
+    min-block-size: 40px;
+  }
+}
+
+.theater-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(360px, 90vw);
+  padding: max(16px, env(safe-area-inset-top)) 14px 20px;
+  background: rgba(15, 18, 24, 0.96);
+  border-left: 1px solid rgba(255, 255, 255, 0.14);
+  backdrop-filter: blur(18px);
+  z-index: 11;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  overflow: hidden;
+}
+
+.theater-drawer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.theater-season-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  padding-bottom: 2px;
+}
+
+ul.theater-episode-list {
+  flex: 1;
+  overflow-y: auto;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.theater-episode-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.04);
+  color: #fff;
+  text-align: left;
+  cursor: pointer;
+}
+
+.theater-episode-row:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.theater-episode-row.active {
+  border-color: #3b82f6;
+  background: rgba(59, 130, 246, 0.18);
+}
+
+.theater-episode-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+}
+
+.theater-episode-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.theater-episode-played {
+  font-size: 11px;
+  color: #60a5fa;
+}
+
+.theater-ep-progress {
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.16);
+  overflow: hidden;
+}
+
+.theater-ep-progress-fill {
+  width: 100%;
+  height: 100%;
+  background: #3b82f6;
+  transform-origin: left;
+  transform: scaleX(var(--ep-progress, 0));
+}
+
+@media (max-width: 720px) {
+  .theater-volume-slider,
+  .theater-hover-preview {
+    display: none;
+  }
+  .theater-btn-label {
+    display: none;
+  }
+  .theater-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    bottom: 88px;
+    min-width: 0;
+    max-width: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .theater-topbar,
+  .theater-bottombar {
+    transition: opacity 0.22s ease, translate 0.22s ease;
+  }
+  .theater-subtitle-layer {
+    transition: translate 0.22s ease;
+  }
+  .theater-buffer-fill {
+    transition: transform 0.2s linear;
+  }
+}

@@ -193,6 +193,20 @@
   color: var(--text-tertiary);
 }
 
+.sidebar-section-label.is-cinema {
+  color: var(--primary-text);
+}
+
+.sidebar-surface-divider {
+  height: 1px;
+  margin: 10px 10px 4px;
+  background: var(--glass-hairline);
+}
+
+.sidebar.collapsed .sidebar-surface-divider {
+  margin: 8px 6px;
+}
+
 .sidebar.collapsed .sidebar-section-label {
   height: 1px;
   padding: 0;

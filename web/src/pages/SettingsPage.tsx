@@ -1,12 +1,59 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../lib/api'
+import {
+  api,
+  createNotificationChannel,
+  deleteNotificationChannel,
+  listNotificationChannels,
+  testNotificationChannel,
+  updateNotificationChannel,
+  type NotificationChannel,
+  type NotificationChannelKind
+} from '../lib/api'
 import { useToast } from '../hooks/useToast'
+import { useConfirm } from '../hooks/useConfirm'
 import { taskStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
+import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
 import SwitchCard from '../components/SwitchCard'
 import LoadingButton from '../components/LoadingButton'
 import { SkeletonCard } from '../components/Skeleton'
+
+const CHANNEL_KIND_OPTIONS: ReadonlyArray<{ value: NotificationChannelKind; label: string; endpointPlaceholder: string }> = [
+  { value: 'webhook', label: 'Webhook', endpointPlaceholder: 'https://example.com/webhook' },
+  { value: 'telegram', label: 'Telegram', endpointPlaceholder: 'https://api.telegram.org/bot<token>/sendMessage?chat_id=<id>' },
+  { value: 'feishu', label: '飞书', endpointPlaceholder: 'https://open.feishu.cn/open-apis/bot/v2/hook/...' },
+  { value: 'wecom', label: '企业微信', endpointPlaceholder: 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...' }
+]
+
+const NOTIFICATION_EVENTS: ReadonlyArray<{ key: string; label: string }> = [
+  { key: 'intent.fulfilled', label: '入库完成' },
+  { key: 'intent.awaiting_confirm', label: '待人工确认' },
+  { key: 'intent.failed', label: '入库失败' },
+  { key: 'source.mounted', label: '新片源挂载' }
+]
+
+function channelKindLabel(kind: string): string {
+  return CHANNEL_KIND_OPTIONS.find((o) => o.value === kind)?.label || kind
+}
+
+function eventLabel(key: string): string {
+  return NOTIFICATION_EVENTS.find((e) => e.key === key)?.label || key
+}
+
+function formatNotifyTime(raw?: string): string {
+  if (!raw) return '-'
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
+}
 
 function parseNumber(raw: string, fallback: number, float = false): number {
   const n = float ? parseFloat(raw) : parseInt(raw, 10)
@@ -14,8 +61,24 @@ function parseNumber(raw: string, fallback: number, float = false): number {
 }
 
 export default function SettingsPage() {
-  const [tab, setTab] = useState<'general' | 'backup' | 'ops'>('general')
+  const [tab, setTab] = useState<'general' | 'notifications' | 'backup' | 'ops'>('general')
   const [settings, setSettings] = useState<any>(null)
+  const [channels, setChannels] = useState<NotificationChannel[]>([])
+  const [chModalOpen, setChModalOpen] = useState(false)
+  const [editingChannel, setEditingChannel] = useState<NotificationChannel | null>(null)
+  const [chName, setChName] = useState('')
+  const [chKind, setChKind] = useState<NotificationChannelKind>('webhook')
+  const [chEndpoint, setChEndpoint] = useState('')
+  const [chSecret, setChSecret] = useState('')
+  const [chEvents, setChEvents] = useState<string[]>([
+    'intent.fulfilled',
+    'intent.awaiting_confirm',
+    'intent.failed'
+  ])
+  const [chEnabled, setChEnabled] = useState(true)
+  const [chSaving, setChSaving] = useState(false)
+  const [chErr, setChErr] = useState('')
+  const [chBusyKey, setChBusyKey] = useState('')
   const [serverName, setServerName] = useState('YiJie')
   const [logLevel, setLogLevel] = useState('info')
   const [enableThumbs, setEnableThumbs] = useState(true)
@@ -43,16 +106,28 @@ export default function SettingsPage() {
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
   const toast = useToast()
+  const confirm = useConfirm()
+
+  const loadChannels = async () => {
+    try {
+      const list = await listNotificationChannels()
+      setChannels(list)
+    } catch {
+      // ignore if notifications endpoint is unavailable
+    }
+  }
 
   const load = async () => {
     try {
-      const [s, l, t, b] = await Promise.all([
+      const [s, l, t, b, ch] = await Promise.all([
         api('/api/v1/system/settings'),
         api('/api/v1/system/logs'),
         api('/api/v1/system/tasks'),
-        api('/api/v1/system/backups')
+        api('/api/v1/system/backups'),
+        listNotificationChannels().catch(() => [] as NotificationChannel[])
       ])
       setSettings(s)
+      setChannels(ch)
       setServerName(s.server_name)
       setLogLevel(s.log_level)
       setEnableThumbs(Boolean(s.enable_preview_thumbnails))
@@ -84,6 +159,107 @@ export default function SettingsPage() {
   }
 
   useEffect(() => { load() }, [])
+
+  const openCreateChannelModal = () => {
+    setEditingChannel(null)
+    setChName('')
+    setChKind('webhook')
+    setChEndpoint('')
+    setChSecret('')
+    setChEvents(['intent.fulfilled', 'intent.awaiting_confirm', 'intent.failed'])
+    setChEnabled(true)
+    setChErr('')
+    setChModalOpen(true)
+  }
+
+  const openEditChannelModal = (ch: NotificationChannel) => {
+    setEditingChannel(ch)
+    setChName(ch.name)
+    setChKind(ch.kind)
+    setChEndpoint('')
+    setChSecret('')
+    setChEvents(Array.isArray(ch.events) ? ch.events : [])
+    setChEnabled(Boolean(ch.enabled))
+    setChErr('')
+    setChModalOpen(true)
+  }
+
+  const toggleChannelEvent = (evKey: string, checked: boolean) => {
+    setChEvents((prev) => {
+      if (checked) return prev.includes(evKey) ? prev : [...prev, evKey]
+      return prev.filter((k) => k !== evKey)
+    })
+  }
+
+  const saveChannel = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!chName.trim()) {
+      setChErr('请填写渠道名称')
+      return
+    }
+    if (!editingChannel && !chEndpoint.trim()) {
+      setChErr('请填写推送目标地址')
+      return
+    }
+    setChSaving(true)
+    setChErr('')
+    try {
+      const payload = {
+        name: chName.trim(),
+        kind: chKind,
+        endpoint: chEndpoint.trim() || undefined,
+        secret: chSecret.trim() || undefined,
+        events: chEvents,
+        enabled: chEnabled
+      }
+      if (editingChannel) {
+        await updateNotificationChannel(editingChannel.id, payload)
+        toast.ok(`通知渠道「${chName.trim()}」已更新`)
+      } else {
+        await createNotificationChannel(payload)
+        toast.ok(`通知渠道「${chName.trim()}」已创建`)
+      }
+      setChModalOpen(false)
+      await loadChannels()
+    } catch (e: any) {
+      setChErr(e?.message || '保存失败')
+    } finally {
+      setChSaving(false)
+    }
+  }
+
+  const handleTestChannel = async (ch: NotificationChannel) => {
+    setChBusyKey(`test:${ch.id}`)
+    try {
+      const res = await testNotificationChannel(ch.id)
+      toast.ok(res?.message || `已向「${ch.name}」发送测试通知`)
+      await loadChannels()
+    } catch (e: any) {
+      toast.err(e?.message || '测试发送失败')
+      await loadChannels()
+    } finally {
+      setChBusyKey('')
+    }
+  }
+
+  const handleDeleteChannel = async (ch: NotificationChannel) => {
+    const ok = await confirm({
+      title: `删除通知渠道「${ch.name}」？`,
+      confirmLabel: '删除渠道',
+      destructive: true
+    })
+    if (!ok) return
+    setChBusyKey(`del:${ch.id}`)
+    try {
+      await deleteNotificationChannel(ch.id)
+      toast.ok(`已删除通知渠道「${ch.name}」`)
+      await loadChannels()
+    } catch (e: any) {
+      toast.err(e?.message || '删除失败')
+    } finally {
+      setChBusyKey('')
+    }
+  }
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -236,7 +412,13 @@ export default function SettingsPage() {
       if (!rep.valid) {
         toast.err(`预检未通过：${(rep.errors || []).join('；')}`)
       } else {
-        toast.ok(`预检通过：${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录、${rep.strm_tasks_count} 个 strm 任务`)
+        const extraParts = [
+          typeof rep.quality_profiles_count === 'number' ? `${rep.quality_profiles_count} 个画质策略` : '',
+          typeof rep.virtual_mounts_count === 'number' ? `${rep.virtual_mounts_count} 个虚拟挂载` : ''
+        ].filter(Boolean)
+        toast.ok(
+          `预检通过：${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录${extraParts.length ? `、${extraParts.join('、')}` : ''}`
+        )
       }
     } catch (e: any) { toast.err(e.message) }
   }
@@ -249,7 +431,13 @@ export default function SettingsPage() {
         body: JSON.stringify({ bundle, validate_dirs: validateDirs, refills })
       })
       setImportRep(rep)
-      toast.ok(`导入完成：${rep.libraries_applied} 个媒体库、${rep.watch_dirs_applied} 个监控目录`)
+      const extraApplied = [
+        typeof rep.quality_profiles_applied === 'number' ? `${rep.quality_profiles_applied} 个画质策略` : '',
+        typeof rep.virtual_mounts_applied === 'number' ? `${rep.virtual_mounts_applied} 个虚拟挂载` : ''
+      ].filter(Boolean)
+      toast.ok(
+        `导入完成：${rep.libraries_applied} 个媒体库、${rep.watch_dirs_applied} 个监控目录${extraApplied.length ? `、${extraApplied.join('、')}` : ''}`
+      )
       load()
     } catch (e: any) { toast.err(e.message) }
   }
@@ -266,6 +454,7 @@ export default function SettingsPage() {
           className="page-header-tabs"
           options={[
             { value: 'general', label: '基础设置' },
+            { value: 'notifications', label: `事件通知 (${channels.length})` },
             { value: 'backup', label: '备份与迁移' },
             { value: 'ops', label: '任务与日志' }
           ]}
@@ -389,13 +578,214 @@ export default function SettingsPage() {
       </div>
       )}
 
+      {tab === 'notifications' && (
+        <div className="card">
+          <div className="card-header">
+            <h2>事件通知渠道</h2>
+            <div className="row" style={{ gap: 8 }}>
+              <button type="button" onClick={loadChannels}>刷新</button>
+              <button type="button" className="primary" onClick={openCreateChannelModal}>
+                + 新建渠道
+              </button>
+            </div>
+          </div>
+
+          {channels.length === 0 ? (
+            <div className="empty-state">
+              <div>暂无通知渠道</div>
+              <div className="empty-state-actions">
+                <button type="button" className="primary" onClick={openCreateChannelModal}>
+                  + 新建渠道
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="事件通知渠道">
+              <table>
+                <thead>
+                  <tr>
+                    <th className="col-title">渠道名称</th>
+                    <th className="col-nowrap">类型</th>
+                    <th className="col-url">目标地址</th>
+                    <th className="col-tags">订阅事件</th>
+                    <th className="col-text">最近发送</th>
+                    <th className="col-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {channels.map((ch) => (
+                    <tr key={ch.id}>
+                      <td data-label="渠道名称" className="col-title">
+                        <div className="row" style={{ gap: 6 }}>
+                          <strong>{ch.name}</strong>
+                          {!ch.enabled && <span className="tag warn">已停用</span>}
+                        </div>
+                      </td>
+                      <td data-label="类型" className="col-nowrap">
+                        <span className="tag">{channelKindLabel(ch.kind)}</span>
+                      </td>
+                      <td data-label="目标地址" className="col-url">
+                        <code className="cell-ellipsis" title={ch.endpoint_masked}>
+                          {ch.endpoint_masked || '-'}
+                        </code>
+                        {ch.has_secret && (
+                          <div style={{ marginTop: 4 }}>
+                            <span className="tag ok">已配置密钥</span>
+                          </div>
+                        )}
+                      </td>
+                      <td data-label="订阅事件" className="col-tags">
+                        <div className="tag-group">
+                          {(ch.events || []).length === 0 ? (
+                            <span className="muted">全部事件</span>
+                          ) : (
+                            ch.events.map((ev) => (
+                              <span key={ev} className="tag">{eventLabel(ev)}</span>
+                            ))
+                          )}
+                        </div>
+                      </td>
+                      <td data-label="最近发送" className="col-text">
+                        <div>{formatNotifyTime(ch.last_sent_at)}</div>
+                        {ch.last_error && (
+                          <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 4 }}>
+                            {ch.last_error}
+                          </div>
+                        )}
+                      </td>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          <LoadingButton
+                            type="button"
+                            className="tinted"
+                            loading={chBusyKey === `test:${ch.id}`}
+                            loadingText="发送中..."
+                            onClick={() => handleTestChannel(ch)}
+                          >
+                            发送测试
+                          </LoadingButton>
+                          <button type="button" onClick={() => openEditChannelModal(ch)}>
+                            编辑
+                          </button>
+                          <button
+                            type="button"
+                            className="danger"
+                            disabled={chBusyKey === `del:${ch.id}`}
+                            onClick={() => handleDeleteChannel(ch)}
+                          >
+                            删除
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          <Modal
+            open={chModalOpen}
+            title={editingChannel ? '编辑通知渠道' : '新建通知渠道'}
+            width="min(560px, 100%)"
+            onClose={() => setChModalOpen(false)}
+          >
+            {chErr && <div className="alert err" style={{ marginBottom: 0 }}>{chErr}</div>}
+
+            <form onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
+              <div className="settings-fields-2col">
+                <label>
+                  渠道名称
+                  <input
+                    value={chName}
+                    onChange={(e) => setChName(e.target.value)}
+                    placeholder="如：家庭影院通知"
+                    required
+                  />
+                </label>
+                <label>
+                  渠道类型
+                  <select
+                    value={chKind}
+                    onChange={(e) => setChKind(e.target.value as NotificationChannelKind)}
+                  >
+                    {CHANNEL_KIND_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+
+              <label>
+                目标地址 (Endpoint URL)
+                <input
+                  value={chEndpoint}
+                  onChange={(e) => setChEndpoint(e.target.value)}
+                  placeholder={
+                    editingChannel
+                      ? '留空保持原有加密地址'
+                      : CHANNEL_KIND_OPTIONS.find((o) => o.value === chKind)?.endpointPlaceholder || 'https://...'
+                  }
+                  required={!editingChannel}
+                />
+              </label>
+
+              <label>
+                签名密钥 / Token（可选）
+                <input
+                  type="password"
+                  value={chSecret}
+                  onChange={(e) => setChSecret(e.target.value)}
+                  placeholder={editingChannel ? '留空保持原有密钥' : '可选，用于 Webhook/飞书签名'}
+                />
+              </label>
+
+              <div>
+                <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                  订阅事件
+                </div>
+                <div className="settings-fields-2col" style={{ gap: 8 }}>
+                  {NOTIFICATION_EVENTS.map((ev) => (
+                    <label key={ev.key} className="row" style={{ gap: 8, margin: 0, cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={chEvents.includes(ev.key)}
+                        onChange={(e) => toggleChannelEvent(ev.key, e.target.checked)}
+                      />
+                      <span>{ev.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+
+              <SwitchCard
+                title="启用通知渠道"
+                checked={chEnabled}
+                onChange={setChEnabled}
+              />
+
+              <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
+                <div className="row" style={{ gap: 8 }}>
+                  <button type="button" onClick={() => setChModalOpen(false)}>取消</button>
+                  <LoadingButton type="submit" className="primary" loading={chSaving} loadingText="保存中...">
+                    保存渠道
+                  </LoadingButton>
+                </div>
+              </div>
+            </form>
+          </Modal>
+        </div>
+      )}
+
       {tab === 'backup' && (
       <div className="card" data-testid="config-bundle-card">
         <div className="card-header">
           <div>
             <h2>备份与迁移</h2>
             <div className="muted" style={{ fontSize: 12 }}>
-              备份包不包含已保存的密钥与凭据，恢复后需重新填写。
+              v2.0 配置包包含媒体库、监控整理、画质策略与虚拟挂载；通知渠道地址/密钥与插件凭据不随包导出，恢复后需重新填写。
             </div>
           </div>
           <button type="button" className="primary" onClick={exportUnifiedBackup}>导出统一备份包 (.tar.gz)</button>
@@ -469,7 +859,10 @@ export default function SettingsPage() {
                 {preflightRep && (
                   <div className={`alert ${preflightRep.valid ? 'ok' : 'err'}`} style={{ marginBottom: 0 }}>
                     <strong>预检：{preflightRep.valid ? '可导入' : '已拦截'}</strong>
-                    ｜媒体库 {preflightRep.libraries_count}｜监控 {preflightRep.watch_dirs_count}｜strm {preflightRep.strm_tasks_count}｜插件 {preflightRep.plugins_count}
+                    ｜媒体库 {preflightRep.libraries_count}｜监控 {preflightRep.watch_dirs_count}
+                    {typeof preflightRep.quality_profiles_count === 'number' ? `｜画质策略 ${preflightRep.quality_profiles_count}` : ''}
+                    {typeof preflightRep.virtual_mounts_count === 'number' ? `｜虚拟挂载 ${preflightRep.virtual_mounts_count}` : ''}
+                    ｜插件 {preflightRep.plugins_count}
                     {(preflightRep.warnings || []).length > 0 && <div>警告：{(preflightRep.warnings || []).join('；')}</div>}
                     {(preflightRep.errors || []).length > 0 && <div>错误：{(preflightRep.errors || []).join('；')}</div>}
                   </div>
@@ -496,7 +889,10 @@ export default function SettingsPage() {
 
                 {importRep && (
                   <div className="alert ok" style={{ marginBottom: 0 }}>
-                    导入完成：媒体库 {importRep.libraries_applied}｜监控 {importRep.watch_dirs_applied}｜strm {importRep.strm_tasks_applied}｜覆盖凭据 {importRep.refilled_count ?? 0}
+                    导入完成：媒体库 {importRep.libraries_applied}｜监控 {importRep.watch_dirs_applied}
+                    {typeof importRep.quality_profiles_applied === 'number' ? `｜画质策略 ${importRep.quality_profiles_applied}` : ''}
+                    {typeof importRep.virtual_mounts_applied === 'number' ? `｜虚拟挂载 ${importRep.virtual_mounts_applied}` : ''}
+                    ｜覆盖凭据 {importRep.refilled_count ?? 0}
                   </div>
                 )}
               </div>

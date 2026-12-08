@@ -26,6 +26,10 @@ export default defineConfig({
             {
               name: 'vendor-react',
               test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/
+            },
+            {
+              name: 'vendor-hls',
+              test: /[\\/]node_modules[\\/]hls\.js[\\/]/
             }
           ]
         }

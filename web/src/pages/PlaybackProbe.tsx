@@ -1,9 +1,46 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../lib/api'
+import { api, listDeliveryTraces, type DeliveryTrace } from '../lib/api'
+import { deliveryDecisionLabel, deliveryDecisionTagClass } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
 import SegmentedControl from '../components/SegmentedControl'
 import { SkeletonCard } from '../components/Skeleton'
+
+interface GPUMetric {
+  id: string
+  vendor: string
+  name: string
+  device_path?: string
+  gpu_util_pct?: number
+  video_util_pct?: number
+  encoder_util_pct?: number
+  decoder_util_pct?: number
+  memory_used_mb?: number
+  memory_total_mb?: number
+  temp_c?: number
+  freq_mhz?: number
+  freq_max_mhz?: number
+  power_w?: number
+}
+
+interface GPUSnapshot {
+  supported: boolean
+  updated_at: string
+  gpus: GPUMetric[]
+}
+
+function formatVRAM(mb: number): string {
+  if (mb >= 1024) {
+    return `${(mb / 1024).toFixed(1)} GB`
+  }
+  return `${Math.round(mb)} MB`
+}
+
+function utilBarClass(pct: number): string {
+  if (pct >= 92) return 'gpu-bar-fill err'
+  if (pct >= 80) return 'gpu-bar-fill warn'
+  return 'gpu-bar-fill'
+}
 
 function effectiveModeLabel(mode?: string): string {
   if (mode === 'hw_full') return '全硬件'
@@ -23,12 +60,37 @@ function shortToolVersion(raw?: string): string {
   return raw.replace(/\s*Copyright[\s\S]*$/i, '').trim() || raw
 }
 
+function formatTraceTime(raw?: string): string {
+  if (!raw) return '-'
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
+}
+
+function upstreamStatusClass(status: number): string {
+  if (!status) return 'tag'
+  if (status >= 200 && status < 400) return 'tag ok'
+  if (status >= 400) return 'tag err'
+  return 'tag warn'
+}
+
 export default function PlaybackProbe() {
   const [tab, setTab] = useState<'live' | 'config'>('live')
   const [probe, setProbe] = useState<any>(null)
   const [settings, setSettings] = useState<any>(null)
   const [sessions, setSessions] = useState<any[]>([])
+  const [traces, setTraces] = useState<DeliveryTrace[]>([])
+  const [traceWorkFilter, setTraceWorkFilter] = useState('')
+  const [tracesLoading, setTracesLoading] = useState(false)
   const [bench, setBench] = useState<any>(null)
+  const [gpu, setGpu] = useState<GPUSnapshot | null>(null)
   const [benchLoading, setBenchLoading] = useState(false)
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
@@ -46,17 +108,43 @@ export default function PlaybackProbe() {
   const [minFreeMB, setMinFreeMB] = useState('1024')
   const toast = useToast()
 
+  const loadGPU = async () => {
+    try {
+      const snap = await api<GPUSnapshot>('/api/v1/system/gpu')
+      setGpu(snap)
+    } catch {
+      // ignore transient GPU polling errors
+    }
+  }
+
+  const loadTraces = async (workIdOverride?: string) => {
+    setTracesLoading(true)
+    try {
+      const workId = (workIdOverride ?? traceWorkFilter).trim()
+      const list = await listDeliveryTraces({ work_id: workId || undefined, limit: 50 })
+      setTraces(list)
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setTracesLoading(false)
+    }
+  }
+
   const loadAll = async (rescan = false) => {
     setLoading(true)
     try {
-      const [p, s, sess] = await Promise.all([
+      const [p, s, sess, g, tr] = await Promise.all([
         api('/api/v1/system/probe', { method: rescan ? 'POST' : 'GET' }),
         api('/api/v1/system/settings'),
         api('/api/v1/transcode/sessions'),
+        api<GPUSnapshot>('/api/v1/system/gpu').catch(() => null),
+        listDeliveryTraces({ work_id: traceWorkFilter.trim() || undefined, limit: 50 }).catch(() => [] as DeliveryTrace[]),
       ])
       setProbe(p)
       setSettings(s)
       setSessions(Array.isArray(sess) ? sess : [])
+      setTraces(tr)
+      if (g) setGpu(g)
       if (s) {
         setEnableTranscoding(Boolean(s.enable_transcoding))
         setEnableAdaptive(s.enable_adaptive_transcoding !== false)
@@ -86,6 +174,29 @@ export default function PlaybackProbe() {
   }
 
   useEffect(() => { loadAll(false) }, [])
+
+  useEffect(() => {
+    if (tab !== 'live') return
+    let timer: number | undefined
+    const schedule = () => {
+      if (timer) window.clearInterval(timer)
+      if (!document.hidden) {
+        timer = window.setInterval(loadGPU, 3000)
+      }
+    }
+    const onVisibility = () => {
+      if (!document.hidden) {
+        loadGPU()
+      }
+      schedule()
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      if (timer) window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [tab])
 
   const runBenchmark = async () => {
     setBenchLoading(true)
@@ -151,16 +262,16 @@ export default function PlaybackProbe() {
   return (
     <div>
       <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>播放与转码</h1>
+        <h1 style={{ margin: 0 }}>播放与诊断</h1>
         <SegmentedControl
           className="page-header-tabs"
           options={[
-            { value: 'live', label: '实时会话与硬件' },
+            { value: 'live', label: '诊断与硬件' },
             { value: 'config', label: '转码参数配置' }
           ]}
           value={tab}
           onChange={setTab}
-          ariaLabel="播放与转码视图"
+          ariaLabel="播放与诊断视图"
         />
         <div className="page-header-actions">
           <button type="button" onClick={() => loadAll(true)} disabled={loading}>
@@ -202,6 +313,174 @@ export default function PlaybackProbe() {
 
       {tab === 'live' ? (
         <>
+          {gpu?.supported && gpu.gpus.length > 0 && (
+            <div className="card">
+              <div className="card-header">
+                <h2>GPU 负载</h2>
+              </div>
+              <div className="gpu-card-grid">
+                {gpu.gpus.map((g) => {
+                  const hasTotal = typeof g.gpu_util_pct === 'number'
+                  const hasVideo = typeof g.video_util_pct === 'number'
+                  const hasMem = typeof g.memory_used_mb === 'number' && typeof g.memory_total_mb === 'number' && g.memory_total_mb > 0
+                  const memPct = hasMem ? Math.min(100, Math.max(0, (g.memory_used_mb! * 100) / g.memory_total_mb!)) : 0
+                  const hasFreq = typeof g.freq_mhz === 'number' && g.freq_mhz > 0
+                  const hasTemp = typeof g.temp_c === 'number'
+                  const hasPower = typeof g.power_w === 'number'
+                  return (
+                    <div key={g.id} className="gpu-item">
+                      <div className="gpu-item-head">
+                        <strong className="gpu-item-name">{g.name}</strong>
+                        {g.device_path && <code>{g.device_path}</code>}
+                      </div>
+                      <div className="gpu-metrics-grid">
+                        {hasTotal && (
+                          <div className="gpu-metric">
+                            <div className="gpu-metric-row">
+                              <span className="gpu-metric-label">总负载</span>
+                              <strong className="gpu-metric-val">{g.gpu_util_pct!.toFixed(0)}%</strong>
+                            </div>
+                            <div className="gpu-bar">
+                              <div className={utilBarClass(g.gpu_util_pct!)} style={{ width: `${Math.min(100, Math.max(0, g.gpu_util_pct!))}%` }} />
+                            </div>
+                          </div>
+                        )}
+                        {hasVideo && (
+                          <div className="gpu-metric">
+                            <div className="gpu-metric-row">
+                              <span className="gpu-metric-label">编解码</span>
+                              <strong className="gpu-metric-val">{g.video_util_pct!.toFixed(0)}%</strong>
+                            </div>
+                            <div className="gpu-bar">
+                              <div className={utilBarClass(g.video_util_pct!)} style={{ width: `${Math.min(100, Math.max(0, g.video_util_pct!))}%` }} />
+                            </div>
+                          </div>
+                        )}
+                        {hasMem && (
+                          <div className="gpu-metric">
+                            <div className="gpu-metric-row">
+                              <span className="gpu-metric-label">显存</span>
+                              <strong className="gpu-metric-val">{formatVRAM(g.memory_used_mb!)} / {formatVRAM(g.memory_total_mb!)}</strong>
+                            </div>
+                            <div className="gpu-bar">
+                              <div className={utilBarClass(memPct)} style={{ width: `${memPct}%` }} />
+                            </div>
+                          </div>
+                        )}
+                        {hasFreq && (
+                          <div className="gpu-metric">
+                            <div className="gpu-metric-row">
+                              <span className="gpu-metric-label">频率</span>
+                              <strong className="gpu-metric-val">
+                                {g.freq_max_mhz && g.freq_max_mhz > 0 ? `${g.freq_mhz} / ${g.freq_max_mhz} MHz` : `${g.freq_mhz} MHz`}
+                              </strong>
+                            </div>
+                          </div>
+                        )}
+                        {hasTemp && (
+                          <div className="gpu-metric">
+                            <div className="gpu-metric-row">
+                              <span className="gpu-metric-label">温度</span>
+                              <strong className="gpu-metric-val">{g.temp_c!.toFixed(0)} °C</strong>
+                            </div>
+                          </div>
+                        )}
+                        {hasPower && (
+                          <div className="gpu-metric">
+                            <div className="gpu-metric-row">
+                              <span className="gpu-metric-label">功耗</span>
+                              <strong className="gpu-metric-val">{g.power_w!.toFixed(1)} W</strong>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
+          <div className="card">
+            <div className="card-header">
+              <h2>取流诊断</h2>
+              <form
+                className="row"
+                style={{ gap: 8 }}
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  loadTraces()
+                }}
+              >
+                <input
+                  value={traceWorkFilter}
+                  onChange={(e) => setTraceWorkFilter(e.target.value)}
+                  placeholder="按作品 ID 筛选"
+                  aria-label="按作品 ID 筛选"
+                  style={{ width: 180 }}
+                />
+                <button type="submit" disabled={tracesLoading}>
+                  {tracesLoading ? '查询中...' : '刷新'}
+                </button>
+              </form>
+            </div>
+            {traces.length === 0 ? (
+              <div className="empty-state">暂无取流路由记录</div>
+            ) : (
+              <div className="table-scroll" tabIndex={0} role="region" aria-label="取流诊断轨迹">
+                <table>
+                  <thead>
+                    <tr>
+                      <th className="col-nowrap">时间</th>
+                      <th className="col-nowrap">客户端</th>
+                      <th className="col-nowrap">路由决策</th>
+                      <th className="col-nowrap">上游状态</th>
+                      <th className="col-nowrap">耗时</th>
+                      <th className="col-text">回退原因</th>
+                      <th className="col-text">作品 / 片源</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {traces.map((tr) => (
+                      <tr key={tr.id}>
+                        <td data-label="时间" className="col-nowrap">{formatTraceTime(tr.created_at)}</td>
+                        <td data-label="客户端" className="col-nowrap">{tr.client_name || '-'}</td>
+                        <td data-label="路由决策" className="col-nowrap">
+                          <span className={deliveryDecisionTagClass(tr.decision)}>
+                            {deliveryDecisionLabel(tr.decision)}
+                          </span>
+                        </td>
+                        <td data-label="上游状态" className="col-nowrap">
+                          {tr.upstream_status > 0 ? (
+                            <span className={upstreamStatusClass(tr.upstream_status)}>
+                              {tr.upstream_status}
+                            </span>
+                          ) : (
+                            '-'
+                          )}
+                        </td>
+                        <td data-label="耗时" className="col-nowrap">
+                          {tr.latency_ms} ms
+                        </td>
+                        <td data-label="回退原因" className="col-text">
+                          {tr.fallback_reason || '-'}
+                        </td>
+                        <td data-label="作品 / 片源" className="col-text">
+                          <div style={{ fontSize: 12 }}>
+                            {tr.work_id ? <code>{tr.work_id.slice(0, 12)}</code> : '-'}
+                            {tr.source_id ? (
+                              <span className="muted"> / <code>{tr.source_id.slice(0, 12)}</code></span>
+                            ) : null}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+
           <div className="card">
             <div className="card-header">
               <h2>转码会话与回退记录</h2>

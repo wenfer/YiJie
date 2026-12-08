@@ -26,6 +26,57 @@ function isSupportedPluginArchive(filename: string): boolean {
   return lower.endsWith('.tar.gz') || lower.endsWith('.tgz') || lower.endsWith('.zip')
 }
 
+interface CapabilityMeta {
+  label: string
+  title: string
+  className: string
+}
+
+const V2_CAPABILITY_META: Record<string, CapabilityMeta> = {
+  catalog: { label: 'Catalog', title: '片单与权威元数据', className: 'tag cap-catalog' },
+  storage: { label: 'Storage', title: '云端虚拟存储与取流', className: 'tag cap-storage' },
+  resolver: { label: 'Resolver', title: '外部资源候选解析', className: 'tag cap-resolver' },
+  transfer: { label: 'Transfer', title: '转存与下载桥接', className: 'tag cap-transfer' },
+  'auth.qrcode': { label: 'QRAuth', title: '扫码认证', className: 'tag cap-qrauth' }
+}
+
+function getV2Capabilities(raw?: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((c) => String(c || '').trim().toLowerCase())
+    .filter((c) => Boolean(c) && !c.startsWith('l2.'))
+}
+
+function renderCapabilityBadge(cap: string) {
+  const meta = V2_CAPABILITY_META[cap]
+  if (meta) {
+    return (
+      <span key={cap} className={meta.className} title={meta.title}>
+        {meta.label}
+      </span>
+    )
+  }
+  return (
+    <span key={cap} className="tag">
+      {cap}
+    </span>
+  )
+}
+
+function readPathsOf(perms: any): string[] {
+  if (!perms) return []
+  if (Array.isArray(perms.read_paths) && perms.read_paths.length > 0) return perms.read_paths
+  if (Array.isArray(perms.read_dirs) && perms.read_dirs.length > 0) return perms.read_dirs
+  return []
+}
+
+function writePathsOf(perms: any): string[] {
+  if (!perms) return []
+  if (Array.isArray(perms.write_paths) && perms.write_paths.length > 0) return perms.write_paths
+  if (Array.isArray(perms.write_dirs) && perms.write_dirs.length > 0) return perms.write_dirs
+  return []
+}
+
 export default function PluginsPage() {
   const [plugins, setPlugins] = useState<any[]>([])
   const [sandboxInfo, setSandboxInfo] = useState<any>(null)
@@ -313,6 +364,23 @@ export default function PluginsPage() {
         </div>
       </div>
 
+      {sandboxInfo && (
+        <div className="summary-strip" aria-label="插件运行环境">
+          <span className="summary-strip-item">
+            协议 <code>yijie.plugin.v2</code>
+          </span>
+          <span className="summary-strip-item">
+            沙箱等级{' '}
+            <span className={`tag ${sandboxInfo.level === 'strict' ? 'ok' : 'warn'}`}>
+              {sandboxInfo.level === 'strict' ? '严格隔离' : sandboxInfo.level || '降级隔离'}
+            </span>
+          </span>
+          <span className="summary-strip-item">
+            已安装 <strong>{plugins.length}</strong>
+          </span>
+        </div>
+      )}
+
       <div className="card">
         <div className="card-header">
           <h2>已安装插件</h2>
@@ -335,15 +403,18 @@ export default function PluginsPage() {
                 {plugins.map((p) => (
                     <tr key={p.id}>
                       <td data-label="插件" className="col-title">
-                        <div><strong>{p.name}</strong></div>
+                        <div className="row" style={{ gap: 6 }}>
+                          <strong>{p.name}</strong>
+                          {p.contract_version && (
+                            <span className="tag">v{p.contract_version}</span>
+                          )}
+                        </div>
                         <div className="muted" style={{ fontSize: 12 }}><code>{p.id}</code></div>
                       </td>
                       <td data-label="版本" className="col-nowrap">{p.version}</td>
                       <td data-label="能力" className="col-tags">
-                        <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
-                          {(p.capabilities || []).map((c: string) => (
-                            <span key={c} className="tag">{c}</span>
-                          ))}
+                        <div className="tag-group">
+                          {getV2Capabilities(p.capabilities).map((c) => renderCapabilityBadge(c))}
                         </div>
                       </td>
                       <td data-label="状态" className="col-text">
@@ -478,23 +549,47 @@ export default function PluginsPage() {
           <>
             <div className="plugin-perm-list">
               <div className="plugin-perm-row">
-                <span className="plugin-perm-label">声明能力</span>
-                <span>{(enableTarget.capabilities || []).join(', ') || '无'}</span>
+                <span className="plugin-perm-label">能力槽位</span>
+                <div className="tag-group">
+                  {getV2Capabilities(enableTarget.capabilities).length > 0
+                    ? getV2Capabilities(enableTarget.capabilities).map((c) => renderCapabilityBadge(c))
+                    : <span>无</span>}
+                </div>
               </div>
               <div className="plugin-perm-row">
                 <span className="plugin-perm-label">网络白名单</span>
                 <span>{(enableTarget.permissions?.network_domains || []).join(', ') || '无'}</span>
               </div>
-              {(enableTarget.permissions?.read_dirs || []).length > 0 && (
+              {readPathsOf(enableTarget.permissions).length > 0 && (
                 <div className="plugin-perm-row">
                   <span className="plugin-perm-label">读取目录</span>
-                  <span>{enableTarget.permissions.read_dirs.join(', ')}</span>
+                  <span>{readPathsOf(enableTarget.permissions).join(', ')}</span>
                 </div>
               )}
-              {(enableTarget.permissions?.write_dirs || []).length > 0 && (
+              {writePathsOf(enableTarget.permissions).length > 0 && (
                 <div className="plugin-perm-row">
                   <span className="plugin-perm-label">写入目录</span>
-                  <span>{enableTarget.permissions.write_dirs.join(', ')}</span>
+                  <span>{writePathsOf(enableTarget.permissions).join(', ')}</span>
+                </div>
+              )}
+              {enableTarget.permissions?.resource_limits && (
+                <div className="plugin-perm-row">
+                  <span className="plugin-perm-label">资源配额</span>
+                  <span>
+                    {[
+                      enableTarget.permissions.resource_limits.max_memory_mb
+                        ? `内存 ${enableTarget.permissions.resource_limits.max_memory_mb} MB`
+                        : '',
+                      enableTarget.permissions.resource_limits.max_cpu_milli
+                        ? `CPU ${enableTarget.permissions.resource_limits.max_cpu_milli}m`
+                        : '',
+                      enableTarget.permissions.resource_limits.max_pids
+                        ? `进程 ${enableTarget.permissions.resource_limits.max_pids}`
+                        : ''
+                    ]
+                      .filter(Boolean)
+                      .join(' · ') || '默认'}
+                  </span>
                 </div>
               )}
             </div>

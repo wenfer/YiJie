@@ -9,6 +9,30 @@ import MorePage from './layout/MorePage'
 import { buildLocationPath, hasUserPerm, navMeta, parseLocationPath, type AdminUserInfo, type NavKey } from './layout/nav'
 import { SkeletonCard } from './components/Skeleton'
 import type { LibrariesBrowseState } from './pages/Libraries'
+import type { DiscoverBrowseState, FavoritesBrowseState } from './lib/discoverTypes'
+
+const DEFAULT_FAVORITES_BROWSE_STATE: FavoritesBrowseState = {
+  mediaType: 'all',
+  search: '',
+  searchApplied: '',
+  includeInLibrary: false,
+  page: 1,
+  scrollY: 0
+}
+
+const DEFAULT_DISCOVER_BROWSE_STATE: DiscoverBrowseState = {
+  mediaType: 'all',
+  search: '',
+  searchApplied: '',
+  genre: '',
+  yearKey: '',
+  sort: 'recommended',
+  hideInLibrary: false,
+  forceResultView: false,
+  resultTitle: '',
+  page: 1,
+  scrollY: 0
+}
 
 const DEFAULT_LIBRARIES_BROWSE_STATE: LibrariesBrowseState = {
   viewMode: 'libraries',
@@ -113,7 +137,10 @@ class PageErrorBoundary extends React.Component<
 const SetupWizard = lazyWithRetry(() => import('./pages/SetupWizard'))
 const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'))
 const Libraries = lazyWithRetry(() => import('./pages/Libraries'))
+const Discover = lazyWithRetry(() => import('./pages/Discover'))
+const Favorites = lazyWithRetry(() => import('./pages/Favorites'))
 const MediaDetail = lazyWithRetry(() => import('./pages/MediaDetail'))
+const AcquisitionsPage = lazyWithRetry(() => import('./pages/AcquisitionsPage'))
 const WatchOrganize = lazyWithRetry(() => import('./pages/WatchOrganize'))
 const ScraperConfig = lazyWithRetry(() => import('./pages/ScraperConfig'))
 const StrmPage = lazyWithRetry(() => import('./pages/StrmPage'))
@@ -122,6 +149,7 @@ const PluginsPage = lazyWithRetry(() => import('./pages/PluginsPage'))
 const PlaybackProbe = lazyWithRetry(() => import('./pages/PlaybackProbe'))
 const UsersDevices = lazyWithRetry(() => import('./pages/UsersDevices'))
 const SettingsPage = lazyWithRetry(() => import('./pages/SettingsPage'))
+const TheaterPlayer = lazyWithRetry(() => import('./components/player/TheaterPlayer'))
 
 function LoginScreen({ onAuthed }: { onAuthed: (u?: AdminUserInfo | null) => void }) {
   const [username, setUsername] = useState('')
@@ -194,7 +222,12 @@ function Shell() {
   const [nav, setNav] = useState<NavKey>(initialRoute.nav)
   const [detailItemId, setDetailItemId] = useState(initialRoute.itemId)
   const librariesBrowseRef = useRef<LibrariesBrowseState>(DEFAULT_LIBRARIES_BROWSE_STATE)
+  const discoverStateRef = useRef<DiscoverBrowseState>(DEFAULT_DISCOVER_BROWSE_STATE)
+  const favoritesStateRef = useRef<FavoritesBrowseState>(DEFAULT_FAVORITES_BROWSE_STATE)
+  const detailOriginRef = useRef<'libraries' | 'discover' | 'favorites'>('libraries')
   const [librariesResetNonce, setLibrariesResetNonce] = useState(0)
+  const [playTarget, setPlayTarget] = useState<{ itemId: string; startFromZero?: boolean; sourceId?: string } | null>(null)
+  const [detailRefreshNonce, setDetailRefreshNonce] = useState(0)
   const scrolled = useScrolled()
   const toast = useToast()
 
@@ -264,6 +297,17 @@ function Shell() {
   }, [])
 
   const backFromDetail = useCallback((libraryId?: string) => {
+    if (detailOriginRef.current === 'discover' || detailOriginRef.current === 'favorites') {
+      const targetNav = detailOriginRef.current
+      detailOriginRef.current = 'libraries'
+      setNav(targetNav)
+      setDetailItemId('')
+      const targetPath = buildLocationPath(targetNav)
+      if (window.location.pathname !== targetPath) {
+        window.history.pushState(null, '', targetPath)
+      }
+      return
+    }
     if (librariesBrowseRef.current.viewMode !== 'items') {
       librariesBrowseRef.current = {
         ...librariesBrowseRef.current,
@@ -284,6 +328,29 @@ function Shell() {
   const handleBrowseStateChange = useCallback((state: LibrariesBrowseState) => {
     librariesBrowseRef.current = state
   }, [])
+
+  const handleDiscoverStateChange = useCallback((state: DiscoverBrowseState) => {
+    discoverStateRef.current = state
+  }, [])
+
+  const handleFavoritesStateChange = useCallback((state: FavoritesBrowseState) => {
+    favoritesStateRef.current = state
+  }, [])
+
+  const openDiscoverWithGenre = useCallback(
+    (genreId: string, genreName: string) => {
+      const isAnime = genreId === 'animation'
+      discoverStateRef.current = {
+        ...DEFAULT_DISCOVER_BROWSE_STATE,
+        mediaType: isAnime ? 'anime' : 'all',
+        genre: isAnime ? '' : genreId,
+        forceResultView: true,
+        resultTitle: genreName
+      }
+      navigate('discover')
+    },
+    [navigate]
+  )
 
   const doLogout = async () => {
     try {
@@ -351,16 +418,69 @@ function Shell() {
                 {nav === 'libraries' && (
                   <Libraries
                     onSelectItem={(id: string) => {
+                      detailOriginRef.current = 'libraries'
                       navigate('detail', id)
                     }}
+                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
                     onNavigate={navigate}
                     initialBrowseState={librariesBrowseRef.current}
                     resetNonce={librariesResetNonce}
                     onBrowseStateChange={handleBrowseStateChange}
                   />
                 )}
+                {nav === 'discover' && (
+                  <Discover
+                    currentUser={currentUser}
+                    onNavigate={navigate}
+                    onOpenLocalItem={(id: string) => {
+                      detailOriginRef.current = 'discover'
+                      navigate('detail', id)
+                    }}
+                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
+                    initialState={discoverStateRef.current}
+                    onStateChange={handleDiscoverStateChange}
+                  />
+                )}
+                {nav === 'favorites' && (
+                  <Favorites
+                    currentUser={currentUser}
+                    onNavigate={navigate}
+                    onOpenLocalItem={(id: string) => {
+                      detailOriginRef.current = 'favorites'
+                      navigate('detail', id)
+                    }}
+                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
+                    onSelectGenreInDiscover={openDiscoverWithGenre}
+                    initialState={favoritesStateRef.current}
+                    onStateChange={handleFavoritesStateChange}
+                  />
+                )}
                 {nav === 'detail' && (
-                  <MediaDetail itemId={detailItemId} onBack={backFromDetail} />
+                  <MediaDetail
+                    itemId={detailItemId}
+                    onBack={backFromDetail}
+                    onPlayItem={(id: string, opts?: { startFromZero?: boolean; sourceId?: string }) =>
+                      setPlayTarget({ itemId: id, startFromZero: opts?.startFromZero, sourceId: opts?.sourceId })
+                    }
+                    onSelectItem={(id: string) => navigate('detail', id)}
+                    refreshNonce={detailRefreshNonce}
+                    backLabel={
+                      detailOriginRef.current === 'discover'
+                        ? '← 返回发现'
+                        : detailOriginRef.current === 'favorites'
+                          ? '← 返回收藏'
+                          : '← 返回媒体列表'
+                    }
+                  />
+                )}
+                {nav === 'acquisitions' && (
+                  <AcquisitionsPage
+                    onOpenLocalItem={(id: string) => {
+                      detailOriginRef.current = 'libraries'
+                      navigate('detail', id)
+                    }}
+                    onPlayItem={(id: string) => setPlayTarget({ itemId: id })}
+                  />
                 )}
                 {nav === 'organize' && <WatchOrganize />}
                 {nav === 'scraper' && <ScraperConfig />}
@@ -377,6 +497,22 @@ function Shell() {
         </main>
       </div>
       <BottomTabs nav={nav} currentUser={currentUser} onNavigate={navigate} />
+      {playTarget && (
+        <Suspense fallback={null}>
+          <TheaterPlayer
+            itemId={playTarget.itemId}
+            startFromZero={playTarget.startFromZero}
+            initialSourceId={playTarget.sourceId}
+            onClose={() => {
+              setPlayTarget(null)
+              setDetailRefreshNonce((n) => n + 1)
+            }}
+            onItemChange={(nextId) => {
+              setPlayTarget({ itemId: nextId })
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

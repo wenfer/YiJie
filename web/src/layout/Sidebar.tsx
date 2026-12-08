@@ -77,12 +77,23 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
       </div>
 
       <nav aria-label="主导航">
-        {NAV_GROUPS.map((grp) => {
-          const groupItems = visibleItems.filter((it) => (it.group || 'overview') === grp.key)
+        {NAV_GROUPS.map((grp, idx) => {
+          const groupItems = visibleItems.filter((it) => (it.group || 'console_ops') === grp.key)
           if (groupItems.length === 0) return null
+          const prevGrp = idx > 0 ? NAV_GROUPS[idx - 1] : null
+          const showSurfaceDivider = Boolean(
+            prevGrp &&
+              prevGrp.surface !== grp.surface &&
+              visibleItems.some((it) => it.surface === prevGrp.surface)
+          )
           return (
-            <div key={grp.key}>
-              {grp.label && <div className="sidebar-section-label">{grp.label}</div>}
+            <div key={grp.key} className={showSurfaceDivider ? 'sidebar-surface-group' : undefined}>
+              {showSurfaceDivider && <div className="sidebar-surface-divider" aria-hidden="true" />}
+              {grp.label && (
+                <div className={`sidebar-section-label${grp.surface === 'cinema' ? ' is-cinema' : ''}`}>
+                  {grp.label}
+                </div>
+              )}
               {groupItems.map((it) => {
                 const active = nav === it.key || (nav === 'detail' && it.key === 'libraries')
                 return (

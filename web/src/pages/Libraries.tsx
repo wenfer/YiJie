@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, isAbortError } from '../lib/api'
+import { api, isAbortError, listCollections, type SmartCollection } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { mediaTypeLabel, scanStatusLabel, scrapeStatusLabel } from '../lib/labels'
@@ -10,7 +10,7 @@ import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
 import Pagination from '../components/Pagination'
 import LoadingButton from '../components/LoadingButton'
-import { IconLibrary } from '../components/icons'
+import { IconLibrary, IconPlayTriangle } from '../components/icons'
 
 export interface LibrariesBrowseState {
   viewMode: 'libraries' | 'items'
@@ -25,6 +25,7 @@ export interface LibrariesBrowseState {
 
 interface Props {
   onSelectItem: (id: string) => void
+  onPlayItem?: (id: string) => void
   onNavigate?: (key: NavKey) => void
   initialBrowseState?: Partial<LibrariesBrowseState>
   onBrowseStateChange?: (state: LibrariesBrowseState) => void
@@ -48,10 +49,12 @@ function scanIntervalLabel(mins?: number): string {
   return `每 ${mins} 分钟`
 }
 
-export default function Libraries({ onSelectItem, onNavigate, initialBrowseState, onBrowseStateChange, resetNonce }: Props) {
+export default function Libraries({ onSelectItem, onPlayItem, onNavigate, initialBrowseState, onBrowseStateChange, resetNonce }: Props) {
   const [viewMode, setViewMode] = useState<ViewMode>(initialBrowseState?.viewMode || 'libraries')
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
+  const [collections, setCollections] = useState<SmartCollection[]>([])
+  const [activeCollectionId, setActiveCollectionId] = useState('')
   const [needsConfirmCount, setNeedsConfirmCount] = useState(0)
   const [boundDirs, setBoundDirs] = useState<string[]>([])
 
@@ -105,12 +108,14 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   }, [coverFile])
 
   const loadAuxMeta = async () => {
-    const [nc, sys] = await Promise.all([
+    const [nc, sys, cols] = await Promise.all([
       api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null),
       api('/api/v1/system/settings').catch(() => null),
+      listCollections().catch(() => [] as SmartCollection[])
     ])
     if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
     if (Array.isArray(sys?.media_dirs)) setBoundDirs(sys.media_dirs)
+    setCollections(cols)
   }
 
   const loadLibraries = async (silent = false) => {
@@ -503,6 +508,17 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
   const totalPages = Math.max(1, Math.ceil(totalItems / pageSize))
   const safePage = Math.min(page, totalPages)
   const activeLib = useMemo(() => libs.find((l) => l.id === libFilter) || null, [libs, libFilter])
+  const nonEmptyCollections = useMemo(
+    () => collections.filter((c) => Array.isArray(c.items) && c.items.length > 0),
+    [collections]
+  )
+  const activeCollection = useMemo(
+    () =>
+      nonEmptyCollections.find((c) => c.id === activeCollectionId) ||
+      nonEmptyCollections[0] ||
+      null,
+    [nonEmptyCollections, activeCollectionId]
+  )
 
   const goToPage = (targetPage: number) => {
     const clamped = Math.min(Math.max(1, targetPage), totalPages)
@@ -545,18 +561,97 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
       )}
 
       {viewMode === 'libraries' ? (
-        libsLoading ? (
-          <div className="card" role="status" aria-label="加载中">
-            <Skeleton style={{ width: '90%' }} />
-            <Skeleton style={{ width: '82%' }} />
-            <Skeleton style={{ width: '88%' }} />
-          </div>
-        ) : libs.length === 0 ? (
-          <div className="card">
-            <div className="empty-state">暂无媒体库</div>
-          </div>
-        ) : (
-          <div className="library-card-grid">
+        <>
+          {nonEmptyCollections.length > 0 && activeCollection && (
+            <section className="card smart-collections-card" aria-label="精选片单">
+              <div className="card-header" style={{ marginBottom: 10 }}>
+                <h2 style={{ margin: 0 }}>精选片单</h2>
+                <div className="smart-collections-tabs" role="tablist" aria-label="精选片单分类">
+                  {nonEmptyCollections.map((col) => {
+                    const isActive = col.id === activeCollection.id
+                    return (
+                      <button
+                        key={col.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        className={isActive ? 'primary' : 'tinted'}
+                        onClick={() => setActiveCollectionId(col.id)}
+                      >
+                        {col.name} ({col.item_count || col.items.length})
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+
+              <div className="discover-rail">
+                {activeCollection.items.map((it) => {
+                  const posterSrc =
+                    it.poster_url || `/Items/${encodeURIComponent(it.id)}/Images/Primary?maxWidth=360`
+                  const ratingVal = Number(it.community_rating || 0)
+                  const subParts = [it.year ? String(it.year) : '', mediaTypeLabel(it.type)].filter(Boolean)
+                  return (
+                    <article key={it.id} className="poster-card discover-card discover-card-compact">
+                      <div className="poster-card-art">
+                        <img
+                          src={posterSrc}
+                          alt={it.title}
+                          loading="lazy"
+                          onError={(e) => {
+                            e.currentTarget.style.display = 'none'
+                          }}
+                        />
+                        {Number.isFinite(ratingVal) && ratingVal > 0 && (
+                          <span className="poster-card-rating">★ {ratingVal.toFixed(1)}</span>
+                        )}
+                        {onPlayItem && it.type !== 'Series' && (
+                          <div className="discover-card-actions">
+                            <button
+                              type="button"
+                              className="discover-card-action discover-card-play"
+                              aria-label={`播放 ${it.title}`}
+                              title="立即播放"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                onPlayItem(it.id)
+                              }}
+                            >
+                              <IconPlayTriangle size={13} />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <div className="poster-card-info">
+                        <button
+                          type="button"
+                          className="discover-card-title-btn"
+                          onClick={() => onSelectItem(it.id)}
+                          aria-label={`查看 ${it.title}`}
+                        >
+                          <span className="poster-card-title">{it.title}</span>
+                        </button>
+                        <div className="poster-card-sub">{subParts.join(' · ') || '-'}</div>
+                      </div>
+                    </article>
+                  )
+                })}
+              </div>
+            </section>
+          )}
+
+          {libsLoading ? (
+            <div className="card" role="status" aria-label="加载中">
+              <Skeleton style={{ width: '90%' }} />
+              <Skeleton style={{ width: '82%' }} />
+              <Skeleton style={{ width: '88%' }} />
+            </div>
+          ) : libs.length === 0 ? (
+            <div className="card">
+              <div className="empty-state">暂无媒体库</div>
+            </div>
+          ) : (
+            <div className="library-card-grid">
             {libs.map((l) => {
               const coverSrc = libraryCoverUrl(l)
               return (
@@ -630,8 +725,9 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                 </article>
               )
             })}
-          </div>
-        )
+            </div>
+          )}
+        </>
       ) : (
         <div className="card">
           <div className="card-header">
@@ -777,40 +873,51 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                     const firstGenre = Array.isArray(it.genres) && it.genres.length > 0 ? it.genres[0] : ''
                     const subParts = [it.year || '', mediaTypeLabel(it.type), firstGenre].filter(Boolean)
                     return (
-                      <button
-                        key={it.id}
-                        type="button"
-                        className="poster-card"
-                        onClick={() => onSelectItem(it.id)}
-                        aria-label={`查看 ${it.title} 详情`}
-                      >
-                        <div className="poster-card-art">
-                          {posterSrc ? (
-                            <img src={posterSrc} alt={it.title} loading="lazy" />
-                          ) : (
-                            <div className="poster-card-placeholder">
-                              <IconLibrary size={28} />
-                              <span>{it.title}</span>
+                      <div key={it.id} className="poster-card">
+                        <button
+                          type="button"
+                          className="poster-card-main"
+                          onClick={() => onSelectItem(it.id)}
+                          aria-label={`查看 ${it.title} 详情`}
+                        >
+                          <div className="poster-card-art">
+                            {posterSrc ? (
+                              <img src={posterSrc} alt={it.title} loading="lazy" />
+                            ) : (
+                              <div className="poster-card-placeholder">
+                                <IconLibrary size={28} />
+                                <span>{it.title}</span>
+                              </div>
+                            )}
+                            <div className="poster-card-badges">
+                              {it.missing ? (
+                                <span className="tag err">缺失</span>
+                              ) : it.scrape_status !== 'completed' ? (
+                                <span className={`tag ${it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
+                                  {scrapeStatusLabel(it.scrape_status)}
+                                </span>
+                              ) : null}
                             </div>
-                          )}
-                          <div className="poster-card-badges">
-                            {it.missing ? (
-                              <span className="tag err">缺失</span>
-                            ) : it.scrape_status !== 'completed' ? (
-                              <span className={`tag ${it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
-                                {scrapeStatusLabel(it.scrape_status)}
-                              </span>
-                            ) : null}
+                            {Number(it.community_rating) > 0 && (
+                              <span className="poster-card-rating">★ {Number(it.community_rating).toFixed(1)}</span>
+                            )}
                           </div>
-                          {Number(it.community_rating) > 0 && (
-                            <span className="poster-card-rating">★ {Number(it.community_rating).toFixed(1)}</span>
-                          )}
-                        </div>
-                        <div className="poster-card-info">
-                          <div className="poster-card-title">{it.title}</div>
-                          <div className="poster-card-sub">{subParts.join(' · ') || '-'}</div>
-                        </div>
-                      </button>
+                          <div className="poster-card-info">
+                            <div className="poster-card-title">{it.title}</div>
+                            <div className="poster-card-sub">{subParts.join(' · ') || '-'}</div>
+                          </div>
+                        </button>
+                        {onPlayItem && !it.missing && (
+                          <button
+                            type="button"
+                            className="poster-card-play"
+                            onClick={() => onPlayItem(it.id)}
+                            aria-label={`播放 ${it.title}`}
+                          >
+                            <IconPlayTriangle size={16} />
+                          </button>
+                        )}
+                      </div>
                     )
                   })}
                 </div>
@@ -853,6 +960,9 @@ export default function Libraries({ onSelectItem, onNavigate, initialBrowseState
                           <td data-label="状态" className="col-nowrap">{it.missing ? <span className="tag err">缺失</span> : <span className="tag ok">正常</span>}</td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
+                              {onPlayItem && !it.missing && (
+                                <button type="button" className="primary" onClick={() => onPlayItem(it.id)}>播放</button>
+                              )}
                               <button type="button" className="tinted" onClick={() => onSelectItem(it.id)}>详情与编辑</button>
                             </div>
                           </td>

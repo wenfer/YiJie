@@ -1,11 +1,40 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../lib/api'
+import {
+  api,
+  getSchedulerStatus,
+  runSchedulerJob,
+  type SchedulerStatusResponse
+} from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { organizeModeLabel, organizeStatusLabel } from '../lib/labels'
 import { Skeleton, SkeletonStats } from '../components/Skeleton'
+import LoadingButton from '../components/LoadingButton'
+
+function formatInterval(sec: number): string {
+  if (!sec || sec <= 0) return '事件触发'
+  if (sec % 3600 === 0) return `每 ${sec / 3600} 小时`
+  if (sec % 60 === 0) return `每 ${sec / 60} 分钟`
+  return `每 ${sec} 秒`
+}
+
+function formatShortTime(raw?: string): string {
+  if (!raw) return '-'
+  const d = new Date(raw)
+  if (Number.isNaN(d.getTime())) return raw
+  return d.toLocaleString('zh-CN', {
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false
+  })
+}
 
 export default function Dashboard() {
   const [data, setData] = useState<any>(null)
+  const [scheduler, setScheduler] = useState<SchedulerStatusResponse | null>(null)
+  const [runningJobId, setRunningJobId] = useState('')
   const [err, setErr] = useState('')
   const toast = useToast()
 
@@ -13,6 +42,9 @@ export default function Dashboard() {
     api('/api/v1/dashboard')
       .then((d) => { setData(d); setErr('') })
       .catch((e) => setErr(e.message))
+    getSchedulerStatus()
+      .then((s) => setScheduler(s))
+      .catch(() => {})
   }
 
   useEffect(() => {
@@ -28,6 +60,19 @@ export default function Dashboard() {
       load()
     } catch (e: any) {
       toast.err(e.message)
+    }
+  }
+
+  const triggerJob = async (id: string, name: string) => {
+    setRunningJobId(id)
+    try {
+      await runSchedulerJob(id)
+      toast.ok(`已触发「${name}」`)
+      load()
+    } catch (e: any) {
+      toast.err(e?.message || '触发失败')
+    } finally {
+      setRunningJobId('')
     }
   }
 
@@ -159,6 +204,94 @@ export default function Dashboard() {
         )}
       </div>
       </div>
+
+      {scheduler && (scheduler.jobs.length > 0 || scheduler.rate_budgets.length > 0) && (
+        <div className="card" style={{ marginTop: 12 }}>
+          <div className="card-header">
+            <h2 style={{ margin: 0 }}>内核调度与风控预算</h2>
+          </div>
+
+          {scheduler.rate_budgets.length > 0 && (
+            <div className="summary-strip" aria-label="网盘风控预算" style={{ marginBottom: 12 }}>
+              {scheduler.rate_budgets.map((rb) => {
+                const inBackoff = Boolean(rb.backoff_until && new Date(rb.backoff_until).getTime() > Date.now())
+                return (
+                  <span key={rb.provider_id} className="summary-strip-item">
+                    <code>{rb.provider_id}</code>
+                    <span className={`tag ${inBackoff || rb.tokens_remaining <= 0 ? 'err' : rb.consecutive_429 > 0 ? 'warn' : 'ok'}`}>
+                      令牌 {rb.tokens_remaining}/{rb.capacity}
+                    </span>
+                    {inBackoff && (
+                      <span className="tag warn">退避至 {formatShortTime(rb.backoff_until)}</span>
+                    )}
+                    {rb.consecutive_429 > 0 && (
+                      <span className="tag err">429 × {rb.consecutive_429}</span>
+                    )}
+                  </span>
+                )
+              })}
+            </div>
+          )}
+
+          {scheduler.jobs.length > 0 && (
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="内核调度任务">
+              <table>
+                <thead>
+                  <tr>
+                    <th className="col-title">任务</th>
+                    <th className="col-nowrap">周期</th>
+                    <th className="col-text">最近状态</th>
+                    <th className="col-nowrap">最近执行</th>
+                    <th className="col-nowrap">耗时 / 次数</th>
+                    <th className="col-actions">操作</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {scheduler.jobs.map((job) => (
+                    <tr key={job.id}>
+                      <td data-label="任务" className="col-title">
+                        <div><strong>{job.name}</strong></div>
+                        <div className="muted" style={{ fontSize: 12 }}><code>{job.id}</code></div>
+                      </td>
+                      <td data-label="周期" className="col-nowrap">{formatInterval(job.interval_sec)}</td>
+                      <td data-label="最近状态" className="col-text">
+                        <span className={`tag ${job.running ? 'warn' : job.last_error ? 'err' : 'ok'}`}>
+                          {job.running ? '运行中' : job.last_error ? '异常' : '正常'}
+                        </span>
+                        {job.last_error && (
+                          <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 4 }}>
+                            {job.last_error}
+                          </div>
+                        )}
+                      </td>
+                      <td data-label="最近执行" className="col-nowrap">
+                        {formatShortTime(job.last_run_at)}
+                      </td>
+                      <td data-label="耗时 / 次数" className="col-nowrap">
+                        {job.last_duration_ms} ms · {job.run_count} 次
+                      </td>
+                      <td data-label="操作" className="col-actions">
+                        <div className="table-actions">
+                          <LoadingButton
+                            type="button"
+                            className="tinted"
+                            disabled={job.running}
+                            loading={runningJobId === job.id}
+                            loadingText="运行中..."
+                            onClick={() => triggerJob(job.id, job.name)}
+                          >
+                            立即运行
+                          </LoadingButton>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

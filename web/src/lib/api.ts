@@ -88,3 +88,543 @@ export async function api<T = any>(
   }
   return data as T
 }
+
+/* ============================================================
+ * M1 Declarative Kernel REST API Types & Clients
+ * ============================================================ */
+
+export type IntentType = 'want' | 'subscribe'
+export type AutonomyMode = 'auto' | 'manual'
+export type IntentState =
+  | 'wanted'
+  | 'resolving'
+  | 'awaiting_confirm'
+  | 'acquiring'
+  | 'fulfilled'
+  | 'failed'
+
+export type AcquisitionState =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'failed'
+  | 'cancelled'
+
+export type DeliveryDecision = 'direct' | 'redirect_302' | 'proxy' | 'transcode'
+
+export interface AcquisitionCandidate {
+  candidate_id?: string
+  resolver_plugin_id?: string
+  title: string
+  resolution?: string
+  codec?: string
+  hdr?: string
+  subtitle_tags?: string[]
+  size_bytes?: number
+  confidence: number
+  resource_token: string
+  provider_hint?: string
+  extra?: Record<string, unknown>
+}
+
+export interface ScoreBreakdown {
+  resolution: number
+  hdr: number
+  codec: number
+  subtitle: number
+  size: number
+  confidence: number
+}
+
+export interface ScoredCandidate {
+  candidate: AcquisitionCandidate
+  score: number
+  eligible: boolean
+  reject_reasons?: string[]
+  breakdown?: ScoreBreakdown
+}
+
+export interface WorkIntent {
+  id: string
+  user_id: string
+  work_id: string
+  work_title?: string
+  work_kind?: string
+  poster_url?: string
+  projected_item_id?: string
+  tmdb_id?: string
+  douban_id?: string
+  imdb_id?: string
+  bangumi_id?: string
+  intent_type: IntentType
+  autonomy_mode: AutonomyMode
+  quality_profile_id: string
+  target_provider_id?: string
+  target_library_id?: string
+  target_season?: number
+  target_episodes?: number[]
+  fulfilled_episodes?: number
+  total_episodes?: number
+  state: IntentState
+  last_reason?: string
+  candidates?: ScoredCandidate[]
+  created_at?: string
+  updated_at: string
+}
+
+export interface CreateIntentPayload {
+  title: string
+  original_title?: string
+  year?: number
+  kind: 'movie' | 'series'
+  tmdb_id?: string
+  douban_id?: string
+  imdb_id?: string
+  bangumi_id?: string
+  poster_url?: string
+  overview?: string
+  intent_type: IntentType
+  autonomy_mode: AutonomyMode
+  quality_profile_id?: string
+  target_season?: number
+  target_episodes?: number[]
+  auto_reconcile?: boolean
+}
+
+export interface CreateIntentResponse {
+  intent: WorkIntent
+  work_id: string
+  task?: AcquisitionTask
+}
+
+export interface ConfirmIntentPayload {
+  candidate_index?: number
+  resource_token?: string
+  target_provider_id?: string
+  target_dir?: string
+  quality_profile_id?: string
+}
+
+export interface ReconcileIntentPayload {
+  quality_profile_id?: string
+}
+
+export interface ConfirmIntentResponse {
+  intent: WorkIntent
+  task: AcquisitionTask
+}
+
+export interface AcquisitionTask {
+  id: string
+  intent_id: string
+  work_id: string
+  work_title?: string
+  resolver_plugin_id?: string
+  transfer_plugin_id?: string
+  external_task_id?: string
+  candidate?: AcquisitionCandidate
+  target_provider_id?: string
+  state: AcquisitionState
+  progress_pct: number
+  bound_source_id?: string
+  error_detail?: string
+  created_at?: string
+  updated_at: string
+}
+
+export interface PollAcquisitionResponse {
+  task: AcquisitionTask
+  intent?: WorkIntent
+}
+
+export interface QualityProfileRules {
+  preferred_resolutions?: string[]
+  min_resolution?: string
+  preferred_codecs?: string[]
+  preferred_hdr?: string[]
+  require_hdr?: boolean
+  prefer_hdr?: boolean
+  preferred_subtitles?: string[]
+  require_subtitles?: boolean
+  exclude_keywords?: string[]
+  min_size_mb?: number
+  max_size_mb?: number
+  min_size_bytes?: number
+  max_size_bytes?: number
+  min_confidence?: number
+  min_score?: number
+}
+
+export interface QualityProfile {
+  id: string
+  name: string
+  description?: string
+  rules?: QualityProfileRules
+  rules_json?: string
+  is_default?: boolean
+}
+
+export interface VirtualMount {
+  id: string
+  name: string
+  plugin_id: string
+  remote_path: string
+  library_id?: string
+  target_library_id?: string
+  enabled: boolean
+  sync_cursor?: string
+  last_sync_at?: string
+  last_status?: string
+  last_error?: string
+  mounted_count?: number
+  created_at?: string
+  updated_at?: string
+}
+
+export interface CreateVirtualMountPayload {
+  name: string
+  plugin_id: string
+  remote_path: string
+  library_id: string
+  enabled?: boolean
+}
+
+export interface SyncVirtualMountResponse {
+  mounted: number
+  updated: number
+  removed: number
+}
+
+export interface DeliveryTrace {
+  id: string
+  work_id: string
+  source_id: string
+  client_name: string
+  decision: DeliveryDecision
+  fallback_reason?: string
+  upstream_status: number
+  latency_ms: number
+  created_at: string
+}
+
+function unwrapItems<T>(res: { items?: T[] } | T[] | null | undefined): T[] {
+  if (Array.isArray(res)) return res
+  if (res && Array.isArray(res.items)) return res.items
+  return []
+}
+
+export async function listIntents(signal?: AbortSignal): Promise<WorkIntent[]> {
+  const res = await api<{ items: WorkIntent[] }>('/api/v1/intents', { signal })
+  return unwrapItems(res)
+}
+
+export function createIntent(payload: CreateIntentPayload): Promise<CreateIntentResponse> {
+  return api<CreateIntentResponse>('/api/v1/intents', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function reconcileIntent(
+  id: string,
+  payload?: ReconcileIntentPayload
+): Promise<{ intent: WorkIntent; task?: AcquisitionTask }> {
+  const hasBody = Boolean(payload && payload.quality_profile_id)
+  return api<{ intent: WorkIntent; task?: AcquisitionTask }>(
+    `/api/v1/intents/${encodeURIComponent(id)}/reconcile`,
+    hasBody
+      ? { method: 'POST', body: JSON.stringify(payload) }
+      : { method: 'POST' }
+  )
+}
+
+export function confirmIntent(
+  id: string,
+  payload: ConfirmIntentPayload
+): Promise<ConfirmIntentResponse> {
+  return api<ConfirmIntentResponse>(`/api/v1/intents/${encodeURIComponent(id)}/confirm`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function deleteIntent(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/intents/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export async function listAcquisitions(signal?: AbortSignal): Promise<AcquisitionTask[]> {
+  const res = await api<{ items: AcquisitionTask[] }>('/api/v1/acquisitions', { signal })
+  return unwrapItems(res)
+}
+
+export function pollAcquisition(id: string): Promise<PollAcquisitionResponse> {
+  return api<PollAcquisitionResponse>(`/api/v1/acquisitions/${encodeURIComponent(id)}/poll`, {
+    method: 'POST'
+  })
+}
+
+export async function listQualityProfiles(signal?: AbortSignal): Promise<QualityProfile[]> {
+  const res = await api<{ items: QualityProfile[] }>('/api/v1/quality-profiles', { signal })
+  return unwrapItems(res)
+}
+
+export function createQualityProfile(
+  payload: QualityProfile
+): Promise<{ profile: QualityProfile }> {
+  return api<{ profile: QualityProfile }>('/api/v1/quality-profiles', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function updateQualityProfile(
+  id: string,
+  payload: QualityProfile
+): Promise<{ profile: QualityProfile }> {
+  return api<{ profile: QualityProfile }>(`/api/v1/quality-profiles/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function deleteQualityProfile(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/quality-profiles/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export async function listVirtualMounts(signal?: AbortSignal): Promise<VirtualMount[]> {
+  const res = await api<{ items: VirtualMount[] }>('/api/v1/virtual-mounts', { signal })
+  return unwrapItems(res)
+}
+
+export function createVirtualMount(payload: CreateVirtualMountPayload): Promise<VirtualMount> {
+  return api<VirtualMount>('/api/v1/virtual-mounts', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function deleteVirtualMount(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export function syncVirtualMount(id: string): Promise<SyncVirtualMountResponse> {
+  return api<SyncVirtualMountResponse>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}/sync`, {
+    method: 'POST',
+    timeoutMs: 120_000
+  })
+}
+
+export async function listDeliveryTraces(
+  params?: { work_id?: string; limit?: number },
+  signal?: AbortSignal
+): Promise<DeliveryTrace[]> {
+  const qs = new URLSearchParams()
+  if (params?.work_id) qs.set('work_id', params.work_id)
+  qs.set('limit', String(params?.limit ?? 50))
+  const res = await api<{ items: DeliveryTrace[] }>(`/api/v1/delivery/traces?${qs.toString()}`, {
+    signal
+  })
+  return unwrapItems(res)
+}
+
+/* ============================================================
+ * M2 Smart Collections, Work Multi-Source & Kernel Scheduler
+ * ============================================================ */
+
+export type SmartCollectionKind =
+  | 'favorites'
+  | 'subscribed_ready'
+  | 'top_rated'
+  | 'recently_added'
+
+export interface SmartCollectionItem {
+  id: string
+  work_id?: string
+  title: string
+  year?: number
+  type: string
+  poster_url?: string
+  community_rating?: number
+}
+
+export interface SmartCollection {
+  id: string
+  kind: SmartCollectionKind
+  name: string
+  item_count: number
+  items: SmartCollectionItem[]
+}
+
+export interface WorkSummary {
+  id: string
+  kind: string
+  title: string
+  original_title?: string
+  year?: number
+  poster_url?: string
+}
+
+export interface WorkSource {
+  id: string
+  item_id?: string
+  source_kind: 'local' | 'virtual' | 'live'
+  provider_id?: string
+  label: string
+  resolution?: string
+  video_codec?: string
+  hdr?: boolean
+  priority: number
+  health_state: string
+  size_bytes?: number
+}
+
+export interface WorkUserState {
+  position_ticks: number
+  played: boolean
+  is_favorite: boolean
+}
+
+export interface WorkDetailResponse {
+  work: WorkSummary
+  sources: WorkSource[]
+  user_state?: WorkUserState
+}
+
+export interface SchedulerJobStatus {
+  id: string
+  name: string
+  interval_sec: number
+  running: boolean
+  last_run_at?: string
+  next_run_at?: string
+  last_duration_ms: number
+  last_error?: string
+  run_count: number
+}
+
+export interface RateBudgetStatus {
+  provider_id: string
+  tokens_remaining: number
+  capacity: number
+  backoff_until?: string
+  consecutive_429: number
+}
+
+export interface SchedulerStatusResponse {
+  jobs: SchedulerJobStatus[]
+  rate_budgets: RateBudgetStatus[]
+}
+
+export async function listCollections(signal?: AbortSignal): Promise<SmartCollection[]> {
+  const res = await api<{ items: SmartCollection[] }>('/api/v1/collections', { signal })
+  return unwrapItems(res)
+}
+
+export function getWorkDetail(id: string, signal?: AbortSignal): Promise<WorkDetailResponse> {
+  return api<WorkDetailResponse>(`/api/v1/works/${encodeURIComponent(id)}`, { signal })
+}
+
+export async function getSchedulerStatus(signal?: AbortSignal): Promise<SchedulerStatusResponse> {
+  const res = await api<SchedulerStatusResponse>('/api/v1/system/scheduler', { signal })
+  return {
+    jobs: Array.isArray(res?.jobs) ? res.jobs : [],
+    rate_budgets: Array.isArray(res?.rate_budgets) ? res.rate_budgets : []
+  }
+}
+
+export function runSchedulerJob(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/system/scheduler/${encodeURIComponent(id)}/run`, {
+    method: 'POST'
+  })
+}
+
+/* ============================================================
+ * M3 Notifications & Progressive Enrichment
+ * ============================================================ */
+
+export type NotificationChannelKind = 'webhook' | 'telegram' | 'feishu' | 'wecom'
+
+export interface NotificationChannel {
+  id: string
+  name: string
+  kind: NotificationChannelKind
+  endpoint_masked: string
+  has_secret: boolean
+  events: string[]
+  enabled: boolean
+  last_sent_at?: string
+  last_error?: string
+}
+
+export interface SaveNotificationChannelPayload {
+  name: string
+  kind: NotificationChannelKind
+  endpoint?: string
+  secret?: string
+  events: string[]
+  enabled: boolean
+}
+
+export interface EnrichmentBatchResult {
+  processed: number
+  enriched: number
+  skipped: number
+  failed: number
+}
+
+export async function listNotificationChannels(
+  signal?: AbortSignal
+): Promise<NotificationChannel[]> {
+  const res = await api<{ items: NotificationChannel[] }>('/api/v1/notifications/channels', {
+    signal
+  })
+  return unwrapItems(res)
+}
+
+export function createNotificationChannel(
+  payload: SaveNotificationChannelPayload
+): Promise<{ channel: NotificationChannel }> {
+  return api<{ channel: NotificationChannel }>('/api/v1/notifications/channels', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function updateNotificationChannel(
+  id: string,
+  payload: SaveNotificationChannelPayload
+): Promise<{ channel: NotificationChannel }> {
+  return api<{ channel: NotificationChannel }>(
+    `/api/v1/notifications/channels/${encodeURIComponent(id)}`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(payload)
+    }
+  )
+}
+
+export function deleteNotificationChannel(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/notifications/channels/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export function testNotificationChannel(id: string): Promise<{ ok: boolean; message?: string }> {
+  return api<{ ok: boolean; message?: string }>(
+    `/api/v1/notifications/channels/${encodeURIComponent(id)}/test`,
+    { method: 'POST' }
+  )
+}
+
+export function runEnrichmentBatch(): Promise<EnrichmentBatchResult> {
+  return api<EnrichmentBatchResult>('/api/v1/enrichment/run', {
+    method: 'POST',
+    timeoutMs: 120_000
+  })
+}

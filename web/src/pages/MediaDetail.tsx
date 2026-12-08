@@ -1,15 +1,57 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
-import { api, isAbortError } from '../lib/api'
+import { api, getWorkDetail, isAbortError, type WorkSource } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { mediaTypeLabel, scrapeStatusLabel } from '../lib/labels'
 import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
 import { SkeletonCard } from '../components/Skeleton'
-import { IconLibrary } from '../components/icons'
+import { IconLibrary, IconPlayTriangle } from '../components/icons'
+import { formatTime } from '../components/player/playerPrefs'
 
 interface Props {
   itemId: string
   onBack: (libraryId?: string) => void
+  onPlayItem?: (itemId: string, opts?: { startFromZero?: boolean; sourceId?: string }) => void
+  onSelectItem?: (itemId: string) => void
+  refreshNonce?: number
+  backLabel?: string
+}
+
+interface NormalizedSourceOption {
+  id: string
+  originLabel: string
+  isLocal: boolean
+  specLabel: string
+  sizeBytes?: number
+}
+
+function normalizeSourceOption(src: any): NormalizedSourceOption {
+  const sk = src.source_kind || (src.kind === 'local' ? 'local' : src.kind === 'live' ? 'live' : 'virtual')
+  const isLocal = sk === 'local'
+  const originLabel = isLocal ? '本地' : sk === 'live' ? '直播' : '云端'
+  const res =
+    src.resolution ||
+    (src.height >= 2160
+      ? '4K'
+      : src.height >= 1440
+        ? '1440p'
+        : src.height >= 1080
+          ? '1080p'
+          : src.height >= 720
+            ? '720p'
+            : src.height > 0
+              ? `${src.height}p`
+              : '')
+  const codec = src.video_codec ? String(src.video_codec).toUpperCase() : ''
+  const parts = [res, src.hdr ? 'HDR' : '', codec].filter(Boolean)
+  const specLabel = parts.join(' ') || src.label || (src.container ? String(src.container).toUpperCase() : '默认版本')
+  return {
+    id: src.id,
+    originLabel,
+    isLocal,
+    specLabel,
+    sizeBytes: src.size_bytes
+  }
 }
 
 interface ActorDraft {
@@ -154,7 +196,7 @@ function buildLiveNFOXml(params: {
   return lines.join('\n')
 }
 
-export default function MediaDetail({ itemId, onBack }: Props) {
+export default function MediaDetail({ itemId, onBack, onPlayItem, onSelectItem, refreshNonce = 0, backLabel = '← 返回媒体列表' }: Props) {
   const [item, setItem] = useState<any>(null)
   const [title, setTitle] = useState('')
   const [originalTitle, setOriginalTitle] = useState('')
@@ -208,6 +250,9 @@ export default function MediaDetail({ itemId, onBack }: Props) {
   const [deleteOpen, setDeleteOpen] = useState(false)
   const [deleteFolder, setDeleteFolder] = useState(false)
   const [deleting, setDeleting] = useState(false)
+  const [activeSeasonNum, setActiveSeasonNum] = useState<number>(1)
+  const [workSources, setWorkSources] = useState<WorkSource[]>([])
+  const [selectedSourceId, setSelectedSourceId] = useState('')
   const [err, setErr] = useState('')
   const loadAbortRef = useRef<AbortController | null>(null)
   const toast = useToast()
@@ -243,6 +288,10 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     )
     setLockedFields(Array.isArray(d.locked_fields) ? d.locked_fields : [])
     setSearchQ(d.title || '')
+    if (Array.isArray(d.seasons) && d.seasons.length > 0) {
+      const resSeason = d.resume_episode?.season_number
+      setActiveSeasonNum(typeof resSeason === 'number' ? resSeason : d.seasons[0].season_number)
+    }
     setErr('')
   }
 
@@ -254,6 +303,19 @@ export default function MediaDetail({ itemId, onBack }: Props) {
       const d = await api(`/api/v1/items/${itemId}`, { signal: controller.signal })
       if (controller.signal.aborted) return
       applyItemState(d)
+      if (d?.work_id) {
+        getWorkDetail(d.work_id, controller.signal)
+          .then((wd) => {
+            if (!controller.signal.aborted) {
+              setWorkSources(Array.isArray(wd?.sources) ? wd.sources : [])
+            }
+          })
+          .catch(() => {
+            if (!controller.signal.aborted) setWorkSources([])
+          })
+      } else {
+        setWorkSources([])
+      }
     } catch (e: any) {
       if (isAbortError(e)) return
       setErr(e.message)
@@ -275,13 +337,42 @@ export default function MediaDetail({ itemId, onBack }: Props) {
     setNfoModalOpen(false)
     setScrapeModalOpen(false)
     setSubModalOpen(false)
+    setWorkSources([])
+    setSelectedSourceId('')
     load()
     return () => loadAbortRef.current?.abort()
-  }, [itemId])
+  }, [itemId, refreshNonce])
 
   const parsedGenres = useMemo(() => splitTagInput(genresText), [genresText])
   const parsedStudios = useMemo(() => splitTagInput(studiosText), [studiosText])
   const parsedTags = useMemo(() => splitTagInput(tagsText), [tagsText])
+
+  const playableSourceOptions = useMemo<NormalizedSourceOption[]>(() => {
+    const seen = new Set<string>()
+    const out: NormalizedSourceOption[] = []
+    for (const s of workSources) {
+      if (!s?.id || s.health_state === 'unavailable' || seen.has(s.id)) continue
+      seen.add(s.id)
+      out.push(normalizeSourceOption(s))
+    }
+    const itemSources = Array.isArray(item?.sources) ? item.sources : []
+    for (const s of itemSources) {
+      if (!s?.id || s.missing || s.health_state === 'unavailable' || seen.has(s.id)) continue
+      seen.add(s.id)
+      out.push(normalizeSourceOption(s))
+    }
+    return out
+  }, [workSources, item?.sources])
+
+  useEffect(() => {
+    if (playableSourceOptions.length === 0) {
+      if (selectedSourceId) setSelectedSourceId('')
+      return
+    }
+    if (!selectedSourceId || !playableSourceOptions.some((s) => s.id === selectedSourceId)) {
+      setSelectedSourceId(playableSourceOptions[0].id)
+    }
+  }, [playableSourceOptions, selectedSourceId])
 
   const liveNFOXml = useMemo(
     () =>
@@ -599,6 +690,13 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
   const showSeason = item.type !== 'Movie' && item.type !== 'Video'
   const showEpisode = item.type === 'Episode'
+  const seriesSeasons: any[] = Array.isArray(item.seasons) ? item.seasons : []
+  const isSeriesPlayable = item.type === 'Series' && seriesSeasons.some((s: any) => Array.isArray(s.episodes) && s.episodes.length > 0)
+  const isSinglePlayable = item.type !== 'Series' && !item.missing && Array.isArray(item.sources) && item.sources.some((s: any) => !s.missing)
+  const canPlay = Boolean(onPlayItem) && !item.missing && (isSeriesPlayable || isSinglePlayable)
+  const playTargetId = item.type === 'Series' ? (item.resume_episode?.id || item.id) : item.id
+  const resumePosSec = item.type === 'Series' ? Number(item.resume_episode?.position_sec || 0) : Number(item.user_data?.position_sec || 0)
+  const hasResumableProgress = resumePosSec >= 5
   const displayedXml = nfoModalTab === 'disk' ? item.nfo_disk_xml : liveNFOXml
   const itemActors: any[] = Array.isArray(item.actors) ? item.actors : []
   const previewThumbs = (item.thumbnails || []).filter((t: any) => t.kind === 'preview').length
@@ -624,8 +722,40 @@ export default function MediaDetail({ itemId, onBack }: Props) {
 
       <div className="media-detail-content">
       <div className="page-header">
-        <button type="button" onClick={() => onBack(item.library_id || '')}>← 返回媒体列表</button>
+        <button type="button" onClick={() => onBack(item.library_id || '')}>{backLabel}</button>
         <div className="toolbar-compact">
+          {canPlay && (
+            <>
+              <button
+                type="button"
+                className="primary"
+                onClick={() =>
+                  onPlayItem?.(
+                    playTargetId,
+                    item.type !== 'Series' && selectedSourceId ? { sourceId: selectedSourceId } : undefined
+                  )
+                }
+              >
+                <span className="btn-content">
+                  <IconPlayTriangle size={15} />
+                  {hasResumableProgress ? `继续观看 ${formatTime(resumePosSec)}` : '播放'}
+                </span>
+              </button>
+              {hasResumableProgress && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onPlayItem?.(playTargetId, {
+                      startFromZero: true,
+                      ...(item.type !== 'Series' && selectedSourceId ? { sourceId: selectedSourceId } : {})
+                    })
+                  }
+                >
+                  从头播放
+                </button>
+              )}
+            </>
+          )}
           <button type="button" onClick={() => setScrapeModalOpen(true)}>重新刮削</button>
           <button type="button" onClick={() => { setNfoModalTab('edit'); setNfoModalOpen(true) }}>编辑 NFO</button>
           <button
@@ -688,6 +818,35 @@ export default function MediaDetail({ itemId, onBack }: Props) {
             <p className="media-detail-plot">
               {item.overview || <span className="muted">暂无简介</span>}
             </p>
+
+            {item.type !== 'Series' && playableSourceOptions.length > 1 && (
+              <div className="media-version-switcher" role="radiogroup" aria-label="片源版本切换">
+                <span className="media-info-label">片源版本</span>
+                <div className="media-version-pills">
+                  {playableSourceOptions.map((src) => {
+                    const active = selectedSourceId === src.id
+                    return (
+                      <button
+                        key={src.id}
+                        type="button"
+                        role="radio"
+                        aria-checked={active}
+                        className={`media-version-pill${active ? ' is-active' : ''}`}
+                        onClick={() => setSelectedSourceId(src.id)}
+                      >
+                        <span className={`tag ${src.isLocal ? 'ok' : ''}`}>{src.originLabel}</span>
+                        <span>{src.specLabel}</span>
+                        {src.sizeBytes ? (
+                          <span className="muted" style={{ fontSize: 11 }}>
+                            {formatBytes(src.sizeBytes)}
+                          </span>
+                        ) : null}
+                      </button>
+                    )
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="media-info-grid">
               <div className="media-info-item">
@@ -755,6 +914,72 @@ export default function MediaDetail({ itemId, onBack }: Props) {
           </div>
         </div>
       </div>
+
+      {item.type === 'Series' && seriesSeasons.length > 0 && (
+        <div className="card">
+          <div className="card-header">
+            <h2 style={{ margin: 0 }}>分季选集</h2>
+            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+              {seriesSeasons.map((s: any) => (
+                <button
+                  key={s.season_number}
+                  type="button"
+                  className={activeSeasonNum === s.season_number ? 'primary' : 'tinted'}
+                  onClick={() => setActiveSeasonNum(s.season_number)}
+                >
+                  第 {s.season_number} 季
+                </button>
+              ))}
+            </div>
+          </div>
+          <ul className="series-episodes-grid" role="list">
+            {(seriesSeasons.find((s: any) => s.season_number === activeSeasonNum)?.episodes || seriesSeasons[0].episodes || []).map((ep: any) => {
+              const durSec = Number(ep.runtime_ticks || 0) / 10_000_000
+              const posSec = Number(ep.position_sec || 0)
+              const pct = durSec > 0 && posSec > 0 ? Math.min(100, Math.round((posSec / durSec) * 100)) : 0
+              return (
+                <li key={ep.id} className="series-episode-card">
+                  <button
+                    type="button"
+                    className="series-episode-play"
+                    onClick={() => onPlayItem?.(ep.id)}
+                  >
+                    <div className="series-episode-thumb">
+                      {ep.has_poster ? (
+                        <img src={`/Items/${encodeURIComponent(ep.id)}/Images/Primary?maxWidth=320`} alt={ep.title} loading="lazy" />
+                      ) : (
+                        <IconPlayTriangle size={22} />
+                      )}
+                      {pct > 0 && (
+                        <div className="series-episode-progress">
+                          <div className="series-episode-progress-fill" style={{ width: `${pct}%` }} />
+                        </div>
+                      )}
+                    </div>
+                    <div className="series-episode-meta">
+                      <div className="series-episode-title">第 {ep.episode_number} 集 · {ep.title}</div>
+                      <div className="series-episode-sub">
+                        {ep.runtime_minutes ? `${ep.runtime_minutes} 分钟` : '-'}
+                        {ep.played ? <span className="tag ok" style={{ marginLeft: 8 }}>已看</span> : null}
+                      </div>
+                    </div>
+                  </button>
+                  {onSelectItem && (
+                    <button
+                      type="button"
+                      className="tinted"
+                      style={{ flexShrink: 0 }}
+                      onClick={() => onSelectItem(ep.id)}
+                    >
+                      详情
+                    </button>
+                  )}
+                </li>
+              )
+            })}
+          </ul>
+        </div>
+      )}
 
       <div className="card">
         <div className="card-header">
