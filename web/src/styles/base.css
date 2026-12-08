@@ -25,7 +25,7 @@ body {
 }
 
 /* 数字/日志等宽场景 */
-code, pre, .log-box, .mono {
+code, pre, .log-box {
   font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
 }
 
@@ -122,10 +122,6 @@ a:focus-visible,
   border: 1px solid var(--glass-hairline);
   box-shadow: var(--shadow-card);
   border-radius: var(--radius-lg);
-}
-
-.glass-thin {
-  background: var(--surface);
 }
 
 .glass-sidebar {
