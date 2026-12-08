@@ -220,3 +220,30 @@ func TestAdminPlayerSessionStreamSubtitlesAndProgress(t *testing.T) {
 		t.Fatalf("expected savedTicks=1255000000 state=stopped, got ticks=%d state=%q", savedTicks, state)
 	}
 }
+
+func TestBuildQualityPresetsWidescreen1080pAnd4K(t *testing.T) {
+	labelsOf := func(presets []playerQualityPreset) []string {
+		out := make([]string, 0, len(presets))
+		for _, p := range presets {
+			out = append(out, p.Label)
+		}
+		return out
+	}
+
+	// 1920x800 HEVC 3.2 Mbps -> 自动 / 原画 / 1080p / 720p / 480p
+	p1080 := buildQualityPresets(1920, 800, 3_200_000)
+	got1080 := strings.Join(labelsOf(p1080), " / ")
+	if got1080 != "自动 / 原画 / 1080p / 720p / 480p" {
+		t.Fatalf("1920x800 HEVC 3.2Mbps presets = %q, want %q", got1080, "自动 / 原画 / 1080p / 720p / 480p")
+	}
+
+	// 3840x1600 widescreen 4K -> 自动 / 原画 / 4K / 1080p / 720p / 480p
+	p4k := buildQualityPresets(3840, 1600, 12_000_000)
+	got4k := strings.Join(labelsOf(p4k), " / ")
+	if got4k != "自动 / 原画 / 4K / 1080p / 720p / 480p" {
+		t.Fatalf("3840x1600 4K presets = %q, want %q", got4k, "自动 / 原画 / 4K / 1080p / 720p / 480p")
+	}
+	if p4k[2].ID != "2160p" || p4k[2].Width != 3840 || p4k[2].Height != 1600 {
+		t.Fatalf("unexpected 4K preset entry: %+v", p4k[2])
+	}
+}

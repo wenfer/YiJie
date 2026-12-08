@@ -315,6 +315,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/discover/favorites", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverRemoveFavorite))
 	s.mux.HandleFunc("GET /api/v1/discover/image", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleDiscoverImage))
 
+	// Cinema Resume & Hero Spotlight
+	s.mux.HandleFunc("GET /api/v1/cinema/resume", s.requireWebAnyPerm([]string{auth.PermMediaPlay, auth.PermAdminAccess}, s.handleCinemaResume))
+
 	// Cinema Live TV (read-only enabled channel catalog + unified Delivery Engine proxy stream)
 	s.mux.HandleFunc("GET /api/v1/cinema/livetv/channels", s.requireWebAnyPerm([]string{auth.PermMediaLiveTV, auth.PermAdminLiveTV, auth.PermAdminAccess}, s.handleCinemaListLiveChannels))
 	s.mux.HandleFunc("GET /api/v1/cinema/livetv/channels/{id}/stream", s.requireWebAnyPerm([]string{auth.PermMediaLiveTV, auth.PermAdminLiveTV, auth.PermAdminAccess}, s.handleCinemaStreamLiveChannel))

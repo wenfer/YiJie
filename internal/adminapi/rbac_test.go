@@ -625,6 +625,7 @@ func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
 		{http.MethodGet, "/api/v1/auth/me"},
 		{http.MethodGet, "/api/v1/libraries"},
 		{http.MethodGet, "/api/v1/items"},
+		{http.MethodGet, "/api/v1/cinema/resume"},
 		{http.MethodGet, "/api/v1/cinema/livetv/channels"},
 		{http.MethodGet, "/api/v1/cinema/livetv/channels/" + cctvID + "/stream"},
 		{http.MethodPost, "/api/v1/player/items/itm-a/session"},
@@ -633,5 +634,45 @@ func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
 		if rr := doReq(jfTok, ep.method, ep.path, []byte(`{}`)); rr.Code != http.StatusUnauthorized {
 			t.Fatalf("jellyfin token on %s %s: expected 401 Unauthorized, got %d (%s)", ep.method, ep.path, rr.Code, rr.Body.String())
 		}
+	}
+
+	// 6. Verify GET /api/v1/cinema/resume enforces CanAccessLibrary RBAC and returns spotlight + resume + source_summary.
+	_, _ = d.DB.ExecContext(ctx, `UPDATE media_items SET backdrop_path = '/tmp/bd-a.jpg', overview = '概览A', community_rating = 8.6 WHERE id = 'itm-a'`)
+	_, _ = d.DB.ExecContext(ctx, `UPDATE media_items SET backdrop_path = '/tmp/bd-b.jpg', community_rating = 9.9 WHERE id = 'itm-b'`)
+	_, _ = d.DB.ExecContext(ctx, `UPDATE media_sources SET tech_profile_json = '{"resolution":"2160p","hdr":"HDR10"}' WHERE id = 'src-a'`)
+	_, _ = d.DB.ExecContext(ctx, `
+		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+		VALUES(?, 'itm-a', 2400000000, 0, 0, 0, ?, ?),
+		      (?, 'itm-b', 3000000000, 0, 0, 0, ?, ?)
+	`, viewer.ID, now, now, viewer.ID, now, now)
+
+	resRec := doReq(viewerTok, http.MethodGet, "/api/v1/cinema/resume", nil)
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("viewer /cinema/resume expected 200, got %d %s", resRec.Code, resRec.Body.String())
+	}
+	if strings.Contains(resRec.Body.String(), "itm-b") || strings.Contains(resRec.Body.String(), "私密电影B") {
+		t.Fatalf("cinema/resume leaked unauthorized library item itm-b: %s", resRec.Body.String())
+	}
+	var resBody struct {
+		Spotlight []cinemaSpotlightItem `json:"spotlight"`
+		Resume    []cinemaSpotlightItem `json:"resume"`
+	}
+	if err := json.Unmarshal(resRec.Body.Bytes(), &resBody); err != nil {
+		t.Fatal(err)
+	}
+	if len(resBody.Resume) != 1 || resBody.Resume[0].ID != "itm-a" || resBody.Resume[0].ProgressPct != 40 {
+		t.Fatalf("unexpected resume payload: %+v", resBody.Resume)
+	}
+	if resBody.Resume[0].SourceSummary != "4K HDR / 本地" || !resBody.Resume[0].HasBackdrop {
+		t.Fatalf("expected source_summary='4K HDR / 本地' and has_backdrop=true, got %+v", resBody.Resume[0])
+	}
+	if len(resBody.Spotlight) != 1 || resBody.Spotlight[0].ID != "itm-a" {
+		t.Fatalf("unexpected spotlight payload: %+v", resBody.Spotlight)
+	}
+
+	// Verify GET /api/v1/items includes has_backdrop.
+	itemsWithBD := doReq(viewerTok, http.MethodGet, "/api/v1/items", nil)
+	if !strings.Contains(itemsWithBD.Body.String(), `"has_backdrop":true`) {
+		t.Fatalf("expected has_backdrop:true in /api/v1/items response, got: %s", itemsWithBD.Body.String())
 	}
 }

@@ -504,20 +504,23 @@ func buildQualityPresets(srcW, srcH int, srcBitrate int64) []playerQualityPreset
 		{ID: "original", Label: "原画", Width: srcW, Height: srcH, MaxBitrate: srcBitrate},
 	}
 	ladder := transcode.BuildAdaptiveLadder(srcW, srcH, srcBitrate, 0, 0, 0)
-	seenHeight := make(map[string]bool)
+	unknownDims := srcW == 0 && srcH == 0
+	seen := make(map[string]bool)
 	for _, rung := range ladder {
 		var pid, label string
 		switch {
-		case rung.Height >= 1000 && !seenHeight["1080p"] && (srcH == 0 || srcH >= 900):
+		case (rung.Width >= 3600 || rung.Height >= 1800) && !seen["2160p"] && (unknownDims || srcW >= 3600 || srcH >= 1800):
+			pid, label = "2160p", "4K"
+		case (rung.Width >= 1800 || rung.Height >= 900) && rung.Width < 3600 && rung.Height < 1800 && !seen["1080p"] && (unknownDims || srcW >= 1800 || srcH >= 900):
 			pid, label = "1080p", "1080p"
-		case rung.Height >= 680 && rung.Height < 1000 && !seenHeight["720p"] && (srcH == 0 || srcH >= 600):
+		case (rung.Width >= 1200 || rung.Height >= 600) && rung.Width < 1800 && rung.Height < 900 && !seen["720p"] && (unknownDims || srcW >= 1200 || srcH >= 600):
 			pid, label = "720p", "720p"
-		case rung.Height >= 400 && rung.Height < 680 && !seenHeight["480p"] && (srcH == 0 || srcH >= 400):
+		case (rung.Width >= 720 || rung.Height >= 400) && rung.Width < 1200 && rung.Height < 600 && !seen["480p"] && (unknownDims || srcW >= 720 || srcH >= 400):
 			pid, label = "480p", "480p"
 		default:
 			continue
 		}
-		seenHeight[pid] = true
+		seen[pid] = true
 		presets = append(presets, playerQualityPreset{
 			ID:         pid,
 			Label:      label,

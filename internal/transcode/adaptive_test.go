@@ -65,6 +65,42 @@ func TestBuildAdaptiveLadder(t *testing.T) {
 	if len(low) != 1 || low[0].TotalBandwidth > 450_000 || low[0].Width > 640 {
 		t.Fatalf("expected single low-bitrate rung, got %+v", low)
 	}
+
+	// Efficient HEVC widescreen 1080p (1920x800 @ 3.2 Mbps) must keep 1080p rung clamped to ~3.2 Mbps.
+	wide1080 := BuildAdaptiveLadder(1920, 800, 3_200_000, 0, 0, 0)
+	found1080 := false
+	for _, r := range wide1080 {
+		if r.Width > 1920 || r.Height > 800 {
+			t.Fatalf("widescreen 1080p upscaled: %+v", r)
+		}
+		if r.Width == 1920 && r.Height == 800 {
+			found1080 = true
+			if r.TotalBandwidth > 3_200_000 {
+				t.Fatalf("expected 1080p rung clamped <= 3.2Mbps, got %d", r.TotalBandwidth)
+			}
+		}
+	}
+	if !found1080 {
+		t.Fatalf("expected 1920x800 HEVC 3.2Mbps ladder to preserve 1080p rung, got %+v", wide1080)
+	}
+
+	// Widescreen 4K (3840x1600 @ 10 Mbps HEVC) must keep 2160p rung clamped to <= 10 Mbps without upscaling.
+	wide4K := BuildAdaptiveLadder(3840, 1600, 10_000_000, 0, 0, 0)
+	found4K := false
+	for _, r := range wide4K {
+		if r.Width > 3840 || r.Height > 1600 {
+			t.Fatalf("widescreen 4K upscaled: %+v", r)
+		}
+		if r.Width == 3840 && r.Height == 1600 {
+			found4K = true
+			if r.TotalBandwidth > 10_000_000 {
+				t.Fatalf("expected 4K rung clamped <= 10Mbps, got %d", r.TotalBandwidth)
+			}
+		}
+	}
+	if !found4K {
+		t.Fatalf("expected 3840x1600 4K ladder to preserve 2160p rung, got %+v", wide4K)
+	}
 }
 
 func TestBuildFFmpegArgsAdaptiveScaling(t *testing.T) {

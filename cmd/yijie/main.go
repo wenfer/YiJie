@@ -335,7 +335,7 @@ func main() {
 	})
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
 		ID:            "reconciler_subscriptions",
-		Name:          "意图调谐与剧集追更补齐",
+		Name:          "想看与追更自动匹配",
 		Interval:      60 * time.Second,
 		TriggerTopics: []kernel.EventTopic{kernel.TopicIntentChanged, kernel.TopicSourceMounted},
 		Run: func(jobCtx context.Context) error {
@@ -391,7 +391,7 @@ func main() {
 	})
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
 		ID:       "lazy_enrichment",
-		Name:     "作品元数据与技术探测渐进富化",
+		Name:     "补全元数据与视频信息",
 		Interval: 5 * time.Minute,
 		Run: func(jobCtx context.Context) error {
 			_, err := enrichmentSvc.EnrichPendingBatch(jobCtx, 20)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -339,7 +340,7 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 	queryArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.QueryContext(r.Context(), `
 		SELECT id, library_id, type, title, original_title, overview, COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
-		       runtime_ticks, tmdb_id, poster_path, scrape_status, scrape_error, missing,
+		       runtime_ticks, tmdb_id, poster_path, COALESCE(backdrop_path,''), scrape_status, scrape_error, missing,
 		       COALESCE(community_rating,0), COALESCE(official_rating,''), COALESCE(genres_json,'[]'), created_at, updated_at
 		FROM media_items
 		WHERE `+whereSQL+`
@@ -353,11 +354,11 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 
 	out := make([]map[string]any, 0)
 	for rows.Next() {
-		var id, lid, ityp, title, orig, overview, tmdbID, poster, scStat, scErr, officialRating, genresJSON, cat, uat string
+		var id, lid, ityp, title, orig, overview, tmdbID, poster, backdrop, scStat, scErr, officialRating, genresJSON, cat, uat string
 		var year, sea, ep, miss int
 		var ticks int64
 		var commRating float64
-		if rows.Scan(&id, &lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &poster, &scStat, &scErr, &miss, &commRating, &officialRating, &genresJSON, &cat, &uat) == nil {
+		if rows.Scan(&id, &lid, &ityp, &title, &orig, &overview, &year, &sea, &ep, &ticks, &tmdbID, &poster, &backdrop, &scStat, &scErr, &miss, &commRating, &officialRating, &genresJSON, &cat, &uat) == nil {
 			var genres []string
 			_ = json.Unmarshal([]byte(genresJSON), &genres)
 			if genres == nil {
@@ -366,7 +367,7 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 			out = append(out, map[string]any{
 				"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig,
 				"overview": overview, "year": year, "season_number": sea, "episode_number": ep,
-				"runtime_ticks": ticks, "tmdb_id": tmdbID, "has_poster": poster != "",
+				"runtime_ticks": ticks, "tmdb_id": tmdbID, "has_poster": poster != "", "has_backdrop": backdrop != "",
 				"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
 				"community_rating": commRating, "official_rating": officialRating, "genres": genres,
 				"created_at": cat, "updated_at": uat,
@@ -915,6 +916,288 @@ func (s *Server) handleScrapeTest(w http.ResponseWriter, r *http.Request) {
 		"sample_title": sampleTitle,
 		"sample_id":    sampleID,
 		"latency_ms":   latency,
+	})
+}
+
+// --- Cinema Resume & Hero Spotlight ---
+
+type cinemaSpotlightItem struct {
+	ID              string   `json:"id"`
+	WorkID          string   `json:"work_id,omitempty"`
+	LibraryID       string   `json:"library_id"`
+	Title           string   `json:"title"`
+	Type            string   `json:"type"`
+	Year            int      `json:"year,omitempty"`
+	Overview        string   `json:"overview,omitempty"`
+	CommunityRating float64  `json:"community_rating,omitempty"`
+	Genres          []string `json:"genres"`
+	SeriesID        string   `json:"series_id,omitempty"`
+	SeriesName      string   `json:"series_name,omitempty"`
+	SeasonNumber    int      `json:"season_number,omitempty"`
+	EpisodeNumber   int      `json:"episode_number,omitempty"`
+	RuntimeTicks    int64    `json:"runtime_ticks"`
+	PositionTicks   int64    `json:"position_ticks"`
+	ProgressPct     int      `json:"progress_pct"`
+	HasPoster       bool     `json:"has_poster"`
+	HasBackdrop     bool     `json:"has_backdrop"`
+	SourceSummary   string   `json:"source_summary,omitempty"`
+}
+
+func computeProgressPct(posTicks, runtimeTicks int64) int {
+	if posTicks <= 0 || runtimeTicks <= 0 {
+		return 0
+	}
+	pct := int(math.Round(float64(posTicks) * 100.0 / float64(runtimeTicks)))
+	if pct < 1 {
+		return 1
+	}
+	if pct > 99 {
+		return 99
+	}
+	return pct
+}
+
+func (s *Server) formatItemSourceSummary(ctx context.Context, itemID, workID, itemType string) string {
+	var (
+		sourceKind, legacyKind, techJSON string
+		height                           int
+		err                              error
+	)
+	if itemType == "Series" {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(ms.source_kind, ''), COALESCE(ms.kind, ''), COALESCE(ms.tech_profile_json, '{}'), COALESCE(ms.height, 0)
+			FROM media_sources ms
+			JOIN media_items ep ON ep.id = ms.item_id
+			WHERE ep.series_id = ? AND ep.missing = 0 AND ms.missing = 0 AND COALESCE(ms.health_state, 'healthy') != 'unavailable'
+			ORDER BY CASE ms.health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, ms.priority DESC, ms.created_at ASC
+			LIMIT 1
+		`, itemID).Scan(&sourceKind, &legacyKind, &techJSON, &height)
+	} else if workID != "" {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(source_kind, ''), COALESCE(kind, ''), COALESCE(tech_profile_json, '{}'), COALESCE(height, 0)
+			FROM media_sources
+			WHERE (item_id = ? OR work_id = ?) AND missing = 0 AND COALESCE(health_state, 'healthy') != 'unavailable'
+			ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+			LIMIT 1
+		`, itemID, workID).Scan(&sourceKind, &legacyKind, &techJSON, &height)
+	} else {
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COALESCE(source_kind, ''), COALESCE(kind, ''), COALESCE(tech_profile_json, '{}'), COALESCE(height, 0)
+			FROM media_sources
+			WHERE item_id = ? AND missing = 0 AND COALESCE(health_state, 'healthy') != 'unavailable'
+			ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+			LIMIT 1
+		`, itemID).Scan(&sourceKind, &legacyKind, &techJSON, &height)
+	}
+	if err != nil {
+		return ""
+	}
+
+	resLabel, isHDR := parseSourceTechSummary(techJSON, height)
+	if strings.EqualFold(resLabel, "2160p") {
+		resLabel = "4K"
+	}
+	sk := strings.ToLower(strings.TrimSpace(sourceKind))
+	if sk == "" {
+		lk := strings.ToLower(strings.TrimSpace(legacyKind))
+		if lk == "local" {
+			sk = "local"
+		} else if lk == "live" {
+			sk = "live"
+		} else {
+			sk = "virtual"
+		}
+	}
+	origin := "云端"
+	if sk == "local" {
+		origin = "本地"
+	} else if sk == "live" {
+		origin = "直播"
+	}
+
+	specParts := make([]string, 0, 2)
+	if resLabel != "" {
+		specParts = append(specParts, resLabel)
+	}
+	if isHDR {
+		specParts = append(specParts, "HDR")
+	}
+	if len(specParts) == 0 {
+		return origin
+	}
+	return strings.Join(specParts, " ") + " / " + origin
+}
+
+func (s *Server) handleCinemaResume(w http.ResponseWriter, r *http.Request) {
+	sess := currentAdminSession(r)
+	if sess == nil {
+		writeErr(w, http.StatusUnauthorized, "未登录")
+		return
+	}
+	ctx := r.Context()
+	allowedLibs := allowedLibraryIDsForSession(sess)
+
+	libFilterSQL := ""
+	var libFilterArgs []any
+	if allowedLibs != nil {
+		if len(allowedLibs) == 0 {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"spotlight": []cinemaSpotlightItem{},
+				"resume":    []cinemaSpotlightItem{},
+			})
+			return
+		}
+		ph := make([]string, len(allowedLibs))
+		for i, id := range allowedLibs {
+			ph[i] = "?"
+			libFilterArgs = append(libFilterArgs, id)
+		}
+		libFilterSQL = " AND mi.library_id IN (" + strings.Join(ph, ",") + ")"
+	}
+
+	// 1. Resume rail: up to 12 in-progress playable items merging user_work_state and user_item_data.
+	resumeArgs := append([]any{sess.User.ID, sess.User.ID}, libFilterArgs...)
+	resumeRows, err := s.db.QueryContext(ctx, `
+		SELECT mi.id, COALESCE(mi.work_id, ''), mi.library_id, mi.title, mi.type,
+		       COALESCE(mi.year, 0), COALESCE(mi.overview, ''), COALESCE(mi.community_rating, 0), COALESCE(mi.genres_json, '[]'),
+		       COALESCE(mi.series_id, ''), COALESCE(ser.title, ''), COALESCE(mi.season_number, 0), COALESCE(mi.episode_number, 0),
+		       COALESCE(mi.runtime_ticks, 0),
+		       MAX(COALESCE(uid.position_ticks, 0), COALESCE(uws.position_ticks, 0)) AS eff_pos,
+		       COALESCE(mi.poster_path, ''), COALESCE(mi.backdrop_path, '')
+		FROM media_items mi
+		LEFT JOIN media_items ser ON ser.id = mi.series_id
+		LEFT JOIN user_item_data uid ON uid.user_id = ? AND uid.item_id = mi.id
+		LEFT JOIN user_work_state uws ON uws.user_id = ? AND uws.work_id = mi.work_id AND mi.work_id != ''
+		WHERE mi.missing = 0
+		  AND mi.type IN ('Movie', 'Episode', 'Video')
+		  AND MAX(COALESCE(uid.position_ticks, 0), COALESCE(uws.position_ticks, 0)) > 0
+		  AND COALESCE(uid.played, 0) = 0
+		  AND COALESCE(uws.played, 0) = 0`+libFilterSQL+`
+		ORDER BY CASE WHEN COALESCE(uws.last_played_at, '') > COALESCE(uid.last_played_at, '') THEN COALESCE(uws.last_played_at, '') ELSE COALESCE(uid.last_played_at, '') END DESC,
+		         mi.updated_at DESC
+		LIMIT 12
+	`, resumeArgs...)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resume := make([]cinemaSpotlightItem, 0, 12)
+	for resumeRows.Next() {
+		var (
+			it                                     cinemaSpotlightItem
+			genresJSON, posterPath, backdropPath string
+		)
+		if resumeRows.Scan(
+			&it.ID, &it.WorkID, &it.LibraryID, &it.Title, &it.Type,
+			&it.Year, &it.Overview, &it.CommunityRating, &genresJSON,
+			&it.SeriesID, &it.SeriesName, &it.SeasonNumber, &it.EpisodeNumber,
+			&it.RuntimeTicks, &it.PositionTicks, &posterPath, &backdropPath,
+		) != nil {
+			continue
+		}
+		if !sess.User.CanAccessLibrary(it.LibraryID) {
+			continue
+		}
+		_ = json.Unmarshal([]byte(genresJSON), &it.Genres)
+		if it.Genres == nil {
+			it.Genres = []string{}
+		}
+		it.HasPoster = posterPath != ""
+		it.HasBackdrop = backdropPath != ""
+		it.ProgressPct = computeProgressPct(it.PositionTicks, it.RuntimeTicks)
+		it.SourceSummary = s.formatItemSourceSummary(ctx, it.ID, it.WorkID, it.Type)
+		resume = append(resume, it)
+	}
+	_ = resumeRows.Close()
+
+	// 2. Spotlight: up to 5 featured playable Movie/Series items, prioritizing in-progress items & backdrops.
+	spotlight := make([]cinemaSpotlightItem, 0, 5)
+	seenSpotlight := make(map[string]bool, 5)
+	for _, rItem := range resume {
+		if len(spotlight) >= 5 {
+			break
+		}
+		if rItem.Type == "Movie" && !seenSpotlight[rItem.ID] {
+			seenSpotlight[rItem.ID] = true
+			spotlight = append(spotlight, rItem)
+		} else if rItem.Type == "Episode" && rItem.SeriesID != "" && !seenSpotlight[rItem.SeriesID] {
+			var (
+				ser                                    cinemaSpotlightItem
+				genresJSON, posterPath, backdropPath string
+			)
+			if s.db.QueryRowContext(ctx, `
+				SELECT id, COALESCE(work_id, ''), library_id, title, type,
+				       COALESCE(year, 0), COALESCE(overview, ''), COALESCE(community_rating, 0), COALESCE(genres_json, '[]'),
+				       COALESCE(runtime_ticks, 0), COALESCE(poster_path, ''), COALESCE(backdrop_path, '')
+				FROM media_items WHERE id = ? AND missing = 0
+			`, rItem.SeriesID).Scan(
+				&ser.ID, &ser.WorkID, &ser.LibraryID, &ser.Title, &ser.Type,
+				&ser.Year, &ser.Overview, &ser.CommunityRating, &genresJSON,
+				&ser.RuntimeTicks, &posterPath, &backdropPath,
+			) == nil && sess.User.CanAccessLibrary(ser.LibraryID) {
+				_ = json.Unmarshal([]byte(genresJSON), &ser.Genres)
+				if ser.Genres == nil {
+					ser.Genres = []string{}
+				}
+				ser.HasPoster = posterPath != ""
+				ser.HasBackdrop = backdropPath != ""
+				ser.PositionTicks = rItem.PositionTicks
+				ser.ProgressPct = rItem.ProgressPct
+				ser.SeasonNumber = rItem.SeasonNumber
+				ser.EpisodeNumber = rItem.EpisodeNumber
+				ser.SourceSummary = rItem.SourceSummary
+				seenSpotlight[ser.ID] = true
+				spotlight = append(spotlight, ser)
+			}
+		}
+	}
+
+	if len(spotlight) < 5 {
+		spotRows, sErr := s.db.QueryContext(ctx, `
+			SELECT mi.id, COALESCE(mi.work_id, ''), mi.library_id, mi.title, mi.type,
+			       COALESCE(mi.year, 0), COALESCE(mi.overview, ''), COALESCE(mi.community_rating, 0), COALESCE(mi.genres_json, '[]'),
+			       COALESCE(mi.runtime_ticks, 0), COALESCE(mi.poster_path, ''), COALESCE(mi.backdrop_path, '')
+			FROM media_items mi
+			WHERE mi.missing = 0
+			  AND mi.type IN ('Movie', 'Series')`+libFilterSQL+`
+			ORDER BY CASE WHEN COALESCE(mi.backdrop_path, '') != '' THEN 0 ELSE 1 END ASC,
+			         COALESCE(mi.community_rating, 0) DESC,
+			         mi.created_at DESC
+			LIMIT 15
+		`, libFilterArgs...)
+		if sErr == nil {
+			for spotRows.Next() && len(spotlight) < 5 {
+				var (
+					it                                     cinemaSpotlightItem
+					genresJSON, posterPath, backdropPath string
+				)
+				if spotRows.Scan(
+					&it.ID, &it.WorkID, &it.LibraryID, &it.Title, &it.Type,
+					&it.Year, &it.Overview, &it.CommunityRating, &genresJSON,
+					&it.RuntimeTicks, &posterPath, &backdropPath,
+				) != nil {
+					continue
+				}
+				if seenSpotlight[it.ID] || !sess.User.CanAccessLibrary(it.LibraryID) {
+					continue
+				}
+				_ = json.Unmarshal([]byte(genresJSON), &it.Genres)
+				if it.Genres == nil {
+					it.Genres = []string{}
+				}
+				it.HasPoster = posterPath != ""
+				it.HasBackdrop = backdropPath != ""
+				it.SourceSummary = s.formatItemSourceSummary(ctx, it.ID, it.WorkID, it.Type)
+				seenSpotlight[it.ID] = true
+				spotlight = append(spotlight, it)
+			}
+			_ = spotRows.Close()
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"spotlight": spotlight,
+		"resume":    resume,
 	})
 }
 

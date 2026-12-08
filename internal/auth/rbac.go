@@ -38,13 +38,13 @@ type PermissionDef struct {
 }
 
 var permissionCatalog = []PermissionDef{
-	{Key: PermAdminAccess, Group: "admin", Label: "登录管理端 / 仪表盘", Description: "允许登录 Web 管理端并查看仪表盘与后台任务"},
+	{Key: PermAdminAccess, Group: "admin", Label: "进入控制台", Description: "允许进入后台控制台并查看仪表盘与后台任务"},
 	{Key: PermAdminLibraries, Group: "admin", Label: "媒体库与刮削", Description: "创建/编辑/删除媒体库、触发扫描、刮削与元数据编辑"},
-	{Key: PermAdminOrganize, Group: "admin", Label: "监控整理、入库与虚拟挂载", Description: "管理监控目录、自动整理任务、意图入库、画质策略与虚拟挂载"},
+	{Key: PermAdminOrganize, Group: "admin", Label: "监控整理、入库与挂载", Description: "管理监控目录、文件整理、入库任务、画质策略与网盘挂载"},
 	{Key: PermAdminLiveTV, Group: "admin", Label: "电视直播源管理", Description: "导入并同步 M3U/TXT 直播源、管理电视频道"},
-	{Key: PermAdminPlayback, Group: "admin", Label: "播放探测器与转码", Description: "运行硬件探测、转码压测与中止转码会话"},
+	{Key: PermAdminPlayback, Group: "admin", Label: "播放与诊断", Description: "查看播放链路、硬件探测、转码测试与管理转码会话"},
 	{Key: PermAdminPlugins, Group: "admin", Label: "插件管理", Description: "安装、升级、启停、配置及授权网盘与工具插件"},
-	{Key: PermAdminUsers, Group: "admin", Label: "用户、角色与设备", Description: "管理多用户账号、角色权限矩阵、设备下线与 QuickConnect"},
+	{Key: PermAdminUsers, Group: "admin", Label: "用户、角色与设备", Description: "管理用户账号、角色与权限、设备下线与 QuickConnect"},
 	{Key: PermAdminSettings, Group: "admin", Label: "系统设置与备份", Description: "修改系统设置、查看日志、导出/恢复配置包与备份"},
 
 	{Key: PermMediaPlay, Group: "media", Label: "播放媒体", Description: "允许在客户端浏览并播放已授权媒体库的视频"},

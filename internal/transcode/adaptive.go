@@ -73,16 +73,12 @@ func SelectAdaptiveTarget(srcW, srcH int, maxBitrate int64, maxW, maxH int) Adap
 // BuildAdaptiveLadder returns descending HLS ABR variants bounded by source dimensions,
 // source bitrate, and client network/dimension limits.
 func BuildAdaptiveLadder(srcW, srcH int, srcBitrate, maxBitrate int64, maxW, maxH int) []AdaptiveProfile {
-	effCap := maxBitrate
-	if srcBitrate > 0 && (effCap <= 0 || srcBitrate < effCap) {
-		effCap = srcBitrate
-	}
-
 	var out []AdaptiveProfile
 	seen := make(map[int64]bool)
 
 	for _, rung := range defaultAdaptiveLadder {
-		if effCap > 0 && rung.TotalBandwidth > effCap {
+		// Only discard a rung on bitrate when it exceeds an explicit client maxBitrate cap.
+		if maxBitrate > 0 && rung.TotalBandwidth > maxBitrate {
 			continue
 		}
 		if maxW > 0 && rung.Width > maxW {
@@ -92,6 +88,8 @@ func BuildAdaptiveLadder(srcW, srcH int, srcBitrate, maxBitrate int64, maxW, max
 			continue
 		}
 		// Never include a rung larger than source resolution when source dims are known.
+		// Require BOTH width and height to exceed source so widescreen movies (e.g. 1920x800, 3840x1600)
+		// keep their native 1080p / 2160p tier.
 		if srcW > 0 && srcH > 0 {
 			if rung.Height > srcH && rung.Width > srcW {
 				continue
@@ -101,8 +99,27 @@ func BuildAdaptiveLadder(srcW, srcH int, srcBitrate, maxBitrate int64, maxW, max
 		if w <= 0 || h <= 0 {
 			w, h = rung.Width, rung.Height
 		}
-		// Key deduplication on dimensions + bitrate so same-res tiers (1080p-high/1080p) stay distinct.
-		key := (int64(w) << 40) | (int64(h) << 24) | rung.TotalBandwidth
+
+		vBps := rung.VideoBitrate
+		aBps := rung.AudioBitrate
+		totalBps := rung.TotalBandwidth
+		// For efficient HEVC/AV1 sources whose bitrate is lower than a rung's default H.264 target,
+		// clamp the rung's bandwidth down to srcBitrate instead of discarding the resolution tier.
+		if srcBitrate > 0 && totalBps > srcBitrate {
+			aBps = selectAudioBitrate(srcBitrate)
+			if aBps >= srcBitrate/2 {
+				aBps = 64_000
+			}
+			vBps = srcBitrate - aBps
+			if vBps < 96_000 {
+				vBps = 96_000
+			}
+			totalBps = vBps + aBps
+		}
+
+		// Key deduplication on dimensions + bitrate so same-res tiers (1080p-high/1080p) stay distinct
+		// unless both were clamped to the exact same bandwidth.
+		key := (int64(w) << 40) | (int64(h) << 24) | totalBps
 		if seen[key] {
 			continue
 		}
@@ -111,14 +128,17 @@ func BuildAdaptiveLadder(srcW, srcH int, srcBitrate, maxBitrate int64, maxW, max
 			Name:           rung.Name,
 			Width:          w,
 			Height:         h,
-			VideoBitrate:   rung.VideoBitrate,
-			AudioBitrate:   rung.AudioBitrate,
-			TotalBandwidth: rung.TotalBandwidth,
+			VideoBitrate:   vBps,
+			AudioBitrate:   aBps,
+			TotalBandwidth: totalBps,
 		})
 	}
 
 	if len(out) == 0 {
-		fallbackMax := effCap
+		fallbackMax := maxBitrate
+		if srcBitrate > 0 && (fallbackMax <= 0 || srcBitrate < fallbackMax) {
+			fallbackMax = srcBitrate
+		}
 		if fallbackMax <= 0 {
 			fallbackMax = 2_500_000
 		}
