@@ -13,8 +13,12 @@ import (
 	"yijie/internal/auth"
 	"yijie/internal/cfgpkg"
 	"yijie/internal/config"
+	"yijie/internal/delivery"
+	"yijie/internal/discover"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/livetv"
+	"yijie/internal/notify"
 	"yijie/internal/organize"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/probe"
@@ -37,10 +41,20 @@ type Server struct {
 	lib       *library.Service
 	org       *organize.Service
 	scr       *scraper.Service
-	plugins   *pluginmgr.Manager
-	strm      *strm.Service
-	livetv    *livetv.Service
-	transcode *transcode.Manager
+	discover   *discover.Service
+	plugins    *pluginmgr.Manager
+	strm       *strm.Service
+	livetv     *livetv.Service
+	workGraph   *kernel.WorkGraph
+	reconciler  *kernel.Reconciler
+	delivery    *delivery.Engine
+	eventBus    *kernel.EventBus
+	rateBudget  *kernel.RateBudget
+	scheduler   *kernel.KernelScheduler
+	collections *kernel.SmartCollections
+	notify      *notify.Service
+	enrichment  *kernel.EnrichmentPipeline
+	transcode   *transcode.Manager
 	thumbs    *thumbs.Service
 	cfgpkg    *cfgpkg.Service
 	tasks     *tasks.Manager
@@ -48,12 +62,17 @@ type Server struct {
 	logger    *telemetry.Logger
 	slog      *slog.Logger
 	probeData        probe.SystemProbeReport
+	gpuMon           *probe.GPUMonitor
 	contract         ContractRunner
 	onLibraryChanged      func(libraryID string, itemIDs []string)
 	onLibraryItemsRemoved func(libraryID string, itemIDs []string)
 	onAuthorizeQuickConnect func(code, userID string) error
 	mux                   *http.ServeMux
 	setupMu               sync.Mutex
+	playMu                sync.Mutex
+	playerCacheMu         sync.Mutex
+	probeDetailedCache    map[string]cachedDetailedProbe
+	embeddedSubVTTCache   map[string]cachedEmbeddedSubVTT
 }
 
 type Deps struct {
@@ -63,9 +82,19 @@ type Deps struct {
 	Lib                   *library.Service
 	Org                   *organize.Service
 	Scr                   *scraper.Service
+	Discover              *discover.Service
 	Plugins               *pluginmgr.Manager
 	Strm                  *strm.Service
 	LiveTV                *livetv.Service
+	WorkGraph             *kernel.WorkGraph
+	Reconciler            *kernel.Reconciler
+	Delivery              *delivery.Engine
+	EventBus              *kernel.EventBus
+	RateBudget            *kernel.RateBudget
+	Scheduler             *kernel.KernelScheduler
+	Collections           *kernel.SmartCollections
+	Notify                *notify.Service
+	Enrichment            *kernel.EnrichmentPipeline
 	Transcode             *transcode.Manager
 	Thumbs                *thumbs.Service
 	CfgPkg                *cfgpkg.Service
@@ -88,17 +117,63 @@ func NewServer(d Deps) *Server {
 	if cp == nil && d.DB != nil && d.Cfg != nil {
 		cp = cfgpkg.NewService(d.DB, d.Cfg, d.Plugins, d.Events)
 	}
+	disc := d.Discover
+	if disc == nil && d.DB != nil && d.Cfg != nil {
+		disc = discover.NewService(d.DB, d.Cfg, d.Scr)
+	}
+	bus := d.EventBus
+	if bus == nil {
+		bus = kernel.NewEventBus()
+	}
+	wg := d.WorkGraph
+	if wg == nil && d.DB != nil {
+		wg = kernel.NewWorkGraph(d.DB, bus)
+	}
+	rec := d.Reconciler
+	if rec == nil && d.DB != nil && wg != nil {
+		rec = kernel.NewReconciler(d.DB, wg, bus, kernel.ReconcilerConfig{Budget: d.RateBudget})
+	}
+	del := d.Delivery
+	if del == nil && d.DB != nil {
+		del = delivery.NewEngine(delivery.Options{DB: d.DB})
+	}
+	cols := d.Collections
+	if cols == nil && d.DB != nil {
+		cols = kernel.NewSmartCollections(d.DB)
+	}
+	noti := d.Notify
+	if noti == nil && d.DB != nil && d.Cfg != nil {
+		var guard *delivery.Guard
+		if del != nil {
+			guard = del.Guard()
+		}
+		noti = notify.NewService(d.DB, d.Cfg, guard, bus)
+	}
+	enr := d.Enrichment
+	if enr == nil && d.DB != nil && wg != nil {
+		enr = kernel.NewEnrichmentPipeline(d.DB, wg, bus, d.RateBudget, nil, nil)
+	}
 	s := &Server{
-		db:        d.DB,
-		cfg:       d.Cfg,
-		auth:      d.Auth,
-		lib:       d.Lib,
-		org:       d.Org,
-		scr:       d.Scr,
-		plugins:   d.Plugins,
-		strm:      d.Strm,
-		livetv:    d.LiveTV,
-		transcode: d.Transcode,
+		db:          d.DB,
+		cfg:         d.Cfg,
+		auth:        d.Auth,
+		lib:         d.Lib,
+		org:         d.Org,
+		scr:         d.Scr,
+		discover:    disc,
+		plugins:     d.Plugins,
+		strm:        d.Strm,
+		livetv:      d.LiveTV,
+		workGraph:   wg,
+		reconciler:  rec,
+		delivery:    del,
+		eventBus:    bus,
+		rateBudget:  d.RateBudget,
+		scheduler:   d.Scheduler,
+		collections: cols,
+		notify:      noti,
+		enrichment:  enr,
+		transcode:   d.Transcode,
 		thumbs:    d.Thumbs,
 		cfgpkg:    cp,
 		tasks:     d.Tasks,
@@ -110,7 +185,10 @@ func NewServer(d Deps) *Server {
 		onLibraryItemsRemoved: d.OnLibraryItemsRemoved,
 		onAuthorizeQuickConnect: d.OnAuthorizeQuickConnect,
 		probeData:             probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
-		mux:       http.NewServeMux(),
+		gpuMon:                probe.NewGPUMonitor(),
+		mux:                   http.NewServeMux(),
+		probeDetailedCache:    make(map[string]cachedDetailedProbe),
+		embeddedSubVTTCache:   make(map[string]cachedEmbeddedSubVTT),
 	}
 	if s.org != nil && s.scr != nil {
 		s.org.SetOnNewItems(func(ctx context.Context, ids []string) {
@@ -208,6 +286,61 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/scrape/search", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeSearch))
 	s.mux.HandleFunc("POST /api/v1/scrape/test", s.requirePerm(auth.PermAdminLibraries, s.handleScrapeTest))
 
+	// Theater Web Player (cookie-auth playback, HLS transcode, subtitles, thumbnails, progress)
+	s.mux.HandleFunc("POST /api/v1/player/items/{id}/session", s.requirePerm(auth.PermAdminAccess, s.handlePlayerSession))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/stream", s.requirePerm(auth.PermAdminAccess, s.handlePlayerStream))
+	s.mux.HandleFunc("HEAD /api/v1/player/items/{id}/stream", s.requirePerm(auth.PermAdminAccess, s.handlePlayerStream))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/master.m3u8", s.requirePerm(auth.PermAdminAccess, s.handlePlayerHLSMaster))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/main.m3u8", s.requirePerm(auth.PermAdminAccess, s.handlePlayerHLSMain))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/hls/{transcodeId}/{file}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerHLSSegment))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/subtitles/{sourceId}/{index}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerSubtitle))
+	s.mux.HandleFunc("GET /api/v1/player/items/{id}/thumbnails/{index}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerThumbnail))
+	s.mux.HandleFunc("GET /api/v1/player/transcode/{playSessionId}", s.requirePerm(auth.PermAdminAccess, s.handlePlayerTranscodeStatus))
+	s.mux.HandleFunc("POST /api/v1/player/progress", s.requirePerm(auth.PermAdminAccess, s.handlePlayerProgress))
+	s.mux.HandleFunc("POST /api/v1/player/stop", s.requirePerm(auth.PermAdminAccess, s.handlePlayerStop))
+
+	// Discover (Personalized recommendations, search, detail aggregation, safe image proxy)
+	s.mux.HandleFunc("GET /api/v1/discover/status", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverStatus))
+	s.mux.HandleFunc("GET /api/v1/discover/home", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverHome))
+	s.mux.HandleFunc("POST /api/v1/discover/sections/{sectionId}/refresh", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverRefreshSection))
+	s.mux.HandleFunc("GET /api/v1/discover/search", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverSearch))
+	s.mux.HandleFunc("GET /api/v1/discover/detail/{provider}/{mediaType}/{id}", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverDetail))
+	s.mux.HandleFunc("POST /api/v1/discover/feedback", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverSubmitFeedback))
+	s.mux.HandleFunc("DELETE /api/v1/discover/feedback", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverDeleteFeedback))
+	s.mux.HandleFunc("GET /api/v1/discover/favorites", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverListFavorites))
+	s.mux.HandleFunc("POST /api/v1/discover/favorites", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverAddFavorite))
+	s.mux.HandleFunc("DELETE /api/v1/discover/favorites", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverRemoveFavorite))
+	s.mux.HandleFunc("GET /api/v1/discover/image", s.requirePerm(auth.PermAdminAccess, s.handleDiscoverImage))
+
+	// M1 Declarative Kernel (Intents, Works, Acquisitions, Quality Profiles, Virtual Mounts, Delivery Traces)
+	s.mux.HandleFunc("GET /api/v1/intents", s.requirePerm(auth.PermAdminAccess, s.handleListIntents))
+	s.mux.HandleFunc("POST /api/v1/intents", s.requirePerm(auth.PermAdminAccess, s.handleCreateIntent))
+	s.mux.HandleFunc("POST /api/v1/intents/{id}/reconcile", s.requirePerm(auth.PermAdminOrganize, s.handleReconcileIntent))
+	s.mux.HandleFunc("POST /api/v1/intents/{id}/confirm", s.requirePerm(auth.PermAdminOrganize, s.handleConfirmIntent))
+	s.mux.HandleFunc("DELETE /api/v1/intents/{id}", s.requirePerm(auth.PermAdminAccess, s.handleDeleteIntent))
+	s.mux.HandleFunc("GET /api/v1/works", s.requirePerm(auth.PermAdminAccess, s.handleListWorks))
+	s.mux.HandleFunc("GET /api/v1/works/{id}", s.requirePerm(auth.PermAdminAccess, s.handleGetWork))
+	s.mux.HandleFunc("GET /api/v1/acquisitions", s.requirePerm(auth.PermAdminOrganize, s.handleListAcquisitions))
+	s.mux.HandleFunc("POST /api/v1/acquisitions/{id}/poll", s.requirePerm(auth.PermAdminOrganize, s.handlePollAcquisition))
+	s.mux.HandleFunc("GET /api/v1/quality-profiles", s.requirePerm(auth.PermAdminAccess, s.handleListQualityProfiles))
+	s.mux.HandleFunc("POST /api/v1/quality-profiles", s.requirePerm(auth.PermAdminOrganize, s.handleCreateQualityProfile))
+	s.mux.HandleFunc("PUT /api/v1/quality-profiles/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleUpdateQualityProfile))
+	s.mux.HandleFunc("DELETE /api/v1/quality-profiles/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleDeleteQualityProfile))
+	s.mux.HandleFunc("GET /api/v1/notifications/channels", s.requirePerm(auth.PermAdminSettings, s.handleListNotificationChannels))
+	s.mux.HandleFunc("POST /api/v1/notifications/channels", s.requirePerm(auth.PermAdminSettings, s.handleCreateNotificationChannel))
+	s.mux.HandleFunc("PUT /api/v1/notifications/channels/{id}", s.requirePerm(auth.PermAdminSettings, s.handleUpdateNotificationChannel))
+	s.mux.HandleFunc("DELETE /api/v1/notifications/channels/{id}", s.requirePerm(auth.PermAdminSettings, s.handleDeleteNotificationChannel))
+	s.mux.HandleFunc("POST /api/v1/notifications/channels/{id}/test", s.requirePerm(auth.PermAdminSettings, s.handleTestNotificationChannel))
+	s.mux.HandleFunc("POST /api/v1/enrichment/run", s.requirePerm(auth.PermAdminOrganize, s.handleRunEnrichmentBatch))
+	s.mux.HandleFunc("GET /api/v1/virtual-mounts", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleListVirtualMounts))
+	s.mux.HandleFunc("POST /api/v1/virtual-mounts", s.requirePerm(auth.PermAdminOrganize, s.handleCreateVirtualMount))
+	s.mux.HandleFunc("DELETE /api/v1/virtual-mounts/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleDeleteVirtualMount))
+	s.mux.HandleFunc("POST /api/v1/virtual-mounts/{id}/sync", s.requirePerm(auth.PermAdminOrganize, s.handleSyncVirtualMount))
+	s.mux.HandleFunc("GET /api/v1/delivery/traces", s.requirePerm(auth.PermAdminPlayback, s.handleListDeliveryTraces))
+	s.mux.HandleFunc("GET /api/v1/collections", s.requirePerm(auth.PermAdminAccess, s.handleListCollections))
+	s.mux.HandleFunc("GET /api/v1/system/scheduler", s.requirePerm(auth.PermAdminAccess, s.handleGetSchedulerStatus))
+	s.mux.HandleFunc("POST /api/v1/system/scheduler/{id}/run", s.requirePerm(auth.PermAdminOrganize, s.handleRunSchedulerJob))
+
 	// Watch & Organize (D05/D14)
 	s.mux.HandleFunc("GET /api/v1/watch-dirs", s.requirePerm(auth.PermAdminOrganize, s.handleListWatchDirs))
 	s.mux.HandleFunc("POST /api/v1/watch-dirs", s.requirePerm(auth.PermAdminOrganize, s.handleCreateWatchDir))
@@ -257,10 +390,6 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/auth/qr/start", s.requirePerm(auth.PermAdminPlugins, s.handleStartPluginQRAuth))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/auth/qr/status", s.requirePerm(auth.PermAdminPlugins, s.handlePollPluginQRAuth))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/logs", s.requirePerm(auth.PermAdminPlugins, s.handleGetPluginLogs))
-	s.mux.HandleFunc("POST /api/v1/plugins/{id}/l2/search", s.requirePerm(auth.PermAdminPlugins, s.handlePluginL2Search))
-	s.mux.HandleFunc("POST /api/v1/plugins/{id}/l2/offline", s.requirePerm(auth.PermAdminPlugins, s.handlePluginL2AddOffline))
-	s.mux.HandleFunc("POST /api/v1/plugins/{id}/l2/download", s.requirePerm(auth.PermAdminPlugins, s.handlePluginL2Download))
-	s.mux.HandleFunc("GET /api/v1/plugins/{id}/l2/tasks/{taskId}", s.requirePerm(auth.PermAdminPlugins, s.handlePluginL2TaskStatus))
 
 	// Roles, Users & Devices (D03/D16)
 	s.mux.HandleFunc("GET /api/v1/permissions", s.requirePerm(auth.PermAdminUsers, s.handleListPermissions))
@@ -283,6 +412,7 @@ func (s *Server) registerRoutes() {
 	// Probe, Transcode, Settings, Tasks, Logs, Backup, ContractTest (V0.1/V0.2)
 	s.mux.HandleFunc("GET /api/v1/system/probe", s.requirePerm(auth.PermAdminPlayback, s.handleGetProbe))
 	s.mux.HandleFunc("POST /api/v1/system/probe", s.requirePerm(auth.PermAdminPlayback, s.handleRunProbe))
+	s.mux.HandleFunc("GET /api/v1/system/gpu", s.requirePerm(auth.PermAdminPlayback, s.handleGetGPUMetrics))
 	s.mux.HandleFunc("POST /api/v1/system/transcode/benchmark", s.requirePerm(auth.PermAdminPlayback, s.handleTranscodeBenchmark))
 	s.mux.HandleFunc("GET /api/v1/transcode/sessions", s.requirePerm(auth.PermAdminPlayback, s.handleListTranscodeSessions))
 	s.mux.HandleFunc("POST /api/v1/transcode/sessions/{id}/stop", s.requirePerm(auth.PermAdminPlayback, s.handleStopTranscodeSession))

@@ -15,15 +15,21 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/crypto"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/telemetry"
 )
 
 const (
-	BundleSchemaName    = "yijie.config.bundle"
-	BundleSchemaVersion = "1.0"
+	BundleSchemaName       = "yijie.config.bundle"
+	BundleSchemaVersion    = "2.0"
+	LegacySchemaVersion1_0 = "1.0"
 )
+
+func isSupportedBundleVersion(v string) bool {
+	return v == BundleSchemaVersion || v == LegacySchemaVersion1_0
+}
 
 type ExportSettings struct {
 	ServerName              string   `json:"server_name"`
@@ -120,10 +126,36 @@ type ExportLiveSource struct {
 	Enabled             bool   `json:"enabled"`
 }
 
+type ExportQualityProfile struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	RulesJSON   string `json:"rules_json"`
+	IsDefault   bool   `json:"is_default"`
+}
+
+type ExportVirtualMount struct {
+	Name              string `json:"name"`
+	PluginID          string `json:"plugin_id"`
+	RemotePath        string `json:"remote_path"`
+	TargetLibraryName string `json:"target_library_name,omitempty"`
+	Enabled           bool   `json:"enabled"`
+}
+
+// ExportNotificationChannel carries non-sensitive notification metadata only;
+// endpoints and signing secrets are NEVER exported (zero-trust).
+type ExportNotificationChannel struct {
+	Name                  string   `json:"name"`
+	Kind                  string   `json:"kind"`
+	Events                []string `json:"events,omitempty"`
+	Enabled               bool     `json:"enabled"`
+	RequiresSecretReentry bool     `json:"requires_secret_reentry"`
+}
+
 // CredentialPrompt instructs an administrator which redacted credentials must be re-entered after import (FR-54).
 type CredentialPrompt struct {
-	Key      string `json:"key"`      // e.g. "system:tmdb_api_key" or "plugin:<id>:<field>"
-	Scope    string `json:"scope"`    // "system" or "plugin"
+	Key      string `json:"key"`      // e.g. "system:tmdb_api_key", "plugin:<id>:<field>", or "notification:<kind>:<name>"
+	Scope    string `json:"scope"`    // "system", "plugin", or "notification"
 	TargetID string `json:"target_id"`
 	FieldKey string `json:"field_key"`
 	Label    string `json:"label"`
@@ -131,35 +163,42 @@ type CredentialPrompt struct {
 	Reason   string `json:"reason"`
 }
 
-// ConfigBundle is the portable configuration migration package (FR-54).
-// Sensitive credentials (TMDB API key, Douban cookie, plugin secret fields) are redacted on export and tracked in PendingCredentials for refill on import.
+// ConfigBundle is the portable configuration migration package (v2.0 with v1.0 import compatibility).
+// Sensitive credentials (TMDB API key, Douban cookie, plugin secret fields, notification endpoints/secrets)
+// are redacted/omitted on export and tracked in PendingCredentials for refill/re-entry on import.
 type ConfigBundle struct {
-	Schema             string             `json:"schema"`
-	SchemaVersion      string             `json:"schema_version"`
-	AppName            string             `json:"app_name"`
-	AppVersion         string             `json:"app_version"`
-	ExportedAtUTC      string             `json:"exported_at_utc"`
-	ChecksumSHA256     string             `json:"checksum_sha256"`
-	Settings           ExportSettings     `json:"settings"`
-	Libraries          []ExportLibrary    `json:"libraries"`
-	WatchDirs          []ExportWatchDir   `json:"watch_dirs"`
-	StrmTasks          []ExportStrmTask   `json:"strm_tasks"`
-	Plugins            []ExportPlugin     `json:"plugins"`
-	LiveSources        []ExportLiveSource `json:"live_sources,omitempty"`
-	PendingCredentials []CredentialPrompt `json:"pending_credentials"`
+	Schema               string                      `json:"schema"`
+	SchemaVersion        string                      `json:"schema_version"`
+	AppName              string                      `json:"app_name"`
+	AppVersion           string                      `json:"app_version"`
+	ExportedAtUTC        string                      `json:"exported_at_utc"`
+	ChecksumSHA256       string                      `json:"checksum_sha256"`
+	Settings             ExportSettings              `json:"settings"`
+	Libraries            []ExportLibrary             `json:"libraries"`
+	WatchDirs            []ExportWatchDir            `json:"watch_dirs"`
+	StrmTasks            []ExportStrmTask            `json:"strm_tasks"`
+	Plugins              []ExportPlugin              `json:"plugins"`
+	LiveSources          []ExportLiveSource          `json:"live_sources,omitempty"`
+	QualityProfiles      []ExportQualityProfile      `json:"quality_profiles,omitempty"`
+	VirtualMounts        []ExportVirtualMount        `json:"virtual_mounts,omitempty"`
+	NotificationChannels []ExportNotificationChannel `json:"notification_channels,omitempty"`
+	PendingCredentials   []CredentialPrompt          `json:"pending_credentials"`
 }
 
 type PreflightReport struct {
-	Valid               bool               `json:"valid"`
-	SchemaVersion       string             `json:"schema_version"`
-	Errors              []string           `json:"errors"`
-	Warnings            []string           `json:"warnings"`
-	LibrariesCount      int                `json:"libraries_count"`
-	WatchDirsCount      int                `json:"watch_dirs_count"`
-	StrmTasksCount      int                `json:"strm_tasks_count"`
-	PluginsCount        int                `json:"plugins_count"`
-	LiveSourcesCount    int                `json:"live_sources_count"`
-	RequiredCredentials []CredentialPrompt `json:"required_credentials"`
+	Valid                     bool               `json:"valid"`
+	SchemaVersion             string             `json:"schema_version"`
+	Errors                    []string           `json:"errors"`
+	Warnings                  []string           `json:"warnings"`
+	LibrariesCount            int                `json:"libraries_count"`
+	WatchDirsCount            int                `json:"watch_dirs_count"`
+	StrmTasksCount            int                `json:"strm_tasks_count"`
+	PluginsCount              int                `json:"plugins_count"`
+	LiveSourcesCount          int                `json:"live_sources_count"`
+	QualityProfilesCount      int                `json:"quality_profiles_count"`
+	VirtualMountsCount        int                `json:"virtual_mounts_count"`
+	NotificationChannelsCount int                `json:"notification_channels_count"`
+	RequiredCredentials       []CredentialPrompt `json:"required_credentials"`
 }
 
 type ImportOptions struct {
@@ -168,15 +207,17 @@ type ImportOptions struct {
 }
 
 type ImportReport struct {
-	Applied            bool               `json:"applied"`
-	Preflight          PreflightReport    `json:"preflight"`
-	LibrariesApplied   int                `json:"libraries_applied"`
-	WatchDirsApplied   int                `json:"watch_dirs_applied"`
-	StrmTasksApplied   int                `json:"strm_tasks_applied"`
-	LiveSourcesApplied int                `json:"live_sources_applied"`
-	PluginsConfigured  int                `json:"plugins_configured"`
-	RemainingPrompts   []CredentialPrompt `json:"remaining_prompts"`
-	RefilledCount      int                `json:"refilled_count"`
+	Applied                bool               `json:"applied"`
+	Preflight              PreflightReport    `json:"preflight"`
+	LibrariesApplied       int                `json:"libraries_applied"`
+	WatchDirsApplied       int                `json:"watch_dirs_applied"`
+	StrmTasksApplied       int                `json:"strm_tasks_applied"`
+	LiveSourcesApplied     int                `json:"live_sources_applied"`
+	QualityProfilesApplied int                `json:"quality_profiles_applied"`
+	VirtualMountsApplied   int                `json:"virtual_mounts_applied"`
+	PluginsConfigured      int                `json:"plugins_configured"`
+	RemainingPrompts       []CredentialPrompt `json:"remaining_prompts"`
+	RefilledCount          int                `json:"refilled_count"`
 }
 
 type Service struct {
@@ -386,6 +427,69 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		_ = lsRows.Close()
 	}
 
+	qpRows, qpErr := s.db.QueryContext(ctx, `
+		SELECT id, name, description, rules_json, is_default
+		FROM quality_profiles ORDER BY is_default DESC, created_at ASC
+	`)
+	if qpErr == nil {
+		for qpRows.Next() {
+			var qp ExportQualityProfile
+			var isDef int
+			if qpRows.Scan(&qp.ID, &qp.Name, &qp.Description, &qp.RulesJSON, &isDef) == nil {
+				qp.IsDefault = isDef != 0
+				b.QualityProfiles = append(b.QualityProfiles, qp)
+			}
+		}
+		_ = qpRows.Close()
+	}
+
+	vmRows, vmErr := s.db.QueryContext(ctx, `
+		SELECT name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled
+		FROM virtual_mounts ORDER BY created_at ASC
+	`)
+	if vmErr == nil {
+		for vmRows.Next() {
+			var vm ExportVirtualMount
+			var lid string
+			var en int
+			if vmRows.Scan(&vm.Name, &vm.PluginID, &vm.RemotePath, &lid, &en) == nil {
+				vm.TargetLibraryName = libNameByID[lid]
+				vm.Enabled = en != 0
+				b.VirtualMounts = append(b.VirtualMounts, vm)
+			}
+		}
+		_ = vmRows.Close()
+	}
+
+	// Zero-trust export: never query or serialize notification endpoint_enc / secret_enc.
+	ncRows, ncErr := s.db.QueryContext(ctx, `
+		SELECT name, kind, events_json, enabled
+		FROM notification_channels ORDER BY created_at ASC
+	`)
+	if ncErr == nil {
+		for ncRows.Next() {
+			var nc ExportNotificationChannel
+			var evRaw string
+			var en int
+			if ncRows.Scan(&nc.Name, &nc.Kind, &evRaw, &en) == nil {
+				_ = json.Unmarshal([]byte(evRaw), &nc.Events)
+				nc.Enabled = en != 0
+				nc.RequiresSecretReentry = true
+				b.NotificationChannels = append(b.NotificationChannels, nc)
+				b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+					Key:      "notification:" + nc.Kind + ":" + nc.Name,
+					Scope:    "notification",
+					TargetID: nc.Name,
+					FieldKey: "endpoint",
+					Label:    fmt.Sprintf("通知渠道 %s (%s)", nc.Name, nc.Kind),
+					Required: false,
+					Reason:   "通知渠道推送地址与密钥未随配置包导出，导入后请在运维台重新填写",
+				})
+			}
+		}
+		_ = ncRows.Close()
+	}
+
 	sum, err := computeBundleChecksum(*b)
 	if err != nil {
 		return nil, err
@@ -394,19 +498,22 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	return b, nil
 }
 
-// Preflight verifies schema version, SHA-256 checksum, path validity, and target directory accessibility (FR-54).
+// Preflight verifies schema version, SHA-256 checksum, path validity, and target directory accessibility.
 func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDirs bool) PreflightReport {
 	rep := PreflightReport{
-		Valid:               true,
-		SchemaVersion:       bundle.SchemaVersion,
-		Errors:              []string{},
-		Warnings:            []string{},
-		LibrariesCount:      len(bundle.Libraries),
-		WatchDirsCount:      len(bundle.WatchDirs),
-		StrmTasksCount:      len(bundle.StrmTasks),
-		PluginsCount:        len(bundle.Plugins),
-		LiveSourcesCount:    len(bundle.LiveSources),
-		RequiredCredentials: append([]CredentialPrompt(nil), bundle.PendingCredentials...),
+		Valid:                     true,
+		SchemaVersion:             bundle.SchemaVersion,
+		Errors:                    []string{},
+		Warnings:                  []string{},
+		LibrariesCount:            len(bundle.Libraries),
+		WatchDirsCount:            len(bundle.WatchDirs),
+		StrmTasksCount:            len(bundle.StrmTasks),
+		PluginsCount:              len(bundle.Plugins),
+		LiveSourcesCount:          len(bundle.LiveSources),
+		QualityProfilesCount:      len(bundle.QualityProfiles),
+		VirtualMountsCount:        len(bundle.VirtualMounts),
+		NotificationChannelsCount: len(bundle.NotificationChannels),
+		RequiredCredentials:       append([]CredentialPrompt(nil), bundle.PendingCredentials...),
 	}
 	if rep.RequiredCredentials == nil {
 		rep.RequiredCredentials = []CredentialPrompt{}
@@ -415,8 +522,8 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 	if bundle.Schema != BundleSchemaName {
 		rep.Errors = append(rep.Errors, fmt.Sprintf("不支持的配置包 schema: %q", bundle.Schema))
 	}
-	if bundle.SchemaVersion != BundleSchemaVersion {
-		rep.Errors = append(rep.Errors, fmt.Sprintf("不兼容的配置包版本: %q（当前支持 %s）", bundle.SchemaVersion, BundleSchemaVersion))
+	if !isSupportedBundleVersion(bundle.SchemaVersion) {
+		rep.Errors = append(rep.Errors, fmt.Sprintf("不兼容的配置包版本: %q（当前支持 %s / %s）", bundle.SchemaVersion, LegacySchemaVersion1_0, BundleSchemaVersion))
 	}
 	expectedSum, err := computeBundleChecksum(bundle)
 	if err != nil || bundle.ChecksumSHA256 == "" || !strings.EqualFold(bundle.ChecksumSHA256, expectedSum) {
@@ -472,6 +579,43 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 				rep.Warnings = append(rep.Warnings, fmt.Sprintf("目标实例尚未安装插件 %s (%s)，需另行安装并重填凭据", ep.Name, ep.ID))
 			}
 		}
+	}
+
+	for _, qp := range bundle.QualityProfiles {
+		var rules kernel.QualityRules
+		if strings.TrimSpace(qp.RulesJSON) != "" {
+			if uErr := json.Unmarshal([]byte(qp.RulesJSON), &rules); uErr != nil {
+				rep.Errors = append(rep.Errors, fmt.Sprintf("画质策略 %s 规则 JSON 无效: %v", qp.Name, uErr))
+				continue
+			}
+		}
+		if vErr := kernel.ValidateQualityProfile(kernel.QualityProfile{
+			ID:          qp.ID,
+			Name:        qp.Name,
+			Description: qp.Description,
+			Rules:       rules,
+			IsDefault:   qp.IsDefault,
+		}); vErr != nil {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("画质策略 %s 校验失败: %v", qp.Name, vErr))
+		}
+	}
+
+	for _, vm := range bundle.VirtualMounts {
+		if strings.TrimSpace(vm.Name) == "" || strings.TrimSpace(vm.PluginID) == "" {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("虚拟挂载 %q 缺少名称或 plugin_id", vm.Name))
+		}
+		if strings.Contains(vm.RemotePath, "..") {
+			rep.Errors = append(rep.Errors, fmt.Sprintf("虚拟挂载 %s 远程路径包含非法穿越: %s", vm.Name, vm.RemotePath))
+		}
+		if s.plugins != nil && strings.TrimSpace(vm.PluginID) != "" {
+			if _, pErr := s.plugins.GetPlugin(ctx, vm.PluginID); pErr != nil {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("虚拟挂载 %s 依赖插件 %s 尚未安装", vm.Name, vm.PluginID))
+			}
+		}
+	}
+
+	for _, nc := range bundle.NotificationChannels {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("通知渠道 %s (%s) 需在导入后重新配置推送地址与密钥（导出包不包含任何明文/密文凭据）", nc.Name, nc.Kind))
 	}
 
 	if len(rep.Errors) > 0 {
@@ -604,6 +748,76 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 			return rep, fmt.Errorf("导入直播源 %s 失败: %w", ls.Name, err)
 		}
 		rep.LiveSourcesApplied++
+	}
+
+	hasDefaultProfile := false
+	for _, qp := range bundle.QualityProfiles {
+		if qp.IsDefault {
+			hasDefaultProfile = true
+			break
+		}
+	}
+	if hasDefaultProfile {
+		_, _ = tx.ExecContext(ctx, `UPDATE quality_profiles SET is_default = 0`)
+	}
+	for _, qp := range bundle.QualityProfiles {
+		var rules kernel.QualityRules
+		if strings.TrimSpace(qp.RulesJSON) != "" {
+			if err := json.Unmarshal([]byte(qp.RulesJSON), &rules); err != nil {
+				return rep, fmt.Errorf("解析画质策略 %s 规则失败: %w", qp.Name, err)
+			}
+		}
+		rulesCanon, _ := json.Marshal(rules)
+		qpID := strings.TrimSpace(qp.ID)
+		qpName := strings.TrimSpace(qp.Name)
+		if qpID == "" {
+			qpID = crypto.StableGUID("qprof", qpName)
+		}
+		var existingQPID string
+		if tx.QueryRowContext(ctx, `SELECT id FROM quality_profiles WHERE id = ? OR name = ? LIMIT 1`, qpID, qpName).Scan(&existingQPID) == nil && existingQPID != "" {
+			qpID = existingQPID
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO quality_profiles(id, name, description, rules_json, is_default, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				name = excluded.name,
+				description = excluded.description,
+				rules_json = excluded.rules_json,
+				is_default = excluded.is_default,
+				updated_at = excluded.updated_at
+		`, qpID, qpName, strings.TrimSpace(qp.Description), string(rulesCanon), boolInt(qp.IsDefault), now, now); err != nil {
+			return rep, fmt.Errorf("导入画质策略 %s 失败: %w", qp.Name, err)
+		}
+		rep.QualityProfilesApplied++
+	}
+
+	for _, vm := range bundle.VirtualMounts {
+		var targetLibArg any
+		if strings.TrimSpace(vm.TargetLibraryName) != "" {
+			lid := libIDByName[vm.TargetLibraryName]
+			if lid == "" {
+				return rep, fmt.Errorf("虚拟挂载 %s 关联的媒体库 %q 不存在", vm.Name, vm.TargetLibraryName)
+			}
+			targetLibArg = lid
+		}
+		remotePath := strings.TrimSpace(vm.RemotePath)
+		if remotePath == "" {
+			remotePath = "/"
+		}
+		vmID := crypto.StableGUID("vmount", strings.TrimSpace(vm.PluginID)+":"+remotePath)
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO virtual_mounts(id, name, plugin_id, remote_path, target_library_id, enabled, sync_cursor, last_status, last_error, mounted_count, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
+			ON CONFLICT(plugin_id, remote_path) DO UPDATE SET
+				name = excluded.name,
+				target_library_id = excluded.target_library_id,
+				enabled = excluded.enabled,
+				updated_at = excluded.updated_at
+		`, vmID, strings.TrimSpace(vm.Name), strings.TrimSpace(vm.PluginID), remotePath, targetLibArg, boolInt(vm.Enabled), now, now); err != nil {
+			return rep, fmt.Errorf("导入虚拟挂载 %s 失败: %w", vm.Name, err)
+		}
+		rep.VirtualMountsApplied++
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -757,6 +971,8 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 			"libraries":         rep.LibrariesApplied,
 			"watch_dirs":        rep.WatchDirsApplied,
 			"strm_tasks":        rep.StrmTasksApplied,
+			"quality_profiles":  rep.QualityProfilesApplied,
+			"virtual_mounts":    rep.VirtualMountsApplied,
 			"remaining_prompts": len(rep.RemainingPrompts),
 		})
 	}

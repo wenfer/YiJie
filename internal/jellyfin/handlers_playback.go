@@ -16,40 +16,206 @@ import (
 
 	"yijie/internal/auth"
 	"yijie/internal/crypto"
+	"yijie/internal/delivery"
+	"yijie/internal/kernel"
 	"yijie/internal/probe"
 	"yijie/internal/telemetry"
 	"yijie/internal/transcode"
 )
 
 type mediaSourceRow struct {
-	id           string
-	itemID       string
-	libraryID    string
-	filePath     string
-	kind         string
-	strmTarget   string
-	pluginID     string
-	pluginFileID string
-	container    string
-	videoCodec   string
-	audioCodec   string
-	width        int
-	height       int
-	bitrate      int64
-	sizeBytes    int64
-	runtimeTicks int64
-	missing      bool
+	id              string
+	itemID          string
+	libraryID       string
+	workID          string
+	providerID      string
+	sourceKind      string
+	remoteRef       string
+	filePath        string
+	kind            string
+	strmTarget      string
+	pluginID        string
+	pluginFileID    string
+	container       string
+	videoCodec      string
+	audioCodec      string
+	width           int
+	height          int
+	bitrate         int64
+	sizeBytes       int64
+	runtimeTicks    int64
+	techProfileJSON string
+	priority        int
+	healthState     string
+	missing         bool
+}
+
+type sourceTechProfile struct {
+	Container  string `json:"container"`
+	VideoCodec string `json:"video_codec"`
+	AudioCodec string `json:"audio_codec"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Resolution string `json:"resolution"`
+	HDR        string `json:"hdr"`
+	Bitrate    int64  `json:"bitrate"`
+	SizeBytes  int64  `json:"size_bytes"`
+}
+
+func formatMediaSourceDisplayName(r mediaSourceRow, tp sourceTechProfile) string {
+	kind := strings.ToLower(strings.TrimSpace(r.sourceKind))
+	if kind == "" {
+		switch strings.ToLower(strings.TrimSpace(r.kind)) {
+		case "local":
+			kind = "local"
+		case "live":
+			kind = "live"
+		default:
+			kind = "virtual"
+		}
+	}
+	badge := "[云端]"
+	switch kind {
+	case "local":
+		badge = "[本地]"
+	case "live":
+		badge = "[直播]"
+	}
+
+	res := strings.TrimSpace(tp.Resolution)
+	if res == "" {
+		h := r.height
+		if h <= 0 {
+			h = tp.Height
+		}
+		switch {
+		case h >= 2000:
+			res = "4K"
+		case h >= 1000:
+			res = "1080p"
+		case h >= 700:
+			res = "720p"
+		case h > 0:
+			res = fmt.Sprintf("%dp", h)
+		}
+	} else {
+		switch strings.ToLower(res) {
+		case "2160p", "4k", "uhd":
+			res = "4K"
+		case "1080p", "fhd":
+			res = "1080p"
+		case "720p", "hd":
+			res = "720p"
+		}
+	}
+
+	hdr := strings.TrimSpace(tp.HDR)
+	if strings.EqualFold(hdr, "sdr") {
+		hdr = ""
+	} else if hdr != "" {
+		hdr = strings.ToUpper(hdr)
+	}
+
+	codec := strings.TrimSpace(r.videoCodec)
+	if codec == "" {
+		codec = strings.TrimSpace(tp.VideoCodec)
+	}
+	switch strings.ToLower(codec) {
+	case "hevc", "h265", "h.265", "x265":
+		codec = "HEVC"
+	case "h264", "h.264", "avc", "x264":
+		codec = "H.264"
+	case "av1":
+		codec = "AV1"
+	case "vp9":
+		codec = "VP9"
+	default:
+		codec = strings.ToUpper(codec)
+	}
+
+	parts := make([]string, 0, 4)
+	if res != "" {
+		parts = append(parts, res)
+	}
+	if hdr != "" {
+		parts = append(parts, hdr)
+	}
+	if codec != "" {
+		parts = append(parts, codec)
+	}
+	if len(parts) > 0 {
+		return badge + " " + strings.Join(parts, " ")
+	}
+	if kind != "local" {
+		if p := strings.TrimSpace(r.effectiveProviderID()); p != "" && p != "local" {
+			return badge + " " + p
+		}
+	}
+	if base := strings.TrimSpace(filepath.Base(r.filePath)); base != "" && base != "." && base != "/" {
+		return badge + " " + base
+	}
+	return badge
+}
+
+func (r mediaSourceRow) effectiveWorkID() string {
+	if strings.TrimSpace(r.workID) != "" {
+		return r.workID
+	}
+	return r.itemID
+}
+
+func (r mediaSourceRow) effectiveProviderID() string {
+	if strings.TrimSpace(r.providerID) != "" {
+		return r.providerID
+	}
+	return r.pluginID
+}
+
+func (r mediaSourceRow) effectiveRemoteRef() string {
+	if strings.TrimSpace(r.remoteRef) != "" {
+		return r.remoteRef
+	}
+	return r.pluginFileID
+}
+
+func (r mediaSourceRow) effectiveTargetURL() string {
+	if strings.TrimSpace(r.strmTarget) != "" {
+		return r.strmTarget
+	}
+	return r.remoteRef
 }
 
 func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID string) []MediaSourceInfo {
 	sess, _ := ctx.Value(sessionContextKey).(*auth.AuthSession)
 	allowTranscode := s.transcode != nil && s.cfg.Get().EnableTranscoding && (sess == nil || sess.User.AllowsTranscode())
+
+	var itemWorkID string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&itemWorkID)
+
+	where := []string{"missing = 0", "health_state != 'unavailable'"}
+	var args []any
+	if strings.TrimSpace(itemWorkID) != "" {
+		where = append(where, "(item_id = ? OR work_id = ?)")
+		args = append(args, itemID, itemWorkID)
+	} else {
+		where = append(where, "item_id = ?")
+		args = append(args, itemID)
+	}
+	if sess != nil {
+		if libCond, libArgs := userLibraryFilterSQL(sess.User, "library_id"); libCond != "" {
+			where = append(where, "(library_id IS NULL OR library_id = '' OR "+libCond+")")
+			args = append(args, libArgs...)
+		}
+	}
+
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, item_id, library_id, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, runtime_ticks, missing
+		SELECT id, COALESCE(item_id,''), COALESCE(library_id,''), COALESCE(work_id,''), provider_id, source_kind, remote_ref,
+		       file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec,
+		       width, height, bitrate, size_bytes, runtime_ticks, COALESCE(tech_profile_json,'{}'), priority, health_state, missing
 		FROM media_sources
-		WHERE item_id = ? AND missing = 0
-		ORDER BY created_at ASC
-	`, itemID)
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+	`, args...)
 	if err != nil {
 		return nil
 	}
@@ -59,31 +225,68 @@ func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID str
 	for rows.Next() {
 		var r mediaSourceRow
 		var miss int
-		if err := rows.Scan(&r.id, &r.itemID, &r.libraryID, &r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID, &r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks, &miss); err != nil {
+		if err := rows.Scan(
+			&r.id, &r.itemID, &r.libraryID, &r.workID, &r.providerID, &r.sourceKind, &r.remoteRef,
+			&r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID, &r.container, &r.videoCodec, &r.audioCodec,
+			&r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks, &r.techProfileJSON, &r.priority, &r.healthState, &miss,
+		); err != nil {
 			continue
 		}
 		if mediaSourceID != "" && r.id != mediaSourceID {
 			continue
 		}
+		var tp sourceTechProfile
+		if strings.TrimSpace(r.techProfileJSON) != "" {
+			_ = json.Unmarshal([]byte(r.techProfileJSON), &tp)
+		}
+
 		container := r.container
+		if container == "" {
+			container = tp.Container
+		}
 		if container == "" || container == "strm" {
 			container = "mp4"
 		}
+		videoCodec := r.videoCodec
+		if videoCodec == "" {
+			videoCodec = tp.VideoCodec
+		}
+		audioCodec := r.audioCodec
+		if audioCodec == "" {
+			audioCodec = tp.AudioCodec
+		}
+		width := r.width
+		if width <= 0 {
+			width = tp.Width
+		}
+		height := r.height
+		if height <= 0 {
+			height = tp.Height
+		}
+		bitrate := r.bitrate
+		if bitrate <= 0 {
+			bitrate = tp.Bitrate
+		}
+		sizeBytes := r.sizeBytes
+		if sizeBytes <= 0 {
+			sizeBytes = tp.SizeBytes
+		}
+
 		streams := make([]MediaStream, 0, 4)
-		if r.videoCodec != "" {
+		if videoCodec != "" {
 			streams = append(streams, MediaStream{
-				Codec:     r.videoCodec,
+				Codec:     videoCodec,
 				Type:      "Video",
 				Index:     0,
 				IsDefault: true,
-				Width:     r.width,
-				Height:    r.height,
-				BitRate:   r.bitrate,
+				Width:     width,
+				Height:    height,
+				BitRate:   bitrate,
 			})
 		}
-		if r.audioCodec != "" {
+		if audioCodec != "" {
 			streams = append(streams, MediaStream{
-				Codec:     r.audioCodec,
+				Codec:     audioCodec,
 				Type:      "Audio",
 				Index:     1,
 				IsDefault: true,
@@ -110,6 +313,7 @@ func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID str
 		proto := "File"
 		path := r.filePath
 		isRemote := false
+		isLive := r.kind == "live" || r.sourceKind == "live"
 		if r.kind != "local" {
 			proto = "Http"
 			path = fmt.Sprintf("/Videos/%s/stream?MediaSourceId=%s&Static=true", itemID, r.id)
@@ -122,16 +326,17 @@ func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID str
 			Path:                 path,
 			Type:                 "Default",
 			Container:            container,
-			Size:                 r.sizeBytes,
-			Name:                 filepath.Base(r.filePath),
+			Size:                 sizeBytes,
+			Name:                 formatMediaSourceDisplayName(r, tp),
 			IsRemote:             isRemote,
+			IsInfiniteStream:     isLive,
 			RunTimeTicks:         r.runtimeTicks,
 			SupportsTranscoding:  allowTranscode,
 			SupportsDirectStream: true,
 			SupportsDirectPlay:   true,
 			MediaStreams:         streams,
 			DirectStreamUrl:      fmt.Sprintf("/Videos/%s/stream?MediaSourceId=%s&Static=true", itemID, r.id),
-			Bitrate:              r.bitrate,
+			Bitrate:              bitrate,
 			ETag:                 r.id,
 		})
 	}
@@ -635,25 +840,48 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		if src.strmTarget != "" {
 			inputPath = src.strmTarget
 		}
-	case "http_strm", "virtual_strm":
-		if s.strm == nil {
-			http.Error(w, "strm resolver unavailable for transcoding", http.StatusBadRequest)
-			return
+	case "http_strm", "virtual_strm", "virtual":
+		if s.delivery != nil {
+			clientName := ""
+			if sess != nil {
+				clientName = sess.Client.ClientName
+			}
+			remoteURL := ""
+			if src.kind == "http_strm" {
+				remoteURL = src.effectiveTargetURL()
+			}
+			resolved, rErr := s.delivery.ResolveTranscodeInput(r.Context(), delivery.DeliveryRequest{
+				WorkID:     src.effectiveWorkID(),
+				SourceID:   src.id,
+				ProviderID: src.effectiveProviderID(),
+				RemoteRef:  src.effectiveRemoteRef(),
+				ClientName: clientName,
+			}, remoteURL)
+			if rErr != nil {
+				http.Error(w, "remote source not transcodable", http.StatusBadRequest)
+				return
+			}
+			inputPath = resolved
+		} else {
+			if s.strm == nil {
+				http.Error(w, "strm resolver unavailable for transcoding", http.StatusBadRequest)
+				return
+			}
+			type transcodeInputResolver interface {
+				ResolveTranscodeInput(ctx context.Context, kind, strmTarget, pluginID, fileID, clientName string) (string, error)
+			}
+			res, ok := s.strm.(transcodeInputResolver)
+			if !ok {
+				http.Error(w, "remote strm transcoding unsupported", http.StatusBadRequest)
+				return
+			}
+			resolved, rErr := res.ResolveTranscodeInput(r.Context(), src.kind, src.strmTarget, src.effectiveProviderID(), src.effectiveRemoteRef(), sess.Client.ClientName)
+			if rErr != nil {
+				http.Error(w, "remote strm source not transcodable", http.StatusBadRequest)
+				return
+			}
+			inputPath = resolved
 		}
-		type transcodeInputResolver interface {
-			ResolveTranscodeInput(ctx context.Context, kind, strmTarget, pluginID, fileID, clientName string) (string, error)
-		}
-		res, ok := s.strm.(transcodeInputResolver)
-		if !ok {
-			http.Error(w, "remote strm transcoding unsupported", http.StatusBadRequest)
-			return
-		}
-		resolved, rErr := res.ResolveTranscodeInput(r.Context(), src.kind, src.strmTarget, src.pluginID, src.pluginFileID, sess.Client.ClientName)
-		if rErr != nil {
-			http.Error(w, "remote strm source not transcodable", http.StatusBadRequest)
-			return
-		}
-		inputPath = resolved
 	default:
 		http.Error(w, "unsupported media source kind", http.StatusBadRequest)
 		return
@@ -700,6 +928,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		subCodec, subRelIdx = probe.ProbeEmbeddedSubtitle(r.Context(), c.FFprobePath, inputPath, subIdx)
 	}
 
+	startAt := time.Now()
 	info, err := s.transcode.StartOrReuse(r.Context(), transcode.SessionRequest{
 		PlaySessionID:         q.Get("PlaySessionId"),
 		UserID:                sess.User.ID,
@@ -722,6 +951,21 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		SubtitleMethod:        subMethod,
 	})
 	if err != nil {
+		if s.delivery != nil {
+			clientName := ""
+			if sess != nil {
+				clientName = sess.Client.ClientName
+			}
+			_ = s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
+				WorkID:         src.effectiveWorkID(),
+				SourceID:       src.id,
+				ClientName:     clientName,
+				Decision:       delivery.DecisionTranscode,
+				FallbackReason: delivery.RedactText(err.Error()),
+				UpstreamStatus: http.StatusInternalServerError,
+				LatencyMs:      time.Since(startAt).Milliseconds(),
+			})
+		}
 		switch {
 		case errors.Is(err, transcode.ErrConcurrencyLimit):
 			http.Error(w, "maximum transcoding sessions reached", http.StatusTooManyRequests)
@@ -736,6 +980,20 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 			http.Error(w, "transcoding failed", http.StatusInternalServerError)
 		}
 		return
+	}
+	if s.delivery != nil {
+		clientName := ""
+		if sess != nil {
+			clientName = sess.Client.ClientName
+		}
+		_ = s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
+			WorkID:         src.effectiveWorkID(),
+			SourceID:       src.id,
+			ClientName:     clientName,
+			Decision:       delivery.DecisionTranscode,
+			UpstreamStatus: http.StatusOK,
+			LatencyMs:      time.Since(startAt).Milliseconds(),
+		})
 	}
 
 	playlistBytes, err := os.ReadFile(filepath.Join(info.TempDir, "stream.m3u8"))
@@ -891,14 +1149,30 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 
 	startTime := time.Now()
 	statusCode := http.StatusOK
+	clientName := ""
+	remoteIP := ""
+	if sess != nil {
+		clientName = sess.Client.ClientName
+		remoteIP = auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
+	}
 
-	if s.events != nil {
+	if s.events != nil && sess != nil {
 		s.events.RecordEvent(r.Context(), "playback_started", map[string]any{
 			"item_id":     itemID,
 			"source_kind": src.kind,
-			"client_name": sess.Client.ClientName,
+			"client_name": clientName,
 			"user_id":     sess.User.ID,
 		})
+	}
+
+	dreq := delivery.DeliveryRequest{
+		WorkID:     src.effectiveWorkID(),
+		SourceID:   src.id,
+		ProviderID: src.effectiveProviderID(),
+		RemoteRef:  src.effectiveRemoteRef(),
+		ClientName: clientName,
+		ClientIP:   remoteIP,
+		Container:  src.container,
 	}
 
 	switch src.kind {
@@ -907,33 +1181,60 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 		if src.strmTarget != "" {
 			localPath = src.strmTarget
 		}
-		f, err := os.Open(localPath)
-		if err != nil {
-			// FR-09 / EX-07: target missing -> 404
-			http.NotFound(w, r)
-			return
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || info.IsDir() {
-			http.NotFound(w, r)
-			return
-		}
-		if ct := contentTypeForContainer(src.container); ct != "" {
-			w.Header().Set("Content-Type", ct)
-		}
-		// Wrap ResponseWriter to capture actual status code and bytes for telemetry & adaptive bandwidth estimation.
-		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-		http.ServeContent(sw, r, filepath.Base(localPath), info.ModTime(), f)
-		statusCode = sw.status
-		if sw.status >= 200 && sw.status < 300 {
-			remoteIP := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
-			s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverLocal(r.Context(), sw, r, dreq, localPath); err != nil {
+				if !sw.wroteHeader {
+					http.NotFound(w, r)
+				}
+				return
+			}
+			statusCode = sw.status
+			if sw.status >= 200 && sw.status < 300 && sess != nil {
+				s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
+			}
+		} else {
+			f, err := os.Open(localPath)
+			if err != nil {
+				// FR-09 / EX-07: target missing -> 404
+				http.NotFound(w, r)
+				return
+			}
+			defer f.Close()
+			info, err := f.Stat()
+			if err != nil || info.IsDir() {
+				http.NotFound(w, r)
+				return
+			}
+			if ct := contentTypeForContainer(src.container); ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			// Wrap ResponseWriter to capture actual status code and bytes for telemetry & adaptive bandwidth estimation.
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			http.ServeContent(sw, r, filepath.Base(localPath), info.ModTime(), f)
+			statusCode = sw.status
+			if sw.status >= 200 && sw.status < 300 && sess != nil {
+				s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
+			}
 		}
 
 	case "http_strm":
-		if s.strm != nil {
-			if err := s.strm.DeliverHTTPStrm(r.Context(), w, r, itemID, src.strmTarget); err != nil {
+		targetURL := src.effectiveTargetURL()
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
+				}
+				if !sw.wroteHeader {
+					http.Error(w, "upstream stream delivery failed", http.StatusBadGateway)
+				}
+				statusCode = http.StatusBadGateway
+			} else {
+				statusCode = sw.status
+			}
+		} else if s.strm != nil {
+			if err := s.strm.DeliverHTTPStrm(r.Context(), w, r, itemID, targetURL); err != nil {
 				if s.logger != nil {
 					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
 				}
@@ -943,31 +1244,69 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 				statusCode = http.StatusFound
 			}
 		} else {
-			http.Redirect(w, r, src.strmTarget, http.StatusFound)
+			http.Redirect(w, r, targetURL, http.StatusFound)
 			statusCode = http.StatusFound
 		}
 
-	case "virtual_strm":
-		if s.strm == nil {
-			http.Error(w, "strm deliverer unavailable", http.StatusBadGateway)
-			statusCode = http.StatusBadGateway
-		} else {
+	case "virtual_strm", "virtual":
+		if s.delivery != nil {
 			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.strm.DeliverVirtualStrm(r.Context(), sw, r, itemID, src.id, src.pluginID, src.pluginFileID, sess.Client.ClientName); err != nil {
+			if err := s.delivery.DeliverVirtual(r.Context(), sw, r, dreq); err != nil {
 				if s.logger != nil {
-					s.logger.Warn("virtual strm delivery failed", "item_id", itemID, "plugin_id", src.pluginID, "err", telemetry.RedactURLsInText(err.Error()))
+					s.logger.Warn("virtual stream delivery failed", "item_id", itemID, "provider_id", dreq.ProviderID, "err", telemetry.RedactURLsInText(err.Error()))
 				}
 				statusCode = http.StatusBadGateway
 				if errors.Is(err, os.ErrNotExist) {
 					statusCode = http.StatusNotFound
 				}
 				if !sw.wroteHeader {
-					http.Error(w, fmt.Sprintf("plugin %s stream delivery failed", src.pluginID), statusCode)
+					http.Error(w, fmt.Sprintf("plugin %s stream delivery failed", dreq.ProviderID), statusCode)
+				}
+			} else {
+				statusCode = sw.status
+			}
+		} else if s.strm == nil {
+			http.Error(w, "strm deliverer unavailable", http.StatusBadGateway)
+			statusCode = http.StatusBadGateway
+		} else {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.strm.DeliverVirtualStrm(r.Context(), sw, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, clientName); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("virtual strm delivery failed", "item_id", itemID, "plugin_id", dreq.ProviderID, "err", telemetry.RedactURLsInText(err.Error()))
+				}
+				statusCode = http.StatusBadGateway
+				if errors.Is(err, os.ErrNotExist) {
+					statusCode = http.StatusNotFound
+				}
+				if !sw.wroteHeader {
+					http.Error(w, fmt.Sprintf("plugin %s stream delivery failed", dreq.ProviderID), statusCode)
 				}
 			} else {
 				statusCode = sw.status
 			}
 		}
+
+	case "live":
+		targetURL := src.effectiveTargetURL()
+		dreq.IsLive = true
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeProxy); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("live source delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
+				}
+				if !sw.wroteHeader {
+					http.Error(w, "live stream delivery failed", http.StatusBadGateway)
+				}
+				statusCode = http.StatusBadGateway
+			} else {
+				statusCode = sw.status
+			}
+		} else {
+			http.Redirect(w, r, targetURL, http.StatusFound)
+			statusCode = http.StatusFound
+		}
+
 	default:
 		http.NotFound(w, r)
 		return
@@ -1039,43 +1378,107 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 		http.Error(w, "forbidden: library access denied", http.StatusForbidden)
 		return
 	}
-	if src.kind == "local" {
+	dreq := delivery.DeliveryRequest{
+		WorkID:     src.effectiveWorkID(),
+		SourceID:   src.id,
+		ProviderID: src.effectiveProviderID(),
+		RemoteRef:  src.effectiveRemoteRef(),
+		ClientName: "download",
+		Container:  src.container,
+	}
+	switch src.kind {
+	case "local":
 		localPath := src.filePath
 		if src.strmTarget != "" {
 			localPath = src.strmTarget
 		}
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(localPath)))
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverLocal(r.Context(), sw, r, dreq, localPath); err != nil && !sw.wroteHeader {
+				http.NotFound(w, r)
+			}
+			return
+		}
 		http.ServeFile(w, r, localPath)
 		return
-	}
-	if src.kind == "http_strm" {
-		http.Redirect(w, r, src.strmTarget, http.StatusFound)
+	case "http_strm":
+		targetURL := src.effectiveTargetURL()
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil && !sw.wroteHeader {
+				http.Error(w, "download delivery failed", http.StatusBadGateway)
+			}
+			return
+		}
+		http.Redirect(w, r, targetURL, http.StatusFound)
 		return
-	}
-	if s.strm != nil {
-		_ = s.strm.DeliverVirtualStrm(r.Context(), w, r, itemID, src.id, src.pluginID, src.pluginFileID, "download")
+	case "virtual_strm", "virtual":
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverVirtual(r.Context(), sw, r, dreq); err != nil && !sw.wroteHeader {
+				http.Error(w, "download unavailable for virtual source", http.StatusBadGateway)
+			}
+			return
+		}
+		if s.strm != nil {
+			_ = s.strm.DeliverVirtualStrm(r.Context(), w, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, "download")
+			return
+		}
+		http.Error(w, "download unavailable for strm source", http.StatusBadGateway)
 		return
+	case "live":
+		targetURL := src.effectiveTargetURL()
+		dreq.IsLive = true
+		if s.delivery != nil {
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil && !sw.wroteHeader {
+				http.Error(w, "download unavailable for live source", http.StatusBadGateway)
+			}
+			return
+		}
+		http.Redirect(w, r, targetURL, http.StatusFound)
+		return
+	default:
+		http.Error(w, "download unavailable for media source", http.StatusBadGateway)
 	}
-	http.Error(w, "download unavailable for strm source", http.StatusBadGateway)
 }
 
 func (s *Server) pickSource(ctx context.Context, itemID, sourceID string) (*mediaSourceRow, error) {
-	query := `SELECT id, item_id, library_id, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, runtime_ticks, missing
-	          FROM media_sources WHERE item_id = ? AND missing = 0`
-	args := []any{itemID}
+	var itemWorkID, itemLibID string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(work_id, ''), COALESCE(library_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&itemWorkID, &itemLibID)
+
+	where := []string{"missing = 0", "health_state != 'unavailable'"}
+	var args []any
+	if strings.TrimSpace(itemWorkID) != "" {
+		where = append(where, "(item_id = ? OR work_id = ?)")
+		args = append(args, itemID, itemWorkID)
+	} else {
+		where = append(where, "item_id = ?")
+		args = append(args, itemID)
+	}
 	if sourceID != "" {
-		query += ` AND id = ?`
+		where = append(where, "id = ?")
 		args = append(args, sourceID)
 	}
-	query += ` ORDER BY created_at ASC LIMIT 1`
+	query := `SELECT id, COALESCE(item_id,''), COALESCE(library_id,''), COALESCE(work_id,''), provider_id, source_kind, remote_ref,
+	                 file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec,
+	                 width, height, bitrate, size_bytes, runtime_ticks, COALESCE(tech_profile_json,'{}'), priority, health_state, missing
+	          FROM media_sources WHERE ` + strings.Join(where, " AND ") + `
+	          ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC LIMIT 1`
 	var r mediaSourceRow
 	var miss int
 	err := s.db.QueryRowContext(ctx, query, args...).Scan(
-		&r.id, &r.itemID, &r.libraryID, &r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID,
-		&r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks, &miss,
+		&r.id, &r.itemID, &r.libraryID, &r.workID, &r.providerID, &r.sourceKind, &r.remoteRef,
+		&r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID,
+		&r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks,
+		&r.techProfileJSON, &r.priority, &r.healthState, &miss,
 	)
 	if err != nil {
 		return nil, err
+	}
+	if r.libraryID == "" {
+		r.libraryID = itemLibID
 	}
 	return &r, nil
 }
@@ -1349,6 +1752,7 @@ func (s *Server) updateUserProgressLocked(ctx context.Context, userID, itemID st
 			last_played_at = excluded.last_played_at,
 			updated_at = excluded.updated_at
 	`, userID, itemID, savedPos, played, playCount, curFav, now, now)
+	s.mirrorUserItemStateToWorkGraph(ctx, userID, itemID)
 }
 
 func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -1408,6 +1812,7 @@ func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID st
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.mirrorUserItemStateToWorkGraph(r.Context(), sess.User.ID, itemID)
 	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
 	go s.NotifyUserDataChanged(sess.User.ID, itemID)
 }
@@ -1435,8 +1840,39 @@ func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID 
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	s.mirrorUserItemStateToWorkGraph(r.Context(), sess.User.ID, itemID)
 	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
 	go s.NotifyUserDataChanged(sess.User.ID, itemID)
+}
+
+// mirrorUserItemStateToWorkGraph synchronizes user_item_data mutations into canonical user_work_state
+// whenever the media_item is projected from a WorkGraph Work (media_items.work_id != ”).
+func (s *Server) mirrorUserItemStateToWorkGraph(ctx context.Context, userID, itemID string) {
+	if s.workGraph == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(itemID) == "" {
+		return
+	}
+	var workID string
+	if err := s.db.QueryRowContext(ctx, `SELECT work_id FROM media_items WHERE id = ?`, itemID).Scan(&workID); err != nil || strings.TrimSpace(workID) == "" {
+		return
+	}
+	var pos int64
+	var played, playCount, fav int
+	var lastPlayed sql.NullString
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT position_ticks, played, play_count, is_favorite, last_played_at FROM user_item_data WHERE user_id = ? AND item_id = ?`,
+		userID, itemID,
+	).Scan(&pos, &played, &playCount, &fav, &lastPlayed); err != nil {
+		return
+	}
+	_, _ = s.workGraph.SetUserWorkState(ctx, kernel.UserWorkState{
+		UserID:        userID,
+		WorkID:        workID,
+		PositionTicks: pos,
+		Played:        played != 0,
+		PlayCount:     playCount,
+		IsFavorite:    fav != 0,
+		LastPlayedAt:  lastPlayed.String,
+	})
 }
 
 func (s *Server) getUserItemDataDTO(ctx context.Context, userID, itemID string) UserItemDataDto {

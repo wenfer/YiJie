@@ -190,6 +190,18 @@ func (s *Server) handleRunProbe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.probeData)
 }
 
+func (s *Server) handleGetGPUMetrics(w http.ResponseWriter, r *http.Request) {
+	if s.gpuMon == nil {
+		writeJSON(w, http.StatusOK, probe.GPUSnapshot{GPUs: []probe.GPUMetric{}})
+		return
+	}
+	var pids []int
+	if s.transcode != nil {
+		pids = s.transcode.ActiveFFmpegPIDs()
+	}
+	writeJSON(w, http.StatusOK, s.gpuMon.Snapshot(r.Context(), pids))
+}
+
 func (s *Server) handleTranscodeBenchmark(w http.ResponseWriter, r *http.Request) {
 	c := s.cfg.Get()
 	var req struct {
@@ -510,6 +522,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.discover != nil {
+		s.discover.ResetOnSettingsChanged()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

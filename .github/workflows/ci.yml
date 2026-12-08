@@ -26,12 +26,6 @@ jobs:
           BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           LDFLAGS="-s -w -X yijie/internal/config.GitCommit=${COMMIT_SHA:0:12} -X yijie/internal/config.BuildTime=${BUILD_TIME}"
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/yijie-linux-amd64 ./cmd/yijie
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/openlist-plugin-linux-amd64 ./cmd/openlist-plugin
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/pan115-plugin-linux-amd64 ./cmd/pan115-plugin
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/example-plugin-linux-amd64 ./cmd/example-plugin
-          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/example-l2-plugin-linux-amd64 ./cmd/example-l2-plugin
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/example-v2-plugin-linux-amd64 ./cmd/example-v2-plugin
           CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/yijie-linux-arm64 ./cmd/yijie
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/openlist-plugin-linux-arm64 ./cmd/openlist-plugin
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/pan115-plugin-linux-arm64 ./cmd/pan115-plugin
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/example-plugin-linux-arm64 ./cmd/example-plugin
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/example-l2-plugin-linux-arm64 ./cmd/example-l2-plugin
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$LDFLAGS" -o dist/example-v2-plugin-linux-arm64 ./cmd/example-v2-plugin

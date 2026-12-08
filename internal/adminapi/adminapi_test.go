@@ -195,7 +195,7 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 		t.Fatalf("expected 403 on setup/config-import after completion, got %d", setupImpRec.Code)
 	}
 
-	// Verify /api/v1/plugins/stats & /api/v1/plugins/nonexistent/l2/search RBAC & error handling
+	// Verify /api/v1/plugins/stats & /api/v1/plugins/missing/dirs RBAC & error handling
 	statsReq := httptest.NewRequest("GET", "/api/v1/plugins/stats", nil)
 	statsReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
 	statsRec := httptest.NewRecorder()
@@ -203,12 +203,12 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 	if statsRec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on plugins/stats, got %d", statsRec.Code)
 	}
-	l2Req := httptest.NewRequest("POST", "/api/v1/plugins/missing/l2/search", bytes.NewReader([]byte(`{"keyword":"test"}`)))
-	l2Req.Header.Set("Authorization", "Bearer "+setupRes.Token)
-	l2Rec := httptest.NewRecorder()
-	srv.ServeHTTP(l2Rec, l2Req)
-	if l2Rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 for missing L2 plugin, got %d", l2Rec.Code)
+	dirsReq := httptest.NewRequest("GET", "/api/v1/plugins/missing/dirs?path=/", nil)
+	dirsReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	dirsRec := httptest.NewRecorder()
+	srv.ServeHTTP(dirsRec, dirsReq)
+	if dirsRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing plugin dirs, got %d", dirsRec.Code)
 	}
 
 	// FR-57: experimental backends (qsv/nvenc/rkmpp) are rejected by default until explicitly enabled.

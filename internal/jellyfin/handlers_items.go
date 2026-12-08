@@ -87,6 +87,9 @@ func (s *Server) handleUserViews(w http.ResponseWriter, r *http.Request, _ map[s
 			BackdropImageTags: []string{},
 		})
 	}
+	if s.hasPlayableItemsForUser(r.Context(), sess) {
+		items = append(items, s.boxsetsViewDTO())
+	}
 	allowLiveTV := sess == nil || sess.User.AllowsLiveTV()
 	if allowLiveTV && s.livetv != nil && s.livetv.CountEnabledChannels(r.Context()) > 0 {
 		items = append(items, BaseItemDto{
@@ -129,6 +132,20 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, _ map[strin
 	q := r.URL.Query()
 	parentID := strings.TrimSpace(q.Get("ParentId"))
 	includeTypes := splitMultiParam(q.Get("IncludeItemTypes"))
+	if parentID == s.boxsetsViewID() {
+		s.handleSmartBoxSetsList(w, r, sess)
+		return
+	}
+	if def, ok := s.matchSmartCollection(parentID); ok {
+		s.handleSmartBoxSetChildren(w, r, sess, def)
+		return
+	}
+	for _, t := range includeTypes {
+		if strings.EqualFold(t, "BoxSet") {
+			s.handleSmartBoxSetsList(w, r, sess)
+			return
+		}
+	}
 	if s.livetv != nil {
 		if parentID == s.liveTVViewID() {
 			if sess != nil && !sess.User.AllowsLiveTV() {
@@ -354,6 +371,23 @@ func (s *Server) handleItems(w http.ResponseWriter, r *http.Request, _ map[strin
 func (s *Server) handleItemDetail(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	if itemID == s.boxsetsViewID() {
+		if !s.hasPlayableItemsForUser(r.Context(), sess) {
+			http.NotFound(w, r)
+			return
+		}
+		writeJSON(w, http.StatusOK, s.boxsetsViewDTO())
+		return
+	}
+	if def, ok := s.matchSmartCollection(itemID); ok {
+		dto, _, err := s.buildSmartBoxSetDTO(r.Context(), sess, def)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, dto)
+		return
+	}
 	detailWhere := "m.id = ? AND m.missing = 0"
 	detailArgs := []any{sess.User.ID, itemID}
 	if libCond, libArgs := userLibraryFilterSQL(sess.User, "m.library_id"); libCond != "" {
@@ -788,6 +822,11 @@ func (s *Server) handleItemImage(w http.ResponseWriter, r *http.Request, params 
 			switch imgType {
 			case "primary", "thumb", "backdrop":
 				filePath = libCover
+			}
+		}
+		if filePath == "" {
+			if def, ok := s.matchSmartCollection(itemID); ok {
+				filePath = s.firstSmartBoxSetPosterPath(r.Context(), def)
 			}
 		}
 		if filePath == "" && s.livetv != nil {

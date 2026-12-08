@@ -1,0 +1,1296 @@
+package adminapi
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"yijie/internal/auth"
+	"yijie/internal/crypto"
+	"yijie/internal/delivery"
+	"yijie/internal/kernel"
+	"yijie/internal/notify"
+	"yijie/internal/telemetry"
+)
+
+type workIntentView struct {
+	ID               string                   `json:"id"`
+	UserID           string                   `json:"user_id"`
+	WorkID           string                   `json:"work_id"`
+	WorkTitle        string                   `json:"work_title,omitempty"`
+	WorkKind         string                   `json:"work_kind,omitempty"`
+	PosterURL        string                   `json:"poster_url,omitempty"`
+	ProjectedItemID  string                   `json:"projected_item_id,omitempty"`
+	TMDBID           string                   `json:"tmdb_id,omitempty"`
+	DoubanID         string                   `json:"douban_id,omitempty"`
+	IMDBID           string                   `json:"imdb_id,omitempty"`
+	BangumiID        string                   `json:"bangumi_id,omitempty"`
+	IntentType       kernel.IntentType        `json:"intent_type"`
+	AutonomyMode     kernel.AutonomyMode      `json:"autonomy_mode"`
+	QualityProfileID string                   `json:"quality_profile_id"`
+	TargetProviderID  string                   `json:"target_provider_id,omitempty"`
+	TargetLibraryID   string                   `json:"target_library_id,omitempty"`
+	TargetSeason      int                      `json:"target_season,omitempty"`
+	TargetEpisodes    []int                    `json:"target_episodes,omitempty"`
+	FulfilledEpisodes int                      `json:"fulfilled_episodes,omitempty"`
+	TotalEpisodes     int                      `json:"total_episodes,omitempty"`
+	State             kernel.IntentState       `json:"state"`
+	LastReason       string                   `json:"last_reason,omitempty"`
+	Candidates       []kernel.ScoredCandidate `json:"candidates,omitempty"`
+	CreatedAt        string                   `json:"created_at"`
+	UpdatedAt        string                   `json:"updated_at"`
+}
+
+type acquisitionTaskView struct {
+	ID               string                  `json:"id"`
+	IntentID         string                  `json:"intent_id"`
+	WorkID           string                  `json:"work_id"`
+	WorkTitle        string                  `json:"work_title,omitempty"`
+	ResolverPluginID string                  `json:"resolver_plugin_id"`
+	TransferPluginID string                  `json:"transfer_plugin_id"`
+	ExternalTaskID   string                  `json:"external_task_id,omitempty"`
+	Candidate        kernel.Candidate        `json:"candidate"`
+	TargetProviderID string                  `json:"target_provider_id"`
+	State            kernel.AcquisitionState `json:"state"`
+	ProgressPct      int                     `json:"progress_pct"`
+	BoundSourceID    string                  `json:"bound_source_id,omitempty"`
+	ErrorDetail      string                  `json:"error_detail,omitempty"`
+	CreatedAt        string                  `json:"created_at"`
+	UpdatedAt        string                  `json:"updated_at"`
+}
+
+type qualityProfileRulesView struct {
+	PreferredResolutions []string `json:"preferred_resolutions,omitempty"`
+	MinResolution        string   `json:"min_resolution,omitempty"`
+	PreferredHDR         []string `json:"preferred_hdr,omitempty"`
+	RequireHDR           bool     `json:"require_hdr,omitempty"`
+	PreferHDR            bool     `json:"prefer_hdr,omitempty"`
+	PreferredCodecs      []string `json:"preferred_codecs,omitempty"`
+	PreferredSubtitles   []string `json:"preferred_subtitles,omitempty"`
+	RequireSubtitles     bool     `json:"require_subtitles,omitempty"`
+	ExcludeKeywords      []string `json:"exclude_keywords,omitempty"`
+	MinSizeMB            int64    `json:"min_size_mb,omitempty"`
+	MaxSizeMB            int64    `json:"max_size_mb,omitempty"`
+	MinSizeBytes         int64    `json:"min_size_bytes,omitempty"`
+	MaxSizeBytes         int64    `json:"max_size_bytes,omitempty"`
+	MinConfidence        float64  `json:"min_confidence,omitempty"`
+	MinScore             float64  `json:"min_score,omitempty"`
+}
+
+type qualityProfileView struct {
+	ID          string                  `json:"id"`
+	Name        string                  `json:"name"`
+	Description string                  `json:"description,omitempty"`
+	Rules       qualityProfileRulesView `json:"rules"`
+	RulesJSON   string                  `json:"rules_json"`
+	IsDefault   bool                    `json:"is_default"`
+}
+
+func toQualityProfileView(p kernel.QualityProfile) qualityProfileView {
+	rawRules, _ := json.Marshal(p.Rules)
+	preferHDR := p.Rules.PreferHDR || (len(p.Rules.PreferredHDR) > 0 && strings.ToLower(p.Rules.PreferredHDR[0]) != "sdr")
+	return qualityProfileView{
+		ID:          p.ID,
+		Name:        p.Name,
+		Description: p.Description,
+		Rules: qualityProfileRulesView{
+			PreferredResolutions: p.Rules.PreferredResolutions,
+			MinResolution:        p.Rules.MinResolution,
+			PreferredHDR:         p.Rules.PreferredHDR,
+			RequireHDR:           p.Rules.RequireHDR,
+			PreferHDR:            preferHDR,
+			PreferredCodecs:      p.Rules.PreferredCodecs,
+			PreferredSubtitles:   p.Rules.PreferredSubtitles,
+			RequireSubtitles:     p.Rules.RequireSubtitles,
+			ExcludeKeywords:      p.Rules.ExcludeKeywords,
+			MinSizeMB:            p.Rules.MinSizeBytes / (1024 * 1024),
+			MaxSizeMB:            p.Rules.MaxSizeBytes / (1024 * 1024),
+			MinSizeBytes:         p.Rules.MinSizeBytes,
+			MaxSizeBytes:         p.Rules.MaxSizeBytes,
+			MinConfidence:        p.Rules.MinConfidence,
+			MinScore:             p.Rules.MinScore,
+		},
+		RulesJSON: string(rawRules),
+		IsDefault: p.IsDefault,
+	}
+}
+
+func fromQualityProfilePayload(id string, req qualityProfileView) kernel.QualityProfile {
+	r := req.Rules
+	minBytes := r.MinSizeBytes
+	if minBytes == 0 && r.MinSizeMB > 0 {
+		minBytes = r.MinSizeMB * 1024 * 1024
+	}
+	maxBytes := r.MaxSizeBytes
+	if maxBytes == 0 && r.MaxSizeMB > 0 {
+		maxBytes = r.MaxSizeMB * 1024 * 1024
+	}
+	prefHDR := r.PreferredHDR
+	if len(prefHDR) == 0 && (r.PreferHDR || r.RequireHDR) {
+		prefHDR = []string{"dv", "hdr10+", "hdr10", "hlg"}
+	}
+	pid := strings.TrimSpace(id)
+	if pid == "" {
+		pid = strings.TrimSpace(req.ID)
+	}
+	return kernel.QualityProfile{
+		ID:          pid,
+		Name:        strings.TrimSpace(req.Name),
+		Description: strings.TrimSpace(req.Description),
+		IsDefault:   req.IsDefault,
+		Rules: kernel.QualityRules{
+			PreferredResolutions: r.PreferredResolutions,
+			MinResolution:        r.MinResolution,
+			PreferredHDR:         prefHDR,
+			RequireHDR:           r.RequireHDR,
+			PreferHDR:            r.PreferHDR,
+			PreferredCodecs:      r.PreferredCodecs,
+			PreferredSubtitles:   r.PreferredSubtitles,
+			RequireSubtitles:     r.RequireSubtitles,
+			ExcludeKeywords:      r.ExcludeKeywords,
+			MinSizeBytes:         minBytes,
+			MaxSizeBytes:         maxBytes,
+			MinConfidence:        r.MinConfidence,
+			MinScore:             r.MinScore,
+		},
+	}
+}
+
+type virtualMountView struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	PluginID        string `json:"plugin_id"`
+	RemotePath      string `json:"remote_path"`
+	LibraryID       string `json:"library_id"`
+	TargetLibraryID string `json:"target_library_id"`
+	Enabled         bool   `json:"enabled"`
+	SyncCursor      string `json:"sync_cursor,omitempty"`
+	LastSyncAt      string `json:"last_sync_at,omitempty"`
+	LastStatus      string `json:"last_status"`
+	LastError       string `json:"last_error,omitempty"`
+	MountedCount    int    `json:"mounted_count"`
+	CreatedAt       string `json:"created_at"`
+	UpdatedAt       string `json:"updated_at"`
+}
+
+func (s *Server) hydrateIntentView(ctx context.Context, it kernel.WorkIntent) workIntentView {
+	v := workIntentView{
+		ID:               it.ID,
+		UserID:           it.UserID,
+		WorkID:           it.WorkID,
+		IntentType:       it.IntentType,
+		AutonomyMode:     it.AutonomyMode,
+		QualityProfileID: it.QualityProfileID,
+		TargetProviderID:  it.TargetProviderID,
+		TargetLibraryID:   it.TargetLibraryID,
+		TargetSeason:      it.TargetSeason,
+		TargetEpisodes:    it.TargetEpisodes,
+		FulfilledEpisodes: it.FulfilledEpisodes,
+		TotalEpisodes:     it.TotalEpisodes,
+		State:             it.State,
+		LastReason:       it.LastReason,
+		Candidates:       it.Candidates,
+		CreatedAt:        it.CreatedAt,
+		UpdatedAt:        it.UpdatedAt,
+	}
+	if v.Candidates == nil {
+		v.Candidates = []kernel.ScoredCandidate{}
+	}
+	if s.db != nil && it.WorkID != "" {
+		var metaJSON string
+		if err := s.db.QueryRowContext(ctx, `SELECT title, kind, tmdb_id, douban_id, imdb_id, bangumi_id, metadata_json FROM media_works WHERE id = ?`, it.WorkID).
+			Scan(&v.WorkTitle, &v.WorkKind, &v.TMDBID, &v.DoubanID, &v.IMDBID, &v.BangumiID, &metaJSON); err == nil {
+			var meta map[string]any
+			if json.Unmarshal([]byte(metaJSON), &meta) == nil {
+				if p, ok := meta["poster_url"].(string); ok && p != "" {
+					v.PosterURL = p
+				} else if p, ok := meta["poster_path"].(string); ok && p != "" {
+					v.PosterURL = p
+				}
+			}
+		}
+		v.ProjectedItemID = s.findProjectedItemID(ctx, it.WorkID)
+	}
+	return v
+}
+
+func (s *Server) hydrateAcquisitionView(ctx context.Context, t kernel.AcquisitionTask) acquisitionTaskView {
+	v := acquisitionTaskView{
+		ID:               t.ID,
+		IntentID:         t.IntentID,
+		WorkID:           t.WorkID,
+		ResolverPluginID: t.ResolverPluginID,
+		TransferPluginID: t.TransferPluginID,
+		ExternalTaskID:   t.ExternalTaskID,
+		Candidate:        t.Candidate,
+		TargetProviderID: t.TargetProviderID,
+		State:            t.State,
+		ProgressPct:      t.ProgressPct,
+		BoundSourceID:    t.BoundSourceID,
+		ErrorDetail:      t.ErrorDetail,
+		CreatedAt:        t.CreatedAt,
+		UpdatedAt:        t.UpdatedAt,
+	}
+	if s.db != nil && t.WorkID != "" {
+		_ = s.db.QueryRowContext(ctx, `SELECT title FROM media_works WHERE id = ?`, t.WorkID).Scan(&v.WorkTitle)
+	}
+	return v
+}
+
+func (s *Server) findProjectedItemID(ctx context.Context, workID string) string {
+	if s.db == nil || workID == "" {
+		return ""
+	}
+	var itemID string
+	_ = s.db.QueryRowContext(ctx, `
+		SELECT id FROM media_items
+		WHERE work_id = ? AND missing = 0
+		ORDER BY updated_at DESC LIMIT 1
+	`, workID).Scan(&itemID)
+	return itemID
+}
+
+func (s *Server) pickDefaultLibraryForKind(ctx context.Context, kind kernel.WorkKind) string {
+	if s.db == nil {
+		return ""
+	}
+	wantType := "movie"
+	if kind == kernel.WorkKindSeries || kind == kernel.WorkKindSeason || kind == kernel.WorkKindEpisode {
+		wantType = "series"
+	}
+	var libID string
+	if err := s.db.QueryRowContext(ctx, `SELECT id FROM libraries WHERE type = ? ORDER BY created_at ASC LIMIT 1`, wantType).Scan(&libID); err == nil && libID != "" {
+		return libID
+	}
+	_ = s.db.QueryRowContext(ctx, `SELECT id FROM libraries ORDER BY created_at ASC LIMIT 1`).Scan(&libID)
+	return libID
+}
+
+func normalizeWorkKindInput(raw string) kernel.WorkKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "series", "tv", "show":
+		return kernel.WorkKindSeries
+	case "season":
+		return kernel.WorkKindSeason
+	case "episode":
+		return kernel.WorkKindEpisode
+	case "video":
+		return kernel.WorkKindVideo
+	default:
+		return kernel.WorkKindMovie
+	}
+}
+
+// --- Intents ---
+
+func canManageAllIntents(sess *auth.AuthSession) bool {
+	return sess != nil && (sess.User.IsAdmin() || sess.User.HasPermission(auth.PermAdminOrganize))
+}
+
+func (s *Server) handleListIntents(w http.ResponseWriter, r *http.Request) {
+	if s.reconciler == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []workIntentView{}})
+		return
+	}
+	sess := currentAdminSession(r)
+	if sess == nil {
+		writeErr(w, http.StatusUnauthorized, "未登录")
+		return
+	}
+	q := r.URL.Query()
+	filter := kernel.ListIntentsFilter{
+		WorkID: strings.TrimSpace(q.Get("work_id")),
+		State:  kernel.IntentState(strings.TrimSpace(q.Get("state"))),
+		UserID: strings.TrimSpace(q.Get("user_id")),
+		Limit:  parseQueryInt(q.Get("limit"), 100),
+		Offset: parseQueryInt(q.Get("offset"), 0),
+	}
+	if !canManageAllIntents(sess) {
+		filter.UserID = sess.User.ID
+	} else if q.Get("mine") == "1" || strings.EqualFold(q.Get("mine"), "true") {
+		filter.UserID = sess.User.ID
+	}
+
+	intents, err := s.reconciler.ListIntents(r.Context(), filter)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]workIntentView, 0, len(intents))
+	for _, it := range intents {
+		out = append(out, s.hydrateIntentView(r.Context(), it))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) handleCreateIntent(w http.ResponseWriter, r *http.Request) {
+	if s.workGraph == nil || s.reconciler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "内核意图服务未初始化")
+		return
+	}
+	sess := currentAdminSession(r)
+	if sess == nil {
+		writeErr(w, http.StatusUnauthorized, "未登录")
+		return
+	}
+
+	var req struct {
+		WorkID           string `json:"work_id"`
+		Title            string `json:"title"`
+		OriginalTitle    string `json:"original_title"`
+		Year             int    `json:"year"`
+		Kind             string `json:"kind"`
+		TMDBID           string `json:"tmdb_id"`
+		DoubanID         string `json:"douban_id"`
+		IMDBID           string `json:"imdb_id"`
+		BangumiID        string `json:"bangumi_id"`
+		PosterURL        string `json:"poster_url"`
+		Overview         string `json:"overview"`
+		IntentType       string `json:"intent_type"`
+		AutonomyMode     string `json:"autonomy_mode"`
+		QualityProfileID string `json:"quality_profile_id"`
+		TargetProviderID string `json:"target_provider_id"`
+		TargetLibraryID  string `json:"target_library_id"`
+		TargetSeason     int    `json:"target_season"`
+		TargetEpisodes   []int  `json:"target_episodes"`
+		TotalEpisodes    int    `json:"total_episodes"`
+		AutoReconcile    *bool  `json:"auto_reconcile"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+
+	workKind := normalizeWorkKindInput(req.Kind)
+	workID := strings.TrimSpace(req.WorkID)
+	if workID == "" {
+		meta := map[string]any{}
+		if strings.TrimSpace(req.PosterURL) != "" {
+			meta["poster_url"] = strings.TrimSpace(req.PosterURL)
+		}
+		if strings.TrimSpace(req.Overview) != "" {
+			meta["overview"] = strings.TrimSpace(req.Overview)
+		}
+		work, err := s.workGraph.UpsertWork(r.Context(), kernel.UpsertWorkInput{
+			Kind:          workKind,
+			Title:         strings.TrimSpace(req.Title),
+			OriginalTitle: strings.TrimSpace(req.OriginalTitle),
+			Year:          req.Year,
+			CanonicalKeys: kernel.CanonicalKeys{
+				TMDB:    strings.TrimSpace(req.TMDBID),
+				Douban:  strings.TrimSpace(req.DoubanID),
+				IMDB:    strings.TrimSpace(req.IMDBID),
+				Bangumi: strings.TrimSpace(req.BangumiID),
+			},
+			Metadata: meta,
+		})
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		workID = work.ID
+	}
+
+	targetLibID := strings.TrimSpace(req.TargetLibraryID)
+	if targetLibID == "" {
+		targetLibID = s.pickDefaultLibraryForKind(r.Context(), workKind)
+	}
+
+	intent, err := s.reconciler.CreateIntent(r.Context(), kernel.CreateIntentInput{
+		UserID:           sess.User.ID,
+		WorkID:           workID,
+		IntentType:       kernel.IntentType(strings.TrimSpace(req.IntentType)),
+		AutonomyMode:     kernel.AutonomyMode(strings.TrimSpace(req.AutonomyMode)),
+		QualityProfileID: strings.TrimSpace(req.QualityProfileID),
+		TargetProviderID: strings.TrimSpace(req.TargetProviderID),
+		TargetLibraryID:  targetLibID,
+		TargetSeason:     req.TargetSeason,
+		TargetEpisodes:   req.TargetEpisodes,
+		TotalEpisodes:    req.TotalEpisodes,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	autoReconcile := true
+	if req.AutoReconcile != nil {
+		autoReconcile = *req.AutoReconcile
+	}
+
+	var taskView *acquisitionTaskView
+	if autoReconcile {
+		if res, recErr := s.reconciler.ReconcileIntent(r.Context(), intent.ID); recErr == nil && res != nil {
+			if res.Intent != nil {
+				intent = res.Intent
+			}
+			if res.Task != nil {
+				tv := s.hydrateAcquisitionView(r.Context(), *res.Task)
+				taskView = &tv
+			}
+		} else if refreshed, gErr := s.reconciler.GetIntent(r.Context(), intent.ID); gErr == nil {
+			intent = refreshed
+		}
+	}
+
+	resp := map[string]any{
+		"intent":  s.hydrateIntentView(r.Context(), *intent),
+		"work_id": workID,
+	}
+	if taskView != nil {
+		resp["task"] = taskView
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+func (s *Server) handleReconcileIntent(w http.ResponseWriter, r *http.Request) {
+	if s.reconciler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "内核调谐器未初始化")
+		return
+	}
+	sess := currentAdminSession(r)
+	id := strings.TrimSpace(r.PathValue("id"))
+	existing, err := s.reconciler.GetIntent(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "意图不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !canManageAllIntents(sess) && (sess == nil || existing.UserID != sess.User.ID) {
+		writeErr(w, http.StatusForbidden, "无权操作其他用户的意图")
+		return
+	}
+	var req struct {
+		QualityProfileID string `json:"quality_profile_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	if qp := strings.TrimSpace(req.QualityProfileID); qp != "" && s.db != nil {
+		_, _ = s.db.ExecContext(r.Context(), `UPDATE work_intents SET quality_profile_id = ?, updated_at = ? WHERE id = ?`,
+			qp, time.Now().UTC().Format(time.RFC3339Nano), id)
+	}
+	res, err := s.reconciler.ReconcileIntent(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "意图不存在")
+			return
+		}
+		if errors.Is(err, kernel.ErrRateLimited) {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		// Return updated intent alongside error detail if available.
+		if cur, gErr := s.reconciler.GetIntent(r.Context(), id); gErr == nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{
+				"error":  err.Error(),
+				"intent": s.hydrateIntentView(r.Context(), *cur),
+			})
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"intent": s.hydrateIntentView(r.Context(), *res.Intent),
+	}
+	if res.Task != nil {
+		resp["task"] = s.hydrateAcquisitionView(r.Context(), *res.Task)
+	}
+	if res.Source != nil {
+		resp["source"] = res.Source
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleConfirmIntent(w http.ResponseWriter, r *http.Request) {
+	if s.reconciler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "内核调谐器未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		CandidateID      string `json:"candidate_id"`
+		CandidateIndex   *int   `json:"candidate_index"`
+		ResourceToken    string `json:"resource_token"`
+		TargetProviderID string `json:"target_provider_id"`
+		TargetDir        string `json:"target_dir"`
+		QualityProfileID string `json:"quality_profile_id"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+
+	intent, err := s.reconciler.GetIntent(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "意图不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sess := currentAdminSession(r)
+	if !canManageAllIntents(sess) && (sess == nil || intent.UserID != sess.User.ID) {
+		writeErr(w, http.StatusForbidden, "无权确认其他用户的意图")
+		return
+	}
+
+	if tp := strings.TrimSpace(req.TargetProviderID); tp != "" && s.db != nil {
+		_, _ = s.db.ExecContext(r.Context(), `UPDATE work_intents SET target_provider_id = ?, updated_at = ? WHERE id = ?`,
+			tp, time.Now().UTC().Format(time.RFC3339Nano), id)
+	}
+	if qp := strings.TrimSpace(req.QualityProfileID); qp != "" && s.db != nil {
+		_, _ = s.db.ExecContext(r.Context(), `UPDATE work_intents SET quality_profile_id = ?, updated_at = ? WHERE id = ?`,
+			qp, time.Now().UTC().Format(time.RFC3339Nano), id)
+	}
+
+	candID := strings.TrimSpace(req.CandidateID)
+	if candID == "" && strings.TrimSpace(req.ResourceToken) != "" {
+		tok := strings.TrimSpace(req.ResourceToken)
+		for _, sc := range intent.Candidates {
+			if sc.Candidate.ResourceToken == tok {
+				candID = sc.Candidate.CandidateID
+				break
+			}
+		}
+	}
+	if candID == "" && req.CandidateIndex != nil {
+		idx := *req.CandidateIndex
+		if idx < 0 || idx >= len(intent.Candidates) {
+			writeErr(w, http.StatusBadRequest, "候选索引超出范围")
+			return
+		}
+		candID = intent.Candidates[idx].Candidate.CandidateID
+	}
+	if candID == "" && len(intent.Candidates) > 0 {
+		candID = intent.Candidates[0].Candidate.CandidateID
+	}
+	if candID == "" {
+		writeErr(w, http.StatusBadRequest, "未提供有效的候选资源")
+		return
+	}
+
+	task, err := s.reconciler.ConfirmCandidate(r.Context(), id, candID)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if errors.Is(err, kernel.ErrRateLimited) {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	updated, err := s.reconciler.GetIntent(r.Context(), id)
+	if err != nil {
+		updated = intent
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"intent": s.hydrateIntentView(r.Context(), *updated),
+		"task":   s.hydrateAcquisitionView(r.Context(), *task),
+	})
+}
+
+func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	sess := currentAdminSession(r)
+	if sess == nil {
+		writeErr(w, http.StatusUnauthorized, "未登录")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var ownerID string
+	if err := s.db.QueryRowContext(r.Context(), `SELECT user_id FROM work_intents WHERE id = ?`, id).Scan(&ownerID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "意图不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !canManageAllIntents(sess) && ownerID != sess.User.ID {
+		writeErr(w, http.StatusForbidden, "无权删除其他用户的意图")
+		return
+	}
+	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM work_intents WHERE id = ?`, id); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Works ---
+
+func (s *Server) handleListWorks(w http.ResponseWriter, r *http.Request) {
+	if s.workGraph == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []kernel.Work{}})
+		return
+	}
+	q := r.URL.Query()
+	playableOnly := q.Get("playable_only") == "1" || strings.EqualFold(q.Get("playable_only"), "true")
+	works, err := s.workGraph.ListWorks(r.Context(), kernel.ListWorksFilter{
+		Kind:         kernel.WorkKind(strings.TrimSpace(q.Get("kind"))),
+		ParentWorkID: strings.TrimSpace(q.Get("parent_work_id")),
+		Query:        strings.TrimSpace(q.Get("q")),
+		PlayableOnly: playableOnly,
+		Limit:        parseQueryInt(q.Get("limit"), 50),
+		Offset:       parseQueryInt(q.Get("offset"), 0),
+	})
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if works == nil {
+		works = []kernel.Work{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": works})
+}
+
+type workSourceView struct {
+	ID          string            `json:"id"`
+	ItemID      string            `json:"item_id,omitempty"`
+	SourceKind  kernel.SourceKind `json:"source_kind"`
+	ProviderID  string            `json:"provider_id,omitempty"`
+	Label       string            `json:"label"`
+	Resolution  string            `json:"resolution,omitempty"`
+	VideoCodec  string            `json:"video_codec,omitempty"`
+	HDR         bool              `json:"hdr,omitempty"`
+	Priority    int               `json:"priority"`
+	HealthState string            `json:"health_state"`
+	SizeBytes   int64             `json:"size_bytes,omitempty"`
+}
+
+func formatWorkSourceView(src kernel.MediaSource) workSourceView {
+	res := src.TechProfile.Resolution
+	if res == "" && src.TechProfile.Height > 0 {
+		switch {
+		case src.TechProfile.Height >= 2000:
+			res = "2160p"
+		case src.TechProfile.Height >= 1000:
+			res = "1080p"
+		case src.TechProfile.Height >= 700:
+			res = "720p"
+		default:
+			res = "480p"
+		}
+	}
+	hdrStr := strings.ToLower(strings.TrimSpace(src.TechProfile.HDR))
+	isHDR := hdrStr != "" && hdrStr != "sdr" && hdrStr != "none"
+
+	prefix := "本地"
+	switch src.SourceKind {
+	case kernel.SourceKindVirtual:
+		prefix = "云端"
+		if src.ProviderID != "" && src.ProviderID != "virtual" && src.ProviderID != "http" {
+			prefix += " (" + src.ProviderID + ")"
+		}
+	case kernel.SourceKindLive:
+		prefix = "直播"
+	}
+	parts := []string{prefix}
+	if res != "" {
+		if res == "2160p" {
+			parts = append(parts, "4K")
+		} else {
+			parts = append(parts, strings.ToUpper(res))
+		}
+	}
+	if isHDR {
+		parts = append(parts, strings.ToUpper(hdrStr))
+	}
+	if vc := strings.TrimSpace(src.TechProfile.VideoCodec); vc != "" {
+		parts = append(parts, strings.ToUpper(vc))
+	}
+
+	return workSourceView{
+		ID:          src.ID,
+		ItemID:      src.ItemID,
+		SourceKind:  src.SourceKind,
+		ProviderID:  src.ProviderID,
+		Label:       strings.Join(parts, " · "),
+		Resolution:  res,
+		VideoCodec:  src.TechProfile.VideoCodec,
+		HDR:         isHDR,
+		Priority:    src.Priority,
+		HealthState: string(src.HealthState),
+		SizeBytes:   src.TechProfile.SizeBytes,
+	}
+}
+
+func (s *Server) handleGetWork(w http.ResponseWriter, r *http.Request) {
+	if s.workGraph == nil {
+		writeErr(w, http.StatusServiceUnavailable, "WorkGraph 未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	work, err := s.workGraph.GetWork(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "作品不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	sourcesOut := make([]workSourceView, 0, len(work.Sources))
+	for _, src := range work.Sources {
+		sourcesOut = append(sourcesOut, formatWorkSourceView(src))
+	}
+	resp := map[string]any{
+		"work":              work,
+		"sources":           sourcesOut,
+		"projected_item_id": s.findProjectedItemID(r.Context(), work.ID),
+	}
+	if sess := currentAdminSession(r); sess != nil {
+		if st, sErr := s.workGraph.GetUserWorkState(r.Context(), sess.User.ID, work.ID); sErr == nil {
+			resp["user_state"] = st
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// --- Acquisitions ---
+
+func (s *Server) handleListAcquisitions(w http.ResponseWriter, r *http.Request) {
+	if s.reconciler == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []acquisitionTaskView{}})
+		return
+	}
+	intentID := strings.TrimSpace(r.URL.Query().Get("intent_id"))
+	tasksList, err := s.reconciler.ListAcquisitionTasks(r.Context(), intentID)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]acquisitionTaskView, 0, len(tasksList))
+	for _, t := range tasksList {
+		out = append(out, s.hydrateAcquisitionView(r.Context(), t))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) handlePollAcquisition(w http.ResponseWriter, r *http.Request) {
+	if s.reconciler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "内核调谐器未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	task, err := s.reconciler.PollAcquisition(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "入库任务不存在")
+			return
+		}
+		if errors.Is(err, kernel.ErrRateLimited) {
+			writeErr(w, http.StatusTooManyRequests, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"task": s.hydrateAcquisitionView(r.Context(), *task),
+	}
+	if it, iErr := s.reconciler.GetIntent(r.Context(), task.IntentID); iErr == nil {
+		resp["intent"] = s.hydrateIntentView(r.Context(), *it)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// --- Quality Profiles ---
+
+func (s *Server) handleListQualityProfiles(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []qualityProfileView{}})
+		return
+	}
+	profiles, err := kernel.ListQualityProfiles(r.Context(), s.db)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]qualityProfileView, 0, len(profiles))
+	for _, p := range profiles {
+		out = append(out, toQualityProfileView(p))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) handleCreateQualityProfile(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	var req qualityProfileView
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+	saved, err := kernel.UpsertQualityProfile(r.Context(), s.db, fromQualityProfilePayload("", req))
+	if err != nil {
+		if errors.Is(err, kernel.ErrInvalidInput) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"profile": toQualityProfileView(*saved)})
+}
+
+func (s *Server) handleUpdateQualityProfile(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "画质策略 ID 不能为空")
+		return
+	}
+	if _, err := kernel.GetQualityProfile(r.Context(), s.db, id); err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "画质策略不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var req qualityProfileView
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+	saved, err := kernel.UpsertQualityProfile(r.Context(), s.db, fromQualityProfilePayload(id, req))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"profile": toQualityProfileView(*saved)})
+}
+
+func (s *Server) handleDeleteQualityProfile(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := kernel.DeleteQualityProfile(r.Context(), s.db, id); err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "画质策略不存在")
+			return
+		}
+		if errors.Is(err, kernel.ErrInvalidInput) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- M3 Notification Channels ---
+
+func (s *Server) handleListNotificationChannels(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []notify.Channel{}})
+		return
+	}
+	items, err := s.notify.ListChannels(r.Context())
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if items == nil {
+		items = []notify.Channel{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleCreateNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeErr(w, http.StatusServiceUnavailable, "事件通知服务未初始化")
+		return
+	}
+	var req notify.CreateChannelInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+	ch, err := s.notify.CreateChannel(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, notify.ErrInvalidInput) || errors.Is(err, notify.ErrSSRFBlocked) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"channel": ch})
+}
+
+func (s *Server) handleUpdateNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeErr(w, http.StatusServiceUnavailable, "事件通知服务未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req notify.UpdateChannelInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+	ch, err := s.notify.UpdateChannel(r.Context(), id, req)
+	if err != nil {
+		if errors.Is(err, notify.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "通知渠道不存在")
+			return
+		}
+		if errors.Is(err, notify.ErrInvalidInput) || errors.Is(err, notify.ErrSSRFBlocked) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channel": ch})
+}
+
+func (s *Server) handleDeleteNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeErr(w, http.StatusServiceUnavailable, "事件通知服务未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.notify.DeleteChannel(r.Context(), id); err != nil {
+		if errors.Is(err, notify.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "通知渠道不存在")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleTestNotificationChannel(w http.ResponseWriter, r *http.Request) {
+	if s.notify == nil {
+		writeErr(w, http.StatusServiceUnavailable, "事件通知服务未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.notify.TestChannel(r.Context(), id); err != nil {
+		if errors.Is(err, notify.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "通知渠道不存在")
+			return
+		}
+		if errors.Is(err, notify.ErrSSRFBlocked) || errors.Is(err, notify.ErrInvalidInput) {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": "测试通知已发送"})
+}
+
+// --- M3 Progressive Enrichment ---
+
+func (s *Server) handleRunEnrichmentBatch(w http.ResponseWriter, r *http.Request) {
+	if s.enrichment == nil {
+		writeErr(w, http.StatusServiceUnavailable, "渐进富化管线未初始化")
+		return
+	}
+	limit := parseQueryInt(r.URL.Query().Get("limit"), 20)
+	res, err := s.enrichment.EnrichPendingBatch(r.Context(), limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// --- Virtual Mounts ---
+
+func (s *Server) handleListVirtualMounts(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []virtualMountView{}})
+		return
+	}
+	rows, err := s.db.QueryContext(r.Context(), `
+		SELECT id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled,
+		       sync_cursor, COALESCE(last_sync_at, ''), last_status, last_error, mounted_count, created_at, updated_at
+		FROM virtual_mounts
+		ORDER BY created_at DESC
+	`)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer rows.Close()
+
+	out := make([]virtualMountView, 0)
+	for rows.Next() {
+		var m virtualMountView
+		var en int
+		if err := rows.Scan(&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en,
+			&m.SyncCursor, &m.LastSyncAt, &m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			continue
+		}
+		m.LibraryID = m.TargetLibraryID
+		m.Enabled = en != 0
+		out = append(out, m)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) handleCreateVirtualMount(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	var req struct {
+		Name            string `json:"name"`
+		PluginID        string `json:"plugin_id"`
+		RemotePath      string `json:"remote_path"`
+		LibraryID       string `json:"library_id"`
+		TargetLibraryID string `json:"target_library_id"`
+		Enabled         *bool  `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	pluginID := strings.TrimSpace(req.PluginID)
+	remotePath := strings.TrimSpace(req.RemotePath)
+	libID := strings.TrimSpace(req.LibraryID)
+	if libID == "" {
+		libID = strings.TrimSpace(req.TargetLibraryID)
+	}
+	if name == "" || pluginID == "" || remotePath == "" {
+		writeErr(w, http.StatusBadRequest, "name、plugin_id 和 remote_path 为必填项")
+		return
+	}
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+
+	id := "vm_" + crypto.RandomGUID()[:16]
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var libArg any
+	if libID != "" {
+		libArg = libID
+	}
+	_, err := s.db.ExecContext(r.Context(), `
+		INSERT INTO virtual_mounts(
+			id, name, plugin_id, remote_path, target_library_id, enabled,
+			sync_cursor, last_status, last_error, mounted_count, created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
+	`, id, name, pluginID, remotePath, libArg, boolToInt(enabled), now, now)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, virtualMountView{
+		ID:              id,
+		Name:            name,
+		PluginID:        pluginID,
+		RemotePath:      remotePath,
+		LibraryID:       libID,
+		TargetLibraryID: libID,
+		Enabled:         enabled,
+		LastStatus:      "idle",
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	})
+}
+
+func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request) {
+	if s.db == nil {
+		writeErr(w, http.StatusServiceUnavailable, "数据库未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	res, err := s.db.ExecContext(r.Context(), `DELETE FROM virtual_mounts WHERE id = ?`, id)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleSyncVirtualMount(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeErr(w, http.StatusBadRequest, "mount id 不能为空")
+		return
+	}
+	mounted, updated, removed, err := s.syncVirtualMount(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
+			return
+		}
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"mounted": mounted,
+		"updated": updated,
+		"removed": removed,
+	})
+}
+
+func (s *Server) syncVirtualMount(ctx context.Context, mountID string) (mounted, updated, removed int, err error) {
+	if s.strm != nil {
+		res, sErr := s.strm.SyncVirtualMount(ctx, mountID)
+		if sErr != nil {
+			return 0, 0, 0, sErr
+		}
+		if res != nil {
+			return res.Mounted, res.Updated, res.Removed, nil
+		}
+		return 0, 0, 0, nil
+	}
+	return 0, 0, 0, errors.New("虚拟挂载同步器未启用")
+}
+
+// --- Delivery Traces ---
+
+func (s *Server) handleListDeliveryTraces(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	filter := delivery.TraceFilter{
+		WorkID:     strings.TrimSpace(q.Get("work_id")),
+		SourceID:   strings.TrimSpace(q.Get("source_id")),
+		ClientName: strings.TrimSpace(q.Get("client_name")),
+		Decision:   strings.TrimSpace(q.Get("decision")),
+		OnlyErrors: q.Get("only_errors") == "1" || strings.EqualFold(q.Get("only_errors"), "true"),
+		Limit:      parseQueryInt(q.Get("limit"), 50),
+		Offset:     parseQueryInt(q.Get("offset"), 0),
+	}
+
+	var traces []delivery.DeliveryTrace
+	var err error
+	if s.delivery != nil {
+		traces, err = s.delivery.ListTraces(r.Context(), filter)
+	} else if s.db != nil {
+		traces, err = delivery.NewSQLiteTraceStore(s.db).List(r.Context(), filter)
+	}
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if traces == nil {
+		traces = []delivery.DeliveryTrace{}
+	}
+	for i := range traces {
+		if traces[i].FallbackReason != "" {
+			traces[i].FallbackReason = telemetry.RedactSensitive(delivery.RedactText(traces[i].FallbackReason))
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": traces})
+}
+
+// --- M2 Smart Collections ---
+
+func (s *Server) handleListCollections(w http.ResponseWriter, r *http.Request) {
+	if s.collections == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"items": []kernel.SmartCollection{}})
+		return
+	}
+	userID := ""
+	if sess := currentAdminSession(r); sess != nil {
+		userID = sess.User.ID
+	}
+	limit := parseQueryInt(r.URL.Query().Get("limit"), 24)
+	cols, err := s.collections.ListForUser(r.Context(), userID, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if cols == nil {
+		cols = []kernel.SmartCollection{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": cols})
+}
+
+// --- M2 Unified KernelScheduler & RateBudget Status ---
+
+func (s *Server) handleGetSchedulerStatus(w http.ResponseWriter, r *http.Request) {
+	jobs := []kernel.SchedulerJobStatus{}
+	if s.scheduler != nil {
+		if list := s.scheduler.ListJobStatus(); list != nil {
+			for i := range list {
+				if list[i].LastError != "" {
+					list[i].LastError = telemetry.RedactSensitive(delivery.RedactText(list[i].LastError))
+				}
+			}
+			jobs = list
+		}
+	}
+	budgets := []kernel.RateBudgetStatus{}
+	if s.rateBudget != nil {
+		if list := s.rateBudget.ListProviderStatuses(); list != nil {
+			budgets = list
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"jobs":         jobs,
+		"rate_budgets": budgets,
+	})
+}
+
+func (s *Server) handleRunSchedulerJob(w http.ResponseWriter, r *http.Request) {
+	if s.scheduler == nil {
+		writeErr(w, http.StatusServiceUnavailable, "内核调度器未初始化")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if err := s.scheduler.RunNow(r.Context(), id); err != nil {
+		if errors.Is(err, kernel.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, "调度任务不存在")
+			return
+		}
+		if errors.Is(err, kernel.ErrJobRunning) {
+			writeErr(w, http.StatusConflict, "该调度任务正在运行中")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func parseQueryInt(raw string, def int) int {
+	if raw == "" {
+		return def
+	}
+	v, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || v < 0 {
+		return def
+	}
+	return v
+}

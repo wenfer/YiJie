@@ -369,17 +369,17 @@ func (s *Server) handleAdminItems(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var (
-		lid, ityp, title, orig, sortTitle, overview, premiereDate, tmdbID, doubanID, imdbID, genresJSON, studiosJSON, tagsJSON, officialRating, lockedJSON, nfoPath, poster, backdrop, scStat, scErr, cat, uat string
-		year, sea, ep, miss                                                                                                                                                                                      int
-		ticks                                                                                                                                                                                                    int64
-		commRating                                                                                                                                                                                               float64
+		lid, ityp, seriesID, workID, title, orig, sortTitle, overview, premiereDate, tmdbID, doubanID, imdbID, genresJSON, studiosJSON, tagsJSON, officialRating, lockedJSON, nfoPath, poster, backdrop, scStat, scErr, cat, uat string
+		year, sea, ep, miss                                                                                                                                                                                                int
+		ticks                                                                                                                                                                                                              int64
+		commRating                                                                                                                                                                                                         float64
 	)
 	err := s.db.QueryRowContext(r.Context(), `
-		SELECT library_id, type, title, original_title, sort_title, overview, COALESCE(premiere_date,''), COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
+		SELECT library_id, type, COALESCE(series_id,''), COALESCE(work_id,''), title, original_title, sort_title, overview, COALESCE(premiere_date,''), COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
 		       runtime_ticks, tmdb_id, COALESCE(douban_id,''), imdb_id, genres_json, studios_json, tags_json, official_rating, COALESCE(community_rating,0),
 		       locked_fields_json, nfo_path, poster_path, COALESCE(backdrop_path,''), scrape_status, scrape_error, missing, created_at, updated_at
 		FROM media_items WHERE id = ?
-	`, id).Scan(&lid, &ityp, &title, &orig, &sortTitle, &overview, &premiereDate, &year, &sea, &ep, &ticks, &tmdbID, &doubanID, &imdbID, &genresJSON, &studiosJSON, &tagsJSON, &officialRating, &commRating, &lockedJSON, &nfoPath, &poster, &backdrop, &scStat, &scErr, &miss, &cat, &uat)
+	`, id).Scan(&lid, &ityp, &seriesID, &workID, &title, &orig, &sortTitle, &overview, &premiereDate, &year, &sea, &ep, &ticks, &tmdbID, &doubanID, &imdbID, &genresJSON, &studiosJSON, &tagsJSON, &officialRating, &commRating, &lockedJSON, &nfoPath, &poster, &backdrop, &scStat, &scErr, &miss, &cat, &uat)
 	if err != nil {
 		writeErr(w, http.StatusNotFound, "条目不存在")
 		return
@@ -421,19 +421,20 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 
 	sources := []map[string]any{}
 	sRows, err := s.db.QueryContext(r.Context(), `
-		SELECT id, file_path, kind, strm_target, container, video_codec, audio_codec, width, height, size_bytes, probe_status, probe_error, missing
+		SELECT id, file_path, kind, COALESCE(source_kind,'local'), COALESCE(provider_id,''), strm_target, container, video_codec, audio_codec, width, height, size_bytes, priority, COALESCE(health_state,'healthy'), probe_status, probe_error, missing
 		FROM media_sources WHERE item_id = ?
+		ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
 	`, id)
 	if err == nil {
 		for sRows.Next() {
-			var sid, fp, kind, st, cont, vc, ac, ps, pe string
-			var wPx, hPx, sMiss int
+			var sid, fp, kind, sk, prov, st, cont, vc, ac, hs, ps, pe string
+			var wPx, hPx, prio, sMiss int
 			var sz int64
-			if sRows.Scan(&sid, &fp, &kind, &st, &cont, &vc, &ac, &wPx, &hPx, &sz, &ps, &pe, &sMiss) == nil {
+			if sRows.Scan(&sid, &fp, &kind, &sk, &prov, &st, &cont, &vc, &ac, &wPx, &hPx, &sz, &prio, &hs, &ps, &pe, &sMiss) == nil {
 				sources = append(sources, map[string]any{
-					"id": sid, "file_path": fp, "kind": kind, "strm_target": telemetry.RedactURL(st),
+					"id": sid, "file_path": fp, "kind": kind, "source_kind": sk, "provider_id": prov, "strm_target": telemetry.RedactURL(st),
 					"container": cont, "video_codec": vc, "audio_codec": ac, "width": wPx, "height": hPx,
-					"size_bytes": sz, "probe_status": ps, "probe_error": pe, "missing": sMiss != 0,
+					"size_bytes": sz, "priority": prio, "health_state": hs, "probe_status": ps, "probe_error": pe, "missing": sMiss != 0,
 				})
 			}
 		}
@@ -461,8 +462,42 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 		thumbsList, _ = s.thumbs.ListThumbnails(r.Context(), id, "")
 	}
 
-	writeJSON(w, http.StatusOK, map[string]any{
-		"id": id, "library_id": lid, "type": ityp, "title": title, "original_title": orig, "sort_title": sortTitle,
+	userID := ""
+	if sess := currentAdminSession(r); sess != nil {
+		userID = sess.User.ID
+	}
+
+	var seriesTitle string
+	if ityp == "Episode" && seriesID != "" {
+		_ = s.db.QueryRowContext(r.Context(), `SELECT title FROM media_items WHERE id = ?`, seriesID).Scan(&seriesTitle)
+	}
+
+	var userPosTicks int64
+	var userPlayed, userPlayCount int
+	var userLastPlayed string
+	if userID != "" {
+		_ = s.db.QueryRowContext(r.Context(), `
+			SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(last_played_at,'')
+			FROM user_item_data WHERE user_id = ? AND item_id = ?
+		`, userID, id).Scan(&userPosTicks, &userPlayed, &userPlayCount, &userLastPlayed)
+	}
+	userData := map[string]any{
+		"position_ticks": userPosTicks,
+		"position_sec":   float64(userPosTicks) / 10_000_000.0,
+		"played":         userPlayed != 0,
+		"play_count":     userPlayCount,
+		"last_played_at": userLastPlayed,
+	}
+
+	var seasonsOut []map[string]any
+	var resumeEpisode map[string]any
+	if ityp == "Series" {
+		seasonsOut, resumeEpisode = s.loadSeriesSeasonsForDetail(r.Context(), id, userID)
+	}
+
+	resp := map[string]any{
+		"id": id, "library_id": lid, "work_id": workID, "type": ityp, "series_id": seriesID, "series_title": seriesTitle,
+		"title": title, "original_title": orig, "sort_title": sortTitle,
 		"overview": overview, "premiere_date": premiereDate, "year": year, "season_number": sea, "episode_number": ep,
 		"runtime_ticks": ticks, "runtime_minutes": int(ticks / (60 * 10_000_000)),
 		"community_rating": commRating, "official_rating": officialRating,
@@ -473,8 +508,128 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 		"nfo_preview_xml": nfoPreviewXML, "nfo_disk_xml": nfoDiskXML,
 		"has_poster": poster != "", "has_backdrop": backdrop != "",
 		"scrape_status": scStat, "scrape_error": scErr, "missing": miss != 0,
-		"sources": sources, "subtitles": subtitles, "thumbnails": thumbsList, "created_at": cat, "updated_at": uat,
-	})
+		"sources": sources, "subtitles": subtitles, "thumbnails": thumbsList,
+		"user_data": userData, "created_at": cat, "updated_at": uat,
+	}
+	if seasonsOut != nil {
+		resp["seasons"] = seasonsOut
+	}
+	if resumeEpisode != nil {
+		resp["resume_episode"] = resumeEpisode
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) loadSeriesSeasonsForDetail(ctx context.Context, seriesID, userID string) ([]map[string]any, map[string]any) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT m.id, m.title, COALESCE(m.season_number,0), COALESCE(m.episode_number,0),
+		       m.runtime_ticks, m.overview, m.poster_path,
+		       COALESCE(u.position_ticks, 0), COALESCE(u.played, 0), COALESCE(u.last_played_at, '')
+		FROM media_items m
+		LEFT JOIN user_item_data u ON u.item_id = m.id AND u.user_id = ?
+		WHERE m.series_id = ? AND m.type = 'Episode' AND m.missing = 0
+		ORDER BY COALESCE(m.season_number,0) ASC, COALESCE(m.episode_number,0) ASC, m.title ASC
+	`, userID, seriesID)
+	if err != nil {
+		return nil, nil
+	}
+	defer rows.Close()
+
+	type epRow struct {
+		id, title, overview, lastPlayed string
+		season, episode                 int
+		ticks, posTicks                 int64
+		played, hasPoster               bool
+	}
+	var all []epRow
+	seasonOrder := make([]int, 0, 4)
+	bySeason := make(map[int][]map[string]any)
+
+	for rows.Next() {
+		var er epRow
+		var poster string
+		var playedInt int
+		if rows.Scan(&er.id, &er.title, &er.season, &er.episode, &er.ticks, &er.overview, &poster, &er.posTicks, &playedInt, &er.lastPlayed) != nil {
+			continue
+		}
+		er.played = playedInt != 0
+		er.hasPoster = poster != ""
+		all = append(all, er)
+
+		if _, exists := bySeason[er.season]; !exists {
+			seasonOrder = append(seasonOrder, er.season)
+		}
+		bySeason[er.season] = append(bySeason[er.season], map[string]any{
+			"id":              er.id,
+			"title":           er.title,
+			"season_number":   er.season,
+			"episode_number":  er.episode,
+			"runtime_ticks":   er.ticks,
+			"runtime_minutes": int(er.ticks / (60 * 10_000_000)),
+			"overview":        er.overview,
+			"has_poster":      er.hasPoster,
+			"position_ticks":  er.posTicks,
+			"position_sec":    float64(er.posTicks) / 10_000_000.0,
+			"played":          er.played,
+		})
+	}
+	if len(all) == 0 {
+		return []map[string]any{}, nil
+	}
+
+	seasonsOut := make([]map[string]any, 0, len(seasonOrder))
+	for _, sn := range seasonOrder {
+		seasonsOut = append(seasonsOut, map[string]any{
+			"season_number": sn,
+			"episodes":      bySeason[sn],
+		})
+	}
+
+	// Pick resume_episode: (a) most recently played unfinished episode, (b) first unwatched episode after latest played, else (c) first episode.
+	pickIdx := -1
+	bestUnfinishedTS := ""
+	latestPlayedIdx := -1
+	latestPlayedTS := ""
+	for i, er := range all {
+		if er.posTicks > 0 && !er.played && er.lastPlayed >= bestUnfinishedTS {
+			bestUnfinishedTS = er.lastPlayed
+			pickIdx = i
+		}
+		if (er.played || er.posTicks > 0) && er.lastPlayed >= latestPlayedTS {
+			latestPlayedTS = er.lastPlayed
+			latestPlayedIdx = i
+		}
+	}
+	if pickIdx < 0 && latestPlayedIdx >= 0 {
+		for i := latestPlayedIdx + 1; i < len(all); i++ {
+			if !all[i].played {
+				pickIdx = i
+				break
+			}
+		}
+	}
+	if pickIdx < 0 {
+		for i, er := range all {
+			if !er.played {
+				pickIdx = i
+				break
+			}
+		}
+	}
+	if pickIdx < 0 {
+		pickIdx = 0
+	}
+
+	chosen := all[pickIdx]
+	resumeEp := map[string]any{
+		"id":             chosen.id,
+		"title":          chosen.title,
+		"season_number":  chosen.season,
+		"episode_number": chosen.episode,
+		"position_sec":   float64(chosen.posTicks) / 10_000_000.0,
+		"runtime_sec":    float64(chosen.ticks) / 10_000_000.0,
+	}
+	return seasonsOut, resumeEp
 }
 
 func (s *Server) handleReprobeItem(w http.ResponseWriter, r *http.Request) {

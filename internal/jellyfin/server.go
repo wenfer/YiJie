@@ -14,6 +14,8 @@ import (
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
+	"yijie/internal/delivery"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/livetv"
 	"yijie/internal/telemetry"
@@ -65,6 +67,8 @@ type Server struct {
 	events     *telemetry.EventStore
 	logger     *slog.Logger
 	strm      StrmDeliverer
+	delivery  *delivery.Engine
+	workGraph *kernel.WorkGraph
 	transcode TranscodeManager
 	thumbs    ThumbnailProvider
 	deleter   ItemDeleter
@@ -106,6 +110,16 @@ func NewServer(db *sql.DB, cfg *config.Manager, authSvc *auth.Service, events *t
 
 func (s *Server) SetStrmDeliverer(d StrmDeliverer) {
 	s.strm = d
+}
+
+// SetDeliveryEngine injects the Unified Delivery Engine for local, virtual, remote, and live streams.
+func (s *Server) SetDeliveryEngine(eng *delivery.Engine) {
+	s.delivery = eng
+}
+
+// SetWorkGraph injects the canonical WorkGraph so progress and favorite mutations mirror to user_work_state.
+func (s *Server) SetWorkGraph(wg *kernel.WorkGraph) {
+	s.workGraph = wg
 }
 
 func (s *Server) SetTranscodeManager(t TranscodeManager) {

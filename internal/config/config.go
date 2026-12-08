@@ -21,7 +21,7 @@ const (
 
 // Build metadata injected at link time via -ldflags -X.
 var (
-	AppVersion = "0.3.0-rc.1"
+	AppVersion = "0.5.0-dev"
 	GitCommit  = "dev"
 	BuildTime  = "unknown"
 )
@@ -275,8 +275,9 @@ func (m *Manager) LogsDir() string       { return filepath.Join(m.dataDir, "logs
 func (m *Manager) BackupsDir() string    { return filepath.Join(m.dataDir, "backups") }
 func (m *Manager) PluginsDir() string    { return filepath.Join(m.dataDir, "plugins") }
 func (m *Manager) TranscodeDir() string     { return filepath.Join(m.dataDir, "transcode") }
-func (m *Manager) ThumbnailsDir() string    { return filepath.Join(m.dataDir, "thumbnails") }
-func (m *Manager) LibraryCoversDir() string { return filepath.Join(m.dataDir, "library-covers") }
+func (m *Manager) ThumbnailsDir() string     { return filepath.Join(m.dataDir, "thumbnails") }
+func (m *Manager) LibraryCoversDir() string  { return filepath.Join(m.dataDir, "library-covers") }
+func (m *Manager) DiscoverImagesDir() string { return filepath.Join(m.dataDir, "discover-images") }
 
 func (m *Manager) MasterKey() []byte {
 	m.mu.RLock()

@@ -12,7 +12,7 @@ import (
 	"yijie/internal/db"
 	"yijie/internal/library"
 	"yijie/internal/pluginmgr"
-	"yijie/sdk/plugin"
+	"yijie/sdk/pluginv2"
 )
 
 func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
@@ -51,18 +51,18 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 	pmSrc := pluginmgr.NewManager(srcDB.DB, srcCfg, nil, nil)
 	dummyBin := filepath.Join(srcTmp, "dummy-plugin")
 	_ = os.WriteFile(dummyBin, []byte("#!/bin/sh\n"), 0o755)
-	manifest := plugin.Manifest{
+	manifest := pluginv2.Manifest{
 		ID:              "demo-adapter",
 		Name:            "Demo Adapter",
-		Version:         "1.0.0",
-		ContractVersion: "1.0",
+		Version:         "2.0.0",
+		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "dummy-plugin",
-		Capabilities:    []string{"L1.ListDir", "L1.GetPlayURL"},
-		ConfigSchema: []plugin.ConfigField{
+		Capabilities:    []string{pluginv2.CapabilityStorage},
+		ConfigSchema: []pluginv2.ConfigField{
 			{Key: "base_url", Label: "Base URL", Type: "string"},
 			{Key: "cookie", Label: "Cookie", Type: "secret", Required: true},
 		},
-		Permissions: plugin.Permissions{NetworkDomains: []string{"127.0.0.1"}},
+		Permissions: pluginv2.Permissions{NetworkDomains: []string{"127.0.0.1"}},
 	}
 	if _, err := pmSrc.InstallFromBinary(ctx, manifest, dummyBin); err != nil {
 		t.Fatal(err)
@@ -178,5 +178,141 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 	}
 	if dstCfg.Get().TMDBAPIKey != "UNIFIED_TMDB_OK" {
 		t.Fatalf("expected unified refill applied, got %q", dstCfg.Get().TMDBAPIKey)
+	}
+}
+
+func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T) {
+	ctx := context.Background()
+	srcTmp := t.TempDir()
+	srcCfg, err := config.NewManager(filepath.Join(srcTmp, "cfg"), filepath.Join(srcTmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDB, err := db.Open(srcCfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcDB.Close()
+
+	mediaDir := filepath.Join(srcTmp, "cloud_movies")
+	_ = os.MkdirAll(mediaDir, 0o755)
+	libSvc := library.NewService(srcDB.DB, srcCfg, nil)
+	lib, err := libSvc.CreateLibrary(ctx, "云端电影", library.TypeMovie, []string{mediaDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed custom quality profile, virtual mount, and encrypted notification channel.
+	now := "2026-12-08T00:00:00Z"
+	if _, err := srcDB.ExecContext(ctx, `
+		INSERT INTO quality_profiles(id, name, description, rules_json, is_default, created_at, updated_at)
+		VALUES('anime_4k', 'Anime 4K HDR', 'Prefer 2160p HDR HEVC', '{"preferred_resolutions":["2160p"],"min_confidence":0.85,"min_score":60}', 0, ?, ?)
+	`, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srcDB.ExecContext(ctx, `
+		INSERT INTO virtual_mounts(id, name, plugin_id, remote_path, target_library_id, enabled, sync_cursor, last_status, last_error, mounted_count, created_at, updated_at)
+		VALUES('vm-1', '115电影挂载', 'example-v2', '/movies', ?, 1, 'cur-1', 'completed', '', 42, ?, ?)
+	`, lib.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	secretEndpointPlain := "https://hooks.example.com/services/SUPER_SECRET_WEBHOOK_TOKEN"
+	secretSignPlain := "SUPER_SECRET_HMAC_KEY_999"
+	endpointEnc := "ENC_ENDPOINT_CIPHERTEXT_DO_NOT_EXPORT"
+	secretEnc := "ENC_SECRET_CIPHERTEXT_DO_NOT_EXPORT"
+	if _, err := srcDB.ExecContext(ctx, `
+		INSERT INTO notification_channels(id, name, kind, endpoint_enc, secret_enc, events_json, enabled, last_error, created_at, updated_at)
+		VALUES('nc-1', '家庭播报群', 'webhook', ?, ?, '["intent.fulfilled","intent.awaiting_confirm"]', 1, '', ?, ?)
+	`, endpointEnc, secretEnc, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	svcSrc := NewService(srcDB.DB, srcCfg, nil, nil)
+	bundle, err := svcSrc.Export(ctx)
+	if err != nil {
+		t.Fatalf("v2 Export failed: %v", err)
+	}
+	if bundle.SchemaVersion != "2.0" {
+		t.Fatalf("expected schema_version 2.0, got %q", bundle.SchemaVersion)
+	}
+	if len(bundle.QualityProfiles) < 4 || len(bundle.VirtualMounts) != 1 || len(bundle.NotificationChannels) != 1 {
+		t.Fatalf("unexpected v2 bundle sections: profiles=%d mounts=%d channels=%d",
+			len(bundle.QualityProfiles), len(bundle.VirtualMounts), len(bundle.NotificationChannels))
+	}
+	if !bundle.NotificationChannels[0].RequiresSecretReentry {
+		t.Fatalf("expected RequiresSecretReentry=true on exported notification channel")
+	}
+
+	rawJSON, _ := json.Marshal(bundle)
+	rawStr := string(rawJSON)
+	for _, forbidden := range []string{secretEndpointPlain, secretSignPlain, endpointEnc, secretEnc} {
+		if strings.Contains(rawStr, forbidden) {
+			t.Fatalf("v2 export leaked sensitive notification material %q", forbidden)
+		}
+	}
+
+	// Import v2.0 bundle into a clean destination instance.
+	dstTmp := t.TempDir()
+	dstCfg, _ := config.NewManager(filepath.Join(dstTmp, "cfg"), filepath.Join(dstTmp, "data"))
+	dstDB, _ := db.Open(dstCfg.DBPath())
+	defer dstDB.Close()
+
+	svcDst := NewService(dstDB.DB, dstCfg, nil, nil)
+	rep, err := svcDst.Import(ctx, *bundle, ImportOptions{ValidateDirs: true})
+	if err != nil || !rep.Applied {
+		t.Fatalf("v2 Import failed: rep=%+v err=%v", rep, err)
+	}
+	if rep.QualityProfilesApplied < 4 || rep.VirtualMountsApplied != 1 {
+		t.Fatalf("expected quality profiles & virtual mount restored, got %+v", rep)
+	}
+	if len(rep.Preflight.Warnings) == 0 || !strings.Contains(strings.Join(rep.Preflight.Warnings, "\n"), "家庭播报群") {
+		t.Fatalf("expected warning instructing re-entry for notification channel, got %+v", rep.Preflight.Warnings)
+	}
+
+	// Verify restored custom quality profile and virtual mount mapped to destination library_id.
+	var qpName string
+	if err := dstDB.QueryRowContext(ctx, `SELECT name FROM quality_profiles WHERE id = 'anime_4k'`).Scan(&qpName); err != nil || qpName != "Anime 4K HDR" {
+		t.Fatalf("restored custom quality profile mismatch: name=%q err=%v", qpName, err)
+	}
+	var vmLibID, vmRemote string
+	if err := dstDB.QueryRowContext(ctx, `SELECT target_library_id, remote_path FROM virtual_mounts WHERE plugin_id = 'example-v2'`).Scan(&vmLibID, &vmRemote); err != nil || vmLibID == "" || vmRemote != "/movies" {
+		t.Fatalf("restored virtual mount mismatch: lib=%q remote=%q err=%v", vmLibID, vmRemote, err)
+	}
+	// Notification channels are NOT auto-inserted without secrets (zero-trust).
+	var ncCount int
+	_ = dstDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM notification_channels`).Scan(&ncCount)
+	if ncCount != 0 {
+		t.Fatalf("expected 0 broken notification_channels rows inserted without credentials, got %d", ncCount)
+	}
+
+	// Backward compatibility: importing a valid legacy schema_version "1.0" bundle MUST still succeed!
+	v1Bundle := ConfigBundle{
+		Schema:        BundleSchemaName,
+		SchemaVersion: LegacySchemaVersion1_0,
+		AppName:       config.AppName,
+		AppVersion:    "0.3.0",
+		ExportedAtUTC: now,
+		Settings: ExportSettings{
+			ServerName: "legacy-v1-box",
+			Language:   "zh-CN",
+		},
+		Libraries:          []ExportLibrary{},
+		WatchDirs:          []ExportWatchDir{},
+		StrmTasks:          []ExportStrmTask{},
+		Plugins:            []ExportPlugin{},
+		PendingCredentials: []CredentialPrompt{},
+	}
+	v1Sum, err := computeBundleChecksum(v1Bundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v1Bundle.ChecksumSHA256 = v1Sum
+
+	v1Rep, err := svcDst.Import(ctx, v1Bundle, ImportOptions{ValidateDirs: false})
+	if err != nil || !v1Rep.Applied {
+		t.Fatalf("expected legacy v1.0 bundle import to succeed, got rep=%+v err=%v", v1Rep, err)
+	}
+	if dstCfg.Get().ServerName != "legacy-v1-box" {
+		t.Fatalf("expected legacy v1.0 settings applied, got %q", dstCfg.Get().ServerName)
 	}
 }

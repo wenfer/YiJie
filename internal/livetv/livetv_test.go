@@ -11,6 +11,7 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/delivery"
 )
 
 func TestParseM3UAndTXTPlaylists(t *testing.T) {
@@ -165,5 +166,74 @@ func TestLiveTVSSRFProtection(t *testing.T) {
 		EPGURL:     "http://100.64.0.5/epg.xml",
 	}); err == nil {
 		t.Fatalf("expected SSRF EPG URL to be rejected")
+	}
+}
+
+func TestLiveTVStreamChannelUsesUnifiedDeliveryEngine(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfgMgr.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	streamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "LiveTestUA/2.0" {
+			http.Error(w, "unexpected UA", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:5.0,\nchunk1.ts\n"))
+	}))
+	defer streamSrv.Close()
+
+	eng := delivery.NewEngine(delivery.Options{
+		DB: database.DB,
+		GuardOpts: delivery.GuardOptions{
+			AllowedLANHosts: func() []string { return cfgMgr.Get().AllowedLANHosts },
+		},
+	})
+	svc := NewService(database.DB, cfgMgr, nil)
+	svc.SetDeliveryEngine(eng)
+
+	src, _, err := svc.CreateSource(ctx, SourceInput{
+		Name:       "ProxyLive",
+		SourceType: "inline",
+		Content:    "#EXTM3U\n#EXTINF:-1,TestCh\n" + streamSrv.URL + "/live/index.m3u8\n",
+		UserAgent:  "LiveTestUA/2.0",
+		ProxyMode:  "proxy",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels, _, err := svc.ListChannels(ctx, ChannelFilter{SourceID: src.ID})
+	if err != nil || len(channels) != 1 {
+		t.Fatalf("expected 1 channel, got len=%d err=%v", len(channels), err)
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/live/stream", nil)
+	if err := svc.StreamChannel(ctx, rec, req, channels[0].ID); err != nil {
+		t.Fatalf("StreamChannel proxy failed: %v", err)
+	}
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), streamSrv.URL+"/live/chunk1.ts") {
+		t.Fatalf("expected rewritten M3U8 via delivery engine, got code=%d body=%q", rec.Code, rec.Body.String())
+	}
+
+	traces, err := eng.ListTraces(ctx, delivery.TraceFilter{WorkID: channels[0].ID})
+	if err != nil || len(traces) != 1 || traces[0].Decision != delivery.DecisionProxy {
+		t.Fatalf("expected 1 proxy delivery trace for channel, got traces=%+v err=%v", traces, err)
 	}
 }

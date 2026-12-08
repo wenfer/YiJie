@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,7 +13,6 @@ import (
 	"os"
 	"os/signal"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,9 +22,13 @@ import (
 	"yijie/internal/config"
 	"yijie/internal/contract"
 	"yijie/internal/db"
+	"yijie/internal/delivery"
+	"yijie/internal/discover"
 	"yijie/internal/jellyfin"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/livetv"
+	"yijie/internal/notify"
 	"yijie/internal/organize"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/probe"
@@ -122,9 +126,76 @@ func main() {
 	libSvc := library.NewService(database.DB, cfgMgr, events)
 	orgSvc := organize.NewService(database.DB, cfgMgr, libSvc, events)
 	scrSvc := scraper.NewService(database.DB, cfgMgr, events, nil)
+	discoverSvc := discover.NewService(database.DB, cfgMgr, scrSvc)
 	pm := pluginmgr.NewManager(database.DB, cfgMgr, events, slog)
+
+	eventBus := kernel.NewEventBus()
+	defer eventBus.Close()
+	rateBudget := kernel.NewRateBudget(kernel.DefaultProviderBudgetConfig())
+	workGraph := kernel.NewWorkGraph(database.DB, eventBus)
+	collectionsSvc := kernel.NewSmartCollections(database.DB)
+	scheduler := kernel.NewKernelScheduler(eventBus)
+
+	libSvc.SetWorkGraph(workGraph)
+	libSvc.SetEventBus(eventBus)
+	orgSvc.SetWorkGraph(workGraph)
+	orgSvc.SetEventBus(eventBus)
+	discoverSvc.SetWorkGraph(workGraph)
+	discoverSvc.SetExternalCatalog(pluginmgr.NewCatalogProviderAdapter(pm))
+	deliveryEng := delivery.NewEngine(delivery.Options{
+		DB:       database.DB,
+		Resolver: pluginmgr.NewStreamResolverAdapter(pm),
+		GuardOpts: delivery.GuardOptions{
+			AllowedLANHosts: func() []string { return cfgMgr.Get().AllowedLANHosts },
+			ProxyURL:        func() string { return cfgMgr.Get().ScrapeProxyURL },
+		},
+		ResolveTimeout: func() time.Duration {
+			sec := cfgMgr.Get().PluginTimeoutSec
+			if sec <= 0 {
+				sec = 10
+			}
+			return time.Duration(sec) * time.Second
+		},
+		MaxLinkTTL: func() time.Duration {
+			sec := cfgMgr.Get().DirectLinkMaxTTLSec
+			if sec <= 0 {
+				sec = 3600
+			}
+			return time.Duration(sec) * time.Second
+		},
+		OnTrace: func(_ context.Context, tr delivery.DeliveryTrace) {
+			eventBus.Publish(kernel.TopicDeliveryTraced, kernel.DeliveryTracedEvent{
+				TraceID:        tr.ID,
+				WorkID:         tr.WorkID,
+				SourceID:       tr.SourceID,
+				ClientName:     tr.ClientName,
+				Decision:       tr.Decision,
+				FallbackReason: tr.FallbackReason,
+				UpstreamStatus: tr.UpstreamStatus,
+				LatencyMs:      tr.LatencyMs,
+			})
+		},
+	})
+	reconciler := kernel.NewReconciler(database.DB, workGraph, eventBus, kernel.ReconcilerConfig{
+		Resolver: pluginmgr.NewCandidateResolverAdapter(pm),
+		Transfer: pluginmgr.NewTransferSubmitterAdapter(pm),
+		Budget:   rateBudget,
+	})
+	notifySvc := notify.NewService(database.DB, cfgMgr, deliveryEng.Guard(), eventBus)
+	enrichmentSvc := kernel.NewEnrichmentPipeline(
+		database.DB,
+		workGraph,
+		eventBus,
+		rateBudget,
+		&scraperMetadataEnricher{db: database.DB, scr: scrSvc},
+		&localSourceProber{cfgMgr: cfgMgr},
+	)
+
 	strmSvc := strm.NewService(database.DB, cfgMgr, pm, libSvc, events)
+	strmSvc.SetDeliveryEngine(deliveryEng)
+	strmSvc.SetWorkGraph(workGraph)
 	liveTVSvc := livetv.NewService(database.DB, cfgMgr, events)
+	liveTVSvc.SetDeliveryEngine(deliveryEng)
 	transcodeMgr := transcode.NewManager(database.DB, cfgMgr, events, slog)
 	defer transcodeMgr.ShutdownAll()
 	thumbSvc := thumbs.NewService(database.DB, cfgMgr, transcodeMgr, events)
@@ -134,28 +205,40 @@ func main() {
 
 	jfSrv := jellyfin.NewServer(database.DB, cfgMgr, authSvc, events, slog)
 	jfSrv.SetStrmDeliverer(strmSvc)
+	jfSrv.SetDeliveryEngine(deliveryEng)
+	jfSrv.SetWorkGraph(workGraph)
 	jfSrv.SetLiveTVService(liveTVSvc)
 	jfSrv.SetTranscodeManager(transcodeMgr)
 	jfSrv.SetThumbnailService(thumbSvc)
 	jfSrv.SetLibraryService(libSvc)
 
 	admSrv := adminapi.NewServer(adminapi.Deps{
-		DB:        database.DB,
-		Cfg:       cfgMgr,
-		Auth:      authSvc,
-		Lib:       libSvc,
-		Org:       orgSvc,
-		Scr:       scrSvc,
-		Plugins:   pm,
-		Strm:      strmSvc,
-		LiveTV:    liveTVSvc,
-		Transcode: transcodeMgr,
-		Thumbs:    thumbSvc,
-		CfgPkg:    cfgPkgSvc,
-		Tasks:     taskMgr,
-		Events:    events,
-		Logger:   logger,
-		Contract: runner,
+		DB:         database.DB,
+		Cfg:        cfgMgr,
+		Auth:       authSvc,
+		Lib:        libSvc,
+		Org:        orgSvc,
+		Scr:        scrSvc,
+		Discover:   discoverSvc,
+		Plugins:    pm,
+		Strm:       strmSvc,
+		LiveTV:     liveTVSvc,
+		WorkGraph:   workGraph,
+		Reconciler:  reconciler,
+		Delivery:    deliveryEng,
+		EventBus:    eventBus,
+		RateBudget:  rateBudget,
+		Scheduler:   scheduler,
+		Collections: collectionsSvc,
+		Notify:      notifySvc,
+		Enrichment:  enrichmentSvc,
+		Transcode:   transcodeMgr,
+		Thumbs:     thumbSvc,
+		CfgPkg:     cfgPkgSvc,
+		Tasks:      taskMgr,
+		Events:     events,
+		Logger:     logger,
+		Contract:   runner,
 		OnLibraryChanged: func(libID string, items []string) {
 			jfSrv.NotifyLibraryChanged(libID, items...)
 		},
@@ -187,38 +270,133 @@ func main() {
 		slog.Warn("udp discovery failed to bind", "port", cfg.UDPPort, "err", err.Error())
 	}
 
-	// Start enabled plugins and watch-dir poll loop.
+	// Start enabled plugins and event-driven kernel listeners.
 	pm.StartEnabledPlugins(ctx)
 	defer pm.ShutdownAll()
 
-	// Clear abandoned playback sessions left from an unclean shutdown, then maintain watch/strm/session lifecycle cleanly.
+	stopReconcilerListener := reconciler.StartEventListener(ctx)
+	defer stopReconcilerListener()
+
+	stopNotifyListener := notifySvc.StartEventListener(ctx)
+	defer stopNotifyListener()
+
+	stopEnrichListener := enrichmentSvc.StartEventListener(ctx)
+	defer stopEnrichListener()
+
+	sourceMountedCh, unsubSourceMounted := eventBus.Subscribe(kernel.TopicSourceMounted, 64)
+	defer unsubSourceMounted()
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case evt, ok := <-sourceMountedCh:
+				if !ok {
+					return
+				}
+				if p, ok := evt.Payload.(kernel.SourceMountedEvent); ok && p.LibraryID != "" {
+					if p.ItemID != "" {
+						jfSrv.NotifyLibraryChanged(p.LibraryID, p.ItemID)
+					} else {
+						jfSrv.NotifyLibraryChanged(p.LibraryID)
+					}
+				}
+			}
+		}
+	}()
+
+	// Clear abandoned playback sessions left from an unclean shutdown, then run all background work through KernelScheduler.
 	jfSrv.ReapStalePlaybackSessions(context.Background(), jellyfin.DefaultPlaybackSessionIdleTimeout)
 
-	// Independent non-blocking periodic schedulers (each guarded against overlapping runs).
-	startPeriodicLoop(ctx, 10*time.Second, func() {
-		_, _ = orgSvc.PollOnce(ctx)
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "organize_poll",
+		Name:     "本地目录监控与整理",
+		Interval: 10 * time.Second,
+		Run: func(jobCtx context.Context) error {
+			_, err := orgSvc.PollOnce(jobCtx)
+			return err
+		},
 	})
-	startPeriodicLoop(ctx, 15*time.Second, func() {
-		_ = strmSvc.RunScheduledTasks(ctx, time.Now().UTC())
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "strm_and_virtual_mounts",
+		Name:     "虚拟挂载与云端目录同步",
+		Interval: 15 * time.Second,
+		Run: func(jobCtx context.Context) error {
+			now := time.Now().UTC()
+			_ = strmSvc.RunScheduledTasks(jobCtx, now)
+			return strmSvc.SyncDueVirtualMounts(jobCtx, now)
+		},
 	})
-	startPeriodicLoop(ctx, 60*time.Second, func() {
-		libSvc.RunScheduledScans(ctx, time.Now().UTC(), func(libID string, sum *library.ScanSummary) {
-			if sum == nil {
-				return
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:            "reconciler_subscriptions",
+		Name:          "意图调谐与剧集追更补齐",
+		Interval:      60 * time.Second,
+		TriggerTopics: []kernel.EventTopic{kernel.TopicIntentChanged, kernel.TopicSourceMounted},
+		Run: func(jobCtx context.Context) error {
+			_, err1 := reconciler.ReconcileDueSubscriptions(jobCtx)
+			_, err2 := reconciler.PollActiveAcquisitions(jobCtx)
+			if err1 != nil {
+				return err1
 			}
-			if len(sum.NewItemIDs) > 0 {
-				admSrv.TriggerAutoScrape(sum.NewItemIDs)
-			}
-			jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
-		})
+			return err2
+		},
 	})
-	startPeriodicLoop(ctx, 30*time.Second, func() {
-		transcodeMgr.PruneIdle(10 * time.Minute)
-		jfSrv.ReapStalePlaybackSessions(ctx, jellyfin.DefaultPlaybackSessionIdleTimeout)
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "library_scheduled_scans",
+		Name:     "媒体库定时扫描",
+		Interval: 60 * time.Second,
+		Run: func(jobCtx context.Context) error {
+			libSvc.RunScheduledScans(jobCtx, time.Now().UTC(), func(libID string, sum *library.ScanSummary) {
+				if sum == nil {
+					return
+				}
+				if len(sum.NewItemIDs) > 0 {
+					admSrv.TriggerAutoScrape(sum.NewItemIDs)
+				}
+				jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
+			})
+			return nil
+		},
 	})
-	startPeriodicLoop(ctx, 60*time.Second, func() {
-		_ = liveTVSvc.RunScheduledSyncs(ctx, time.Now().UTC())
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "playback_session_reap",
+		Name:     "播放会话与转码回收",
+		Interval: 30 * time.Second,
+		Run: func(jobCtx context.Context) error {
+			transcodeMgr.PruneIdle(10 * time.Minute)
+			jfSrv.ReapStalePlaybackSessions(jobCtx, jellyfin.DefaultPlaybackSessionIdleTimeout)
+			return nil
+		},
 	})
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "livetv_sync",
+		Name:     "直播源定时同步",
+		Interval: 60 * time.Second,
+		Run: func(jobCtx context.Context) error {
+			_ = liveTVSvc.RunScheduledSyncs(jobCtx, time.Now().UTC())
+			return nil
+		},
+	})
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "discover_cache_prune",
+		Name:     "发现推荐缓存清理",
+		Interval: 30 * time.Minute,
+		Run: func(jobCtx context.Context) error {
+			discoverSvc.PruneExpiredCache(jobCtx)
+			return nil
+		},
+	})
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "lazy_enrichment",
+		Name:     "作品元数据与技术探测渐进富化",
+		Interval: 5 * time.Minute,
+		Run: func(jobCtx context.Context) error {
+			_, err := enrichmentSvc.EnrichPendingBatch(jobCtx, 20)
+			return err
+		},
+	})
+	scheduler.Start(ctx)
+	defer scheduler.Stop()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
@@ -242,25 +420,83 @@ func main() {
 	_ = httpSrv.Shutdown(shutCtx)
 }
 
-func startPeriodicLoop(ctx context.Context, interval time.Duration, fn func()) {
-	go func() {
-		var running atomic.Bool
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				if running.CompareAndSwap(false, true) {
-					go func() {
-						defer running.Store(false)
-						fn()
-					}()
-				}
-			}
-		}
-	}()
+type scraperMetadataEnricher struct {
+	db  *sql.DB
+	scr *scraper.Service
+}
+
+func (e *scraperMetadataEnricher) EnrichWork(ctx context.Context, work kernel.Work) (*kernel.MetadataPatch, error) {
+	if e == nil || e.db == nil || e.scr == nil || e.scr.IsAutoScrapeStopped() {
+		return nil, nil
+	}
+	var itemID string
+	if err := e.db.QueryRowContext(ctx, `SELECT id FROM media_items WHERE work_id = ? AND missing = 0 LIMIT 1`, work.ID).Scan(&itemID); err != nil || itemID == "" {
+		return nil, nil
+	}
+	if err := e.scr.ScrapeItem(ctx, itemID, work.CanonicalKeys.TMDB, false, false); err != nil {
+		// Scraper may be unconfigured (no TMDB key / cookie); degrade gracefully without failing enrichment.
+		return nil, nil
+	}
+	var title, origTitle, tmdbID, imdbID, doubanID, overview, poster, backdrop string
+	var year int
+	var rating float64
+	if err := e.db.QueryRowContext(ctx, `
+		SELECT title, original_title, COALESCE(year, 0), tmdb_id, imdb_id, COALESCE(douban_id, ''),
+		       overview, poster_path, COALESCE(backdrop_path, ''), COALESCE(community_rating, 0)
+		FROM media_items WHERE id = ?
+	`, itemID).Scan(&title, &origTitle, &year, &tmdbID, &imdbID, &doubanID, &overview, &poster, &backdrop, &rating); err != nil {
+		return nil, nil
+	}
+	meta := map[string]any{}
+	if overview != "" {
+		meta["overview"] = overview
+	}
+	if poster != "" {
+		meta["poster_path"] = poster
+	}
+	if backdrop != "" {
+		meta["backdrop_path"] = backdrop
+	}
+	if rating > 0 {
+		meta["community_rating"] = rating
+	}
+	return &kernel.MetadataPatch{
+		Title:         title,
+		OriginalTitle: origTitle,
+		Year:          year,
+		CanonicalKeys: kernel.CanonicalKeys{
+			TMDB:   tmdbID,
+			IMDB:   imdbID,
+			Douban: doubanID,
+		},
+		Metadata: meta,
+	}, nil
+}
+
+type localSourceProber struct {
+	cfgMgr *config.Manager
+}
+
+func (p *localSourceProber) ProbeSource(ctx context.Context, src kernel.MediaSource) (*kernel.TechProfile, error) {
+	if p == nil || p.cfgMgr == nil || src.SourceKind != kernel.SourceKindLocal || strings.TrimSpace(src.FilePath) == "" {
+		return nil, nil
+	}
+	if _, err := os.Stat(src.FilePath); err != nil {
+		return nil, nil
+	}
+	info, err := probe.ProbeMedia(ctx, p.cfgMgr.Get().FFprobePath, src.FilePath)
+	if err != nil || info == nil {
+		return nil, nil
+	}
+	return &kernel.TechProfile{
+		Container:    info.Container,
+		VideoCodec:   info.VideoCodec,
+		AudioCodec:   info.AudioCodec,
+		Width:        info.Width,
+		Height:       info.Height,
+		Bitrate:      info.Bitrate,
+		RuntimeTicks: info.RuntimeTicks,
+	}, nil
 }
 
 func envOrDefault(k, def string) string {

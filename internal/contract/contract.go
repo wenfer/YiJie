@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 	"yijie/internal/config"
 	"yijie/internal/db"
 	"yijie/internal/jellyfin"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/telemetry"
 )
@@ -114,6 +116,35 @@ func (r *Runner) Execute(ctx context.Context) (*Report, error) {
 	_ = d.QueryRow(`SELECT id FROM media_items WHERE type='Series' LIMIT 1`).Scan(&seriesID)
 	_ = d.QueryRow(`SELECT id FROM media_items WHERE type='Episode' ORDER BY episode_number ASC LIMIT 1`).Scan(&ep1ID)
 
+	// Attach a canonical Work + secondary virtual source (lower priority than local so default stream/subtitles keep using local)
+	// to verify multi-source PlaybackInfo version switching and smart BoxSet collections.
+	workGraph := kernel.NewWorkGraph(d.DB, nil)
+	jf.SetWorkGraph(workGraph)
+	if w, wErr := workGraph.UpsertWork(ctx, kernel.UpsertWorkInput{
+		Kind:          kernel.WorkKindMovie,
+		Title:         "FixtureMovie",
+		Year:          2024,
+		CanonicalKeys: kernel.CanonicalKeys{TMDB: "999001"},
+	}); wErr == nil {
+		_, _ = d.ExecContext(ctx, `UPDATE media_items SET work_id = ? WHERE id = ?`, w.ID, movieID)
+		_, _ = d.ExecContext(ctx, `UPDATE media_sources SET work_id = ?, priority = 200 WHERE item_id = ?`, w.ID, movieID)
+		_, _ = workGraph.MountSource(ctx, kernel.MountSourceInput{
+			WorkID:     w.ID,
+			LibraryID:  libM.ID,
+			ProviderID: "contract-cloud",
+			SourceKind: kernel.SourceKindVirtual,
+			RemoteRef:  "fixture-movie-1080p.mkv",
+			Priority:   50,
+			TechProfile: kernel.TechProfile{
+				Container:  "mkv",
+				Resolution: "1080p",
+				VideoCodec: "hevc",
+				Width:      1920,
+				Height:     1080,
+			},
+		})
+	}
+
 	ts := httptest.NewServer(jf)
 	defer ts.Close()
 
@@ -201,7 +232,9 @@ func (r *Runner) Execute(ctx context.Context) (*Report, error) {
 	check(TierP0, "Token MediaBrowser Authorization header", resp != nil && resp.StatusCode == 200, "")
 
 	// P0: Views (new + legacy)
-	resp, _ = doReq("GET", "/UserViews", tok, nil, nil)
+	resp, b = doReq("GET", "/UserViews", tok, nil, nil)
+	var viewsRes jellyfin.QueryResult
+	_ = json.Unmarshal(b, &viewsRes)
 	check(TierP0, "GET /UserViews", resp != nil && resp.StatusCode == 200, "")
 	resp, _ = doReq("GET", "/Users/"+authRes.User.Id+"/Views", tok, nil, nil)
 	check(TierP0, "GET /Users/{id}/Views (legacy)", resp != nil && resp.StatusCode == 200, "")
@@ -293,6 +326,51 @@ func (r *Runner) Execute(ctx context.Context) (*Report, error) {
 	check(TierP1, "GET /Search/Hints", resp != nil && resp.StatusCode == 200, "")
 	resp, _ = doReq("GET", "/Items/"+movieID+"/Download", tok, nil, nil)
 	check(TierP1, "GET /Items/{id}/Download", resp != nil && resp.StatusCode == 200, "")
+
+	// P1: M2 Multi-source PlaybackInfo version presentation
+	multiOK := len(pbInfo.MediaSources) >= 2 &&
+		pbInfo.MediaSources[0].Id != pbInfo.MediaSources[1].Id &&
+		strings.Contains(pbInfo.MediaSources[0].Name, "[本地]") &&
+		strings.Contains(pbInfo.MediaSources[1].Name, "[云端]")
+	check(TierP1, "POST /Items/{id}/PlaybackInfo (multi-source versions)", multiOK, "")
+
+	// P1: M2 Smart Collections (BoxSet) view, listing, detail & child retrieval
+	var boxsetsViewID string
+	for _, v := range viewsRes.Items {
+		if v.CollectionType == "boxsets" {
+			boxsetsViewID = v.Id
+			break
+		}
+	}
+	check(TierP1, "GET /UserViews includes BoxSet smart collections", boxsetsViewID != "", "")
+	boxListOK := false
+	boxDetailAndChildrenOK := false
+	if boxsetsViewID != "" {
+		resp, b = doReq("GET", "/Items?ParentId="+boxsetsViewID, tok, nil, nil)
+		var boxRes jellyfin.QueryResult
+		if resp != nil && resp.StatusCode == 200 && json.Unmarshal(b, &boxRes) == nil && len(boxRes.Items) > 0 {
+			hasFav := false
+			hasRecent := false
+			for _, bs := range boxRes.Items {
+				if bs.Type == "BoxSet" && bs.Name == "我的收藏" {
+					hasFav = true
+				}
+				if bs.Type == "BoxSet" && bs.Name == "最近入库" {
+					hasRecent = true
+				}
+			}
+			boxListOK = hasFav && hasRecent
+			firstID := boxRes.Items[0].Id
+			rDet, bDet := doReq("GET", "/Items/"+firstID, tok, nil, nil)
+			var bsDet jellyfin.BaseItemDto
+			rCh, bCh := doReq("GET", "/Items?ParentId="+firstID, tok, nil, nil)
+			var bsCh jellyfin.QueryResult
+			boxDetailAndChildrenOK = rDet != nil && rDet.StatusCode == 200 && json.Unmarshal(bDet, &bsDet) == nil && bsDet.Type == "BoxSet" &&
+				rCh != nil && rCh.StatusCode == 200 && json.Unmarshal(bCh, &bsCh) == nil && len(bsCh.Items) > 0
+		}
+	}
+	check(TierP1, "GET /Items?ParentId={boxsets} (smart BoxSet listing)", boxListOK, "")
+	check(TierP1, "GET /Items/{boxsetId} & child items", boxDetailAndChildrenOK, "")
 
 	// P2 checks
 	resp, _ = doReq("GET", "/Items/Filters", tok, nil, nil)

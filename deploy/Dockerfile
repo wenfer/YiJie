@@ -1,4 +1,4 @@
-# Multi-stage Dockerfile for yijie (native linux/amd64 & linux/arm64 builds, Linux-only per DEC-20)
+# Multi-stage Dockerfile for yijie (native linux/amd64 & linux/arm64 builds, Linux-only)
 FROM node:24-alpine AS web-builder
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json* ./
@@ -12,13 +12,11 @@ COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
 COPY --from=web-builder /src/web/dist ./web/dist
-ARG APP_VERSION=0.3.0-rc.1
+ARG APP_VERSION=0.5.0-dev
 ARG GIT_COMMIT=dev
 ARG BUILD_TIME=unknown
 RUN LDFLAGS="-s -w -X yijie/internal/config.AppVersion=${APP_VERSION} -X yijie/internal/config.GitCommit=${GIT_COMMIT} -X yijie/internal/config.BuildTime=${BUILD_TIME}" && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/yijie ./cmd/yijie && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/openlist-plugin ./cmd/openlist-plugin && \
-    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/pan115-plugin ./cmd/pan115-plugin
+    CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/yijie ./cmd/yijie
 
 FROM debian:trixie-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl fontconfig fonts-noto-cjk wget && \
@@ -38,8 +36,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 COPY --from=go-builder /out/yijie /usr/local/bin/yijie
-COPY --from=go-builder /out/openlist-plugin /usr/local/share/yijie/openlist-plugin
-COPY --from=go-builder /out/pan115-plugin /usr/local/share/yijie/pan115-plugin
 COPY deploy/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
 RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh && \

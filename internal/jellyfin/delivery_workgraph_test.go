@@ -1,0 +1,234 @@
+package jellyfin
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"yijie/internal/auth"
+	"yijie/internal/config"
+	"yijie/internal/db"
+	"yijie/internal/delivery"
+	"yijie/internal/kernel"
+	"yijie/internal/library"
+	"yijie/internal/telemetry"
+)
+
+type stubStreamResolver func(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error)
+
+func (f stubStreamResolver) ResolveStream(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error) {
+	return f(ctx, req)
+}
+
+func TestJellyfinDeliveryEngineAndWorkGraphMirroring(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	bus := kernel.NewEventBus()
+	wg := kernel.NewWorkGraph(d.DB, bus)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("VIRTUAL_CLOUD_STREAM_OK"))
+	}))
+	defer upstream.Close()
+
+	delEng := delivery.NewEngine(delivery.Options{
+		DB: d.DB,
+		GuardOpts: delivery.GuardOptions{
+			AllowedLANHosts: func() []string { return cfg.Get().AllowedLANHosts },
+		},
+		Resolver: stubStreamResolver(func(_ context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error) {
+			return &delivery.ResolvedStream{
+				URL:       upstream.URL + "/" + req.RemoteRef,
+				Mode:      delivery.ModeProxy,
+				ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+			}, nil
+		}),
+	})
+
+	jf := NewServer(d.DB, cfg, authSvc, events, nil)
+	jf.SetDeliveryEngine(delEng)
+	jf.SetWorkGraph(wg)
+
+	user, err := authSvc.CreateUser(ctx, "admin", "pass1234", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(mediaDir, 0o755)
+	localFile := filepath.Join(mediaDir, "Arrival.2016.mp4")
+	_ = os.WriteFile(localFile, []byte("0123456789ABCDEF"), 0o644)
+
+	lib, err := libSvc.CreateLibrary(ctx, "Movies", library.TypeMovie, []string{mediaDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+		Kind:          kernel.WorkKindMovie,
+		Title:         "Arrival",
+		Year:          2016,
+		CanonicalKeys: kernel.CanonicalKeys{TMDB: "329865"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vSrc, err := wg.MountSource(ctx, kernel.MountSourceInput{
+		WorkID:     work.ID,
+		LibraryID:  lib.ID,
+		ProviderID: "pan115",
+		SourceKind: kernel.SourceKindVirtual,
+		RemoteRef:  "arrival-4k.mp4",
+		Priority:   200,
+		TechProfile: kernel.TechProfile{
+			Container:    "mp4",
+			RuntimeTicks: 7000 * 10_000_000,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	lSrc, err := wg.MountSource(ctx, kernel.MountSourceInput{
+		WorkID:     work.ID,
+		LibraryID:  lib.ID,
+		ProviderID: "local",
+		SourceKind: kernel.SourceKindLocal,
+		RemoteRef:  localFile,
+		FilePath:   localFile,
+		Priority:   100,
+		TechProfile: kernel.TechProfile{
+			Container: "mp4",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(jf)
+	defer ts.Close()
+
+	// Authenticate as admin
+	authBody, _ := json.Marshal(map[string]string{"Username": "admin", "Pw": "pass1234"})
+	authReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/Users/AuthenticateByName", bytes.NewReader(authBody))
+	authReq.Header.Set("Content-Type", "application/json")
+	authReq.Header.Set("X-Emby-Authorization", `MediaBrowser Client="Infuse", Device="AppleTV", DeviceId="dev1", Version="8.0"`)
+	authResp, err := http.DefaultClient.Do(authReq)
+	if err != nil || authResp.StatusCode != http.StatusOK {
+		t.Fatalf("auth failed: resp=%v err=%v", authResp, err)
+	}
+	var authOut struct {
+		AccessToken string `json:"AccessToken"`
+	}
+	_ = json.NewDecoder(authResp.Body).Decode(&authOut)
+	authResp.Body.Close()
+
+	doReq := func(method, path string, body []byte, hdrs map[string]string) *http.Response {
+		req, err := http.NewRequest(method, ts.URL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Emby-Token", authOut.AccessToken)
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	// 1. Stream highest-priority virtual source through Delivery Engine
+	respV := doReq(http.MethodGet, "/Videos/"+vSrc.ItemID+"/stream?Static=true", nil, nil)
+	var vBuf bytes.Buffer
+	_, _ = vBuf.ReadFrom(respV.Body)
+	respV.Body.Close()
+	if respV.StatusCode != http.StatusOK || vBuf.String() != "VIRTUAL_CLOUD_STREAM_OK" {
+		t.Fatalf("virtual stream failed: code=%d body=%q", respV.StatusCode, vBuf.String())
+	}
+
+	// 2. Stream local source with Range 206 through Delivery Engine
+	respL := doReq(http.MethodGet, "/Videos/"+lSrc.ItemID+"/stream?Static=true&MediaSourceId="+lSrc.ID, nil, map[string]string{
+		"Range": "bytes=2-5",
+	})
+	var lBuf bytes.Buffer
+	_, _ = lBuf.ReadFrom(respL.Body)
+	respL.Body.Close()
+	if respL.StatusCode != http.StatusPartialContent || lBuf.String() != "2345" {
+		t.Fatalf("local range stream failed: code=%d body=%q", respL.StatusCode, lBuf.String())
+	}
+
+	// Verify both delivery traces recorded against canonical work.ID
+	traces, err := delEng.ListTraces(ctx, delivery.TraceFilter{WorkID: work.ID})
+	if err != nil || len(traces) != 2 {
+		t.Fatalf("expected 2 delivery traces for work %s, got len=%d err=%v", work.ID, len(traces), err)
+	}
+	if traces[0].Decision != delivery.DecisionDirect || traces[0].UpstreamStatus != http.StatusPartialContent {
+		t.Fatalf("expected newest trace to be local direct 206, got %+v", traces[0])
+	}
+	if traces[1].Decision != delivery.DecisionProxy || traces[1].SourceID != vSrc.ID {
+		t.Fatalf("expected virtual proxy trace, got %+v", traces[1])
+	}
+
+	// 3. Favorite + Progress + Played mutations mirror into WorkGraph user_work_state
+	respFav := doReq(http.MethodPost, "/Users/"+user.ID+"/FavoriteItems/"+vSrc.ItemID, nil, nil)
+	respFav.Body.Close()
+	if respFav.StatusCode != http.StatusOK {
+		t.Fatalf("mark favorite failed: %d", respFav.StatusCode)
+	}
+	progBody, _ := json.Marshal(playbackProgressReq{
+		ItemId:        vSrc.ItemID,
+		MediaSourceId: vSrc.ID,
+		PlaySessionId: "ps-1",
+		PositionTicks: 1200 * 10_000_000,
+	})
+	respProg := doReq(http.MethodPost, "/Sessions/Playing/Progress", progBody, map[string]string{"Content-Type": "application/json"})
+	respProg.Body.Close()
+	if respProg.StatusCode != http.StatusNoContent {
+		t.Fatalf("progress failed: %d", respProg.StatusCode)
+	}
+
+	st, err := wg.GetUserWorkState(ctx, user.ID, work.ID)
+	if err != nil {
+		t.Fatalf("expected mirrored user_work_state, got err: %v", err)
+	}
+	if !st.IsFavorite || st.PositionTicks != 1200*10_000_000 {
+		t.Fatalf("unexpected mirrored user_work_state: %+v", st)
+	}
+
+	respPlayed := doReq(http.MethodPost, "/Users/"+user.ID+"/PlayedItems/"+vSrc.ItemID, nil, nil)
+	respPlayed.Body.Close()
+	if respPlayed.StatusCode != http.StatusOK {
+		t.Fatalf("mark played failed: %d", respPlayed.StatusCode)
+	}
+	st2, err := wg.GetUserWorkState(ctx, user.ID, work.ID)
+	if err != nil || !st2.Played || !st2.IsFavorite {
+		t.Fatalf("expected played=true and favorite preserved in user_work_state, got %+v err=%v", st2, err)
+	}
+}

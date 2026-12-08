@@ -1,0 +1,838 @@
+package delivery
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type funcResolver func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error)
+
+func (f funcResolver) ResolveStream(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+	return f(ctx, req)
+}
+
+func TestSSRFGuardSchemesMetadataCGNATPrivateAndDNSRebinding(t *testing.T) {
+	var allowed []string
+	var mu sync.RWMutex
+	g := NewGuard(GuardOptions{
+		AllowedLANHosts: func() []string {
+			mu.RLock()
+			defer mu.RUnlock()
+			return append([]string(nil), allowed...)
+		},
+		Resolver: func(_ context.Context, host string) ([]net.IPAddr, error) {
+			switch host {
+			case "rebind-private.example.com":
+				return []net.IPAddr{{IP: net.ParseIP("192.168.1.50")}}, nil
+			case "rebind-meta.example.com":
+				return []net.IPAddr{{IP: net.ParseIP("169.254.169.254")}}, nil
+			case "rebind-cgnat.example.com":
+				return []net.IPAddr{{IP: net.ParseIP("100.64.12.34")}}, nil
+			default:
+				return nil, fmt.Errorf("nxdomain: %s", host)
+			}
+		},
+	})
+
+	blockedURLs := []string{
+		"",
+		"file:///etc/passwd",
+		"ftp://example.com/movie.mkv",
+		"gopher://127.0.0.1:6379/_INFO",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://metadata.google.internal/computeMetadata/v1/",
+		"http://metadata.google.internal./computeMetadata/v1/",
+		"http://metadata.goog/",
+		"http://[fe80::1]/",
+		"http://0.0.0.0/",
+		"http://224.0.0.1/stream",
+		"http://100.64.0.1/internal",
+		"http://100.127.255.254/internal",
+		"http://127.0.0.1:8080/a.mp4",
+		"http://[::1]:8080/a.mp4",
+		"http://10.0.0.8/a.mp4",
+		"http://172.16.5.4/a.mp4",
+		"http://192.168.1.20/a.mp4",
+		"http://localhost:8096/a.mp4",
+		"http://nas.local/a.mp4",
+		"http://db.internal/a.mp4",
+	}
+	for _, u := range blockedURLs {
+		if err := g.ValidateHTTPURL(u); err == nil {
+			t.Fatalf("expected SSRF guard to block %q, but it was allowed", u)
+		}
+	}
+
+	// SafeDialContext must block DNS rebinding to private, metadata, and CGNAT IPs.
+	for _, host := range []string{
+		"rebind-private.example.com:80",
+		"rebind-meta.example.com:80",
+		"rebind-cgnat.example.com:80",
+	} {
+		if _, err := g.SafeDialContext(context.Background(), "tcp", host); err == nil {
+			t.Fatalf("expected SafeDialContext to block %q", host)
+		}
+	}
+
+	// Explicit LAN allowlist permits authorized NAS/LAN hosts, CIDRs, and suffixes...
+	mu.Lock()
+	allowed = []string{"127.0.0.1", "192.168.1.0/24", "*.local", "169.254.169.254", "169.254.0.0/16", "100.64.0.0/10"}
+	mu.Unlock()
+
+	for _, u := range []string{
+		"http://127.0.0.1:8080/ok.mp4",
+		"http://192.168.1.42/nas.mkv",
+		"http://nas.local/video.mp4",
+	} {
+		if err := g.ValidateHTTPURL(u); err != nil {
+			t.Fatalf("expected allowlisted LAN URL %q to pass, got: %v", u, err)
+		}
+	}
+
+	// ...but cloud metadata, link-local, and CGNAT MUST REMAIN BLOCKED unconditionally!
+	for _, u := range []string{
+		"http://169.254.169.254/latest/meta-data/",
+		"http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"http://[fd00:ec2::254]/latest/meta-data/",
+		"http://metadata.google.internal/",
+		"http://100.64.0.1/cgnat",
+		"http://10.0.0.9/not-in-allowlist",
+	} {
+		if err := g.ValidateHTTPURL(u); err == nil {
+			t.Fatalf("expected %q to stay blocked even with LAN allowlist", u)
+		}
+	}
+
+	// URL and text redaction must strip query tokens, userinfo, and fragments.
+	raw := "https://user:superpass@cdn.example.com/v/file.mp4?token=secret_tok_999&sig=abc123#frag_secret"
+	redacted := RedactURL(raw)
+	for _, secret := range []string{"superpass", "secret_tok_999", "abc123", "frag_secret"} {
+		if strings.Contains(redacted, secret) {
+			t.Fatalf("secret %q leaked in RedactURL output: %q", secret, redacted)
+		}
+	}
+	if !strings.HasPrefix(redacted, "https://REDACTED@cdn.example.com/v/file.mp4?") {
+		t.Fatalf("unexpected RedactURL format: %q", redacted)
+	}
+}
+
+func TestSSRFRedirectToPrivateIPAndMetadataBlocked(t *testing.T) {
+	// Allow only 127.0.0.1 for our test server; private 192.168.x.x and 169.254.169.254 remain forbidden.
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+	})
+
+	for _, tc := range []struct {
+		name   string
+		target string
+	}{
+		{"redirect_to_private_lan", "http://192.168.1.99/internal.mp4?token=secret_lan_tok"},
+		{"redirect_to_metadata", "http://169.254.169.254/latest/meta-data/iam/security-credentials/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.Redirect(w, r, tc.target, http.StatusFound)
+			}))
+			defer srv.Close()
+
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+			err := eng.DeliverRemoteStream(context.Background(), rec, req, DeliveryRequest{
+				WorkID:     "w-ssrf",
+				SourceID:   "s-ssrf",
+				ClientName: "WebCinema",
+			}, srv.URL+"/start?token=leak_me_not", nil, ModeProxy)
+			if err == nil {
+				t.Fatalf("expected redirect to %q to be blocked", tc.target)
+			}
+			if strings.Contains(err.Error(), "secret_lan_tok") || strings.Contains(err.Error(), "leak_me_not") {
+				t.Fatalf("token leaked in error: %v", err)
+			}
+		})
+	}
+}
+
+func TestCrossHostRedirectStripsSensitiveHeadersAndDownstreamSetCookie(t *testing.T) {
+	var targetReceivedCookie, targetReceivedAuth, targetReceivedUA string
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetReceivedCookie = r.Header.Get("Cookie")
+		targetReceivedAuth = r.Header.Get("Authorization")
+		targetReceivedUA = r.Header.Get("User-Agent")
+		w.Header().Set("Set-Cookie", "internal_session=DO_NOT_LEAK")
+		w.Header().Set("X-Internal-Token", "secret_hdr")
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("REDIRECTED_OK"))
+	}))
+	defer targetSrv.Close()
+
+	var originReceivedCookie, originReceivedAuth, originReceivedDisallowed string
+	originSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		originReceivedCookie = r.Header.Get("Cookie")
+		originReceivedAuth = r.Header.Get("Authorization")
+		originReceivedDisallowed = r.Header.Get("X-Injected")
+		http.Redirect(w, r, targetSrv.URL+"/media.mp4", http.StatusFound)
+	}))
+	defer originSrv.Close()
+
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+	})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	err := eng.DeliverRemoteStream(context.Background(), rec, req, DeliveryRequest{
+		WorkID:     "w-hdr",
+		SourceID:   "s-hdr",
+		ClientName: "Infuse",
+	}, originSrv.URL+"/entry", map[string]string{
+		"Cookie":        "uid=42; sid=topsecret",
+		"Authorization": "Bearer bearer_secret",
+		"User-Agent":    "YiJieTest/1.0",
+		"X-Injected":    "should-not-forward",
+	}, ModeProxy)
+	if err != nil {
+		t.Fatalf("DeliverRemoteStream failed: %v", err)
+	}
+	if rec.Code != http.StatusOK || rec.Body.String() != "REDIRECTED_OK" {
+		t.Fatalf("unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if originReceivedCookie != "uid=42; sid=topsecret" || originReceivedAuth != "Bearer bearer_secret" {
+		t.Fatalf("origin did not receive expected credentials: cookie=%q auth=%q", originReceivedCookie, originReceivedAuth)
+	}
+	if originReceivedDisallowed != "" {
+		t.Fatalf("disallowed header X-Injected was forwarded to origin: %q", originReceivedDisallowed)
+	}
+	if targetReceivedCookie != "" || targetReceivedAuth != "" {
+		t.Fatalf("sensitive headers leaked across hosts on redirect! cookie=%q auth=%q", targetReceivedCookie, targetReceivedAuth)
+	}
+	if targetReceivedUA != "YiJieTest/1.0" {
+		t.Fatalf("expected non-credential User-Agent preserved, got %q", targetReceivedUA)
+	}
+	if rec.Header().Get("Set-Cookie") != "" || rec.Header().Get("X-Internal-Token") != "" {
+		t.Fatalf("upstream headers leaked to client: Set-Cookie=%q X-Internal-Token=%q", rec.Header().Get("Set-Cookie"), rec.Header().Get("X-Internal-Token"))
+	}
+}
+
+func TestDeliverLocalRangeHEADAndMissing(t *testing.T) {
+	tmp := t.TempDir()
+	mediaPath := filepath.Join(tmp, "sample.mkv")
+	payload := []byte("0123456789ABCDEF")
+	if err := os.WriteFile(mediaPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(Options{})
+	dreq := DeliveryRequest{WorkID: "work-local", SourceID: "src-local", ClientName: "Infuse"}
+
+	// 1. Partial Range 206
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	req.Header.Set("Range", "bytes=4-9")
+	if err := eng.DeliverLocal(context.Background(), rec, req, dreq, mediaPath); err != nil {
+		t.Fatalf("DeliverLocal range failed: %v", err)
+	}
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("expected 206 Partial Content, got %d", rec.Code)
+	}
+	if rec.Body.String() != "456789" {
+		t.Fatalf("expected range body '456789', got %q", rec.Body.String())
+	}
+	if rec.Header().Get("Content-Type") != "video/x-matroska" {
+		t.Fatalf("expected video/x-matroska, got %q", rec.Header().Get("Content-Type"))
+	}
+	if !strings.HasPrefix(rec.Header().Get("Content-Range"), "bytes 4-9/16") {
+		t.Fatalf("unexpected Content-Range: %q", rec.Header().Get("Content-Range"))
+	}
+
+	// 2. HEAD request
+	recHead := httptest.NewRecorder()
+	reqHead := httptest.NewRequest(http.MethodHead, "/stream", nil)
+	if err := eng.DeliverLocal(context.Background(), recHead, reqHead, dreq, mediaPath); err != nil {
+		t.Fatalf("DeliverLocal HEAD failed: %v", err)
+	}
+	if recHead.Code != http.StatusOK || recHead.Body.Len() != 0 || recHead.Header().Get("Content-Length") != "16" {
+		t.Fatalf("unexpected HEAD result: code=%d len=%d cl=%q", recHead.Code, recHead.Body.Len(), recHead.Header().Get("Content-Length"))
+	}
+
+	// 3. Missing file
+	recMiss := httptest.NewRecorder()
+	err := eng.DeliverLocal(context.Background(), recMiss, httptest.NewRequest(http.MethodGet, "/stream", nil), dreq, filepath.Join(tmp, "missing.mkv"))
+	if !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist, got %v", err)
+	}
+
+	traces, err := eng.ListTraces(context.Background(), TraceFilter{WorkID: "work-local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(traces) != 3 {
+		t.Fatalf("expected 3 traces, got %d", len(traces))
+	}
+	// Newest first: missing (404), HEAD (200), Range (206)
+	if traces[0].UpstreamStatus != http.StatusNotFound || traces[0].FallbackReason != "local_file_not_found" {
+		t.Fatalf("unexpected newest trace: %+v", traces[0])
+	}
+	if traces[1].Decision != DecisionDirect || traces[1].UpstreamStatus != http.StatusOK {
+		t.Fatalf("unexpected HEAD trace: %+v", traces[1])
+	}
+	if traces[2].Decision != DecisionDirect || traces[2].UpstreamStatus != http.StatusPartialContent {
+		t.Fatalf("unexpected Range trace: %+v", traces[2])
+	}
+}
+
+func TestDeliverVirtualSingleflightCoalescing(t *testing.T) {
+	var resolveCalls atomic.Int32
+	gate := make(chan struct{})
+	started := make(chan struct{}, 1)
+
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+		Resolver: funcResolver(func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+			n := resolveCalls.Add(1)
+			if n == 1 {
+				started <- struct{}{}
+			}
+			<-gate
+			return &ResolvedStream{
+				URL:       "https://cdn.example.com/video.mp4?token=sf_tok",
+				Mode:      ModeRedirect,
+				ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+			}, nil
+		}),
+	})
+
+	const workers = 12
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, "/stream", nil)
+			err := eng.DeliverVirtual(context.Background(), rec, req, DeliveryRequest{
+				WorkID:     "w-sf",
+				SourceID:   "s-sf",
+				ProviderID: "pan115",
+				RemoteRef:  "file-123",
+				ClientName: "Infuse",
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			if rec.Code != http.StatusFound {
+				errs <- fmt.Errorf("expected 302, got %d", rec.Code)
+			}
+		}()
+	}
+
+	<-started
+	time.Sleep(25 * time.Millisecond) // allow remaining goroutines to join the in-flight request
+	close(gate)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent DeliverVirtual failed: %v", err)
+	}
+	if got := resolveCalls.Load(); got != 1 {
+		t.Fatalf("expected singleflight coalescing to invoke resolver once, got %d", got)
+	}
+}
+
+func TestDeliverVirtualPreExpiryProactiveRefreshAndStaleFallback(t *testing.T) {
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+
+	var calls atomic.Int32
+	var failNext atomic.Bool
+
+	eng := NewEngine(Options{
+		PreExpiryRefreshWindow: 30 * time.Second,
+		Now:                    getNow,
+		Resolver: funcResolver(func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+			n := calls.Add(1)
+			if failNext.Load() {
+				return nil, errors.New("upstream rate limited")
+			}
+			return &ResolvedStream{
+				URL:       fmt.Sprintf("https://cdn.example.com/v%d/movie.mp4", n),
+				Mode:      ModeRedirect,
+				ExpiresAt: getNow().Add(100 * time.Second),
+			}, nil
+		}),
+	})
+
+	dreq := DeliveryRequest{
+		WorkID:     "w-pre",
+		SourceID:   "s-pre",
+		ProviderID: "openlist",
+		RemoteRef:  "/movies/dune.mkv",
+		ClientName: "VidHub",
+	}
+
+	// t=0s: initial resolve -> v1 (expires at t=100s)
+	rec1 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec1, httptest.NewRequest(http.MethodGet, "/s", nil), dreq); err != nil {
+		t.Fatal(err)
+	}
+	if rec1.Header().Get("Location") != "https://cdn.example.com/v1/movie.mp4" || calls.Load() != 1 {
+		t.Fatalf("expected v1 with 1 call, got loc=%q calls=%d", rec1.Header().Get("Location"), calls.Load())
+	}
+
+	// t=50s (remaining=50s > 30s): pure cache hit -> v1, still 1 call
+	advance(50 * time.Second)
+	rec2 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec2, httptest.NewRequest(http.MethodGet, "/s", nil), dreq); err != nil {
+		t.Fatal(err)
+	}
+	if rec2.Header().Get("Location") != "https://cdn.example.com/v1/movie.mp4" || calls.Load() != 1 {
+		t.Fatalf("expected cached v1 with 1 call, got loc=%q calls=%d", rec2.Header().Get("Location"), calls.Load())
+	}
+
+	// t=75s (remaining=25s <= 30s, not yet expired): proactive pre-expiry refresh -> v2 (expires at t=175s)
+	advance(25 * time.Second)
+	rec3 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec3, httptest.NewRequest(http.MethodGet, "/s", nil), dreq); err != nil {
+		t.Fatal(err)
+	}
+	if rec3.Header().Get("Location") != "https://cdn.example.com/v2/movie.mp4" || calls.Load() != 2 {
+		t.Fatalf("expected proactively refreshed v2 with 2 calls, got loc=%q calls=%d", rec3.Header().Get("Location"), calls.Load())
+	}
+
+	// t=155s (remaining=20s <= 30s): resolver transiently fails -> gracefully falls back to still-valid v2!
+	advance(80 * time.Second)
+	failNext.Store(true)
+	rec4 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec4, httptest.NewRequest(http.MethodGet, "/s", nil), dreq); err != nil {
+		t.Fatalf("expected graceful fallback to unexpired cached link, got err: %v", err)
+	}
+	if rec4.Header().Get("Location") != "https://cdn.example.com/v2/movie.mp4" || calls.Load() != 3 {
+		t.Fatalf("expected fallback to v2 after failed refresh (3 calls), got loc=%q calls=%d", rec4.Header().Get("Location"), calls.Load())
+	}
+}
+
+func TestDeliverVirtualRedirectVsForcedProxyWhenHeadersPresent(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "cloud=ok" {
+			http.Error(w, "missing cookie", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Set-Cookie", "upstream_secret=leaked")
+		w.Header().Set("Content-Type", "video/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("PROXIED_VIRTUAL_BODY"))
+	}))
+	defer upstream.Close()
+
+	var returnHeaders bool
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+		Resolver: funcResolver(func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+			var hdrs map[string]string
+			if returnHeaders {
+				hdrs = map[string]string{"Cookie": "cloud=ok"}
+			}
+			return &ResolvedStream{
+				URL:       upstream.URL + "/clip.mp4",
+				Headers:   hdrs,
+				Mode:      ModeRedirect, // provider asks for redirect, but custom headers must force proxy!
+				ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+			}, nil
+		}),
+	})
+
+	// 1. ModeRedirect + no headers -> 302 redirect
+	returnHeaders = false
+	rec302 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec302, httptest.NewRequest(http.MethodGet, "/s", nil), DeliveryRequest{
+		WorkID:     "w-mode",
+		SourceID:   "s-redirect",
+		ProviderID: "pan115",
+		RemoteRef:  "no-hdr",
+		ClientName: "Infuse",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if rec302.Code != http.StatusFound || rec302.Header().Get("Location") != upstream.URL+"/clip.mp4" {
+		t.Fatalf("expected 302 redirect, got code=%d loc=%q", rec302.Code, rec302.Header().Get("Location"))
+	}
+
+	// 2. ModeRedirect + custom headers -> mandatory server-side proxy!
+	returnHeaders = true
+	recProxy := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), recProxy, httptest.NewRequest(http.MethodGet, "/s", nil), DeliveryRequest{
+		WorkID:     "w-mode",
+		SourceID:   "s-hdr-proxy",
+		ProviderID: "pan115",
+		RemoteRef:  "with-hdr",
+		ClientName: "Infuse",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if recProxy.Code != http.StatusOK || recProxy.Body.String() != "PROXIED_VIRTUAL_BODY" {
+		t.Fatalf("expected mandatory proxy 200, got code=%d body=%q", recProxy.Code, recProxy.Body.String())
+	}
+	if recProxy.Header().Get("Set-Cookie") != "" {
+		t.Fatalf("Set-Cookie must never leak to client")
+	}
+
+	traces, err := eng.ListTraces(context.Background(), TraceFilter{WorkID: "w-mode"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(traces) != 2 {
+		t.Fatalf("expected 2 traces, got %d", len(traces))
+	}
+	if traces[0].Decision != DecisionProxy || !strings.Contains(traces[0].FallbackReason, "forced_proxy_headers") {
+		t.Fatalf("expected forced_proxy_headers trace, got %+v", traces[0])
+	}
+	if traces[1].Decision != DecisionRedirect302 || traces[1].UpstreamStatus != http.StatusFound {
+		t.Fatalf("expected redirect_302 trace, got %+v", traces[1])
+	}
+}
+
+func TestDeliverVirtual403AutoRefreshRetryAndExhaustion(t *testing.T) {
+	var upstreamHits atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		switch r.URL.Query().Get("ver") {
+		case "1", "2":
+			http.Error(w, "expired signature", http.StatusForbidden)
+		case "3":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("RECOVERED_ON_ATTEMPT_3"))
+		default:
+			http.Error(w, "always forbidden", http.StatusForbidden)
+		}
+	}))
+	defer upstream.Close()
+
+	var resolveCount atomic.Int32
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+		Resolver: funcResolver(func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+			n := resolveCount.Add(1)
+			ver := fmt.Sprintf("%d", n)
+			if req.RemoteRef == "always-403" {
+				ver = "bad"
+			}
+			return &ResolvedStream{
+				URL:       fmt.Sprintf("%s/media.mp4?ver=%s&token=secret_%d", upstream.URL, ver, n),
+				Mode:      ModeProxy,
+				ExpiresAt: time.Now().UTC().Add(10 * time.Minute),
+			}, nil
+		}),
+	})
+
+	// Case 1: 403 -> refresh -> 403 -> refresh -> 200 (succeeds on 3rd attempt!)
+	rec := httptest.NewRecorder()
+	err := eng.DeliverVirtual(context.Background(), rec, httptest.NewRequest(http.MethodGet, "/s", nil), DeliveryRequest{
+		WorkID:     "w-403-ok",
+		SourceID:   "s-403",
+		ProviderID: "pan115",
+		RemoteRef:  "recover-on-3",
+		ClientName: "WebCinema",
+	})
+	if err != nil {
+		t.Fatalf("expected recovery on attempt 3, got err: %v", err)
+	}
+	if rec.Code != http.StatusOK || rec.Body.String() != "RECOVERED_ON_ATTEMPT_3" {
+		t.Fatalf("unexpected response: code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if resolveCount.Load() != 3 || upstreamHits.Load() != 3 {
+		t.Fatalf("expected 3 resolves and 3 upstream hits, got resolves=%d hits=%d", resolveCount.Load(), upstreamHits.Load())
+	}
+
+	traces, err := eng.ListTraces(context.Background(), TraceFilter{WorkID: "w-403-ok"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(traces) != 3 {
+		t.Fatalf("expected 3 traces (2 retries + 1 recovery), got %d: %+v", len(traces), traces)
+	}
+	if traces[0].UpstreamStatus != http.StatusOK || !strings.Contains(traces[0].FallbackReason, "recovered_after_403_refresh_x2") {
+		t.Fatalf("unexpected recovery trace: %+v", traces[0])
+	}
+	if traces[1].UpstreamStatus != http.StatusForbidden || traces[2].UpstreamStatus != http.StatusForbidden {
+		t.Fatalf("expected 403 retry traces, got %+v and %+v", traces[1], traces[2])
+	}
+
+	// Case 2: All 3 attempts return 403 -> exhausted error, tokens redacted
+	recFail := httptest.NewRecorder()
+	err = eng.DeliverVirtual(context.Background(), recFail, httptest.NewRequest(http.MethodGet, "/s", nil), DeliveryRequest{
+		WorkID:     "w-403-fail",
+		SourceID:   "s-403-fail",
+		ProviderID: "pan115",
+		RemoteRef:  "always-403",
+		ClientName: "WebCinema",
+	})
+	if err == nil {
+		t.Fatalf("expected 403 exhaustion error")
+	}
+	if strings.Contains(err.Error(), "secret_") {
+		t.Fatalf("secret query token leaked in error: %v", err)
+	}
+	failTraces, err := eng.ListTraces(context.Background(), TraceFilter{WorkID: "w-403-fail", OnlyErrors: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(failTraces) != 3 || !strings.Contains(failTraces[0].FallbackReason, "upstream_403_retries_exhausted") {
+		t.Fatalf("expected 3 error traces ending in exhausted, got %+v", failTraces)
+	}
+}
+
+func TestDeliverRemoteStreamLiveTVInfiniteStreamAndM3U8Rewrite(t *testing.T) {
+	// 1. LiveTV M3U8 relative URL rewriting
+	m3u8Srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6.0,\nseg001.ts\nhttps://other.example.com/abs.ts\n")
+	}))
+	defer m3u8Srv.Close()
+
+	// 2. LiveTV infinite chunked stream (terminates on client cancel)
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		for i := 1; i <= 10; i++ {
+			select {
+			case <-r.Context().Done():
+				return
+			default:
+			}
+			_, _ = fmt.Fprintf(w, "TS_CHUNK_%d\n", i)
+			if fl != nil {
+				fl.Flush()
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}))
+	defer liveSrv.Close()
+
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+	})
+
+	// M3U8 rewrite check
+	recM3U8 := httptest.NewRecorder()
+	err := eng.DeliverRemoteStream(context.Background(), recM3U8, httptest.NewRequest(http.MethodGet, "/live.m3u8", nil), DeliveryRequest{
+		WorkID:     "w-live-m3u8",
+		SourceID:   "ch-1",
+		ClientName: "WebCinema",
+		IsLive:     true,
+	}, m3u8Srv.URL+"/hls/index.m3u8", nil, ModeProxy)
+	if err != nil {
+		t.Fatalf("DeliverRemoteStream M3U8 failed: %v", err)
+	}
+	expectedAbs := m3u8Srv.URL + "/hls/seg001.ts"
+	if !strings.Contains(recM3U8.Body.String(), expectedAbs) {
+		t.Fatalf("expected relative M3U8 URL rewritten to %q, got:\n%s", expectedAbs, recM3U8.Body.String())
+	}
+
+	// Infinite live stream with flush & cancellation via pipe writer
+	pr, pw := io.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	flushed := atomic.Int32{}
+	streamW := &flushingResponseWriter{
+		header: make(http.Header),
+		w:      pw,
+		onFlush: func() {
+			flushed.Add(1)
+		},
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		defer pw.Close()
+		done <- eng.DeliverRemoteStream(ctx, streamW, httptest.NewRequest(http.MethodGet, "/live.ts", nil), DeliveryRequest{
+			WorkID:     "w-live-ts",
+			SourceID:   "ch-2",
+			ClientName: "Infuse",
+			IsLive:     true,
+		}, liveSrv.URL+"/stream.ts", nil, ModeProxy)
+	}()
+
+	// Read first 3 chunks and then cancel client context to prove clean infinite-stream shutdown.
+	buf := make([]byte, 256)
+	var received strings.Builder
+	for !strings.Contains(received.String(), "TS_CHUNK_3") {
+		n, rErr := pr.Read(buf)
+		if n > 0 {
+			received.Write(buf[:n])
+		}
+		if rErr != nil {
+			break
+		}
+	}
+	cancel()
+	_ = pr.Close()
+	<-done
+
+	if !strings.Contains(received.String(), "TS_CHUNK_1") || !strings.Contains(received.String(), "TS_CHUNK_3") {
+		t.Fatalf("expected live chunks streamed, got %q", received.String())
+	}
+	if flushed.Load() == 0 {
+		t.Fatalf("expected http.Flusher.Flush() called during live streaming")
+	}
+
+	// Non-HTTP live protocol (rtsp) should redirect when allowlisted, and block private IP when not allowlisted.
+	recRTSP := httptest.NewRecorder()
+	if err := eng.DeliverRemoteStream(context.Background(), recRTSP, httptest.NewRequest(http.MethodGet, "/live", nil), DeliveryRequest{
+		WorkID: "w-rtsp", SourceID: "ch-rtsp", IsLive: true,
+	}, "rtsp://127.0.0.1:554/stream1", nil, ModeProxy); err != nil {
+		t.Fatalf("expected allowlisted rtsp redirect, got %v", err)
+	}
+	if recRTSP.Code != http.StatusFound {
+		t.Fatalf("expected 302 for rtsp, got %d", recRTSP.Code)
+	}
+	if err := eng.DeliverRemoteStream(context.Background(), httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/live", nil), DeliveryRequest{
+		WorkID: "w-rtsp-bad", SourceID: "ch-rtsp-bad", IsLive: true,
+	}, "rtsp://192.168.99.99:554/stream1", nil, ModeRedirect); err == nil {
+		t.Fatalf("expected unauthorized private rtsp blocked by SSRF guard")
+	}
+}
+
+func TestSQLiteTraceStoreAndTranscodeInputValidation(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	store := NewSQLiteTraceStore(db)
+	if err := store.EnsureSchema(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	var hookCalls atomic.Int32
+	eng := NewEngine(Options{
+		DB: db,
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+		OnTrace: func(_ context.Context, _ DeliveryTrace) {
+			hookCalls.Add(1)
+		},
+		Resolver: funcResolver(func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+			if req.RemoteRef == "with-cookie" {
+				return &ResolvedStream{
+					URL:       "https://cdn.example.com/a.mp4",
+					Headers:   map[string]string{"Cookie": "a=b"},
+					ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+				}, nil
+			}
+			return &ResolvedStream{
+				URL:       "https://cdn.example.com/clean.mp4?token=ok",
+				ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+			}, nil
+		}),
+	})
+
+	// Record a trace containing a sensitive URL and verify SQLite persists it redacted.
+	if err := eng.RecordTrace(context.Background(), DeliveryTrace{
+		WorkID:         "w-sql",
+		SourceID:       "s-sql",
+		ClientName:     "Infuse",
+		Decision:       DecisionTranscode,
+		FallbackReason: "failed fetching https://cdn.example.com/v.mp4?token=super_secret_xyz",
+		UpstreamStatus: 502,
+		LatencyMs:      42,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if hookCalls.Load() != 1 {
+		t.Fatalf("expected OnTrace called once, got %d", hookCalls.Load())
+	}
+
+	traces, err := eng.ListTraces(context.Background(), TraceFilter{
+		WorkID:     "w-sql",
+		Decision:   DecisionTranscode,
+		OnlyErrors: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(traces) != 1 {
+		t.Fatalf("expected 1 SQLite trace, got %d", len(traces))
+	}
+	if strings.Contains(traces[0].FallbackReason, "super_secret_xyz") {
+		t.Fatalf("token leaked into SQLite delivery_traces: %q", traces[0].FallbackReason)
+	}
+	if traces[0].LatencyMs != 42 || traces[0].UpstreamStatus != 502 {
+		t.Fatalf("unexpected trace fields: %+v", traces[0])
+	}
+
+	// ResolveTranscodeInput checks
+	u, err := eng.ResolveTranscodeInput(context.Background(), DeliveryRequest{ProviderID: "p1", RemoteRef: "clean"}, "")
+	if err != nil || !strings.HasPrefix(u, "https://cdn.example.com/clean.mp4") {
+		t.Fatalf("expected clean virtual transcode input, got u=%q err=%v", u, err)
+	}
+	if _, err := eng.ResolveTranscodeInput(context.Background(), DeliveryRequest{ProviderID: "p1", RemoteRef: "with-cookie"}, ""); err == nil {
+		t.Fatalf("expected custom-header virtual source rejected for direct ffmpeg input")
+	}
+	if _, err := eng.ResolveTranscodeInput(context.Background(), DeliveryRequest{}, "http://169.254.169.254/latest/meta-data/"); err == nil {
+		t.Fatalf("expected metadata URL rejected for transcode input")
+	}
+}
+
+type flushingResponseWriter struct {
+	header  http.Header
+	w       io.Writer
+	status  int
+	onFlush func()
+}
+
+func (f *flushingResponseWriter) Header() http.Header         { return f.header }
+func (f *flushingResponseWriter) WriteHeader(code int)        { f.status = code }
+func (f *flushingResponseWriter) Write(p []byte) (int, error) { return f.w.Write(p) }
+func (f *flushingResponseWriter) Flush() {
+	if f.onFlush != nil {
+		f.onFlush()
+	}
+}

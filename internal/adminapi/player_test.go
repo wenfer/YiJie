@@ -1,0 +1,210 @@
+package adminapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"yijie/internal/auth"
+	"yijie/internal/config"
+	"yijie/internal/db"
+	"yijie/internal/library"
+	"yijie/internal/scraper"
+	"yijie/internal/telemetry"
+	"yijie/internal/thumbs"
+)
+
+func TestAdminPlayerSessionStreamSubtitlesAndProgress(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	scrSvc := scraper.NewService(d.DB, cfg, events, nil)
+	thSvc := thumbs.NewService(d.DB, cfg, nil, events)
+
+	admin, err := authSvc.CreateUser(ctx, "adminplayer", "secret123", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, adminTok, err := authSvc.Authenticate(ctx, "adminplayer", "secret123", "admin", auth.ClientInfo{ClientName: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, jfTok, err := authSvc.Authenticate(ctx, "adminplayer", "secret123", "jellyfin", auth.ClientInfo{ClientName: "Jellyfin"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	movieDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(movieDir, 0o755)
+	lib, err := libSvc.CreateLibrary(ctx, "Movies", library.TypeMovie, []string{movieDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaFile := filepath.Join(movieDir, "sample.mp4")
+	mediaPayload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
+	if err := os.WriteFile(mediaFile, mediaPayload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	subFile := filepath.Join(movieDir, "sample.ass")
+	assContent := "[Script Info]\nTitle: Demo\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:03.50,Default,,0,0,0,,{\\an8}你好影院\n"
+	if err := os.WriteFile(subFile, []byte(assContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	now := "2026-12-08T08:00:00Z"
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_items(id, library_id, type, title, runtime_ticks, created_at, updated_at)
+		VALUES('mov-1', ?, 'Movie', '示例电影', 6000000000, ?, ?)
+	`, lib.ID, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, video_codec, audio_codec, width, height, size_bytes, runtime_ticks, created_at)
+		VALUES('src-1', 'mov-1', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 6000000000, ?)
+	`, lib.ID, mediaFile, len(mediaPayload), now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO external_subtitles(id, item_id, source_id, stream_index, file_path, language, title, codec, is_default, created_at)
+		VALUES('sub-100', 'mov-1', 'src-1', 100, ?, 'chi', '特效中字', 'ass', 1, ?)
+	`, subFile, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Series + Episode test fixture
+	_, _ = d.DB.ExecContext(ctx, `
+		INSERT INTO media_items(id, library_id, type, title, created_at, updated_at)
+		VALUES('ser-1', ?, 'Series', '测试剧集', ?, ?)
+	`, lib.ID, now, now)
+	_, _ = d.DB.ExecContext(ctx, `
+		INSERT INTO media_items(id, library_id, series_id, type, title, season_number, episode_number, runtime_ticks, created_at, updated_at)
+		VALUES('ep-1', ?, 'ser-1', 'Episode', '第一集', 1, 1, 3000000000, ?, ?),
+		      ('ep-2', ?, 'ser-1', 'Episode', '第二集', 1, 2, 3000000000, ?, ?)
+	`, lib.ID, now, now, lib.ID, now, now)
+	_, _ = d.DB.ExecContext(ctx, `
+		INSERT INTO media_sources(id, item_id, library_id, file_path, kind, container, video_codec, audio_codec, width, height, size_bytes, runtime_ticks, created_at)
+		VALUES('src-ep1', 'ep-1', ?, ?, 'local', 'mp4', 'h264', 'aac', 1920, 1080, ?, 3000000000, ?)
+	`, lib.ID, mediaFile, len(mediaPayload), now)
+	_, _ = d.DB.ExecContext(ctx, `
+		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+		VALUES(?, 'ep-1', 1500000000, 1, 1, 0, ?, ?)
+	`, admin.ID, now, now)
+
+	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Scr: scrSvc, Thumbs: thSvc, Events: events})
+
+	// 1. Auth isolation: no cookie / Jellyfin token rejected with 401
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/player/items/mov-1/session", nil)
+	unauthRec := httptest.NewRecorder()
+	srv.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauthenticated, got %d", unauthRec.Code)
+	}
+	jfReq := httptest.NewRequest(http.MethodPost, "/api/v1/player/items/mov-1/session", nil)
+	jfReq.Header.Set("Authorization", "Bearer "+jfTok)
+	jfRec := httptest.NewRecorder()
+	srv.ServeHTTP(jfRec, jfReq)
+	if jfRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for jellyfin token on player route, got %d", jfRec.Code)
+	}
+
+	doAdmin := func(method, path string, body []byte, hdrs map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: adminTok})
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. Movie session loads sources + external ASS subtitle + quality presets
+	sessRec := doAdmin(http.MethodPost, "/api/v1/player/items/mov-1/session", []byte(`{}`), nil)
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 player session, got %d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sessOut struct {
+		PlaySessionID  string                `json:"play_session_id"`
+		ItemID         string                `json:"item_id"`
+		SubtitleTracks []playerSubtitleTrack `json:"subtitle_tracks"`
+		QualityPresets []playerQualityPreset `json:"quality_presets"`
+	}
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessOut); err != nil {
+		t.Fatal(err)
+	}
+	if sessOut.PlaySessionID == "" || sessOut.ItemID != "mov-1" || len(sessOut.SubtitleTracks) != 1 || !sessOut.SubtitleTracks[0].IsASS {
+		t.Fatalf("unexpected player session output: %+v", sessOut)
+	}
+
+	// 3. Series session auto-resolves to next unwatched ep-2
+	serRec := doAdmin(http.MethodPost, "/api/v1/player/items/ser-1/session", []byte(`{}`), nil)
+	if serRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 series session, got %d body=%s", serRec.Code, serRec.Body.String())
+	}
+	var serOut struct {
+		ItemID        string            `json:"item_id"`
+		PrevEpisodeID string            `json:"prev_episode_id"`
+		Seasons       []playerSeasonNav `json:"seasons"`
+	}
+	_ = json.Unmarshal(serRec.Body.Bytes(), &serOut)
+	if serOut.ItemID != "ep-2" || serOut.PrevEpisodeID != "ep-1" || len(serOut.Seasons) != 1 || len(serOut.Seasons[0].Episodes) != 2 {
+		t.Fatalf("unexpected series resolution: %+v", serOut)
+	}
+
+	// 4. Range 206 stream
+	streamRec := doAdmin(http.MethodGet, "/api/v1/player/items/mov-1/stream?source_id=src-1", nil, map[string]string{"Range": "bytes=0-9"})
+	if streamRec.Code != http.StatusPartialContent || streamRec.Body.String() != "0123456789" {
+		t.Fatalf("expected 206 partial content '0123456789', got status=%d body=%q", streamRec.Code, streamRec.Body.String())
+	}
+
+	// 5. External ASS -> WebVTT subtitle route
+	subRec := doAdmin(http.MethodGet, "/api/v1/player/items/mov-1/subtitles/src-1/100.vtt", nil, nil)
+	if subRec.Code != http.StatusOK || !strings.HasPrefix(subRec.Body.String(), "WEBVTT") || !strings.Contains(subRec.Body.String(), "你好影院") {
+		t.Fatalf("unexpected subtitle response: status=%d body=%q", subRec.Code, subRec.Body.String())
+	}
+
+	// 6. Progress + Stop persist in user_item_data & playback_sessions
+	progBody, _ := json.Marshal(playerReportReq{
+		ItemID:        "mov-1",
+		MediaSourceID: "src-1",
+		PlaySessionID: sessOut.PlaySessionID,
+		PositionSec:   125.5,
+		PlayMethod:    "DirectPlay",
+	})
+	progRec := doAdmin(http.MethodPost, "/api/v1/player/progress", progBody, nil)
+	if progRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on progress, got %d", progRec.Code)
+	}
+	stopRec := doAdmin(http.MethodPost, "/api/v1/player/stop", progBody, nil)
+	if stopRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 on stop, got %d", stopRec.Code)
+	}
+	var savedTicks int64
+	var state string
+	_ = d.DB.QueryRowContext(ctx, `SELECT position_ticks FROM user_item_data WHERE user_id = ? AND item_id = 'mov-1'`, admin.ID).Scan(&savedTicks)
+	_ = d.DB.QueryRowContext(ctx, `SELECT state FROM playback_sessions WHERE play_session_id = ?`, sessOut.PlaySessionID).Scan(&state)
+	if savedTicks != 1255000000 || state != "stopped" {
+		t.Fatalf("expected savedTicks=1255000000 state=stopped, got ticks=%d state=%q", savedTicks, state)
+	}
+}

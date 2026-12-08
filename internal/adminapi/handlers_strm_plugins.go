@@ -12,7 +12,7 @@ import (
 	"yijie/internal/pluginmgr"
 	"yijie/internal/strm"
 	"yijie/internal/telemetry"
-	"yijie/sdk/plugin"
+	"yijie/sdk/pluginv2"
 )
 
 func (s *Server) handleListStrmTasks(w http.ResponseWriter, r *http.Request) {
@@ -198,9 +198,9 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		ArchivePath string          `json:"archive_path"`
-		BinaryPath  string          `json:"binary_path"`
-		Manifest    plugin.Manifest `json:"manifest"`
+		ArchivePath string            `json:"archive_path"`
+		BinaryPath  string            `json:"binary_path"`
+		Manifest    pluginv2.Manifest `json:"manifest"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -240,9 +240,9 @@ func (s *Server) handleUpgradePlugin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		ArchivePath string          `json:"archive_path"`
-		BinaryPath  string          `json:"binary_path"`
-		Manifest    plugin.Manifest `json:"manifest"`
+		ArchivePath string            `json:"archive_path"`
+		BinaryPath  string            `json:"binary_path"`
+		Manifest    pluginv2.Manifest `json:"manifest"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
@@ -355,13 +355,8 @@ func parentVirtualDirPath(clean string) string {
 
 func (s *Server) handleBrowsePluginDirs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	cli, err := s.plugins.GetClient(id)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, "插件未运行，请先启用插件并确保配置有效")
-		return
-	}
 	target := cleanVirtualDirPath(r.URL.Query().Get("path"))
-	resp, err := cli.ListDir(r.Context(), plugin.ListDirRequest{
+	resp, err := s.plugins.ListDir(r.Context(), id, pluginv2.ListDirRequest{
 		Path:     target,
 		PageSize: 500,
 	})
@@ -371,9 +366,10 @@ func (s *Server) handleBrowsePluginDirs(w http.ResponseWriter, r *http.Request) 
 	}
 
 	type dirItem struct {
-		Name   string `json:"name"`
-		Path   string `json:"path"`
-		FileID string `json:"file_id,omitempty"`
+		Name      string `json:"name"`
+		Path      string `json:"path"`
+		RemoteRef string `json:"remote_ref,omitempty"`
+		FileID    string `json:"file_id,omitempty"`
 	}
 	entries := make([]dirItem, 0)
 	for _, e := range resp.Entries {
@@ -385,9 +381,10 @@ func (s *Server) handleBrowsePluginDirs(w http.ResponseWriter, r *http.Request) 
 			childPath = target + "/" + strings.TrimPrefix(e.Name, "/")
 		}
 		entries = append(entries, dirItem{
-			Name:   e.Name,
-			Path:   cleanVirtualDirPath(childPath),
-			FileID: e.FileID,
+			Name:      e.Name,
+			Path:      cleanVirtualDirPath(childPath),
+			RemoteRef: e.RemoteRef,
+			FileID:    e.RemoteRef,
 		})
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -447,67 +444,6 @@ func (s *Server) handlePluginStats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
-}
-
-func (s *Server) handlePluginL2Search(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Keyword   string `json:"keyword"`
-		MediaType string `json:"media_type"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	resp, err := s.plugins.L2Search(r.Context(), r.PathValue("id"), req.Keyword, req.MediaType)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handlePluginL2AddOffline(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Resource  string `json:"resource"`
-		TargetDir string `json:"target_dir"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	resp, err := s.plugins.L2AddOffline(r.Context(), r.PathValue("id"), req.Resource, req.TargetDir)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handlePluginL2Download(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Resource  string `json:"resource"`
-		TargetDir string `json:"target_dir"`
-		Filename  string `json:"filename"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	resp, err := s.plugins.L2Download(r.Context(), r.PathValue("id"), req.Resource, req.TargetDir, req.Filename)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
-}
-
-func (s *Server) handlePluginL2TaskStatus(w http.ResponseWriter, r *http.Request) {
-	resp, err := s.plugins.L2TaskStatus(r.Context(), r.PathValue("id"), r.PathValue("taskId"))
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, resp)
 }
 
 // --- Users & Devices ---

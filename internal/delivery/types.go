@@ -1,0 +1,309 @@
+package delivery
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"sync"
+	"time"
+
+	"yijie/internal/crypto"
+)
+
+// Canonical delivery decisions recorded in delivery_traces.
+const (
+	DecisionDirect      = "direct"
+	DecisionRedirect302 = "redirect_302"
+	DecisionProxy       = "proxy"
+	DecisionTranscode   = "transcode"
+)
+
+// Stream delivery modes returned by virtual storage providers or requested by callers.
+const (
+	ModeAuto     = ""
+	ModeRedirect = "redirect"
+	ModeProxy    = "proxy"
+)
+
+// Stream kinds returned by virtual storage providers.
+const (
+	KindOriginal   = "original"
+	KindTranscoded = "transcoded"
+)
+
+// ResolveRequest identifies a virtual cloud resource to resolve into a playable direct URL.
+type ResolveRequest struct {
+	ProviderID string            `json:"provider_id"`
+	RemoteRef  string            `json:"remote_ref"`
+	ClientName string            `json:"client_name,omitempty"`
+	ClientIP   string            `json:"client_ip,omitempty"`
+	UserAgent  string            `json:"user_agent,omitempty"`
+	Extra      map[string]string `json:"extra,omitempty"`
+}
+
+// ResolvedStream is the direct playback target returned by a StreamResolver.
+type ResolvedStream struct {
+	URL       string            `json:"url"`
+	Headers   map[string]string `json:"headers,omitempty"`
+	Mode      string            `json:"mode,omitempty"` // redirect | proxy
+	Kind      string            `json:"kind,omitempty"` // original | transcoded
+	ExpiresAt time.Time         `json:"expires_at"`
+}
+
+// StreamResolver decouples the delivery engine from plugin runtime transport (e.g. pluginmgr / v2 StoragePlugin).
+type StreamResolver interface {
+	ResolveStream(ctx context.Context, req ResolveRequest) (*ResolvedStream, error)
+}
+
+// DeliveryRequest carries work/source context and delivery hints for tracing and routing.
+type DeliveryRequest struct {
+	WorkID     string            `json:"work_id"`
+	SourceID   string            `json:"source_id"`
+	ProviderID string            `json:"provider_id,omitempty"`
+	RemoteRef  string            `json:"remote_ref,omitempty"`
+	ClientName string            `json:"client_name,omitempty"`
+	ClientIP   string            `json:"client_ip,omitempty"`
+	Container  string            `json:"container,omitempty"`
+	ForceProxy bool              `json:"force_proxy,omitempty"`
+	IsLive     bool              `json:"is_live,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+}
+
+// DeliveryTrace is a structured routing and failure diagnostic record stored in delivery_traces.
+type DeliveryTrace struct {
+	ID             string `json:"id"`
+	WorkID         string `json:"work_id"`
+	SourceID       string `json:"source_id"`
+	ClientName     string `json:"client_name"`
+	Decision       string `json:"decision"`
+	FallbackReason string `json:"fallback_reason"`
+	UpstreamStatus int    `json:"upstream_status"`
+	LatencyMs      int64  `json:"latency_ms"`
+	CreatedAt      string `json:"created_at"`
+}
+
+// TraceFilter filters Console playback diagnostic queries against delivery_traces.
+type TraceFilter struct {
+	WorkID     string `json:"work_id,omitempty"`
+	SourceID   string `json:"source_id,omitempty"`
+	ClientName string `json:"client_name,omitempty"`
+	Decision   string `json:"decision,omitempty"`
+	OnlyErrors bool   `json:"only_errors,omitempty"`
+	Limit      int    `json:"limit,omitempty"`
+	Offset     int    `json:"offset,omitempty"`
+}
+
+// TraceStore persists and queries structured DeliveryTrace records.
+type TraceStore interface {
+	Record(ctx context.Context, trace DeliveryTrace) error
+	List(ctx context.Context, filter TraceFilter) ([]DeliveryTrace, error)
+}
+
+// SQLiteTraceStore stores delivery traces in the canonical SQLite `delivery_traces` table.
+type SQLiteTraceStore struct {
+	db *sql.DB
+}
+
+// NewSQLiteTraceStore creates a TraceStore backed by the provided SQLite connection.
+func NewSQLiteTraceStore(db *sql.DB) *SQLiteTraceStore {
+	return &SQLiteTraceStore{db: db}
+}
+
+// EnsureSchema creates the canonical delivery_traces table and indexes if they do not exist yet.
+func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
+	_, err := s.db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS delivery_traces (
+			id TEXT PRIMARY KEY,
+			work_id TEXT NOT NULL DEFAULT '',
+			source_id TEXT NOT NULL DEFAULT '',
+			client_name TEXT NOT NULL DEFAULT '',
+			decision TEXT NOT NULL CHECK (decision IN ('direct', 'redirect_302', 'proxy', 'transcode')),
+			fallback_reason TEXT NOT NULL DEFAULT '',
+			upstream_status INTEGER NOT NULL DEFAULT 0,
+			latency_ms INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		);
+		CREATE INDEX IF NOT EXISTS idx_delivery_traces_work ON delivery_traces(work_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_delivery_traces_source ON delivery_traces(source_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_delivery_traces_created ON delivery_traces(created_at DESC);
+	`)
+	return err
+}
+
+// Record inserts a redacted DeliveryTrace row into delivery_traces.
+func (s *SQLiteTraceStore) Record(ctx context.Context, trace DeliveryTrace) error {
+	trace = normalizeTrace(trace)
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, trace.ID, trace.WorkID, trace.SourceID, trace.ClientName, trace.Decision, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt)
+	return err
+}
+
+// List queries delivery_traces ordered newest-first.
+func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryTrace, error) {
+	where := []string{"1=1"}
+	args := make([]any, 0, 6)
+
+	if v := strings.TrimSpace(f.WorkID); v != "" {
+		where = append(where, "work_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(f.SourceID); v != "" {
+		where = append(where, "source_id = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(f.ClientName); v != "" {
+		where = append(where, "client_name = ?")
+		args = append(args, v)
+	}
+	if v := strings.TrimSpace(f.Decision); v != "" {
+		where = append(where, "decision = ?")
+		args = append(args, v)
+	}
+	if f.OnlyErrors {
+		where = append(where, "(upstream_status >= 400 OR fallback_reason != '')")
+	}
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	args = append(args, limit, offset)
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at
+		FROM delivery_traces
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT ? OFFSET ?
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]DeliveryTrace, 0)
+	for rows.Next() {
+		var t DeliveryTrace
+		if err := rows.Scan(&t.ID, &t.WorkID, &t.SourceID, &t.ClientName, &t.Decision, &t.FallbackReason, &t.UpstreamStatus, &t.LatencyMs, &t.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// MemoryTraceStore is a bounded, thread-safe in-memory TraceStore used when SQLite DB is nil.
+type MemoryTraceStore struct {
+	mu         sync.RWMutex
+	maxEntries int
+	traces     []DeliveryTrace
+}
+
+// NewMemoryTraceStore creates a bounded in-memory trace store (default 2000 entries).
+func NewMemoryTraceStore(maxEntries int) *MemoryTraceStore {
+	if maxEntries <= 0 {
+		maxEntries = 2000
+	}
+	return &MemoryTraceStore{
+		maxEntries: maxEntries,
+		traces:     make([]DeliveryTrace, 0, 64),
+	}
+}
+
+// Record appends a normalized, redacted trace into memory, evicting oldest entries past capacity.
+func (m *MemoryTraceStore) Record(_ context.Context, trace DeliveryTrace) error {
+	trace = normalizeTrace(trace)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.traces = append(m.traces, trace)
+	if len(m.traces) > m.maxEntries {
+		drop := len(m.traces) - m.maxEntries
+		copy(m.traces, m.traces[drop:])
+		m.traces = m.traces[:m.maxEntries]
+	}
+	return nil
+}
+
+// List returns matching traces ordered newest-first.
+func (m *MemoryTraceStore) List(_ context.Context, f TraceFilter) ([]DeliveryTrace, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	limit := f.Limit
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	workID := strings.TrimSpace(f.WorkID)
+	sourceID := strings.TrimSpace(f.SourceID)
+	clientName := strings.TrimSpace(f.ClientName)
+	decision := strings.TrimSpace(f.Decision)
+
+	out := make([]DeliveryTrace, 0)
+	skipped := 0
+	for i := len(m.traces) - 1; i >= 0; i-- {
+		t := m.traces[i]
+		if workID != "" && t.WorkID != workID {
+			continue
+		}
+		if sourceID != "" && t.SourceID != sourceID {
+			continue
+		}
+		if clientName != "" && t.ClientName != clientName {
+			continue
+		}
+		if decision != "" && t.Decision != decision {
+			continue
+		}
+		if f.OnlyErrors && t.UpstreamStatus < 400 && t.FallbackReason == "" {
+			continue
+		}
+		if skipped < offset {
+			skipped++
+			continue
+		}
+		out = append(out, t)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out, nil
+}
+
+func normalizeTrace(t DeliveryTrace) DeliveryTrace {
+	if strings.TrimSpace(t.ID) == "" {
+		t.ID = crypto.RandomGUID()
+	}
+	switch strings.TrimSpace(t.Decision) {
+	case DecisionDirect, DecisionRedirect302, DecisionProxy, DecisionTranscode:
+		t.Decision = strings.TrimSpace(t.Decision)
+	default:
+		t.Decision = DecisionDirect
+	}
+	if t.FallbackReason != "" {
+		t.FallbackReason = RedactText(t.FallbackReason)
+	}
+	if t.LatencyMs < 0 {
+		t.LatencyMs = 0
+	}
+	if strings.TrimSpace(t.CreatedAt) == "" {
+		t.CreatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	}
+	return t
+}

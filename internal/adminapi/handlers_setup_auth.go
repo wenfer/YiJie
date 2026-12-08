@@ -557,6 +557,7 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 	b.WriteString("# HELP yijie_process_heap_alloc_bytes Current Go heap allocated bytes.\n")
 	b.WriteString("# TYPE yijie_process_heap_alloc_bytes gauge\n")
 	fmt.Fprintf(&b, "yijie_process_heap_alloc_bytes %d\n", ms.HeapAlloc)
+	b.WriteString(telemetry.RenderKernelMetricsPrometheus(telemetry.CollectKernelMetrics(r.Context(), s.db)))
 	_, _ = io.WriteString(w, b.String())
 }
 

@@ -1,27 +1,22 @@
 package livetv
 
 import (
-	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/net/proxy"
-
 	"yijie/internal/config"
 	"yijie/internal/crypto"
+	"yijie/internal/delivery"
 	"yijie/internal/telemetry"
 )
 
@@ -105,23 +100,20 @@ type ChannelPatch struct {
 }
 
 type Service struct {
-	db        *sql.DB
-	cfg       *config.Manager
-	events    *telemetry.EventStore
-	fetchCli  *http.Client
-	streamCli *http.Client
+	db     *sql.DB
+	cfg    *config.Manager
+	events *telemetry.EventStore
+
+	delMu    sync.RWMutex
+	delivery *delivery.Engine
+	guard    *delivery.Guard
+	fetchCli *http.Client
 
 	syncMu  sync.Mutex
 	syncing map[string]bool
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *Service {
-	s := &Service{
-		db:      db,
-		cfg:     cfg,
-		events:  events,
-		syncing: make(map[string]bool),
-	}
 	proxyFn := func() string {
 		if cfg == nil {
 			return ""
@@ -134,16 +126,45 @@ func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *
 		}
 		return cfg.Get().AllowedLANHosts
 	}
-	s.fetchCli = newProxyClient(30*time.Second, proxyFn, allowedLANFn)
-	s.streamCli = newProxyClient(0, proxyFn, allowedLANFn)
-	return s
+	guard := delivery.NewGuard(delivery.GuardOptions{
+		AllowedLANHosts: allowedLANFn,
+		ProxyURL:        proxyFn,
+	})
+	defaultEng := delivery.NewEngine(delivery.Options{
+		DB:    db,
+		Guard: guard,
+	})
+	return &Service{
+		db:       db,
+		cfg:      cfg,
+		events:   events,
+		delivery: defaultEng,
+		guard:    guard,
+		fetchCli: guard.HTTPClient(30 * time.Second),
+		syncing:  make(map[string]bool),
+	}
 }
 
-func (s *Service) allowedLAN() []string {
-	if s == nil || s.cfg == nil {
-		return nil
+// SetDeliveryEngine wires the shared Unified Delivery Engine and its canonical SSRF guard into LiveTV.
+func (s *Service) SetDeliveryEngine(eng *delivery.Engine) {
+	if s == nil || eng == nil {
+		return
 	}
-	return s.cfg.Get().AllowedLANHosts
+	g := eng.Guard()
+	s.delMu.Lock()
+	s.delivery = eng
+	if g != nil {
+		s.guard = g
+		s.fetchCli = g.HTTPClient(30 * time.Second)
+	}
+	s.delMu.Unlock()
+}
+
+func (s *Service) deliveryComponents() (*delivery.Engine, *delivery.Guard, *http.Client) {
+	s.delMu.RLock()
+	eng, g, cli := s.delivery, s.guard, s.fetchCli
+	s.delMu.RUnlock()
+	return eng, g, cli
 }
 
 func (s *Service) mediaDirs() []string {
@@ -153,183 +174,11 @@ func (s *Service) mediaDirs() []string {
 	return s.cfg.Get().MediaDirs
 }
 
-func isCGNAT(ip net.IP) bool {
-	if v4 := ip.To4(); v4 != nil {
-		return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
-	}
-	return false
-}
-
-func checkRemoteIP(host string, ip net.IP, allowedLAN []string) error {
-	if ip == nil {
-		return errors.New("无效的目标 IP")
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return errors.New("禁止访问链路本地或保留地址")
-	}
-	if isCGNAT(ip) {
-		return errors.New("禁止访问 CGNAT 保留地址 (SSRF 防护)")
-	}
-	if ip.IsLoopback() || ip.IsPrivate() {
-		if hostInAllowlist(host, allowedLAN) || hostInAllowlist(ip.String(), allowedLAN) || ipInAllowedCIDR(ip, allowedLAN) {
-			return nil
-		}
-		return errors.New("禁止访问未授权的私网或回环地址 (SSRF 防护)")
-	}
-	return nil
-}
-
-func hostInAllowlist(host string, allowlist []string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	for _, a := range allowlist {
-		a = strings.ToLower(strings.TrimSpace(a))
-		if a == "" {
-			continue
-		}
-		if a == h || (strings.HasPrefix(a, "*.") && strings.HasSuffix(h, a[1:])) {
-			return true
-		}
-	}
-	return false
-}
-
-func ipInAllowedCIDR(ip net.IP, allowlist []string) bool {
-	for _, a := range allowlist {
-		if strings.Contains(a, "/") {
-			if _, cidr, err := net.ParseCIDR(strings.TrimSpace(a)); err == nil && cidr.Contains(ip) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func newProxyClient(timeout time.Duration, proxyURLFn func() string, allowedLANFn func() []string) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	safeDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		var allowed []string
-		if allowedLANFn != nil {
-			allowed = allowedLANFn()
-		}
-		if ip := net.ParseIP(host); ip != nil {
-			if err := checkRemoteIP(host, ip, allowed); err != nil {
-				return nil, err
-			}
-			return dialer.DialContext(ctx, network, addr)
-		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("DNS 解析失败: %s", host)
-		}
-		for _, ipa := range ips {
-			if err := checkRemoteIP(host, ipa.IP, allowed); err != nil {
-				return nil, err
-			}
-		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-	}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if proxyURLFn != nil {
-				if raw := strings.TrimSpace(proxyURLFn()); raw != "" {
-					if u, err := url.Parse(raw); err == nil {
-						sc := strings.ToLower(u.Scheme)
-						if sc == "socks5" || sc == "socks5h" {
-							var auth *proxy.Auth
-							if u.User != nil {
-								pw, _ := u.User.Password()
-								auth = &proxy.Auth{User: u.User.Username(), Password: pw}
-							}
-							sd, sErr := proxy.SOCKS5("tcp", u.Host, auth, dialer)
-							if sErr != nil {
-								return nil, sErr
-							}
-							if cd, ok := sd.(proxy.ContextDialer); ok {
-								return cd.DialContext(ctx, network, addr)
-							}
-							return sd.Dial(network, addr)
-						}
-					}
-				}
-			}
-			return safeDial(ctx, network, addr)
-		},
-		Proxy: func(req *http.Request) (*url.URL, error) {
-			if proxyURLFn != nil {
-				if raw := strings.TrimSpace(proxyURLFn()); raw != "" {
-					u, err := url.Parse(raw)
-					if err != nil {
-						return nil, err
-					}
-					sc := strings.ToLower(u.Scheme)
-					if sc == "socks5" || sc == "socks5h" {
-						return nil, nil
-					}
-					return u, nil
-				}
-			}
-			return http.ProxyFromEnvironment(req)
-		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("重定向次数过多")
-			}
-			var allowed []string
-			if allowedLANFn != nil {
-				allowed = allowedLANFn()
-			}
-			if err := validateHTTPURL(req.URL.String(), allowed); err != nil {
-				return err
-			}
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-				req.Header.Del("Cookie")
-				req.Header.Del("Authorization")
-			}
-			return nil
-		},
-	}
-}
-
-func validateHTTPURL(rawURL string, allowedLAN []string) error {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return errors.New("无效的 URL")
-	}
-	sc := strings.ToLower(u.Scheme)
-	if (sc != "http" && sc != "https") || u.Host == "" {
-		return errors.New("必须为有效的 http/https URL")
-	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
-		return errors.New("禁止访问云元数据端点")
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return checkRemoteIP(h, ip, allowedLAN)
-	}
-	if (h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal")) && !hostInAllowlist(h, allowedLAN) {
-		return errors.New("禁止访问未授权的本地或内网域名")
-	}
-	return nil
-}
-
-func validatePlaylistLocation(sourceType, rawURL string, mediaDirs, allowedLAN []string) error {
+func (s *Service) validatePlaylistLocation(sourceType, rawURL string) error {
+	_, g, _ := s.deliveryComponents()
 	switch sourceType {
 	case "url":
-		if err := validateHTTPURL(rawURL, allowedLAN); err != nil {
+		if err := g.ValidateHTTPURL(rawURL); err != nil {
 			return err
 		}
 	case "file":
@@ -337,6 +186,7 @@ func validatePlaylistLocation(sourceType, rawURL string, mediaDirs, allowedLAN [
 		if !filepath.IsAbs(clean) || strings.Contains(rawURL, "..") {
 			return errors.New("本地直播源路径必须为无穿越绝对路径")
 		}
+		mediaDirs := s.mediaDirs()
 		if len(mediaDirs) > 0 {
 			inside := false
 			for _, dir := range mediaDirs {
@@ -364,30 +214,6 @@ func validatePlaylistLocation(sourceType, rawURL string, mediaDirs, allowedLAN [
 	return nil
 }
 
-func validateStreamURL(raw string, allowedLAN []string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return errors.New("无效的直播流地址")
-	}
-	sc := strings.ToLower(u.Scheme)
-	switch sc {
-	case "http", "https", "rtmp", "rtsp", "rtp", "udp":
-	default:
-		return fmt.Errorf("不支持的流协议: %s", u.Scheme)
-	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
-		return errors.New("禁止访问云元数据端点")
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		return checkRemoteIP(h, ip, allowedLAN)
-	}
-	if (h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal")) && !hostInAllowlist(h, allowedLAN) {
-		return errors.New("禁止访问未授权的本地或内网域名")
-	}
-	return nil
-}
-
 func (s *Service) CreateSource(ctx context.Context, in SourceInput) (*LiveSource, *SyncResult, error) {
 	name := strings.TrimSpace(in.Name)
 	if name == "" {
@@ -407,12 +233,13 @@ func (s *Service) CreateSource(ctx context.Context, in SourceInput) (*LiveSource
 	if st == "file" {
 		rawURL = filepath.Clean(rawURL)
 	}
-	if err := validatePlaylistLocation(st, rawURL, s.mediaDirs(), s.allowedLAN()); err != nil {
+	if err := s.validatePlaylistLocation(st, rawURL); err != nil {
 		return nil, nil, err
 	}
+	_, guard, _ := s.deliveryComponents()
 	epgURL := strings.TrimSpace(in.EPGURL)
 	if epgURL != "" {
-		if err := validateHTTPURL(epgURL, s.allowedLAN()); err != nil {
+		if err := guard.ValidateHTTPURL(epgURL); err != nil {
 			return nil, nil, fmt.Errorf("无效 EPG 地址: %w", err)
 		}
 	}
@@ -480,12 +307,13 @@ func (s *Service) UpdateSource(ctx context.Context, id string, in SourceInput) (
 	if st == "file" {
 		rawURL = filepath.Clean(rawURL)
 	}
-	if err := validatePlaylistLocation(st, rawURL, s.mediaDirs(), s.allowedLAN()); err != nil {
+	if err := s.validatePlaylistLocation(st, rawURL); err != nil {
 		return nil, err
 	}
+	_, guard, _ := s.deliveryComponents()
 	epgURL := strings.TrimSpace(in.EPGURL)
 	if epgURL != "" {
-		if err := validateHTTPURL(epgURL, s.allowedLAN()); err != nil {
+		if err := guard.ValidateHTTPURL(epgURL); err != nil {
 			return nil, fmt.Errorf("无效 EPG 地址: %w", err)
 		}
 	}
@@ -723,9 +551,10 @@ func (s *Service) loadSourcePayload(ctx context.Context, src *LiveSource) (strin
 		}
 		return string(b), nil
 	case "url":
-		if err := validatePlaylistLocation("url", src.URL, s.mediaDirs(), s.allowedLAN()); err != nil {
+		if err := s.validatePlaylistLocation("url", src.URL); err != nil {
 			return "", err
 		}
+		_, _, fetchCli := s.deliveryComponents()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, src.URL, nil)
 		if err != nil {
 			return "", err
@@ -736,7 +565,7 @@ func (s *Service) loadSourcePayload(ctx context.Context, src *LiveSource) (strin
 		}
 		req.Header.Set("User-Agent", ua)
 		req.Header.Set("Accept", "*/*")
-		resp, err := s.fetchCli.Do(req)
+		resp, err := fetchCli.Do(req)
 		if err != nil {
 			return "", fmt.Errorf("拉取直播源失败: %w", err)
 		}
@@ -920,7 +749,8 @@ func (s *Service) UpdateChannel(ctx context.Context, id string, p ChannelPatch) 
 	}
 	if p.StreamURL != nil && strings.TrimSpace(*p.StreamURL) != "" {
 		u := strings.TrimSpace(*p.StreamURL)
-		if err := validateStreamURL(u, s.allowedLAN()); err != nil {
+		_, guard, _ := s.deliveryComponents()
+		if err := guard.ValidateStreamURL(u); err != nil {
 			return nil, err
 		}
 		cur.StreamURL = u
@@ -998,119 +828,54 @@ func (s *Service) ExportM3U(ctx context.Context, sourceID, group string, onlyEna
 	return b.String(), nil
 }
 
-// StreamChannel delivers a live TV channel stream via 302 redirect or HTTP proxy based on source configuration.
+// StreamChannel delivers a live TV channel stream via the Unified Delivery Engine (302 redirect or HTTP proxy).
 func (s *Service) StreamChannel(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID string) error {
-	var streamURL, hdrRaw, proxyMode, srcUA string
+	var sourceID, streamURL, hdrRaw, proxyMode, srcUA string
 	var chEn, srcEn int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT c.stream_url, c.headers_json, c.enabled, s.proxy_mode, s.user_agent, s.enabled
+		SELECT c.source_id, c.stream_url, c.headers_json, c.enabled, s.proxy_mode, s.user_agent, s.enabled
 		FROM live_channels c
 		JOIN live_sources s ON s.id = c.source_id
 		WHERE c.id = ?
-	`, channelID).Scan(&streamURL, &hdrRaw, &chEn, &proxyMode, &srcUA, &srcEn)
+	`, channelID).Scan(&sourceID, &streamURL, &hdrRaw, &chEn, &proxyMode, &srcUA, &srcEn)
 	if err != nil {
 		return err
 	}
 	if chEn == 0 || srcEn == 0 {
 		return errors.New("频道或所属直播源已停用")
 	}
-	if err := validateStreamURL(streamURL, s.allowedLAN()); err != nil {
-		return err
-	}
 
-	if proxyMode != "proxy" || (!strings.HasPrefix(strings.ToLower(streamURL), "http://") && !strings.HasPrefix(strings.ToLower(streamURL), "https://")) {
-		http.Redirect(w, r, streamURL, http.StatusFound)
-		return nil
-	}
-
-	req, err := http.NewRequestWithContext(ctx, r.Method, streamURL, nil)
-	if err != nil {
-		return err
-	}
-	var hdrs map[string]string
-	_ = json.Unmarshal([]byte(hdrRaw), &hdrs)
-	if srcUA != "" {
-		req.Header.Set("User-Agent", srcUA)
-	}
-	for k, v := range hdrs {
-		lk := strings.ToLower(k)
-		if lk == "user-agent" || lk == "referer" || lk == "cookie" {
-			req.Header.Set(k, v)
+	var headers map[string]string
+	if strings.EqualFold(strings.TrimSpace(proxyMode), delivery.ModeProxy) {
+		headers = make(map[string]string)
+		if strings.TrimSpace(srcUA) != "" {
+			headers["User-Agent"] = strings.TrimSpace(srcUA)
 		}
-	}
-
-	resp, err := s.streamCli.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	ct := resp.Header.Get("Content-Type")
-	isM3U8 := strings.Contains(strings.ToLower(ct), "mpegurl") || strings.Contains(strings.ToLower(streamURL), ".m3u8")
-	if isM3U8 && resp.StatusCode < 400 && r.Method != http.MethodHead {
-		body, rErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
-		if rErr != nil {
-			return rErr
-		}
-		rewritten := rewriteM3U8RelativeURLs(body, resp.Request.URL)
-		if ct != "" {
-			w.Header().Set("Content-Type", ct)
-		} else {
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
-		}
-		w.WriteHeader(resp.StatusCode)
-		_, _ = w.Write(rewritten)
-		return nil
-	}
-
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
-		if v := resp.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead {
-		return nil
-	}
-	flusher, canFlush := w.(http.Flusher)
-	buf := make([]byte, 32*1024)
-	for {
-		n, rErr := resp.Body.Read(buf)
-		if n > 0 {
-			if _, wErr := w.Write(buf[:n]); wErr != nil {
-				return wErr
-			}
-			if canFlush {
-				flusher.Flush()
+		var chHdrs map[string]string
+		_ = json.Unmarshal([]byte(hdrRaw), &chHdrs)
+		for k, v := range chHdrs {
+			lk := strings.ToLower(strings.TrimSpace(k))
+			if lk == "user-agent" || lk == "referer" || lk == "cookie" || lk == "authorization" {
+				headers[k] = v
 			}
 		}
-		if rErr != nil {
-			if rErr == io.EOF {
-				return nil
-			}
-			return rErr
+		if len(headers) == 0 {
+			headers = nil
 		}
 	}
-}
 
-func rewriteM3U8RelativeURLs(raw []byte, base *url.URL) []byte {
-	if base == nil {
-		return raw
+	clientName := strings.TrimSpace(r.Header.Get("X-YiJie-Client"))
+	if clientName == "" {
+		clientName = "LiveTV"
 	}
-	var out bytes.Buffer
-	sc := bufio.NewScanner(bytes.NewReader(raw))
-	for sc.Scan() {
-		line := sc.Text()
-		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			if u, err := url.Parse(trimmed); err == nil && !u.IsAbs() {
-				line = base.ResolveReference(u).String()
-			}
-		}
-		out.WriteString(line)
-		out.WriteByte('\n')
-	}
-	return out.Bytes()
+
+	eng, _, _ := s.deliveryComponents()
+	return eng.DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
+		WorkID:     channelID,
+		SourceID:   sourceID,
+		ClientName: clientName,
+		IsLive:     true,
+	}, streamURL, headers, proxyMode)
 }
 
 func escAttr(s string) string {

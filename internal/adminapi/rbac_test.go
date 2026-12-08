@@ -4,14 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/telemetry"
 )
@@ -127,5 +130,226 @@ func TestRoleCRUDAndDelegatedPermissionEnforcement(t *testing.T) {
 	_ = json.Unmarshal(updRec.Body.Bytes(), &updatedUser)
 	if updatedUser.RoleID != customRole.ID || updatedUser.MaxActiveSessions != 2 {
 		t.Fatalf("unexpected updated user: %+v", updatedUser)
+	}
+}
+
+func TestM1ToM3KernelRBACAndIntentOwnershipIsolation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	bus := kernel.NewEventBus()
+	defer bus.Close()
+	sched := kernel.NewKernelScheduler(bus)
+	_ = sched.Register(kernel.SchedulerJobSpec{
+		ID:       "noop_job",
+		Name:     "Noop",
+		Interval: time.Minute,
+		Run:      func(_ context.Context) error { return nil },
+	})
+
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Events: events,
+		EventBus: bus, Scheduler: sched,
+	})
+
+	adminUser, err := authSvc.CreateUser(ctx, "rbac_admin", "pass1234", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, adminTok, err := authSvc.Authenticate(ctx, "rbac_admin", "pass1234", "admin", auth.ClientInfo{ClientName: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, jfTok, err := authSvc.Authenticate(ctx, "rbac_admin", "pass1234", "jellyfin", auth.ClientInfo{ClientName: "Infuse"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a viewer role with ONLY PermAdminAccess (can browse Cinema & own intents, NO Console ops permissions).
+	viewerRole, err := authSvc.CreateRole(ctx, auth.RoleInput{
+		Name:        "影院普通成员",
+		Description: "仅观影与个人想看",
+		Permissions: []string{auth.PermAdminAccess, auth.PermMediaPlay},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := authSvc.CreateUserWithOptions(ctx, auth.CreateUserInput{
+		Username: "cinema_viewer",
+		Password: "pass1234",
+		RoleID:   viewerRole.ID,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, viewerTok, err := authSvc.Authenticate(ctx, "cinema_viewer", "pass1234", "admin", auth.ClientInfo{ClientName: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	doReq := func(tok, method, path string, body any) *httptest.ResponseRecorder {
+		t.Helper()
+		var rdr io.Reader
+		if body != nil {
+			raw, _ := json.Marshal(body)
+			rdr = bytes.NewReader(raw)
+		}
+		req := httptest.NewRequest(method, path, rdr)
+		if tok != "" {
+			req.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if body != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Seed intents owned by admin and by cinema_viewer.
+	adminIntentRR := doReq(adminTok, http.MethodPost, "/api/v1/intents", map[string]any{
+		"title": "Admin Movie", "kind": "movie", "tmdb_id": "1001", "intent_type": "want", "auto_reconcile": false,
+	})
+	if adminIntentRR.Code != http.StatusCreated {
+		t.Fatalf("admin create intent failed: %d %s", adminIntentRR.Code, adminIntentRR.Body.String())
+	}
+	var adminIntResp struct {
+		Intent workIntentView `json:"intent"`
+		WorkID string         `json:"work_id"`
+	}
+	_ = json.Unmarshal(adminIntentRR.Body.Bytes(), &adminIntResp)
+
+	viewerIntentRR := doReq(viewerTok, http.MethodPost, "/api/v1/intents", map[string]any{
+		"title": "Viewer Movie", "kind": "movie", "tmdb_id": "1002", "intent_type": "want", "auto_reconcile": false,
+	})
+	if viewerIntentRR.Code != http.StatusCreated {
+		t.Fatalf("viewer create intent failed: %d %s", viewerIntentRR.Code, viewerIntentRR.Body.String())
+	}
+	var viewerIntResp struct {
+		Intent workIntentView `json:"intent"`
+	}
+	_ = json.Unmarshal(viewerIntentRR.Body.Bytes(), &viewerIntResp)
+
+	// 1. Unauthenticated and Jellyfin tokens MUST receive 401 across all M1-M3 endpoints.
+	allRoutes := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodGet, "/api/v1/intents"},
+		{http.MethodPost, "/api/v1/intents"},
+		{http.MethodPost, "/api/v1/intents/" + adminIntResp.Intent.ID + "/reconcile"},
+		{http.MethodPost, "/api/v1/intents/" + adminIntResp.Intent.ID + "/confirm"},
+		{http.MethodDelete, "/api/v1/intents/" + adminIntResp.Intent.ID},
+		{http.MethodGet, "/api/v1/works"},
+		{http.MethodGet, "/api/v1/works/" + adminIntResp.WorkID},
+		{http.MethodGet, "/api/v1/acquisitions"},
+		{http.MethodPost, "/api/v1/acquisitions/acq_missing/poll"},
+		{http.MethodGet, "/api/v1/quality-profiles"},
+		{http.MethodPost, "/api/v1/quality-profiles"},
+		{http.MethodPut, "/api/v1/quality-profiles/balanced_1080p"},
+		{http.MethodDelete, "/api/v1/quality-profiles/balanced_1080p"},
+		{http.MethodGet, "/api/v1/virtual-mounts"},
+		{http.MethodPost, "/api/v1/virtual-mounts"},
+		{http.MethodDelete, "/api/v1/virtual-mounts/vm_missing"},
+		{http.MethodPost, "/api/v1/virtual-mounts/vm_missing/sync"},
+		{http.MethodGet, "/api/v1/delivery/traces"},
+		{http.MethodGet, "/api/v1/collections"},
+		{http.MethodGet, "/api/v1/system/scheduler"},
+		{http.MethodPost, "/api/v1/system/scheduler/noop_job/run"},
+		{http.MethodGet, "/api/v1/notifications/channels"},
+		{http.MethodPost, "/api/v1/notifications/channels"},
+		{http.MethodPut, "/api/v1/notifications/channels/nc_missing"},
+		{http.MethodDelete, "/api/v1/notifications/channels/nc_missing"},
+		{http.MethodPost, "/api/v1/notifications/channels/nc_missing/test"},
+		{http.MethodPost, "/api/v1/enrichment/run"},
+	}
+	for _, rt := range allRoutes {
+		if rr := doReq("", rt.method, rt.path, nil); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated %s %s: expected 401, got %d", rt.method, rt.path, rr.Code)
+		}
+		if rr := doReq(jfTok, rt.method, rt.path, nil); rr.Code != http.StatusUnauthorized {
+			t.Fatalf("jellyfin token %s %s: expected 401, got %d", rt.method, rt.path, rr.Code)
+		}
+	}
+
+	// 2. Viewer (PermAdminAccess only) MUST receive 403 on Console/privileged M1-M3 routes.
+	forbiddenForViewer := []struct {
+		method string
+		path   string
+	}{
+		{http.MethodPost, "/api/v1/intents/" + adminIntResp.Intent.ID + "/reconcile"},
+		{http.MethodPost, "/api/v1/intents/" + adminIntResp.Intent.ID + "/confirm"},
+		{http.MethodGet, "/api/v1/acquisitions"},
+		{http.MethodPost, "/api/v1/acquisitions/acq_missing/poll"},
+		{http.MethodPost, "/api/v1/quality-profiles"},
+		{http.MethodPut, "/api/v1/quality-profiles/balanced_1080p"},
+		{http.MethodDelete, "/api/v1/quality-profiles/balanced_1080p"},
+		{http.MethodGet, "/api/v1/virtual-mounts"},
+		{http.MethodPost, "/api/v1/virtual-mounts"},
+		{http.MethodDelete, "/api/v1/virtual-mounts/vm_missing"},
+		{http.MethodPost, "/api/v1/virtual-mounts/vm_missing/sync"},
+		{http.MethodGet, "/api/v1/delivery/traces"},
+		{http.MethodPost, "/api/v1/system/scheduler/noop_job/run"},
+		{http.MethodGet, "/api/v1/notifications/channels"},
+		{http.MethodPost, "/api/v1/notifications/channels"},
+		{http.MethodPut, "/api/v1/notifications/channels/nc_missing"},
+		{http.MethodDelete, "/api/v1/notifications/channels/nc_missing"},
+		{http.MethodPost, "/api/v1/notifications/channels/nc_missing/test"},
+		{http.MethodPost, "/api/v1/enrichment/run"},
+	}
+	for _, rt := range forbiddenForViewer {
+		if rr := doReq(viewerTok, rt.method, rt.path, nil); rr.Code != http.StatusForbidden {
+			t.Fatalf("viewer %s %s: expected 403, got %d (%s)", rt.method, rt.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// 3. Intent ownership isolation: viewer only sees own intent even when passing ?user_id=<adminID> and gets 403 deleting admin's intent!
+	vListRR := doReq(viewerTok, http.MethodGet, "/api/v1/intents?user_id="+adminUser.ID, nil)
+	if vListRR.Code != http.StatusOK {
+		t.Fatalf("viewer GET /intents failed: %d", vListRR.Code)
+	}
+	var vList struct {
+		Items []workIntentView `json:"items"`
+	}
+	_ = json.Unmarshal(vListRR.Body.Bytes(), &vList)
+	if len(vList.Items) != 1 || vList.Items[0].ID != viewerIntResp.Intent.ID {
+		t.Fatalf("viewer must only see own intent, got %+v", vList.Items)
+	}
+	if rr := doReq(viewerTok, http.MethodDelete, "/api/v1/intents/"+adminIntResp.Intent.ID, nil); rr.Code != http.StatusForbidden {
+		t.Fatalf("viewer deleting admin's intent must return 403, got %d", rr.Code)
+	}
+	if rr := doReq(viewerTok, http.MethodDelete, "/api/v1/intents/"+viewerIntResp.Intent.ID, nil); rr.Code != http.StatusOK {
+		t.Fatalf("viewer deleting own intent must return 200, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// 4. Admin can access all M1-M3 read/action endpoints cleanly (200 OK).
+	for _, rt := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/intents"},
+		{http.MethodGet, "/api/v1/works"},
+		{http.MethodGet, "/api/v1/works/" + adminIntResp.WorkID},
+		{http.MethodGet, "/api/v1/acquisitions"},
+		{http.MethodGet, "/api/v1/quality-profiles"},
+		{http.MethodGet, "/api/v1/virtual-mounts"},
+		{http.MethodGet, "/api/v1/delivery/traces"},
+		{http.MethodGet, "/api/v1/collections"},
+		{http.MethodGet, "/api/v1/system/scheduler"},
+		{http.MethodPost, "/api/v1/system/scheduler/noop_job/run"},
+		{http.MethodGet, "/api/v1/notifications/channels"},
+		{http.MethodPost, "/api/v1/enrichment/run"},
+	} {
+		if rr := doReq(adminTok, rt.method, rt.path, nil); rr.Code != http.StatusOK {
+			t.Fatalf("admin %s %s: expected 200, got %d (%s)", rt.method, rt.path, rr.Code, rr.Body.String())
+		}
 	}
 }

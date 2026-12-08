@@ -105,13 +105,47 @@ func TestJellyfinLibraryIsolationAndMediaPermissions(t *testing.T) {
 		return resp
 	}
 
-	// 1. UserViews returns ONLY libB (no libA, no Live TV because kids lacks media.livetv)
+	// 1. UserViews returns libB (+ virtual boxsets view isolated to libB), never libA or Live TV (kids lacks media.livetv)
 	resp := doReq("GET", "/Users/"+kid.ID+"/Views")
 	var views QueryResult
 	_ = json.NewDecoder(resp.Body).Decode(&views)
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || len(views.Items) != 1 || views.Items[0].Id != libB.ID {
-		t.Fatalf("expected only libB in Views for kid, got status=%d items=%+v", resp.StatusCode, views.Items)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for kid Views, got %d", resp.StatusCode)
+	}
+	var sawLibB, sawLibA, sawLiveTV bool
+	var boxsetsID string
+	for _, v := range views.Items {
+		switch {
+		case v.Id == libB.ID:
+			sawLibB = true
+		case v.Id == libA.ID:
+			sawLibA = true
+		case v.CollectionType == "livetv":
+			sawLiveTV = true
+		case v.CollectionType == "boxsets":
+			boxsetsID = v.Id
+		}
+	}
+	if !sawLibB || sawLibA || sawLiveTV {
+		t.Fatalf("unexpected Views for kid (sawLibB=%v sawLibA=%v sawLiveTV=%v): %+v", sawLibB, sawLibA, sawLiveTV, views.Items)
+	}
+	if boxsetsID != "" {
+		rBox := doReq("GET", "/Users/"+kid.ID+"/Items?ParentId="+boxsetsID)
+		var boxRes QueryResult
+		_ = json.NewDecoder(rBox.Body).Decode(&boxRes)
+		rBox.Body.Close()
+		for _, bs := range boxRes.Items {
+			rCh := doReq("GET", "/Users/"+kid.ID+"/Items?ParentId="+bs.Id)
+			var chRes QueryResult
+			_ = json.NewDecoder(rCh.Body).Decode(&chRes)
+			rCh.Body.Close()
+			for _, it := range chRes.Items {
+				if it.Id == itemA {
+					t.Fatalf("unauthorized itemA leaked inside smart BoxSet %q", bs.Name)
+				}
+			}
+		}
 	}
 
 	// 2. Unauthorized item detail returns 404; stream & download return 403
