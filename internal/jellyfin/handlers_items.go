@@ -10,9 +10,7 @@ import (
 	_ "image/gif"
 	"image/jpeg"
 	_ "image/png"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -24,6 +22,7 @@ import (
 
 	"yijie/internal/auth"
 	"yijie/internal/crypto"
+	"yijie/internal/delivery"
 	"yijie/internal/library"
 )
 
@@ -1165,29 +1164,5 @@ func parseIntDefault(s string, def int) int {
 }
 
 func isSafePublicImageRedirect(rawURL string) bool {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return false
-	}
-	sc := strings.ToLower(u.Scheme)
-	if (sc != "http" && sc != "https") || u.Host == "" {
-		return false
-	}
-	h := strings.ToLower(strings.TrimSpace(u.Hostname()))
-	if h == "" || h == "localhost" || strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") ||
-		h == "169.254.169.254" || h == "metadata.google.internal" || h == "metadata.goog" {
-		return false
-	}
-	if ip := net.ParseIP(h); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			ip = v4
-		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return false
-		}
-		if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
-			return false
-		}
-	}
-	return true
+	return delivery.NewGuard(delivery.GuardOptions{}).ValidateHTTPURL(rawURL) == nil
 }

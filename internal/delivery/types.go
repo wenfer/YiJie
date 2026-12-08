@@ -50,6 +50,19 @@ type ResolvedStream struct {
 	ExpiresAt time.Time         `json:"expires_at"`
 }
 
+// CacheEntrySnapshot is a safe, redacted view of one in-memory direct-link cache entry for Console diagnostics.
+type CacheEntrySnapshot struct {
+	CacheKey  string `json:"cache_key"`
+	PluginID  string `json:"plugin_id"`
+	FileID    string `json:"file_id"`
+	URLMasked string `json:"url_masked"`
+	Mode      string `json:"mode"`
+	Kind      string `json:"kind"`
+	ExpiresAt string `json:"expires_at"`
+	Status    string `json:"status"`
+	UpdatedAt string `json:"updated_at"`
+}
+
 // StreamResolver decouples the delivery engine from plugin runtime transport (e.g. pluginmgr / v2 StoragePlugin).
 type StreamResolver interface {
 	ResolveStream(ctx context.Context, req ResolveRequest) (*ResolvedStream, error)

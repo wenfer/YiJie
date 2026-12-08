@@ -656,38 +656,45 @@ func (s *Service) updateStrmTaskResult(ctx context.Context, taskID, status, errM
 	`, now, status, telemetry.RedactSensitive(errMsg), count, cursor, now, taskID)
 }
 
+// ListDirectLinkCache returns live in-memory cached direct links from the Unified Delivery Engine.
 func (s *Service) ListDirectLinkCache(ctx context.Context, limit int) ([]DirectLinkCacheEntry, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT cache_key, plugin_id, file_id, url, mode, kind, expires_at, status, last_error, updated_at
-		FROM direct_link_cache ORDER BY updated_at DESC LIMIT ?
-	`, limit)
-	if err != nil {
-		return nil, err
+	eng := s.deliveryEngine()
+	if eng == nil {
+		return nil, nil
 	}
-	defer rows.Close()
-	var out []DirectLinkCacheEntry
-	for rows.Next() {
-		var e DirectLinkCacheEntry
-		var rawURL string
-		if err := rows.Scan(&e.CacheKey, &e.PluginID, &e.FileID, &rawURL, &e.Mode, &e.Kind, &e.ExpiresAt, &e.Status, &e.LastError, &e.UpdatedAt); err == nil {
-			if rawURL != "" {
-				e.URLMasked = telemetry.RedactURL(rawURL)
-			}
-			out = append(out, e)
-		}
+	snaps := eng.ListCacheEntries()
+	if len(snaps) > limit {
+		snaps = snaps[:limit]
 	}
-	return out, rows.Err()
+	out := make([]DirectLinkCacheEntry, 0, len(snaps))
+	for _, snap := range snaps {
+		out = append(out, DirectLinkCacheEntry{
+			CacheKey:  snap.CacheKey,
+			PluginID:  snap.PluginID,
+			FileID:    snap.FileID,
+			URLMasked: snap.URLMasked,
+			Mode:      snap.Mode,
+			Kind:      snap.Kind,
+			ExpiresAt: snap.ExpiresAt,
+			Status:    snap.Status,
+			UpdatedAt: snap.UpdatedAt,
+		})
+	}
+	return out, nil
 }
 
-// ClearDirectLinkCache deletes all persisted direct-link cache entries.
+// ClearDirectLinkCache evicts all live in-memory direct-link cache entries in the Unified Delivery Engine.
 func (s *Service) ClearDirectLinkCache(ctx context.Context) (int64, error) {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM direct_link_cache`)
-	if err != nil {
-		return 0, err
+	var cleared int64
+	if eng := s.deliveryEngine(); eng != nil {
+		cleared = int64(eng.ClearCache())
 	}
-	n, _ := res.RowsAffected()
-	return n, nil
+	// Best-effort cleanup of any legacy rows in SQLite direct_link_cache.
+	if s.db != nil {
+		_, _ = s.db.ExecContext(ctx, `DELETE FROM direct_link_cache`)
+	}
+	return cleared, nil
 }

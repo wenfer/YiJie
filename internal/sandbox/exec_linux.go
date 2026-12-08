@@ -39,6 +39,7 @@ type Policy struct {
 	EnableSeccomp  bool     `json:"enable_seccomp"`
 	MaxOpenFiles   uint64   `json:"max_open_files,omitempty"`
 	MaxMemBytes    uint64   `json:"max_mem_bytes,omitempty"`
+	MaxCPUMilli    uint32   `json:"max_cpu_milli,omitempty"`
 	MaxPids        int      `json:"max_pids,omitempty"`
 	Env            []string `json:"env,omitempty"`
 }
@@ -180,6 +181,11 @@ func applyResourceLimits(pol Policy) {
 			if os.Mkdir(cgDir, 0o755) == nil {
 				if pol.MaxMemBytes > 0 {
 					_ = os.WriteFile(filepath.Join(cgDir, "memory.max"), []byte(fmt.Sprintf("%d", pol.MaxMemBytes)), 0o644)
+				}
+				if pol.MaxCPUMilli > 0 {
+					// cgroup v2 cpu.max: "<quota_us> <period_us>"; 1000 milli-cores = 100000us / 100000us.
+					quotaUS := uint64(pol.MaxCPUMilli) * 100
+					_ = os.WriteFile(filepath.Join(cgDir, "cpu.max"), []byte(fmt.Sprintf("%d 100000", quotaUS)), 0o644)
 				}
 				if pol.MaxPids > 0 {
 					_ = os.WriteFile(filepath.Join(cgDir, "pids.max"), []byte(fmt.Sprintf("%d", pol.MaxPids)), 0o644)

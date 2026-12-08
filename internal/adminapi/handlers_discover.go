@@ -119,7 +119,8 @@ func (s *Server) handleDiscoverDetail(w http.ResponseWriter, r *http.Request) {
 	mediaType := strings.ToLower(strings.TrimSpace(r.PathValue("mediaType")))
 	id := strings.TrimSpace(r.PathValue("id"))
 
-	if provider != "tmdb" && provider != "douban" {
+	isPluginProvider := strings.HasPrefix(provider, "plugin:") && len(provider) > len("plugin:")
+	if provider != "tmdb" && provider != "douban" && !isPluginProvider {
 		writeErr(w, http.StatusBadRequest, "不支持的数据源")
 		return
 	}
@@ -127,7 +128,12 @@ func (s *Server) handleDiscoverDetail(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "不支持的媒体类型")
 		return
 	}
-	if !reDiscoverDigits.MatchString(id) {
+	if isPluginProvider {
+		if id == "" || len(id) > 128 || strings.ContainsAny(id, " \t\r\n/\\") {
+			writeErr(w, http.StatusBadRequest, "无效的条目编号")
+			return
+		}
+	} else if !reDiscoverDigits.MatchString(id) {
 		writeErr(w, http.StatusBadRequest, "无效的条目编号")
 		return
 	}

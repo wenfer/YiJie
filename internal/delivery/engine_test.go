@@ -821,6 +821,80 @@ func TestSQLiteTraceStoreAndTranscodeInputValidation(t *testing.T) {
 	}
 }
 
+func TestCacheListAndClear(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "video-bytes")
+	}))
+	defer srv.Close()
+
+	var resolves atomic.Int32
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	eng := NewEngine(Options{
+		Now: func() time.Time { return now },
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+		Resolver: funcResolver(func(ctx context.Context, req ResolveRequest) (*ResolvedStream, error) {
+			resolves.Add(1)
+			return &ResolvedStream{
+				URL:       srv.URL + "/video.mp4?token=top_secret_cache_tok&sign=abc",
+				ExpiresAt: now.Add(5 * time.Minute),
+			}, nil
+		}),
+	})
+
+	req := DeliveryRequest{
+		WorkID:     "w-cache",
+		SourceID:   "s-cache",
+		ProviderID: "pan115",
+		RemoteRef:  "file-99",
+		ClientName: "Infuse",
+	}
+	rec1 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec1, httptest.NewRequest(http.MethodGet, "/stream", nil), req); err != nil {
+		t.Fatalf("DeliverVirtual 1 failed: %v", err)
+	}
+	if resolves.Load() != 1 {
+		t.Fatalf("expected 1 resolve, got %d", resolves.Load())
+	}
+
+	entries := eng.ListCacheEntries()
+	if len(entries) != 1 {
+		t.Fatalf("expected 1 cache entry, got %d", len(entries))
+	}
+	e := entries[0]
+	if e.PluginID != "pan115" || e.FileID != "file-99" || e.Status != "valid" || e.Mode != "redirect" || e.Kind != "original" {
+		t.Fatalf("unexpected cache snapshot: %+v", e)
+	}
+	if strings.Contains(e.URLMasked, "top_secret_cache_tok") || strings.Contains(e.URLMasked, "sign=abc") {
+		t.Fatalf("secret leaked in ListCacheEntries URLMasked: %q", e.URLMasked)
+	}
+
+	// Advance clock past expiration and confirm status flips to "expired".
+	now = now.Add(10 * time.Minute)
+	entries = eng.ListCacheEntries()
+	if len(entries) != 1 || entries[0].Status != "expired" {
+		t.Fatalf("expected expired status after TTL, got %+v", entries)
+	}
+
+	// ClearCache must evict and return count; next call must re-resolve.
+	if evicted := eng.ClearCache(); evicted != 1 {
+		t.Fatalf("expected ClearCache to return 1, got %d", evicted)
+	}
+	if got := eng.ListCacheEntries(); len(got) != 0 {
+		t.Fatalf("expected empty cache after ClearCache, got %+v", got)
+	}
+
+	rec2 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec2, httptest.NewRequest(http.MethodGet, "/stream", nil), req); err != nil {
+		t.Fatalf("DeliverVirtual 2 failed: %v", err)
+	}
+	if resolves.Load() != 2 {
+		t.Fatalf("expected re-resolve after ClearCache, got %d", resolves.Load())
+	}
+}
+
 type flushingResponseWriter struct {
 	header  http.Header
 	w       io.Writer

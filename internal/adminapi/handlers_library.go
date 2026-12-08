@@ -201,6 +201,9 @@ func (s *Server) handleScrapeLibrary(w http.ResponseWriter, r *http.Request) {
 			}
 			update(fmt.Sprintf("正在刮削 %d / %d", i+1, len(itemIDs)))
 			_ = s.scr.ScrapeItem(ctx, itemID, "", force, false)
+			if s.lib != nil {
+				_, _ = s.lib.SyncItemToWorkGraph(ctx, itemID)
+			}
 		}
 		if ctx.Err() == nil {
 			_, _, _ = s.lib.GenerateLibraryCover(ctx, id, false)
@@ -419,21 +422,40 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	sess := currentAdminSession(r)
 	sources := []map[string]any{}
-	sRows, err := s.db.QueryContext(r.Context(), `
-		SELECT id, file_path, kind, COALESCE(source_kind,'local'), COALESCE(provider_id,''), strm_target, container, video_codec, audio_codec, width, height, size_bytes, priority, COALESCE(health_state,'healthy'), probe_status, probe_error, missing
-		FROM media_sources WHERE item_id = ?
-		ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
-	`, id)
+	var sRows *sql.Rows
+	if workID != "" {
+		sRows, err = s.db.QueryContext(r.Context(), `
+			SELECT id, COALESCE(library_id,''), file_path, kind, COALESCE(source_kind,'local'), COALESCE(provider_id,''), strm_target,
+			       container, video_codec, audio_codec, width, height, size_bytes, priority, COALESCE(health_state,'healthy'),
+			       COALESCE(tech_profile_json,'{}'), probe_status, probe_error, missing
+			FROM media_sources WHERE (item_id = ? OR work_id = ?) AND missing = 0
+			ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+		`, id, workID)
+	} else {
+		sRows, err = s.db.QueryContext(r.Context(), `
+			SELECT id, COALESCE(library_id,''), file_path, kind, COALESCE(source_kind,'local'), COALESCE(provider_id,''), strm_target,
+			       container, video_codec, audio_codec, width, height, size_bytes, priority, COALESCE(health_state,'healthy'),
+			       COALESCE(tech_profile_json,'{}'), probe_status, probe_error, missing
+			FROM media_sources WHERE item_id = ?
+			ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+		`, id)
+	}
 	if err == nil {
 		for sRows.Next() {
-			var sid, fp, kind, sk, prov, st, cont, vc, ac, hs, ps, pe string
+			var sid, sLibID, fp, kind, sk, prov, st, cont, vc, ac, hs, techJSON, ps, pe string
 			var wPx, hPx, prio, sMiss int
 			var sz int64
-			if sRows.Scan(&sid, &fp, &kind, &sk, &prov, &st, &cont, &vc, &ac, &wPx, &hPx, &sz, &prio, &hs, &ps, &pe, &sMiss) == nil {
+			if sRows.Scan(&sid, &sLibID, &fp, &kind, &sk, &prov, &st, &cont, &vc, &ac, &wPx, &hPx, &sz, &prio, &hs, &techJSON, &ps, &pe, &sMiss) == nil {
+				if sess != nil && sLibID != "" && !sess.User.CanAccessLibrary(sLibID) {
+					continue
+				}
+				resLabel, isHDR := parseSourceTechSummary(techJSON, hPx)
 				sources = append(sources, map[string]any{
 					"id": sid, "file_path": fp, "kind": kind, "source_kind": sk, "provider_id": prov, "strm_target": telemetry.RedactURL(st),
 					"container": cont, "video_codec": vc, "audio_codec": ac, "width": wPx, "height": hPx,
+					"resolution": resLabel, "hdr": isHDR,
 					"size_bytes": sz, "priority": prio, "health_state": hs, "probe_status": ps, "probe_error": pe, "missing": sMiss != 0,
 				})
 			}
@@ -473,19 +495,45 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var userPosTicks int64
-	var userPlayed, userPlayCount int
+	var userPlayed, userPlayCount, userFav int
 	var userLastPlayed string
 	if userID != "" {
-		_ = s.db.QueryRowContext(r.Context(), `
-			SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(last_played_at,'')
+		errItemData := s.db.QueryRowContext(r.Context(), `
+			SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(is_favorite,0), COALESCE(last_played_at,'')
 			FROM user_item_data WHERE user_id = ? AND item_id = ?
-		`, userID, id).Scan(&userPosTicks, &userPlayed, &userPlayCount, &userLastPlayed)
+		`, userID, id).Scan(&userPosTicks, &userPlayed, &userPlayCount, &userFav, &userLastPlayed)
+		if workID != "" {
+			var wPos int64
+			var wPlayed, wPlayCount, wFav int
+			var wLastPlayed string
+			if s.db.QueryRowContext(r.Context(), `
+				SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(is_favorite,0), COALESCE(last_played_at,'')
+				FROM user_work_state WHERE user_id = ? AND work_id = ?
+			`, userID, workID).Scan(&wPos, &wPlayed, &wPlayCount, &wFav, &wLastPlayed) == nil {
+				if errItemData != nil || (userPosTicks == 0 && wPos > 0) {
+					userPosTicks = wPos
+				}
+				if wPlayed != 0 {
+					userPlayed = 1
+				}
+				if wPlayCount > userPlayCount {
+					userPlayCount = wPlayCount
+				}
+				if wFav != 0 {
+					userFav = 1
+				}
+				if userLastPlayed == "" && wLastPlayed != "" {
+					userLastPlayed = wLastPlayed
+				}
+			}
+		}
 	}
 	userData := map[string]any{
 		"position_ticks": userPosTicks,
 		"position_sec":   float64(userPosTicks) / 10_000_000.0,
 		"played":         userPlayed != 0,
 		"play_count":     userPlayCount,
+		"is_favorite":    userFav != 0,
 		"last_played_at": userLastPlayed,
 	}
 
@@ -734,9 +782,13 @@ func (s *Server) handleEditItemMetadata(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
-	if err := s.scr.EditMetadata(r.Context(), r.PathValue("id"), edit); err != nil {
+	itemID := r.PathValue("id")
+	if err := s.scr.EditMetadata(r.Context(), itemID, edit); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.lib != nil {
+		_, _ = s.lib.SyncItemToWorkGraph(r.Context(), itemID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -749,9 +801,13 @@ func (s *Server) handleScrapeItem(w http.ResponseWriter, r *http.Request) {
 		OverwriteLocked bool   `json:"overwrite_locked"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if err := s.scr.ScrapeItemWithProvider(r.Context(), r.PathValue("id"), req.ExternalID, req.Provider, req.ForceRemote || req.ExternalID != "", req.OverwriteLocked); err != nil {
+	itemID := r.PathValue("id")
+	if err := s.scr.ScrapeItemWithProvider(r.Context(), itemID, req.ExternalID, req.Provider, req.ForceRemote || req.ExternalID != "", req.OverwriteLocked); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.lib != nil {
+		_, _ = s.lib.SyncItemToWorkGraph(r.Context(), itemID)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

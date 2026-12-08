@@ -111,6 +111,17 @@ type TransferSubmitRequest struct {
 	Candidate        Candidate
 	TargetProviderID string
 	TargetLibraryID  string
+	TargetDir        string
+	Options          map[string]string
+}
+
+// TransferArtifact describes one individual file/episode produced by a multi-artifact transfer.
+type TransferArtifact struct {
+	RemoteRef     string
+	Label         string
+	SeasonNumber  int
+	EpisodeNumber int
+	TechProfile   TechProfile
 }
 
 // TransferMountedAsset describes the resulting storage location produced by a completed transfer.
@@ -139,6 +150,7 @@ type TransferStatusResult struct {
 	ProgressPct  int
 	ErrorDetail  string
 	MountedAsset *TransferMountedAsset
+	Artifacts    []TransferArtifact
 }
 
 // TransferSubmitter decouples the kernel Reconciler from external transfer/download plugins.
@@ -214,37 +226,81 @@ func (r *Reconciler) nowRFC3339() string {
 	return r.nowFn().UTC().Format(time.RFC3339Nano)
 }
 
-// StartEventListener subscribes to TopicSourceMounted on the EventBus so any open intent
-// for a Work automatically transitions to fulfilled when a playable source is mounted externally.
+// StartEventListener subscribes to TopicSourceMounted and TopicSourceRemoved on the EventBus:
+//   - TopicSourceMounted: auto-fulfills open intents when a playable source is mounted externally.
+//   - TopicSourceRemoved: downgrades fulfilled intents back to wanted ("source_removed") if zero healthy sources remain.
+//
 // Call the returned stop function (or cancel ctx) to detach cleanly.
 func (r *Reconciler) StartEventListener(ctx context.Context) func() {
 	if r.bus == nil {
 		return func() {}
 	}
-	ch, unsub := r.bus.Subscribe(TopicSourceMounted, 64)
+	mountedCh, unsubMounted := r.bus.Subscribe(TopicSourceMounted, 64)
+	removedCh, unsubRemoved := r.bus.Subscribe(TopicSourceRemoved, 64)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for {
+		for mountedCh != nil || removedCh != nil {
 			select {
 			case <-ctx.Done():
 				return
-			case evt, ok := <-ch:
+			case evt, ok := <-mountedCh:
 				if !ok {
-					return
+					mountedCh = nil
+					continue
 				}
 				payload, ok := evt.Payload.(SourceMountedEvent)
 				if !ok || payload.WorkID == "" {
 					continue
 				}
 				_ = r.fulfillOpenIntentsForWork(ctx, payload.WorkID, "source mounted: "+payload.SourceID)
+			case evt, ok := <-removedCh:
+				if !ok {
+					removedCh = nil
+					continue
+				}
+				payload, ok := evt.Payload.(SourceRemovedEvent)
+				if !ok || payload.WorkID == "" {
+					continue
+				}
+				_ = r.handleSourceRemovedForWork(ctx, payload.WorkID)
 			}
 		}
 	}()
 	return func() {
-		unsub()
+		unsubMounted()
+		unsubRemoved()
 		<-done
 	}
+}
+
+func (r *Reconciler) handleSourceRemovedForWork(ctx context.Context, workID string) error {
+	intents, err := r.ListIntents(ctx, ListIntentsFilter{WorkID: workID, Limit: 100})
+	if err != nil {
+		return err
+	}
+	_, playErr := r.graph.BestPlayableSource(ctx, workID)
+	hasPlayable := playErr == nil
+	for _, it := range intents {
+		if it.State == IntentStateFulfilled && !hasPlayable {
+			_ = r.updateIntentState(ctx, it.ID, it.UserID, it.WorkID, it.State, IntentStateWanted, "source_removed", nil)
+		}
+	}
+	// If this work is a child episode/season of a series, refresh parent subscription progress.
+	if w, err := r.graph.GetWork(ctx, workID); err == nil && w.ParentWorkID != "" {
+		parentID := w.ParentWorkID
+		if pw, pErr := r.graph.GetWork(ctx, parentID); pErr == nil && pw.Kind == WorkKindSeason && pw.ParentWorkID != "" {
+			parentID = pw.ParentWorkID
+		}
+		if parentIntents, pErr := r.ListIntents(ctx, ListIntentsFilter{WorkID: parentID, Limit: 50}); pErr == nil {
+			for _, pit := range parentIntents {
+				if pit.IntentType == IntentSubscribe {
+					_, _, _ = r.refreshSeriesSubscriptionProgress(ctx, &pit, "source_removed")
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func (r *Reconciler) fulfillOpenIntentsForWork(ctx context.Context, workID, reason string) error {
@@ -528,6 +584,10 @@ func (r *Reconciler) ReconcileIntent(ctx context.Context, intentID string) (*Rec
 		Quality:       *profile,
 	})
 	if err != nil {
+		if r.recordIfRateLimited(intent.TargetProviderID, err) {
+			_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateWanted, "resolver rate limited: "+err.Error(), nil)
+			return nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
+		}
 		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateFailed, "resolve failed: "+err.Error(), nil)
 		return nil, err
 	}
@@ -613,8 +673,15 @@ func (r *Reconciler) submitCandidateTransfer(ctx context.Context, intent *WorkIn
 		TargetLibraryID:  intent.TargetLibraryID,
 	})
 	if err != nil {
+		if r.recordIfRateLimited(targetProvider, err) {
+			_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateWanted, "transfer rate limited: "+err.Error(), ranked)
+			return nil, nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
+		}
 		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateFailed, "transfer submit failed: "+err.Error(), ranked)
 		return nil, nil, err
+	}
+	if r.budget != nil && targetProvider != "" {
+		r.budget.RecordSuccess(targetProvider)
 	}
 
 	if res.TargetProviderID != "" {
@@ -674,13 +741,20 @@ func (r *Reconciler) PollAcquisition(ctx context.Context, taskID string) (*Acqui
 
 	st, err := r.transfer.GetTransferStatus(ctx, task.TransferPluginID, task.ExternalTaskID)
 	if err != nil {
+		if r.recordIfRateLimited(task.TargetProviderID, err) {
+			return nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
+		}
 		return nil, err
 	}
 	if r.budget != nil && task.TargetProviderID != "" {
 		r.budget.RecordSuccess(task.TargetProviderID)
 	}
 
-	if st.State == AcqStateCompleted && st.MountedAsset != nil {
+	if st.State == AcqStateCompleted && (len(st.Artifacts) > 0 || st.MountedAsset != nil) {
+		if len(st.Artifacts) > 0 {
+			completed, _, err := r.completeAcquisitionArtifacts(ctx, taskID, st.MountedAsset, st.Artifacts)
+			return completed, err
+		}
 		completed, _, err := r.CompleteAcquisition(ctx, taskID, *st.MountedAsset)
 		return completed, err
 	}
@@ -716,6 +790,146 @@ func (r *Reconciler) PollAcquisition(ctx context.Context, taskID string) (*Acqui
 	}
 	r.emitAcquisitionUpdated(updated)
 	return updated, nil
+}
+
+func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID string, base *TransferMountedAsset, artifacts []TransferArtifact) (*AcquisitionTask, []*MediaSource, error) {
+	task, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	intent, err := r.GetIntent(ctx, task.IntentID)
+	if err != nil {
+		return nil, nil, err
+	}
+	parentWork, _ := r.graph.GetWork(ctx, task.WorkID)
+
+	sourceKind := SourceKindVirtual
+	providerID := task.TargetProviderID
+	priority := 0
+	if base != nil {
+		if base.SourceKind != "" {
+			sourceKind = base.SourceKind
+		}
+		if base.ProviderID != "" {
+			providerID = base.ProviderID
+		}
+		priority = base.Priority
+	}
+	if providerID == "" {
+		providerID = task.TransferPluginID
+	}
+
+	var mounted []*MediaSource
+	for _, art := range artifacts {
+		ref := strings.TrimSpace(art.RemoteRef)
+		if ref == "" {
+			continue
+		}
+		targetWorkID := task.WorkID
+		if parentWork != nil && parentWork.Kind == WorkKindSeries && (art.SeasonNumber > 0 || art.EpisodeNumber > 0) {
+			season := art.SeasonNumber
+			if season <= 0 {
+				season = intent.TargetSeason
+				if season <= 0 {
+					season = 1
+				}
+			}
+			epTitle := strings.TrimSpace(art.Label)
+			if epTitle == "" {
+				epTitle = fmt.Sprintf("%s S%02dE%02d", parentWork.Title, season, art.EpisodeNumber)
+			}
+			if epWork, uErr := r.graph.UpsertWork(ctx, UpsertWorkInput{
+				Kind:          WorkKindEpisode,
+				ParentWorkID:  parentWork.ID,
+				CanonicalKeys: parentWork.CanonicalKeys,
+				Title:         epTitle,
+				Year:          parentWork.Year,
+				SeasonNumber:  season,
+				EpisodeNumber: art.EpisodeNumber,
+			}); uErr == nil && epWork != nil {
+				targetWorkID = epWork.ID
+			}
+		}
+
+		tp := art.TechProfile
+		if tp.Resolution == "" {
+			tp.Resolution = task.Candidate.Resolution
+		}
+		if tp.VideoCodec == "" {
+			tp.VideoCodec = task.Candidate.Codec
+		}
+		if tp.HDR == "" {
+			tp.HDR = task.Candidate.HDR
+		}
+		src, mErr := r.graph.MountSource(ctx, MountSourceInput{
+			WorkID:      targetWorkID,
+			LibraryID:   intent.TargetLibraryID,
+			ProviderID:  providerID,
+			SourceKind:  sourceKind,
+			RemoteRef:   ref,
+			TechProfile: tp,
+			Priority:    priority,
+			HealthState: HealthHealthy,
+		})
+		if mErr != nil {
+			return nil, mounted, fmt.Errorf("mount artifact %s: %w", ref, mErr)
+		}
+		mounted = append(mounted, src)
+	}
+	if len(mounted) == 0 && base != nil {
+		t, s, err := r.CompleteAcquisition(ctx, taskID, *base)
+		if s != nil {
+			return t, []*MediaSource{s}, err
+		}
+		return t, nil, err
+	}
+	boundID := ""
+	if len(mounted) > 0 {
+		boundID = mounted[0].ID
+	}
+
+	now := r.nowRFC3339()
+	_, err = r.db.ExecContext(ctx, `
+		UPDATE acquisition_tasks SET
+			state = ?,
+			progress_pct = 100,
+			bound_source_id = ?,
+			error_detail = '',
+			updated_at = ?
+		WHERE id = ?
+	`, string(AcqStateCompleted), boundID, now, taskID)
+	if err != nil {
+		return nil, mounted, err
+	}
+	if err := r.markIntentAfterAcquisitionComplete(ctx, intent, task, boundID); err != nil {
+		return nil, mounted, err
+	}
+	updatedTask, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, mounted, err
+	}
+	r.emitAcquisitionUpdated(updatedTask)
+	return updatedTask, mounted, nil
+}
+
+func (r *Reconciler) recordIfRateLimited(providerID string, err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	isRL := errors.Is(err, ErrRateLimited) ||
+		strings.Contains(msg, "429") ||
+		strings.Contains(msg, "rate limit") ||
+		strings.Contains(msg, "too many requests") ||
+		strings.Contains(msg, "resourceexhausted")
+	if isRL && r.budget != nil {
+		prov := strings.TrimSpace(providerID)
+		if prov == "" {
+			prov = "resolver"
+		}
+		r.budget.RecordRateLimit(prov, 0)
+	}
+	return isRL
 }
 
 // CompleteAcquisition binds the transfer result directly as a MediaSource carrying the known work_id

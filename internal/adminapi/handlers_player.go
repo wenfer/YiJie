@@ -35,26 +35,83 @@ type cachedEmbeddedSubVTT struct {
 }
 
 type playerMediaSourceRow struct {
-	id           string
-	itemID       string
-	libraryID    string
-	workID       string
-	providerID   string
-	sourceKind   string
-	remoteRef    string
-	filePath     string
-	kind         string
-	strmTarget   string
-	pluginID     string
-	pluginFileID string
-	container    string
-	videoCodec   string
-	audioCodec   string
-	width        int
-	height       int
-	bitrate      int64
-	sizeBytes    int64
-	runtimeTicks int64
+	id              string
+	itemID          string
+	libraryID       string
+	workID          string
+	providerID      string
+	sourceKind      string
+	remoteRef       string
+	filePath        string
+	kind            string
+	strmTarget      string
+	pluginID        string
+	pluginFileID    string
+	container       string
+	videoCodec      string
+	audioCodec      string
+	width           int
+	height          int
+	bitrate         int64
+	sizeBytes       int64
+	runtimeTicks    int64
+	priority        int
+	healthState     string
+	techProfileJSON string
+}
+
+func parseSourceTechSummary(techJSON string, height int) (string, bool) {
+	var tp kernel.TechProfile
+	if strings.TrimSpace(techJSON) != "" && strings.TrimSpace(techJSON) != "{}" {
+		_ = json.Unmarshal([]byte(techJSON), &tp)
+	}
+	res := strings.TrimSpace(tp.Resolution)
+	if res == "" {
+		h := height
+		if h <= 0 {
+			h = tp.Height
+		}
+		switch {
+		case h >= 2160:
+			res = "2160p"
+		case h >= 1440:
+			res = "1440p"
+		case h >= 1080:
+			res = "1080p"
+		case h >= 720:
+			res = "720p"
+		case h > 0:
+			res = fmt.Sprintf("%dp", h)
+		}
+	}
+	hdrLow := strings.ToLower(strings.TrimSpace(tp.HDR))
+	isHDR := hdrLow != "" && hdrLow != "sdr" && hdrLow != "none" && hdrLow != "false"
+	return res, isHDR
+}
+
+type headerTrackWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *headerTrackWriter) WriteHeader(code int) {
+	w.wroteHeader = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *headerTrackWriter) Write(p []byte) (int, error) {
+	w.wroteHeader = true
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *headerTrackWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+}
+
+func (w *headerTrackWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 type playerAudioTrack struct {
@@ -225,14 +282,34 @@ func (s *Server) resolvePlayableItem(ctx context.Context, rawItemID, userID stri
 }
 
 func (s *Server) loadPlayerSources(ctx context.Context, itemID string) ([]playerMediaSourceRow, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, COALESCE(item_id,''), COALESCE(library_id,''), COALESCE(work_id,''), COALESCE(provider_id,''), COALESCE(source_kind,'local'), COALESCE(remote_ref,''),
-		       file_path, kind, COALESCE(strm_target,''), COALESCE(plugin_id,''), COALESCE(plugin_file_id,''),
-		       COALESCE(container,''), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(width,0), COALESCE(height,0),
-		       COALESCE(bitrate,0), COALESCE(size_bytes,0), COALESCE(runtime_ticks,0)
-		FROM media_sources WHERE item_id = ? AND missing = 0
-		ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
-	`, itemID)
+	var itemLibID, workID string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(library_id,''), COALESCE(work_id,'') FROM media_items WHERE id = ?`, itemID).Scan(&itemLibID, &workID)
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if workID != "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, COALESCE(item_id,''), COALESCE(library_id,''), COALESCE(work_id,''), COALESCE(provider_id,''), COALESCE(source_kind,'local'), COALESCE(remote_ref,''),
+			       file_path, kind, COALESCE(strm_target,''), COALESCE(plugin_id,''), COALESCE(plugin_file_id,''),
+			       COALESCE(container,''), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(width,0), COALESCE(height,0),
+			       COALESCE(bitrate,0), COALESCE(size_bytes,0), COALESCE(runtime_ticks,0), COALESCE(priority,0), COALESCE(health_state,'healthy'), COALESCE(tech_profile_json,'{}')
+			FROM media_sources
+			WHERE (item_id = ? OR work_id = ?) AND missing = 0 AND COALESCE(health_state, 'healthy') != 'unavailable'
+			ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+		`, itemID, workID)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, COALESCE(item_id,''), COALESCE(library_id,''), COALESCE(work_id,''), COALESCE(provider_id,''), COALESCE(source_kind,'local'), COALESCE(remote_ref,''),
+			       file_path, kind, COALESCE(strm_target,''), COALESCE(plugin_id,''), COALESCE(plugin_file_id,''),
+			       COALESCE(container,''), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(width,0), COALESCE(height,0),
+			       COALESCE(bitrate,0), COALESCE(size_bytes,0), COALESCE(runtime_ticks,0), COALESCE(priority,0), COALESCE(health_state,'healthy'), COALESCE(tech_profile_json,'{}')
+			FROM media_sources
+			WHERE item_id = ? AND missing = 0 AND COALESCE(health_state, 'healthy') != 'unavailable'
+			ORDER BY CASE health_state WHEN 'healthy' THEN 0 WHEN 'degraded' THEN 1 ELSE 2 END ASC, priority DESC, created_at ASC
+		`, itemID)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +319,11 @@ func (s *Server) loadPlayerSources(ctx context.Context, itemID string) ([]player
 		var r playerMediaSourceRow
 		if rows.Scan(&r.id, &r.itemID, &r.libraryID, &r.workID, &r.providerID, &r.sourceKind, &r.remoteRef,
 			&r.filePath, &r.kind, &r.strmTarget, &r.pluginID, &r.pluginFileID,
-			&r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks) == nil {
+			&r.container, &r.videoCodec, &r.audioCodec, &r.width, &r.height, &r.bitrate, &r.sizeBytes, &r.runtimeTicks,
+			&r.priority, &r.healthState, &r.techProfileJSON) == nil {
+			if r.libraryID == "" {
+				r.libraryID = itemLibID
+			}
 			out = append(out, r)
 		}
 	}
@@ -486,8 +567,18 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sources, err := s.loadPlayerSources(r.Context(), itemID)
-	if err != nil || len(sources) == 0 {
+	rawSources, err := s.loadPlayerSources(r.Context(), itemID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "暂无可用媒体文件来源")
+		return
+	}
+	sources := make([]playerMediaSourceRow, 0, len(rawSources))
+	for _, src := range rawSources {
+		if src.libraryID == "" || sess.User.CanAccessLibrary(src.libraryID) {
+			sources = append(sources, src)
+		}
+	}
+	if len(sources) == 0 {
 		writeErr(w, http.StatusNotFound, "暂无可用媒体文件来源")
 		return
 	}
@@ -542,7 +633,19 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 
 	runtimeSec := float64(effRuntimeTicks) / 10_000_000.0
 	var posTicks int64
-	_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_item_data WHERE user_id = ? AND item_id = ?`, sess.User.ID, itemID).Scan(&posTicks)
+	errPos := s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_item_data WHERE user_id = ? AND item_id = ?`, sess.User.ID, itemID).Scan(&posTicks)
+	if errPos != nil || posTicks == 0 {
+		workID := activeSrc.workID
+		if workID == "" {
+			_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(work_id,'') FROM media_items WHERE id = ?`, itemID).Scan(&workID)
+		}
+		if workID != "" {
+			var workPos int64
+			if s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_work_state WHERE user_id = ? AND work_id = ?`, sess.User.ID, workID).Scan(&workPos) == nil && workPos > 0 {
+				posTicks = workPos
+			}
+		}
+	}
 	resumeSec := float64(posTicks) / 10_000_000.0
 	if resumeSec < 5 || (runtimeSec > 0 && resumeSec/runtimeSec >= 0.90) {
 		resumeSec = 0
@@ -713,14 +816,37 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 		if sc == "" || sc == "strm" {
 			sc = "mp4"
 		}
+		resLabel, isHDR := parseSourceTechSummary(src.techProfileJSON, src.height)
+		sk := src.sourceKind
+		if sk == "" {
+			if src.kind == "local" {
+				sk = "local"
+			} else if src.kind == "live" {
+				sk = "live"
+			} else {
+				sk = "virtual"
+			}
+		}
+		provID := src.providerID
+		if provID == "" {
+			provID = src.pluginID
+		}
 		label := filepath.Base(src.filePath)
-		if src.height > 0 {
+		if resLabel != "" {
+			label = fmt.Sprintf("%s · %s", resLabel, strings.ToUpper(sc))
+		} else if src.height > 0 {
 			label = fmt.Sprintf("%dp · %s", src.height, strings.ToUpper(sc))
 		}
 		sourcesOut = append(sourcesOut, map[string]any{
 			"id":           src.id,
 			"label":        label,
 			"kind":         src.kind,
+			"source_kind":  sk,
+			"provider_id":  provID,
+			"resolution":   resLabel,
+			"hdr":          isHDR,
+			"health_state": src.healthState,
+			"priority":     src.priority,
 			"container":    sc,
 			"video_codec":  src.videoCodec,
 			"audio_codec":  src.audioCodec,
@@ -794,6 +920,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if s.delivery != nil {
+		hw := &headerTrackWriter{ResponseWriter: w}
 		providerID := src.providerID
 		if providerID == "" {
 			providerID = src.pluginID
@@ -819,20 +946,26 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			if src.strmTarget != "" {
 				localPath = src.strmTarget
 			}
-			_ = s.delivery.DeliverLocal(r.Context(), w, r, dReq, localPath)
+			if dErr := s.delivery.DeliverLocal(r.Context(), hw, r, dReq, localPath); dErr != nil && !hw.wroteHeader {
+				if errors.Is(dErr, os.ErrNotExist) {
+					http.NotFound(w, r)
+				} else {
+					http.Error(w, "stream failed", http.StatusInternalServerError)
+				}
+			}
 			return
 		case src.kind == "http_strm" || src.kind == "live" || src.sourceKind == "live":
 			target := src.strmTarget
 			if target == "" {
 				target = remoteRef
 			}
-			if dErr := s.delivery.DeliverRemoteStream(r.Context(), w, r, dReq, target, nil, delivery.ModeProxy); dErr != nil {
+			if dErr := s.delivery.DeliverRemoteStream(r.Context(), hw, r, dReq, target, nil, delivery.ModeProxy); dErr != nil && !hw.wroteHeader {
 				http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 			}
 			return
 		case src.kind == "virtual_strm" || src.kind == "virtual" || src.sourceKind == "virtual":
 			if providerID != "" && providerID != "http" && providerID != "https" {
-				if dErr := s.delivery.DeliverVirtual(r.Context(), w, r, dReq); dErr != nil {
+				if dErr := s.delivery.DeliverVirtual(r.Context(), hw, r, dReq); dErr != nil && !hw.wroteHeader {
 					http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 				}
 				return
@@ -841,7 +974,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			if target == "" {
 				target = remoteRef
 			}
-			if dErr := s.delivery.DeliverRemoteStream(r.Context(), w, r, dReq, target, nil, delivery.ModeProxy); dErr != nil {
+			if dErr := s.delivery.DeliverRemoteStream(r.Context(), hw, r, dReq, target, nil, delivery.ModeProxy); dErr != nil && !hw.wroteHeader {
 				http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 			}
 			return
@@ -868,7 +1001,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		if ct := playerContentTypeForContainer(src.container); ct != "" {
+		if ct := delivery.ContentTypeForContainer(src.container); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
 		http.ServeContent(w, r, filepath.Base(localPath), info.ModTime(), f)
@@ -877,7 +1010,8 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "strm unavailable", http.StatusBadGateway)
 			return
 		}
-		if dErr := s.strm.DeliverHTTPStrmProxy(r.Context(), w, r, itemID, src.strmTarget); dErr != nil {
+		hw := &headerTrackWriter{ResponseWriter: w}
+		if dErr := s.strm.DeliverHTTPStrmProxy(r.Context(), hw, r, itemID, src.strmTarget); dErr != nil && !hw.wroteHeader {
 			http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 		}
 	case "virtual_strm":
@@ -885,28 +1019,12 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "strm unavailable", http.StatusBadGateway)
 			return
 		}
-		if dErr := s.strm.DeliverVirtualStrmProxy(r.Context(), w, r, itemID, src.id, src.pluginID, src.pluginFileID, "YiJie Web"); dErr != nil {
+		hw := &headerTrackWriter{ResponseWriter: w}
+		if dErr := s.strm.DeliverVirtualStrmProxy(r.Context(), hw, r, itemID, src.id, src.pluginID, src.pluginFileID, "YiJie Web"); dErr != nil && !hw.wroteHeader {
 			http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 		}
 	default:
 		http.NotFound(w, r)
-	}
-}
-
-func playerContentTypeForContainer(c string) string {
-	switch strings.ToLower(strings.TrimSpace(c)) {
-	case "mp4", "m4v":
-		return "video/mp4"
-	case "mkv":
-		return "video/x-matroska"
-	case "webm":
-		return "video/webm"
-	case "mov":
-		return "video/quicktime"
-	case "ts", "m2ts":
-		return "video/mp2t"
-	default:
-		return ""
 	}
 }
 
@@ -1080,6 +1198,7 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		playSessionID = crypto.RandomGUID()
 	}
 
+	startAt := time.Now()
 	info, err := s.transcode.StartOrReuse(r.Context(), transcode.SessionRequest{
 		PlaySessionID:         playSessionID,
 		UserID:                sess.User.ID,
@@ -1104,6 +1223,26 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		DynamicRange:          dynRange,
 	})
 	if err != nil {
+		statusCode := http.StatusInternalServerError
+		switch {
+		case errors.Is(err, transcode.ErrConcurrencyLimit):
+			statusCode = http.StatusTooManyRequests
+		case errors.Is(err, transcode.ErrLowDiskSpace):
+			statusCode = http.StatusInsufficientStorage
+		case errors.Is(err, transcode.ErrTranscodeDisabled):
+			statusCode = http.StatusBadRequest
+		}
+		if s.delivery != nil {
+			s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
+				WorkID:         src.workID,
+				SourceID:       src.id,
+				ClientName:     "YiJie Web",
+				Decision:       delivery.DecisionTranscode,
+				FallbackReason: delivery.RedactText(err.Error()),
+				UpstreamStatus: statusCode,
+				LatencyMs:      time.Since(startAt).Milliseconds(),
+			})
+		}
 		switch {
 		case errors.Is(err, transcode.ErrConcurrencyLimit):
 			http.Error(w, err.Error(), http.StatusTooManyRequests)
@@ -1115,6 +1254,16 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "transcoding failed", http.StatusInternalServerError)
 		}
 		return
+	}
+	if s.delivery != nil {
+		s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
+			WorkID:         src.workID,
+			SourceID:       src.id,
+			ClientName:     "YiJie Web",
+			Decision:       delivery.DecisionTranscode,
+			UpstreamStatus: http.StatusOK,
+			LatencyMs:      time.Since(startAt).Milliseconds(),
+		})
 	}
 
 	playlistBytes, err := os.ReadFile(filepath.Join(info.TempDir, "stream.m3u8"))
@@ -1449,6 +1598,21 @@ func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, ite
 	_ = s.db.QueryRowContext(ctx, `SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = ? AND item_id = ?`, userID, itemID).
 		Scan(&curPlayed, &curPlayCount, &curFav)
 
+	isFavorite := curFav != 0
+	if s.workGraph != nil && workID != "" {
+		if prevState, wErr := s.workGraph.GetUserWorkState(ctx, userID, workID); wErr == nil && prevState != nil {
+			if prevState.IsFavorite {
+				isFavorite = true
+			}
+			if prevState.Played {
+				curPlayed = 1
+			}
+			if prevState.PlayCount > curPlayCount {
+				curPlayCount = prevState.PlayCount
+			}
+		}
+	}
+
 	savedPos := positionTicks
 	played := curPlayed
 	playCount := curPlayCount
@@ -1477,9 +1641,10 @@ func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, ite
 			position_ticks = excluded.position_ticks,
 			played = excluded.played,
 			play_count = excluded.play_count,
+			is_favorite = CASE WHEN user_item_data.is_favorite = 1 OR excluded.is_favorite = 1 THEN 1 ELSE 0 END,
 			last_played_at = excluded.last_played_at,
 			updated_at = excluded.updated_at
-	`, userID, itemID, savedPos, played, playCount, curFav, now, now)
+	`, userID, itemID, savedPos, played, playCount, boolToInt(isFavorite), now, now)
 
 	if s.workGraph != nil && workID != "" {
 		_, _ = s.workGraph.SetUserWorkState(ctx, kernel.UserWorkState{
@@ -1488,7 +1653,7 @@ func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, ite
 			PositionTicks: savedPos,
 			Played:        played != 0,
 			PlayCount:     playCount,
-			IsFavorite:    curFav != 0,
+			IsFavorite:    isFavorite,
 			LastPlayedAt:  now,
 		})
 	}

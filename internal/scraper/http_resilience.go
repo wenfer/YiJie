@@ -2,174 +2,57 @@ package scraper
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"net"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"golang.org/x/net/proxy"
+	"yijie/internal/delivery"
 )
+
+func isBlockedPublicIP(ip net.IP) bool {
+	return delivery.CheckRemoteIP("", ip, nil) != nil
+}
+
+var proxyClientAllowedLAN = []string{
+	"localhost",
+	"127.0.0.0/8",
+	"::1/128",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"fc00::/7",
+}
 
 // NewProxyHTTPClient returns an HTTP client whose transport dynamically honors
 // HTTP/HTTPS or SOCKS5 proxy URLs returned by proxyURLFn, falling back to environment proxies.
+// Delegates transport, redirect validation, cross-host sensitive header stripping, and
+// cloud-metadata / CGNAT / link-local SSRF blocking to delivery.Guard while permitting
+// loopback and RFC1918 LAN endpoints (for self-hosted mirrors and local test mocks).
 func NewProxyHTTPClient(timeout time.Duration, proxyURLFn func() string) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if proxyURLFn != nil {
-				if raw := strings.TrimSpace(proxyURLFn()); raw != "" {
-					if u, err := url.Parse(raw); err == nil {
-						scheme := strings.ToLower(u.Scheme)
-						if scheme == "socks5" || scheme == "socks5h" {
-							var auth *proxy.Auth
-							if u.User != nil {
-								pw, _ := u.User.Password()
-								auth = &proxy.Auth{User: u.User.Username(), Password: pw}
-							}
-							sd, sErr := proxy.SOCKS5("tcp", u.Host, auth, dialer)
-							if sErr != nil {
-								return nil, sErr
-							}
-							if cd, ok := sd.(proxy.ContextDialer); ok {
-								return cd.DialContext(ctx, network, addr)
-							}
-							return sd.Dial(network, addr)
-						}
-					}
-				}
-			}
-			return dialer.DialContext(ctx, network, addr)
-		},
-		Proxy: func(req *http.Request) (*url.URL, error) {
-			if proxyURLFn != nil {
-				if raw := strings.TrimSpace(proxyURLFn()); raw != "" {
-					u, err := url.Parse(raw)
-					if err != nil {
-						return nil, err
-					}
-					scheme := strings.ToLower(u.Scheme)
-					if scheme == "socks5" || scheme == "socks5h" {
-						return nil, nil
-					}
-					return u, nil
-				}
-			}
-			return http.ProxyFromEnvironment(req)
-		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	opts := delivery.GuardOptions{
+		ProxyURL:        proxyURLFn,
+		AllowedLANHosts: func() []string { return proxyClientAllowedLAN },
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
+	if timeout > 0 {
+		opts.ResponseHeaderTimeout = timeout
 	}
+	return delivery.NewGuard(opts).HTTPClient(timeout)
 }
 
-func isBlockedPublicIP(ip net.IP) bool {
-	if ip == nil {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return true
-	}
-	// Block CGNAT 100.64.0.0/10.
-	if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
-		return true
-	}
-	return false
-}
-
-// NewSafePublicHTTPClient behaves like NewProxyHTTPClient while validating resolved IPs at dial time to mitigate DNS rebinding and internal SSRF.
+// NewSafePublicHTTPClient behaves like NewProxyHTTPClient while strictly blocking all
+// loopback, RFC1918/ULA private, link-local, CGNAT, and cloud-metadata IPv4/IPv6 addresses
+// at both URL validation and dial time (DNS rebinding mitigation) via delivery.Guard.
 func NewSafePublicHTTPClient(timeout time.Duration, proxyURLFn func() string) *http.Client {
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	safeDial := func(ctx context.Context, network, addr string) (net.Conn, error) {
-		host, port, err := net.SplitHostPort(addr)
-		if err != nil {
-			return nil, err
-		}
-		if ip := net.ParseIP(host); ip != nil {
-			if isBlockedPublicIP(ip) {
-				return nil, fmt.Errorf("禁止访问内网或回环地址 (%s)", ip.String())
-			}
-			return dialer.DialContext(ctx, network, addr)
-		}
-		ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-		if err != nil || len(ips) == 0 {
-			return nil, fmt.Errorf("DNS 解析失败: %s", host)
-		}
-		for _, entry := range ips {
-			if isBlockedPublicIP(entry.IP) {
-				return nil, fmt.Errorf("禁止访问解析到内网或保留地址的域名 (%s -> %s)", host, entry.IP.String())
-			}
-		}
-		return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	opts := delivery.GuardOptions{
+		ProxyURL: proxyURLFn,
 	}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			if proxyURLFn != nil {
-				if raw := strings.TrimSpace(proxyURLFn()); raw != "" {
-					if u, err := url.Parse(raw); err == nil {
-						scheme := strings.ToLower(u.Scheme)
-						if scheme == "socks5" || scheme == "socks5h" {
-							host, _, splitErr := net.SplitHostPort(addr)
-							if splitErr != nil {
-								return nil, splitErr
-							}
-							if ip := net.ParseIP(host); ip != nil && isBlockedPublicIP(ip) {
-								return nil, errors.New("禁止访问内网或回环地址")
-							}
-							var auth *proxy.Auth
-							if u.User != nil {
-								pw, _ := u.User.Password()
-								auth = &proxy.Auth{User: u.User.Username(), Password: pw}
-							}
-							sd, sErr := proxy.SOCKS5("tcp", u.Host, auth, dialer)
-							if sErr != nil {
-								return nil, sErr
-							}
-							if cd, ok := sd.(proxy.ContextDialer); ok {
-								return cd.DialContext(ctx, network, addr)
-							}
-							return sd.Dial(network, addr)
-						}
-					}
-				}
-			}
-			return safeDial(ctx, network, addr)
-		},
-		Proxy: func(req *http.Request) (*url.URL, error) {
-			if proxyURLFn != nil {
-				if raw := strings.TrimSpace(proxyURLFn()); raw != "" {
-					u, err := url.Parse(raw)
-					if err != nil {
-						return nil, err
-					}
-					scheme := strings.ToLower(u.Scheme)
-					if scheme == "socks5" || scheme == "socks5h" {
-						return nil, nil
-					}
-					return u, nil
-				}
-			}
-			return http.ProxyFromEnvironment(req)
-		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		IdleConnTimeout:       60 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
+	if timeout > 0 {
+		opts.ResponseHeaderTimeout = timeout
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-	}
+	return delivery.NewGuard(opts).HTTPClient(timeout)
 }
 
 type rateLimiter struct {

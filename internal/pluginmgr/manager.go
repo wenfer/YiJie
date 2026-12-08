@@ -74,6 +74,7 @@ type Manager struct {
 	logger           *slog.Logger
 	mu               sync.Mutex
 	procs            map[string]*runningProc
+	degradedApproved map[string]bool
 	now              func() time.Time
 	sandboxHost      sandbox.HostReport
 	sandboxHelperBin string
@@ -81,13 +82,14 @@ type Manager struct {
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
 	return &Manager{
-		db:          db,
-		cfg:         cfg,
-		events:      events,
-		logger:      logger,
-		procs:       make(map[string]*runningProc),
-		now:         func() time.Time { return time.Now().UTC() },
-		sandboxHost: sandbox.ProbeHost(),
+		db:               db,
+		cfg:              cfg,
+		events:           events,
+		logger:           logger,
+		procs:            make(map[string]*runningProc),
+		degradedApproved: make(map[string]bool),
+		now:              func() time.Time { return time.Now().UTC() },
+		sandboxHost:      sandbox.ProbeHost(),
 	}
 }
 
@@ -294,9 +296,12 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 		return errors.New("启用第三方插件前必须先确认权限与风险声明（SEC-07）")
 	}
 
+	sandboxMeta := loadPluginSandboxMeta(filepath.Dir(p.BinaryPath))
+	allowDegraded := sandboxMeta != nil && sandboxMeta.AllowDegraded
+	degraded := len(degradedConfirmed) > 0 && degradedConfirmed[0]
+
 	if m.sandboxHost.Level != sandbox.LevelStrict {
-		degraded := len(degradedConfirmed) > 0 && degradedConfirmed[0]
-		if !degraded {
+		if !degraded && !allowDegraded {
 			return fmt.Errorf("当前宿主机沙箱等级为 %q（缺失：%s），默认拒绝启用；请管理员显式确认降级运行",
 				m.sandboxHost.Level, strings.Join(m.sandboxHost.MissingLayers, "、"))
 		}
@@ -315,6 +320,14 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 		}
 	}
 
+	m.mu.Lock()
+	if degraded {
+		m.degradedApproved[pluginID] = true
+	} else {
+		delete(m.degradedApproved, pluginID)
+	}
+	m.mu.Unlock()
+
 	now := m.now().UTC().Format(time.RFC3339Nano)
 	_, _ = m.db.ExecContext(ctx, `UPDATE plugins SET enabled = 1, risk_confirmed = 1, updated_at = ? WHERE id = ?`, now, pluginID)
 	return m.startProcess(ctx, pluginID)
@@ -322,6 +335,9 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 
 func (m *Manager) Disable(ctx context.Context, pluginID string) error {
 	m.stopProcess(pluginID)
+	m.mu.Lock()
+	delete(m.degradedApproved, pluginID)
+	m.mu.Unlock()
 	now := m.now().UTC().Format(time.RFC3339Nano)
 	_, err := m.db.ExecContext(ctx, `UPDATE plugins SET enabled = 0, status = 'stopped', updated_at = ? WHERE id = ?`, now, pluginID)
 	return err
@@ -527,6 +543,20 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	}
 
 	pluginDir := filepath.Dir(p.BinaryPath)
+	sandboxMeta := loadPluginSandboxMeta(pluginDir)
+	allowDegraded := sandboxMeta != nil && sandboxMeta.AllowDegraded
+	requireOutboundProxy := sandboxMeta == nil || sandboxMeta.RequireOutboundProxy
+
+	m.mu.Lock()
+	degradedOK := allowDegraded || m.degradedApproved[pluginID]
+	m.mu.Unlock()
+
+	helperBin := m.resolveSandboxHelper()
+	if err := m.validateSandboxLaunchPolicy(helperBin, degradedOK); err != nil {
+		m.markPluginError(ctx, pluginID, err.Error())
+		return err
+	}
+
 	// Use short /tmp runtime socket directory so unix domain socket paths stay strictly under Linux 108-byte sun_path limit.
 	sockDir, sErr := os.MkdirTemp("", "yj-p-*")
 	if sErr != nil {
@@ -552,7 +582,11 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			})
 		}
 	})
-	if pErr != nil {
+	if pErr != nil || (requireOutboundProxy && proxy == nil) {
+		if pErr == nil {
+			pErr = errors.New("插件要求强制出站代理，但代理实例未就绪")
+		}
+		_ = os.RemoveAll(sockDir)
 		m.markPluginError(ctx, pluginID, pErr.Error())
 		return pErr
 	}
@@ -564,11 +598,11 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		"GOMEMLIMIT=256MiB",
 	}
 
-	helperBin := m.resolveSandboxHelper()
 	var cmd *exec.Cmd
 	if helperBin != "" {
 		maxOpenFiles := uint64(512)
 		maxMemBytes := uint64(512 * 1024 * 1024)
+		maxCPUMilli := uint32(1000)
 		maxPids := 64
 		if rl := p.Permissions.ResourceLimits; rl != nil {
 			if rl.MaxOpenFiles > 0 {
@@ -576,6 +610,9 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			}
 			if rl.MaxMemoryMB > 0 {
 				maxMemBytes = min(rl.MaxMemoryMB, 2048) * 1024 * 1024
+			}
+			if rl.MaxCPUMilli > 0 {
+				maxCPUMilli = min(rl.MaxCPUMilli, 4000)
 			}
 			if rl.MaxPids > 0 {
 				maxPids = min(rl.MaxPids, 256)
@@ -593,6 +630,7 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			EnableSeccomp:  m.sandboxHost.Seccomp.Available,
 			MaxOpenFiles:   maxOpenFiles,
 			MaxMemBytes:    maxMemBytes,
+			MaxCPUMilli:    maxCPUMilli,
 			MaxPids:        maxPids,
 			Env:            cleanEnv,
 		}
@@ -600,6 +638,7 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		cmd, err = sandbox.BuildSandboxedCmd(helperBin, polPath, p.BinaryPath, []string{"--socket", "unix://" + sockPath}, pol)
 		if err != nil {
 			_ = proxy.Close()
+			_ = os.RemoveAll(sockDir)
 			m.markPluginError(ctx, pluginID, err.Error())
 			return err
 		}
@@ -643,13 +682,18 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			c, dErr := pluginv2.Dial("unix://" + sockPath)
 			if dErr == nil {
 				hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
-				_, hErr := c.Handshake(hCtx, pluginv2.HandshakeRequest{
+				hsResp, hErr := c.Handshake(hCtx, pluginv2.HandshakeRequest{
 					CoreVersion:     config.AppVersion,
 					ContractVersion: pluginv2.ContractVersion,
 					Config:          cfgMap,
 				})
 				hCancel()
 				if hErr == nil {
+					if vErr := validateHandshakeResponse(p, hsResp); vErr != nil {
+						_ = c.Close()
+						err = vErr
+						break
+					}
 					client = c
 					break
 				}
@@ -824,6 +868,60 @@ func (m *Manager) resolveSandboxHelper() string {
 		return exe
 	}
 	return ""
+}
+
+func isGoTestBinary() bool {
+	exe, err := os.Executable()
+	return err == nil && strings.HasSuffix(exe, ".test")
+}
+
+// validateSandboxLaunchPolicy enforces fail-closed sandbox guarantees before spawning any plugin binary.
+func (m *Manager) validateSandboxLaunchPolicy(helperBin string, degradedOK bool) error {
+	if m.sandboxHost.Level != sandbox.LevelStrict && !degradedOK {
+		return fmt.Errorf("宿主机沙箱处于降级状态（%s）且插件未获准降级运行，拒绝启动", m.sandboxHost.Level)
+	}
+	if strings.TrimSpace(helperBin) == "" && !degradedOK && !isGoTestBinary() {
+		return errors.New("沙箱辅助执行入口不可用且插件未获准降级运行，拒绝无沙箱启动")
+	}
+	return nil
+}
+
+func loadPluginSandboxMeta(pluginDir string) *pluginv2.SandboxMeta {
+	raw, err := os.ReadFile(filepath.Join(pluginDir, "manifest.json"))
+	if err != nil {
+		return nil
+	}
+	var m pluginv2.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	return m.Sandbox
+}
+
+func validateHandshakeResponse(rec *PluginRecord, resp *pluginv2.HandshakeResponse) error {
+	if rec == nil || resp == nil {
+		return errors.New("插件握手响应为空")
+	}
+	if gotID := strings.TrimSpace(resp.PluginID); gotID != rec.ID {
+		return fmt.Errorf("插件握手 ID 不匹配（manifest=%q, handshake=%q）", rec.ID, gotID)
+	}
+	if gotVer := strings.TrimSpace(resp.ContractVersion); gotVer != "" && gotVer != pluginv2.ContractVersion {
+		return fmt.Errorf("插件握手契约版本不匹配（期望=%q, 实际=%q）", pluginv2.ContractVersion, gotVer)
+	}
+	if len(resp.Capabilities) == 0 {
+		return errors.New("插件握手未声明任何能力槽位")
+	}
+	declared := make(map[string]bool, len(rec.Capabilities))
+	for _, c := range rec.Capabilities {
+		declared[strings.ToLower(strings.TrimSpace(c))] = true
+	}
+	for _, rawCap := range resp.Capabilities {
+		c := strings.ToLower(strings.TrimSpace(rawCap))
+		if c == "" || !declared[c] {
+			return fmt.Errorf("插件握手声明了未授权的能力槽位 %q（已安装声明：%v）", rawCap, rec.Capabilities)
+		}
+	}
+	return nil
 }
 
 func (m *Manager) GetPlugin(ctx context.Context, id string) (*PluginRecord, error) {

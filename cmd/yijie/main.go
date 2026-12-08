@@ -350,9 +350,6 @@ func main() {
 				if sum == nil {
 					return
 				}
-				if len(sum.NewItemIDs) > 0 {
-					admSrv.TriggerAutoScrape(sum.NewItemIDs)
-				}
 				jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
 			})
 			return nil
@@ -395,6 +392,14 @@ func main() {
 			return err
 		},
 	})
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "telemetry_prune",
+		Name:     "审计事件与运行日志定期清理",
+		Interval: 24 * time.Hour,
+		Run: func(jobCtx context.Context) error {
+			return events.PruneOld(jobCtx, cfgMgr.Get().TelemetryRetention, 100000)
+		},
+	})
 	scheduler.Start(ctx)
 	defer scheduler.Stop()
 
@@ -426,16 +431,18 @@ type scraperMetadataEnricher struct {
 }
 
 func (e *scraperMetadataEnricher) EnrichWork(ctx context.Context, work kernel.Work) (*kernel.MetadataPatch, error) {
-	if e == nil || e.db == nil || e.scr == nil || e.scr.IsAutoScrapeStopped() {
-		return nil, nil
+	if e == nil || e.db == nil || e.scr == nil {
+		return nil, errors.New("metadata enricher unavailable")
+	}
+	if e.scr.IsAutoScrapeStopped() {
+		return nil, errors.New("auto scrape is paused")
 	}
 	var itemID string
 	if err := e.db.QueryRowContext(ctx, `SELECT id FROM media_items WHERE work_id = ? AND missing = 0 LIMIT 1`, work.ID).Scan(&itemID); err != nil || itemID == "" {
-		return nil, nil
+		return nil, errors.New("no projected media_item for work")
 	}
 	if err := e.scr.ScrapeItem(ctx, itemID, work.CanonicalKeys.TMDB, false, false); err != nil {
-		// Scraper may be unconfigured (no TMDB key / cookie); degrade gracefully without failing enrichment.
-		return nil, nil
+		return nil, err
 	}
 	var title, origTitle, tmdbID, imdbID, doubanID, overview, poster, backdrop string
 	var year int
@@ -445,7 +452,7 @@ func (e *scraperMetadataEnricher) EnrichWork(ctx context.Context, work kernel.Wo
 		       overview, poster_path, COALESCE(backdrop_path, ''), COALESCE(community_rating, 0)
 		FROM media_items WHERE id = ?
 	`, itemID).Scan(&title, &origTitle, &year, &tmdbID, &imdbID, &doubanID, &overview, &poster, &backdrop, &rating); err != nil {
-		return nil, nil
+		return nil, err
 	}
 	meta := map[string]any{}
 	if overview != "" {

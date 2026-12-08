@@ -14,14 +14,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"yijie/internal/delivery"
 )
 
 // OutboundProxy listens on a Unix domain socket inside the plugin's runtime directory
-// and enforces manifest network_domains plus SEC-02 private/loopback/link-local SSRF rules.
+// and enforces manifest network_domains plus canonical delivery.Guard SSRF rules.
 type OutboundProxy struct {
 	sockPath       string
 	allowedDomains []string
-	allowedLAN     []string
+	guard          *delivery.Guard
 	onBlocked      func(target, reason string)
 	lis            net.Listener
 	srv            *http.Server
@@ -36,10 +38,15 @@ func StartOutboundProxy(sockPath string, allowedDomains, allowedLAN []string, on
 	}
 	_ = os.Chmod(sockPath, 0o600)
 
+	lanCopy := append([]string(nil), allowedLAN...)
+	guard := delivery.NewGuard(delivery.GuardOptions{
+		AllowedLANHosts: func() []string { return lanCopy },
+	})
+
 	p := &OutboundProxy{
 		sockPath:       sockPath,
 		allowedDomains: append([]string(nil), allowedDomains...),
-		allowedLAN:     append([]string(nil), allowedLAN...),
+		guard:          guard,
 		onBlocked:      onBlocked,
 		lis:            lis,
 	}
@@ -119,6 +126,9 @@ func (p *OutboundProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 				p.recordBlock(nextReq.URL.String(), rErr.Error())
 				return fmt.Errorf("redirect blocked by sandbox: %w", rErr)
 			}
+			if len(via) > 0 && via[0].URL != nil && !strings.EqualFold(via[0].URL.Host, nextReq.URL.Host) {
+				delivery.StripSensitiveHeaders(nextReq.Header)
+			}
 			return nil
 		},
 	}
@@ -127,7 +137,7 @@ func (p *OutboundProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		http.Error(w, "upstream error: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "upstream error: "+delivery.RedactText(err.Error()), http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
@@ -179,17 +189,18 @@ func (p *OutboundProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *OutboundProxy) authorizeHostPort(ctx context.Context, scheme, hostPort string) (string, string, error) {
-	u, err := url.Parse(scheme + "://" + hostPort)
+	targetURL := scheme + "://" + hostPort
+	u, err := url.Parse(targetURL)
 	if err != nil {
 		return "", "", fmt.Errorf("invalid target host")
 	}
-	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
 	if host == "" {
 		return "", "", fmt.Errorf("missing host")
 	}
 	port := u.Port()
 	if port == "" {
-		if scheme == "https" {
+		if strings.EqualFold(scheme, "https") {
 			port = "443"
 		} else {
 			port = "80"
@@ -203,39 +214,32 @@ func (p *OutboundProxy) authorizeHostPort(ctx context.Context, scheme, hostPort 
 		return "", "", fmt.Errorf("域名 %q 不在插件 manifest network_domains 白名单内", host)
 	}
 
-	// 2. SEC-02 Private/Loopback/Link-Local & DNS rebinding protection.
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(ips) == 0 {
-		if literal := net.ParseIP(host); literal != nil {
-			ips = []net.IPAddr{{IP: literal}}
-		} else {
-			return "", "", fmt.Errorf("DNS 解析失败: %s", host)
-		}
+	// 2. Canonical delivery.Guard URL + IP/IMDS/CGNAT/DNS-rebinding protection.
+	if err := p.guard.ValidateHTTPURL(targetURL); err != nil {
+		return "", "", err
 	}
 
-	lanPermitted := lanHostExplicitlyAllowed(p.allowedLAN, host)
+	var ips []net.IPAddr
+	if literal := net.ParseIP(host); literal != nil {
+		ips = []net.IPAddr{{IP: literal}}
+	} else {
+		resolved, rErr := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if rErr != nil || len(resolved) == 0 {
+			return "", "", fmt.Errorf("DNS 解析失败: %s", host)
+		}
+		ips = resolved
+	}
+
 	var chosen string
 	for _, entry := range ips {
-		ip := entry.IP
-		if ip == nil {
+		if entry.IP == nil {
 			continue
 		}
-		if v4 := ip.To4(); v4 != nil {
-			ip = v4
-		}
-		if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-			return "", "", fmt.Errorf("禁止访问链路本地或保留地址 (%s)", ip.String())
-		}
-		if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
-			return "", "", fmt.Errorf("禁止访问 CGNAT 保留地址 (%s)", ip.String())
-		}
-		if ip.IsLoopback() || ip.IsPrivate() {
-			if !lanPermitted {
-				return "", "", fmt.Errorf("禁止访问私网/回环地址 (%s)", ip.String())
-			}
+		if err := p.guard.CheckIP(host, entry.IP); err != nil {
+			return "", "", err
 		}
 		if chosen == "" {
-			chosen = ip.String()
+			chosen = entry.IP.String()
 		}
 	}
 	if chosen == "" {
@@ -246,7 +250,7 @@ func (p *OutboundProxy) authorizeHostPort(ctx context.Context, scheme, hostPort 
 
 func domainAllowed(allowlist []string, host string) bool {
 	for _, raw := range allowlist {
-		pat := strings.ToLower(strings.TrimSpace(raw))
+		pat := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
 		if pat == "" {
 			continue
 		}
@@ -255,24 +259,6 @@ func domainAllowed(allowlist []string, host string) bool {
 		}
 		if strings.HasPrefix(pat, "*.") && strings.HasSuffix(host, pat[1:]) && len(host) > len(pat)-1 {
 			return true
-		}
-	}
-	return false
-}
-
-func lanHostExplicitlyAllowed(allowlist []string, host string) bool {
-	for _, raw := range allowlist {
-		h := strings.ToLower(strings.TrimSpace(raw))
-		if h == "" {
-			continue
-		}
-		if h == host {
-			return true
-		}
-		if _, cidr, err := net.ParseCIDR(h); err == nil {
-			if ip := net.ParseIP(host); ip != nil && cidr.Contains(ip) {
-				return true
-			}
 		}
 	}
 	return false

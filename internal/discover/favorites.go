@@ -38,6 +38,26 @@ func workKindToDiscoverMediaType(kind string) string {
 	}
 }
 
+func isSupportedDiscoverProvider(provider string) bool {
+	return provider == "tmdb" || provider == "douban" ||
+		(strings.HasPrefix(provider, "plugin:") && len(strings.TrimPrefix(provider, "plugin:")) > 0)
+}
+
+func parseCanonicalKeyExtraIDs(canonicalKey string) (imdbID, bangumiID string) {
+	parts := strings.Split(strings.TrimSpace(canonicalKey), ":")
+	if len(parts) == 3 {
+		prov := strings.ToLower(parts[0])
+		id := strings.TrimSpace(parts[2])
+		if prov == "imdb" && id != "" {
+			return strings.ToLower(id), ""
+		}
+		if prov == "bangumi" && id != "" {
+			return "", id
+		}
+	}
+	return "", ""
+}
+
 func parseCanonicalKeyHints(canonicalKey string) (workID, mediaType, tmdbID, doubanID string) {
 	key := strings.TrimSpace(canonicalKey)
 	if strings.HasPrefix(key, "work:") {
@@ -155,7 +175,7 @@ func (s *Service) AddFavorite(ctx context.Context, userID string, req FavoriteRe
 	if key == "" {
 		return errors.New("缺少条目标识")
 	}
-	if provider != "tmdb" && provider != "douban" {
+	if !isSupportedDiscoverProvider(provider) {
 		return errors.New("不支持的数据源")
 	}
 	if mt != "movie" && mt != "tv" {
@@ -177,7 +197,7 @@ func (s *Service) AddFavorite(ctx context.Context, userID string, req FavoriteRe
 	genresBytes, _ := json.Marshal(genres)
 
 	ratingSource := strings.ToLower(strings.TrimSpace(req.RatingSource))
-	if ratingSource != "tmdb" && ratingSource != "douban" {
+	if !isSupportedDiscoverProvider(ratingSource) {
 		ratingSource = provider
 	}
 
@@ -245,11 +265,14 @@ func (s *Service) AddFavorite(ctx context.Context, userID string, req FavoriteRe
 		if rd := strings.TrimSpace(req.ReleaseDate); rd != "" {
 			meta["release_date"] = rd
 		}
+		imdbID, bangumiID := parseCanonicalKeyExtraIDs(key)
 		if work, uErr := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
 			Kind: discoverMediaTypeToWorkKind(mt),
 			CanonicalKeys: kernel.CanonicalKeys{
 				TMDB:     tmdbID,
 				Douban:   doubanID,
+				IMDB:     imdbID,
+				Bangumi:  bangumiID,
 				LocalKey: "discover:" + key,
 			},
 			Title:         title,
@@ -431,6 +454,8 @@ func (s *Service) ListFavorites(ctx context.Context, scope UserScope, q Favorite
 			(wf.doubanID != "" && seenDouban[mt+":"+wf.doubanID]) {
 			continue
 		}
+		var meta map[string]any
+		_ = json.Unmarshal([]byte(wf.metaJSON), &meta)
 		ckey := "work:" + wf.workID
 		provider := "tmdb"
 		if wf.tmdbID != "" {
@@ -441,12 +466,15 @@ func (s *Service) ListFavorites(ctx context.Context, scope UserScope, q Favorite
 			provider = "douban"
 		} else if strings.HasPrefix(wf.localKey, "discover:") {
 			ckey = strings.TrimPrefix(wf.localKey, "discover:")
+			if meta != nil {
+				if mp, ok := meta["provider"].(string); ok && isSupportedDiscoverProvider(strings.ToLower(strings.TrimSpace(mp))) {
+					provider = strings.ToLower(strings.TrimSpace(mp))
+				}
+			}
 		}
 		if seenKey[ckey] {
 			continue
 		}
-		var meta map[string]any
-		_ = json.Unmarshal([]byte(wf.metaJSON), &meta)
 		card := DiscoverCard{
 			CanonicalKey:  ckey,
 			Provider:      provider,

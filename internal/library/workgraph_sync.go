@@ -24,21 +24,21 @@ func (s *Service) SyncItemToWorkGraph(ctx context.Context, itemID string) (strin
 	}
 
 	var (
-		libraryID, seriesID, itemType, title, origTitle string
-		overview, posterPath, tmdbID, imdbID, existingW string
-		year, seasonNum, episodeNum                     int
-		communityRating                                 float64
+		libraryID, seriesID, itemType, title, origTitle           string
+		overview, posterPath, tmdbID, imdbID, doubanID, existingW string
+		year, seasonNum, episodeNum                               int
+		communityRating                                           float64
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT library_id, COALESCE(series_id,''), type, title, COALESCE(original_title,''),
 		       COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
-		       COALESCE(tmdb_id,''), COALESCE(imdb_id,''), COALESCE(overview,''),
+		       COALESCE(tmdb_id,''), COALESCE(imdb_id,''), COALESCE(douban_id,''), COALESCE(overview,''),
 		       COALESCE(poster_path,''), COALESCE(community_rating,0), COALESCE(work_id,'')
 		FROM media_items WHERE id = ?
 	`, itemID).Scan(
 		&libraryID, &seriesID, &itemType, &title, &origTitle,
 		&year, &seasonNum, &episodeNum,
-		&tmdbID, &imdbID, &overview,
+		&tmdbID, &imdbID, &doubanID, &overview,
 		&posterPath, &communityRating, &existingW,
 	)
 	if err != nil {
@@ -66,7 +66,7 @@ func (s *Service) SyncItemToWorkGraph(ctx context.Context, itemID string) (strin
 			meta["rating"] = communityRating
 		}
 		enrich := kernel.EnrichmentBasic
-		if tmdbID != "" || imdbID != "" || overview != "" {
+		if tmdbID != "" || imdbID != "" || doubanID != "" || overview != "" {
 			enrich = kernel.EnrichmentEnriched
 		}
 
@@ -76,6 +76,7 @@ func (s *Service) SyncItemToWorkGraph(ctx context.Context, itemID string) (strin
 			CanonicalKeys: kernel.CanonicalKeys{
 				TMDB:     tmdbID,
 				IMDB:     imdbID,
+				Douban:   doubanID,
 				LocalKey: "local:" + itemID,
 			},
 			Title:           title,
@@ -209,15 +210,15 @@ func (s *Service) SyncItemToWorkGraph(ctx context.Context, itemID string) (strin
 
 func (s *Service) ensureSeriesWork(ctx context.Context, wg *kernel.WorkGraph, seriesID string) (string, error) {
 	var (
-		title, origTitle, tmdbID, imdbID, overview, posterPath string
-		year                                                   int
-		communityRating                                        float64
+		title, origTitle, tmdbID, imdbID, doubanID, overview, posterPath string
+		year                                                             int
+		communityRating                                                  float64
 	)
 	err := s.db.QueryRowContext(ctx, `
-		SELECT title, COALESCE(original_title,''), COALESCE(year,0), COALESCE(tmdb_id,''), COALESCE(imdb_id,''),
+		SELECT title, COALESCE(original_title,''), COALESCE(year,0), COALESCE(tmdb_id,''), COALESCE(imdb_id,''), COALESCE(douban_id,''),
 		       COALESCE(overview,''), COALESCE(poster_path,''), COALESCE(community_rating,0)
 		FROM media_items WHERE id = ?
-	`, seriesID).Scan(&title, &origTitle, &year, &tmdbID, &imdbID, &overview, &posterPath, &communityRating)
+	`, seriesID).Scan(&title, &origTitle, &year, &tmdbID, &imdbID, &doubanID, &overview, &posterPath, &communityRating)
 	if err != nil {
 		return "", err
 	}
@@ -236,6 +237,7 @@ func (s *Service) ensureSeriesWork(ctx context.Context, wg *kernel.WorkGraph, se
 		CanonicalKeys: kernel.CanonicalKeys{
 			TMDB:     tmdbID,
 			IMDB:     imdbID,
+			Douban:   doubanID,
 			LocalKey: "local:" + seriesID,
 		},
 		Title:         title,

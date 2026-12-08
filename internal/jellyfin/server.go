@@ -66,9 +66,11 @@ type Server struct {
 	auth       *auth.Service
 	events     *telemetry.EventStore
 	logger     *slog.Logger
-	strm      StrmDeliverer
-	delivery  *delivery.Engine
-	workGraph *kernel.WorkGraph
+	strm            StrmDeliverer
+	delivery        *delivery.Engine
+	defaultDelOnce  sync.Once
+	defaultDel      *delivery.Engine
+	workGraph       *kernel.WorkGraph
 	transcode TranscodeManager
 	thumbs    ThumbnailProvider
 	deleter   ItemDeleter
@@ -115,6 +117,29 @@ func (s *Server) SetStrmDeliverer(d StrmDeliverer) {
 // SetDeliveryEngine injects the Unified Delivery Engine for local, virtual, remote, and live streams.
 func (s *Server) SetDeliveryEngine(eng *delivery.Engine) {
 	s.delivery = eng
+}
+
+// deliveryEngine returns the injected Unified Delivery Engine or lazily initializes a default
+// local/remote/live engine backed by s.db and cfg.AllowedLANHosts so all delivery paths
+// share a single SSRF guard and trace pipeline.
+func (s *Server) deliveryEngine() *delivery.Engine {
+	if s.delivery != nil {
+		return s.delivery
+	}
+	s.defaultDelOnce.Do(func() {
+		s.defaultDel = delivery.NewEngine(delivery.Options{
+			DB: s.db,
+			GuardOpts: delivery.GuardOptions{
+				AllowedLANHosts: func() []string {
+					if s.cfg != nil {
+						return s.cfg.Get().AllowedLANHosts
+					}
+					return nil
+				},
+			},
+		})
+	})
+	return s.defaultDel
 }
 
 // SetWorkGraph injects the canonical WorkGraph so progress and favorite mutations mirror to user_work_state.

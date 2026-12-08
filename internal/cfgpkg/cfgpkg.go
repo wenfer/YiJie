@@ -312,17 +312,23 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	}
 
 	libNameByID := make(map[string]string)
-	lRows, err := s.db.QueryContext(ctx, `SELECT id, name, type, paths_json FROM libraries ORDER BY created_at ASC`)
+	lRows, err := s.db.QueryContext(ctx, `SELECT id, name, type, paths_json, COALESCE(scan_interval_mins, 0) FROM libraries ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
 	for lRows.Next() {
 		var id, name, typ, pRaw string
-		if lRows.Scan(&id, &name, &typ, &pRaw) == nil {
+		var scanIntervalMins int
+		if lRows.Scan(&id, &name, &typ, &pRaw, &scanIntervalMins) == nil {
 			var paths []string
 			_ = json.Unmarshal([]byte(pRaw), &paths)
 			libNameByID[id] = name
-			b.Libraries = append(b.Libraries, ExportLibrary{Name: name, Type: typ, Paths: paths})
+			b.Libraries = append(b.Libraries, ExportLibrary{
+				Name:             name,
+				Type:             typ,
+				Paths:            paths,
+				ScanIntervalMins: scanIntervalMins,
+			})
 		}
 	}
 	_ = lRows.Close()
@@ -665,13 +671,14 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		}
 		pJSON, _ := json.Marshal(l.Paths)
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO libraries(id, name, type, paths_json, scan_status, created_at, updated_at)
-			VALUES(?, ?, ?, ?, 'idle', ?, ?)
+			INSERT INTO libraries(id, name, type, paths_json, scan_status, scan_interval_mins, created_at, updated_at)
+			VALUES(?, ?, ?, ?, 'idle', ?, ?, ?)
 			ON CONFLICT(id) DO UPDATE SET
 				type = excluded.type,
 				paths_json = excluded.paths_json,
+				scan_interval_mins = excluded.scan_interval_mins,
 				updated_at = excluded.updated_at
-		`, lid, l.Name, l.Type, string(pJSON), now, now); err != nil {
+		`, lid, l.Name, l.Type, string(pJSON), l.ScanIntervalMins, now, now); err != nil {
 			return rep, fmt.Errorf("导入媒体库 %s 失败: %w", l.Name, err)
 		}
 		libIDByName[l.Name] = lid
@@ -922,6 +929,7 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 			c.TranscodeMinFreeMB = es.TranscodeMinFreeMB
 		}
 		c.EnablePreviewThumbnails = es.EnablePreviewThumbnails
+		c.EnableQuickConnect = es.EnableQuickConnect
 
 		if v := strings.TrimSpace(opts.Refills["system:tmdb_api_key"]); v != "" {
 			c.TMDBAPIKey = v

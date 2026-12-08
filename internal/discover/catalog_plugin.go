@@ -2,6 +2,8 @@ package discover
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -40,6 +42,12 @@ type ExternalFeedSection struct {
 type ExternalCatalogProvider interface {
 	ListPluginFeeds(ctx context.Context) ([]ExternalFeedSection, error)
 	SearchPluginCatalog(ctx context.Context, query, mediaType string, page int) ([]ExternalCatalogItem, error)
+}
+
+// ExternalCatalogDetailProvider is optionally implemented by an ExternalCatalogProvider
+// to resolve full metadata for a single CatalogPlugin work without scanning feeds.
+type ExternalCatalogDetailProvider interface {
+	GetPluginWorkDetail(ctx context.Context, pluginID, mediaType, externalID string) (*ExternalCatalogItem, error)
 }
 
 func normalizeExternalMediaType(raw string) string {
@@ -352,4 +360,211 @@ func (s *Service) mergePluginSearchItems(ctx context.Context, scope UserScope, p
 		base.TotalPages = 1
 	}
 	return base
+}
+
+func externalItemMatchesID(it ExternalCatalogItem, mt, targetID string) bool {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(it.TMDBID), targetID) ||
+		strings.EqualFold(strings.TrimSpace(it.DoubanID), targetID) ||
+		strings.EqualFold(strings.TrimSpace(it.BangumiID), targetID) ||
+		strings.EqualFold(strings.TrimSpace(it.IMDBID), targetID) {
+		return true
+	}
+	ckey := pluginCardCanonicalKey(it, mt)
+	if strings.EqualFold(ckey, targetID) {
+		return true
+	}
+	parts := strings.Split(ckey, ":")
+	if len(parts) >= 4 && parts[0] == "plugin" {
+		tail := strings.Join(parts[3:], ":")
+		if strings.EqualFold(tail, targetID) {
+			return true
+		}
+	}
+	if len(parts) >= 3 && strings.EqualFold(parts[len(parts)-1], targetID) {
+		return true
+	}
+	return false
+}
+
+func externalItemToDetail(it ExternalCatalogItem, provider string) *DiscoverDetail {
+	mt := normalizeExternalMediaType(it.MediaType)
+	ckey := pluginCardCanonicalKey(it, mt)
+	genres := make([]GenreOpt, 0, len(it.Genres))
+	seen := make(map[string]bool)
+	for _, g := range it.Genres {
+		slug := NormalizeGenreSlug(g)
+		if slug == "" {
+			slug = strings.TrimSpace(g)
+		}
+		if slug == "" || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+		name := strings.TrimSpace(g)
+		if cn := GenreName(slug); cn != slug {
+			name = cn
+		}
+		genres = append(genres, GenreOpt{ID: slug, Name: name})
+	}
+	reason := ""
+	if pn := strings.TrimSpace(it.PluginName); pn != "" {
+		reason = "来自插件 " + pn
+	}
+	tmdbID := strings.TrimSpace(it.TMDBID)
+	doubanID := strings.TrimSpace(it.DoubanID)
+	imdbID := strings.ToLower(strings.TrimSpace(it.IMDBID))
+
+	extURLs := ExternalURLs{}
+	if tmdbID != "" {
+		extURLs.TMDB = fmt.Sprintf("https://www.themoviedb.org/%s/%s", mt, tmdbID)
+	}
+	if doubanID != "" {
+		extURLs.Douban = "https://movie.douban.com/subject/" + doubanID + "/"
+	}
+	if imdbID != "" {
+		extURLs.IMDB = "https://www.imdb.com/title/" + imdbID
+	}
+
+	ratings := DetailRatings{}
+	if it.Rating > 0 {
+		if doubanID != "" && tmdbID == "" {
+			ratings.Douban = it.Rating
+		} else {
+			ratings.TMDB = it.Rating
+		}
+	}
+
+	return &DiscoverDetail{
+		CanonicalKey:  ckey,
+		Provider:      provider,
+		MediaType:     mt,
+		TMDBID:        tmdbID,
+		DoubanID:      doubanID,
+		IMDBID:        imdbID,
+		Title:         strings.TrimSpace(it.Title),
+		OriginalTitle: strings.TrimSpace(it.OriginalTitle),
+		Year:          it.Year,
+		Overview:      strings.TrimSpace(it.Overview),
+		Genres:        genres,
+		PosterURL:     strings.TrimSpace(it.PosterURL),
+		BackdropURL:   strings.TrimSpace(it.BackdropURL),
+		Reason:        reason,
+		Ratings:       ratings,
+		Directors:     []PersonCredit{},
+		Cast:          []PersonCredit{},
+		ExternalURLs:  extURLs,
+		Similar:       []DiscoverCard{},
+	}
+}
+
+func (s *Service) fetchPluginDetail(ctx context.Context, scope UserScope, provider, mediaType, id string) (*DiscoverDetail, error) {
+	pluginID := strings.TrimPrefix(provider, "plugin:")
+	if ext := s.getExternalCatalog(); ext != nil {
+		if dp, ok := ext.(ExternalCatalogDetailProvider); ok {
+			if item, err := dp.GetPluginWorkDetail(ctx, pluginID, mediaType, id); err == nil && item != nil && strings.TrimSpace(item.Title) != "" {
+				if strings.TrimSpace(item.PluginID) == "" {
+					item.PluginID = pluginID
+				}
+				if strings.TrimSpace(item.MediaType) == "" {
+					item.MediaType = mediaType
+				}
+				return externalItemToDetail(*item, provider), nil
+			}
+		}
+
+		if feeds, err := ext.ListPluginFeeds(ctx); err == nil {
+			for _, feed := range feeds {
+				if feed.PluginID != "" && !strings.EqualFold(strings.TrimSpace(feed.PluginID), pluginID) {
+					continue
+				}
+				for _, it := range feed.Items {
+					if it.PluginID == "" {
+						it.PluginID = feed.PluginID
+					}
+					if it.PluginName == "" {
+						it.PluginName = feed.PluginName
+					}
+					mt := normalizeExternalMediaType(it.MediaType)
+					if mt != mediaType {
+						continue
+					}
+					if externalItemMatchesID(it, mt, id) {
+						return externalItemToDetail(it, provider), nil
+					}
+				}
+			}
+		}
+
+		if items, err := ext.SearchPluginCatalog(ctx, id, mediaType, 1); err == nil {
+			for _, it := range items {
+				if it.PluginID != "" && !strings.EqualFold(strings.TrimSpace(it.PluginID), pluginID) {
+					continue
+				}
+				mt := normalizeExternalMediaType(it.MediaType)
+				if mt != mediaType {
+					continue
+				}
+				if externalItemMatchesID(it, mt, id) {
+					if it.PluginID == "" {
+						it.PluginID = pluginID
+					}
+					return externalItemToDetail(it, provider), nil
+				}
+			}
+		}
+	}
+
+	// Fallback: check persisted discover_favorites snapshot for this user so saved plugin cards always open.
+	if s.db != nil && strings.TrimSpace(scope.UserID) != "" {
+		rows, err := s.db.QueryContext(ctx, `
+			SELECT canonical_key, media_type, tmdb_id, douban_id,
+			       title, original_title, year, release_date, overview, genres_json,
+			       rating, poster_url, backdrop_url
+			FROM discover_favorites
+			WHERE user_id = ? AND provider = ? AND media_type = ?
+			ORDER BY updated_at DESC
+		`, scope.UserID, provider, mediaType)
+		if err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var ckey, mt, tmdbID, doubanID, title, origTitle, relDate, overview, genresJSON, posterURL, backdropURL string
+				var year int
+				var rating float64
+				if rows.Scan(&ckey, &mt, &tmdbID, &doubanID, &title, &origTitle, &year, &relDate, &overview, &genresJSON, &rating, &posterURL, &backdropURL) != nil {
+					continue
+				}
+				imdbID, bangumiID := parseCanonicalKeyExtraIDs(ckey)
+				cand := ExternalCatalogItem{
+					PluginID:      pluginID,
+					MediaType:     mt,
+					TMDBID:        tmdbID,
+					DoubanID:      doubanID,
+					IMDBID:        imdbID,
+					BangumiID:     bangumiID,
+					Title:         title,
+					OriginalTitle: origTitle,
+					Year:          year,
+					Overview:      overview,
+					Rating:        rating,
+					PosterURL:     posterURL,
+					BackdropURL:   backdropURL,
+				}
+				var gs []string
+				_ = json.Unmarshal([]byte(genresJSON), &gs)
+				cand.Genres = gs
+				if strings.EqualFold(ckey, id) || externalItemMatchesID(cand, mt, id) {
+					d := externalItemToDetail(cand, provider)
+					d.CanonicalKey = ckey
+					d.ReleaseDate = relDate
+					return d, nil
+				}
+			}
+		}
+	}
+
+	return nil, errors.New("未找到该插件作品详情")
 }

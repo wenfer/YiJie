@@ -127,6 +127,10 @@ func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID s
 			Quality:       *profile,
 		})
 		if err != nil {
+			if r.recordIfRateLimited(intent.TargetProviderID, err) {
+				awaitingEps = append(awaitingEps, epNum)
+				continue
+			}
 			return nil, err
 		}
 		ranked := RankCandidates(*profile, cands)
@@ -225,7 +229,13 @@ func (r *Reconciler) submitEpisodeTransfer(ctx context.Context, intent *WorkInte
 		TargetLibraryID:  intent.TargetLibraryID,
 	})
 	if err != nil {
+		if r.recordIfRateLimited(targetProvider, err) {
+			return nil, nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
+		}
 		return nil, nil, err
+	}
+	if r.budget != nil && targetProvider != "" {
+		r.budget.RecordSuccess(targetProvider)
 	}
 	if res.TargetProviderID != "" {
 		targetProvider = res.TargetProviderID

@@ -196,9 +196,18 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 
 	mediaDir := filepath.Join(srcTmp, "cloud_movies")
 	_ = os.MkdirAll(mediaDir, 0o755)
+	if err := srcCfg.Update(func(c *config.Config) error {
+		c.EnableQuickConnect = false
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	libSvc := library.NewService(srcDB.DB, srcCfg, nil)
 	lib, err := libSvc.CreateLibrary(ctx, "云端电影", library.TypeMovie, []string{mediaDir})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := libSvc.SetScanInterval(ctx, lib.ID, 45); err != nil {
 		t.Fatal(err)
 	}
 
@@ -267,6 +276,15 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 	}
 	if len(rep.Preflight.Warnings) == 0 || !strings.Contains(strings.Join(rep.Preflight.Warnings, "\n"), "家庭播报群") {
 		t.Fatalf("expected warning instructing re-entry for notification channel, got %+v", rep.Preflight.Warnings)
+	}
+
+	// Verify EnableQuickConnect and library scan_interval_mins survive v2.0 round-trip.
+	if dstCfg.Get().EnableQuickConnect {
+		t.Fatalf("expected EnableQuickConnect=false preserved on import, got true")
+	}
+	var importedScanMins int
+	if err := dstDB.QueryRowContext(ctx, `SELECT scan_interval_mins FROM libraries WHERE name = '云端电影'`).Scan(&importedScanMins); err != nil || importedScanMins != 45 {
+		t.Fatalf("expected library scan_interval_mins=45 preserved on import, got %d err=%v", importedScanMins, err)
 	}
 
 	// Verify restored custom quality profile and virtual mount mapped to destination library_id.

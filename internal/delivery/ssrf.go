@@ -193,6 +193,19 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 					if u, err := url.Parse(raw); err == nil {
 						sc := strings.ToLower(u.Scheme)
 						if sc == "socks5" || sc == "socks5h" {
+							host, _, splitErr := net.SplitHostPort(addr)
+							if splitErr != nil {
+								return nil, splitErr
+							}
+							normHost := normalizeHost(host)
+							if isCloudMetadataHost(normHost) {
+								return nil, errors.New("blocked cloud metadata endpoint (SSRF guard)")
+							}
+							if ip := net.ParseIP(normHost); ip != nil {
+								if err := CheckRemoteIP(normHost, ip, g.allowedLAN()); err != nil {
+									return nil, err
+								}
+							}
 							var auth *proxy.Auth
 							if u.User != nil {
 								pw, _ := u.User.Password()

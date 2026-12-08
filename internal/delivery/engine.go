@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -54,12 +55,16 @@ type Options struct {
 }
 
 type cachedEntry struct {
-	URL       string
-	Headers   map[string]string
-	Mode      string
-	Kind      string
-	ExpiresAt time.Time
-	TTL       time.Duration
+	ProviderID string
+	RemoteRef  string
+	ClientName string
+	URL        string
+	Headers    map[string]string
+	Mode       string
+	Kind       string
+	ExpiresAt  time.Time
+	UpdatedAt  time.Time
+	TTL        time.Duration
 }
 
 type resolveFlight struct {
@@ -199,6 +204,52 @@ func (e *Engine) InvalidateCache(providerID, remoteRef, clientName string) {
 	e.mu.Lock()
 	delete(e.cache, key)
 	e.mu.Unlock()
+}
+
+// ListCacheEntries returns safe, redacted snapshots of all in-memory cached direct links ordered newest-first.
+func (e *Engine) ListCacheEntries() []CacheEntrySnapshot {
+	now := e.now()
+	e.mu.RLock()
+	out := make([]CacheEntrySnapshot, 0, len(e.cache))
+	for key, entry := range e.cache {
+		if entry == nil {
+			continue
+		}
+		status := "valid"
+		if !now.Before(entry.ExpiresAt) {
+			status = "expired"
+		}
+		displayKey := strings.ReplaceAll(key, "\x00", "|")
+		out = append(out, CacheEntrySnapshot{
+			CacheKey:  displayKey,
+			PluginID:  entry.ProviderID,
+			FileID:    entry.RemoteRef,
+			URLMasked: RedactURL(entry.URL),
+			Mode:      entry.Mode,
+			Kind:      entry.Kind,
+			ExpiresAt: entry.ExpiresAt.UTC().Format(time.RFC3339Nano),
+			Status:    status,
+			UpdatedAt: entry.UpdatedAt.UTC().Format(time.RFC3339Nano),
+		})
+	}
+	e.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].UpdatedAt != out[j].UpdatedAt {
+			return out[i].UpdatedAt > out[j].UpdatedAt
+		}
+		return out[i].CacheKey < out[j].CacheKey
+	})
+	return out
+}
+
+// ClearCache evicts all in-memory direct-link cache entries and returns the number of entries cleared.
+func (e *Engine) ClearCache() int {
+	e.mu.Lock()
+	n := len(e.cache)
+	clear(e.cache)
+	e.mu.Unlock()
+	return n
 }
 
 // ListTraces queries recorded delivery traces for Console one-click playback diagnostics.
@@ -567,12 +618,16 @@ func (e *Engine) resolveWithCoalesce(ctx context.Context, cacheKey string, req D
 	}
 
 	entry := &cachedEntry{
-		URL:       strings.TrimSpace(resp.URL),
-		Headers:   cloneHeaders(resp.Headers),
-		Mode:      mode,
-		Kind:      kind,
-		ExpiresAt: exp,
-		TTL:       ttl,
+		ProviderID: req.ProviderID,
+		RemoteRef:  req.RemoteRef,
+		ClientName: req.ClientName,
+		URL:        strings.TrimSpace(resp.URL),
+		Headers:    cloneHeaders(resp.Headers),
+		Mode:       mode,
+		Kind:       kind,
+		ExpiresAt:  exp,
+		UpdatedAt:  resolvedAt,
+		TTL:        ttl,
 	}
 	e.setCachedEntry(cacheKey, entry)
 	f.entry = entry
@@ -600,24 +655,32 @@ func (e *Engine) getCachedEntry(cacheKey string) (*cachedEntry, bool) {
 		return nil, false
 	}
 	return &cachedEntry{
-		URL:       entry.URL,
-		Headers:   cloneHeaders(entry.Headers),
-		Mode:      entry.Mode,
-		Kind:      entry.Kind,
-		ExpiresAt: entry.ExpiresAt,
-		TTL:       entry.TTL,
+		ProviderID: entry.ProviderID,
+		RemoteRef:  entry.RemoteRef,
+		ClientName: entry.ClientName,
+		URL:        entry.URL,
+		Headers:    cloneHeaders(entry.Headers),
+		Mode:       entry.Mode,
+		Kind:       entry.Kind,
+		ExpiresAt:  entry.ExpiresAt,
+		UpdatedAt:  entry.UpdatedAt,
+		TTL:        entry.TTL,
 	}, true
 }
 
 func (e *Engine) setCachedEntry(cacheKey string, entry *cachedEntry) {
 	e.mu.Lock()
 	e.cache[cacheKey] = &cachedEntry{
-		URL:       entry.URL,
-		Headers:   cloneHeaders(entry.Headers),
-		Mode:      entry.Mode,
-		Kind:      entry.Kind,
-		ExpiresAt: entry.ExpiresAt,
-		TTL:       entry.TTL,
+		ProviderID: entry.ProviderID,
+		RemoteRef:  entry.RemoteRef,
+		ClientName: entry.ClientName,
+		URL:        entry.URL,
+		Headers:    cloneHeaders(entry.Headers),
+		Mode:       entry.Mode,
+		Kind:       entry.Kind,
+		ExpiresAt:  entry.ExpiresAt,
+		UpdatedAt:  entry.UpdatedAt,
+		TTL:        entry.TTL,
 	}
 	e.mu.Unlock()
 }

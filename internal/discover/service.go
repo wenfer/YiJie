@@ -407,22 +407,28 @@ func (s *Service) Detail(ctx context.Context, scope UserScope, provider, mediaTy
 	provider = strings.ToLower(strings.TrimSpace(provider))
 	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 	id = strings.TrimSpace(id)
-	if provider != "tmdb" && provider != "douban" {
+	if !isSupportedDiscoverProvider(provider) {
 		return nil, errors.New("不支持的数据源")
 	}
 	if mediaType != "movie" && mediaType != "tv" {
 		return nil, errors.New("不支持的媒体类型")
 	}
-	if id == "" || !isDigits(id) {
+	if id == "" {
+		return nil, errors.New("无效的条目编号")
+	}
+	if (provider == "tmdb" || provider == "douban") && !isDigits(id) {
 		return nil, errors.New("无效的条目编号")
 	}
 
 	var detail *DiscoverDetail
 	var err error
-	if provider == "tmdb" {
+	switch {
+	case provider == "tmdb":
 		detail, err = s.fetchTMDBDetail(ctx, mediaType, id)
-	} else {
+	case provider == "douban":
 		detail, err = s.fetchDoubanDetail(ctx, mediaType, id)
+	default:
+		detail, err = s.fetchPluginDetail(ctx, scope, provider, mediaType, id)
 	}
 	if err != nil {
 		return nil, err

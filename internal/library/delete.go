@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"yijie/internal/kernel"
 )
 
 // DeleteOptions controls whether on-disk files and the media item's containing folder are removed.
@@ -41,6 +43,7 @@ type deleteItemRow struct {
 type deleteSourceRow struct {
 	id       string
 	itemID   string
+	workID   string
 	rootPath string
 	filePath string
 	kind     string
@@ -185,6 +188,25 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 		return nil, err
 	}
 
+	if bus := s.getEventBus(); bus != nil {
+		for _, src := range sources {
+			if src.workID == "" {
+				continue
+			}
+			var remaining int
+			_ = s.db.QueryRowContext(ctx, `
+				SELECT COUNT(1) FROM media_sources
+				WHERE work_id = ? AND missing = 0 AND health_state != 'unavailable'
+			`, src.workID).Scan(&remaining)
+			bus.Publish(kernel.TopicSourceRemoved, kernel.SourceRemovedEvent{
+				SourceID:  src.id,
+				WorkID:    src.workID,
+				Hard:      true,
+				Remaining: remaining,
+			})
+		}
+	}
+
 	if s.events != nil {
 		s.events.RecordEvent(ctx, "item_deleted", map[string]any{
 			"item_id":               target.id,
@@ -250,7 +272,7 @@ func (s *Service) loadSourcesForItems(ctx context.Context, itemIDs []string) ([]
 	}
 	placeholders, args := inPlaceholders(itemIDs)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, item_id, root_path, file_path, kind
+		SELECT id, item_id, COALESCE(work_id,''), root_path, file_path, kind
 		FROM media_sources WHERE item_id IN (`+placeholders+`)
 	`, args...)
 	if err != nil {
@@ -260,7 +282,7 @@ func (s *Service) loadSourcesForItems(ctx context.Context, itemIDs []string) ([]
 	var out []deleteSourceRow
 	for rows.Next() {
 		var r deleteSourceRow
-		if err := rows.Scan(&r.id, &r.itemID, &r.rootPath, &r.filePath, &r.kind); err == nil {
+		if err := rows.Scan(&r.id, &r.itemID, &r.workID, &r.rootPath, &r.filePath, &r.kind); err == nil {
 			out = append(out, r)
 		}
 	}

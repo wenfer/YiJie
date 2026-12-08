@@ -671,8 +671,8 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 }
 
 func (s *Service) syncOrganizedTargetToWorkGraph(ctx context.Context, t *OrganizeTask, targetLibID, targetRoot string, tgtInfo os.FileInfo) {
-	wg, bus := s.kernelDeps()
-	if wg == nil && bus == nil {
+	wg, _ := s.kernelDeps()
+	if wg == nil {
 		return
 	}
 
@@ -684,21 +684,6 @@ func (s *Service) syncOrganizedTargetToWorkGraph(ctx context.Context, t *Organiz
 
 	if existingWorkID != "" {
 		// Already linked in WorkGraph (e.g. by libSvc.ScanLibrary).
-		return
-	}
-
-	if wg == nil {
-		if bus != nil && existingSrcID != "" {
-			bus.Publish(kernel.TopicSourceMounted, kernel.SourceMountedEvent{
-				SourceID:   existingSrcID,
-				WorkID:     existingWorkID,
-				ProviderID: "local",
-				SourceKind: kernel.SourceKindLocal,
-				ItemID:     existingItemID,
-				LibraryID:  targetLibID,
-				Priority:   120,
-			})
-		}
 		return
 	}
 

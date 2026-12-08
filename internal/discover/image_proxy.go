@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"yijie/internal/config"
+	"yijie/internal/delivery"
 	"yijie/internal/scraper"
 )
 
@@ -91,14 +92,27 @@ func newImageProxy(cfg *config.Manager) *ImageProxy {
 	return p
 }
 
-func (p *ImageProxy) buildHTTPClient() *http.Client {
+func (p *ImageProxy) newGuard() *delivery.Guard {
 	proxyFn := func() string {
 		if p.cfg != nil {
 			return p.cfg.Get().ScrapeProxyURL
 		}
 		return ""
 	}
-	return scraper.NewSafePublicHTTPClient(15*time.Second, proxyFn)
+	opts := delivery.GuardOptions{
+		ProxyURL:              proxyFn,
+		ResponseHeaderTimeout: 15 * time.Second,
+		MaxRedirects:          3,
+	}
+	if p.testAllowCustomHost != "" {
+		allow := p.testAllowCustomHost
+		opts.AllowedLANHosts = func() []string { return []string{allow} }
+	}
+	return delivery.NewGuard(opts)
+}
+
+func (p *ImageProxy) buildHTTPClient() *http.Client {
+	return p.newGuard().HTTPClient(15 * time.Second)
 }
 
 // SetHTTPClientForTest injects a test HTTP client and optional allowed host (for httptest servers only).
@@ -273,7 +287,8 @@ func (p *ImageProxy) downloadAndVerify(ctx context.Context, targetURL, allowedHo
 		req.Header.Set("Referer", doubanImageRefererURL)
 	}
 
-	// Copy client with strict redirect allowlist check.
+	// Copy client with strict delivery.Guard SSRF + host allowlist redirect check.
+	guard := p.newGuard()
 	cli := *p.client
 	cli.CheckRedirect = func(nextReq *http.Request, via []*http.Request) error {
 		if len(via) >= 3 {
@@ -282,13 +297,16 @@ func (p *ImageProxy) downloadAndVerify(ctx context.Context, targetURL, allowedHo
 		if nextReq.URL == nil || nextReq.URL.User != nil {
 			return errors.New("非法的重定向地址")
 		}
+		if err := guard.ValidateHTTPURL(nextReq.URL.String()); err != nil {
+			return err
+		}
+		// Never leak Cookie, Authorization, or other credential headers across redirects.
+		delivery.StripSensitiveHeaders(nextReq.Header)
 		nextHost := strings.ToLower(nextReq.URL.Hostname())
 		if isDouban {
 			if err := validateDoubanImageURL(nextReq.URL.String(), p.testAllowCustomHost); err != nil {
 				return err
 			}
-			// Never leak Cookie on redirect either.
-			nextReq.Header.Del("Cookie")
 			nextReq.Header.Set("Referer", doubanImageRefererURL)
 			return nil
 		}
@@ -298,7 +316,6 @@ func (p *ImageProxy) downloadAndVerify(ctx context.Context, targetURL, allowedHo
 		if nextHost != allowedHost && nextHost != "image.tmdb.org" {
 			return errors.New("禁止重定向到白名单外域名")
 		}
-		nextReq.Header.Del("Cookie")
 		return nil
 	}
 

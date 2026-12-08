@@ -227,16 +227,16 @@ func (s *EventStore) ListEvents(ctx context.Context, eventName string, limit int
 	return out, rows.Err()
 }
 
-// PluginCallStat summarizes local invocation statistics for one plugin method/capability (V0.3 Section 7.4).
+// PluginCallStat summarizes local invocation statistics for one plugin slot method.
 type PluginCallStat struct {
-	PluginID    string  `json:"plugin_id"`
-	Tier        string  `json:"tier"`   // L1 or L2
-	Method      string  `json:"method"` // ListDir, GetPlayURL, Search, AddOffline, Download, TaskStatus
-	TotalCalls  int64   `json:"total_calls"`
-	Successes   int64   `json:"successes"`
-	Failures    int64   `json:"failures"`
-	AvgMs       float64 `json:"avg_ms"`
-	LastCalledAt string `json:"last_called_at"`
+	PluginID     string  `json:"plugin_id"`
+	Tier         string  `json:"tier"`   // v2 slot: catalog, storage, resolver, transfer, auth.qrcode
+	Method       string  `json:"method"` // SearchCatalog, GetWorkDetail, ListFeed, ListDir, WatchChanges, ResolveStream, ResolveCandidates, SubmitTransfer, GetTransferStatus, CancelTransfer, QRAuthStart, QRAuthPoll
+	TotalCalls   int64   `json:"total_calls"`
+	Successes    int64   `json:"successes"`
+	Failures     int64   `json:"failures"`
+	AvgMs        float64 `json:"avg_ms"`
+	LastCalledAt string  `json:"last_called_at"`
 }
 
 // PluginStatsSummary aggregates local plugin lifecycle and call statistics without any external reporting.

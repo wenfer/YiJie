@@ -60,8 +60,14 @@ func NewSmartCollections(db *sql.DB) *SmartCollections {
 	return &SmartCollections{db: db}
 }
 
-// ListForUser builds all four standard smart collections for userID.
+// ListForUser builds all four standard smart collections for userID across all libraries.
 func (sc *SmartCollections) ListForUser(ctx context.Context, userID string, limitPerCollection int) ([]SmartCollection, error) {
+	return sc.ListForUserInLibraries(ctx, userID, nil, limitPerCollection)
+}
+
+// ListForUserInLibraries builds all four standard smart collections restricted to allowedLibraryIDs.
+// A nil allowedLibraryIDs slice means unrestricted; a non-nil empty slice yields empty collections.
+func (sc *SmartCollections) ListForUserInLibraries(ctx context.Context, userID string, allowedLibraryIDs []string, limitPerCollection int) ([]SmartCollection, error) {
 	if limitPerCollection <= 0 {
 		limitPerCollection = 24
 	}
@@ -73,7 +79,7 @@ func (sc *SmartCollections) ListForUser(ctx context.Context, userID string, limi
 	}
 	out := make([]SmartCollection, 0, len(kinds))
 	for _, k := range kinds {
-		col, err := sc.GetCollection(ctx, userID, k, limitPerCollection)
+		col, err := sc.GetCollectionInLibraries(ctx, userID, k, allowedLibraryIDs, limitPerCollection)
 		if err != nil {
 			return nil, err
 		}
@@ -82,8 +88,14 @@ func (sc *SmartCollections) ListForUser(ctx context.Context, userID string, limi
 	return out, nil
 }
 
-// GetCollection computes one SmartCollection for userID.
+// GetCollection computes one SmartCollection for userID across all libraries.
 func (sc *SmartCollections) GetCollection(ctx context.Context, userID string, kind CollectionKind, limit int) (*SmartCollection, error) {
+	return sc.GetCollectionInLibraries(ctx, userID, kind, nil, limit)
+}
+
+// GetCollectionInLibraries computes one SmartCollection restricted to allowedLibraryIDs.
+// A nil allowedLibraryIDs slice means unrestricted; a non-nil empty slice yields an empty collection.
+func (sc *SmartCollections) GetCollectionInLibraries(ctx context.Context, userID string, kind CollectionKind, allowedLibraryIDs []string, limit int) (*SmartCollection, error) {
 	if sc == nil || sc.db == nil {
 		return nil, fmt.Errorf("%w: smart collections db is nil", ErrInvalidInput)
 	}
@@ -95,24 +107,40 @@ func (sc *SmartCollections) GetCollection(ctx context.Context, userID string, ki
 	}
 
 	var name string
-	var items []CollectionItem
-	var err error
-
 	switch kind {
 	case CollectionFavorites:
 		name = "我的收藏"
-		items, err = sc.queryFavorites(ctx, userID, limit)
 	case CollectionSubscribedReady:
 		name = "追更与想看已就绪"
-		items, err = sc.querySubscribedReady(ctx, userID, limit)
 	case CollectionTopRated:
 		name = "高分精选"
-		items, err = sc.queryTopRated(ctx, limit)
 	case CollectionRecentlyAdded:
 		name = "最近入库"
-		items, err = sc.queryRecentlyAdded(ctx, limit)
 	default:
 		return nil, fmt.Errorf("%w: unknown collection kind %q", ErrInvalidInput, kind)
+	}
+
+	if allowedLibraryIDs != nil && len(allowedLibraryIDs) == 0 {
+		return &SmartCollection{
+			ID:        "col_" + string(kind),
+			Kind:      kind,
+			Name:      name,
+			ItemCount: 0,
+			Items:     []CollectionItem{},
+		}, nil
+	}
+
+	var items []CollectionItem
+	var err error
+	switch kind {
+	case CollectionFavorites:
+		items, err = sc.queryFavorites(ctx, userID, allowedLibraryIDs, limit)
+	case CollectionSubscribedReady:
+		items, err = sc.querySubscribedReady(ctx, userID, allowedLibraryIDs, limit)
+	case CollectionTopRated:
+		items, err = sc.queryTopRated(ctx, allowedLibraryIDs, limit)
+	case CollectionRecentlyAdded:
+		items, err = sc.queryRecentlyAdded(ctx, allowedLibraryIDs, limit)
 	}
 	if err != nil {
 		return nil, err
@@ -129,10 +157,34 @@ func (sc *SmartCollections) GetCollection(ctx context.Context, userID string, ki
 	}, nil
 }
 
-func (sc *SmartCollections) queryFavorites(ctx context.Context, userID string, limit int) ([]CollectionItem, error) {
+func libraryFilterClause(alias string, allowedLibraryIDs []string) (string, []any) {
+	if allowedLibraryIDs == nil {
+		return "", nil
+	}
+	placeholders := make([]string, 0, len(allowedLibraryIDs))
+	args := make([]any, 0, len(allowedLibraryIDs))
+	for _, id := range allowedLibraryIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		placeholders = append(placeholders, "?")
+		args = append(args, id)
+	}
+	if len(placeholders) == 0 {
+		return " AND 1=0", nil
+	}
+	return " AND " + alias + ".library_id IN (" + strings.Join(placeholders, ",") + ")", args
+}
+
+func (sc *SmartCollections) queryFavorites(ctx context.Context, userID string, allowedLibraryIDs []string, limit int) ([]CollectionItem, error) {
 	if strings.TrimSpace(userID) == "" {
 		return []CollectionItem{}, nil
 	}
+	libCond, libArgs := libraryFilterClause("mi", allowedLibraryIDs)
+	args := []any{userID, userID}
+	args = append(args, libArgs...)
+	args = append(args, limit)
 	rows, err := sc.db.QueryContext(ctx, `
 		SELECT mi.id, COALESCE(mi.work_id, ''), mi.title, COALESCE(mi.year, 0), mi.type,
 		       COALESCE(mi.poster_path, ''), COALESCE(mi.community_rating, 0), COALESCE(mw.metadata_json, '{}'),
@@ -142,11 +194,11 @@ func (sc *SmartCollections) queryFavorites(ctx context.Context, userID string, l
 		LEFT JOIN user_work_state uws ON uws.user_id = ? AND uws.work_id = mi.work_id AND mi.work_id != ''
 		LEFT JOIN user_item_data uid ON uid.user_id = ? AND uid.item_id = mi.id
 		WHERE mi.missing = 0
-		  AND mi.type IN ('Movie', 'Series', 'Video')
-		  AND (COALESCE(uws.is_favorite, 0) = 1 OR COALESCE(uid.is_favorite, 0) = 1)
+		  AND mi.type IN ('Movie', 'Series', 'Episode', 'Video')
+		  AND (COALESCE(uws.is_favorite, 0) = 1 OR COALESCE(uid.is_favorite, 0) = 1)`+libCond+`
 		ORDER BY fav_updated DESC, mi.title ASC
 		LIMIT ?
-	`, userID, userID, limit)
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -154,13 +206,15 @@ func (sc *SmartCollections) queryFavorites(ctx context.Context, userID string, l
 	return scanCollectionItems(rows, true)
 }
 
-func (sc *SmartCollections) querySubscribedReady(ctx context.Context, userID string, limit int) ([]CollectionItem, error) {
+func (sc *SmartCollections) querySubscribedReady(ctx context.Context, userID string, allowedLibraryIDs []string, limit int) ([]CollectionItem, error) {
 	var args []any
 	userFilter := ""
 	if strings.TrimSpace(userID) != "" {
 		userFilter = "AND wi.user_id = ?"
 		args = append(args, userID)
 	}
+	libCond, libArgs := libraryFilterClause("mi", allowedLibraryIDs)
+	args = append(args, libArgs...)
 	args = append(args, limit)
 
 	rows, err := sc.db.QueryContext(ctx, `
@@ -177,7 +231,7 @@ func (sc *SmartCollections) querySubscribedReady(ctx context.Context, userID str
 		           JOIN media_sources ms ON ms.work_id = ep.id AND ms.missing = 0 AND ms.health_state != 'unavailable'
 		           WHERE ep.parent_work_id = wi.work_id AND ep.kind = 'episode'
 		       ))
-		  `+userFilter+`
+		  `+userFilter+libCond+`
 		ORDER BY sort_ts DESC, mi.title ASC
 		LIMIT ?
 	`, args...)
@@ -188,7 +242,9 @@ func (sc *SmartCollections) querySubscribedReady(ctx context.Context, userID str
 	return scanCollectionItems(rows, true)
 }
 
-func (sc *SmartCollections) queryTopRated(ctx context.Context, limit int) ([]CollectionItem, error) {
+func (sc *SmartCollections) queryTopRated(ctx context.Context, allowedLibraryIDs []string, limit int) ([]CollectionItem, error) {
+	libCond, libArgs := libraryFilterClause("mi", allowedLibraryIDs)
+	args := append(libArgs, limit)
 	rows, err := sc.db.QueryContext(ctx, `
 		SELECT mi.id, COALESCE(mi.work_id, ''), mi.title, COALESCE(mi.year, 0), mi.type,
 		       COALESCE(mi.poster_path, ''), COALESCE(mi.community_rating, 0), COALESCE(mw.metadata_json, '{}')
@@ -196,10 +252,10 @@ func (sc *SmartCollections) queryTopRated(ctx context.Context, limit int) ([]Col
 		LEFT JOIN media_works mw ON mw.id = mi.work_id AND mi.work_id != ''
 		WHERE mi.missing = 0
 		  AND mi.type IN ('Movie', 'Series')
-		  AND COALESCE(mi.community_rating, 0) > 0
+		  AND COALESCE(mi.community_rating, 0) > 0`+libCond+`
 		ORDER BY mi.community_rating DESC, mi.updated_at DESC
 		LIMIT ?
-	`, limit)
+	`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -207,17 +263,19 @@ func (sc *SmartCollections) queryTopRated(ctx context.Context, limit int) ([]Col
 	return scanCollectionItems(rows, false)
 }
 
-func (sc *SmartCollections) queryRecentlyAdded(ctx context.Context, limit int) ([]CollectionItem, error) {
+func (sc *SmartCollections) queryRecentlyAdded(ctx context.Context, allowedLibraryIDs []string, limit int) ([]CollectionItem, error) {
+	libCond, libArgs := libraryFilterClause("mi", allowedLibraryIDs)
+	args := append(libArgs, limit)
 	rows, err := sc.db.QueryContext(ctx, `
 		SELECT mi.id, COALESCE(mi.work_id, ''), mi.title, COALESCE(mi.year, 0), mi.type,
 		       COALESCE(mi.poster_path, ''), COALESCE(mi.community_rating, 0), COALESCE(mw.metadata_json, '{}')
 		FROM media_items mi
 		LEFT JOIN media_works mw ON mw.id = mi.work_id AND mi.work_id != ''
 		WHERE mi.missing = 0
-		  AND mi.type IN ('Movie', 'Series', 'Video')
+		  AND mi.type IN ('Movie', 'Series', 'Video')`+libCond+`
 		ORDER BY mi.created_at DESC, mi.id ASC
 		LIMIT ?
-	`, limit)
+	`, args...)
 	if err != nil {
 		return nil, err
 	}

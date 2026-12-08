@@ -212,6 +212,9 @@ func (s *Server) TriggerAutoScrape(itemIDs []string) {
 				break
 			}
 			_ = s.scr.ScrapeItem(ctx, id, "", false, false)
+			if s.lib != nil {
+				_, _ = s.lib.SyncItemToWorkGraph(ctx, id)
+			}
 			if s.db != nil {
 				var libID string
 				if s.db.QueryRowContext(ctx, `SELECT library_id FROM media_items WHERE id = ?`, id).Scan(&libID) == nil && libID != "" {
@@ -386,7 +389,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/plugins/{id}", s.requirePerm(auth.PermAdminPlugins, s.handleUninstallPlugin))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/config", s.requirePerm(auth.PermAdminPlugins, s.handleGetPluginConfig))
 	s.mux.HandleFunc("PUT /api/v1/plugins/{id}/config", s.requirePerm(auth.PermAdminPlugins, s.handleSetPluginConfig))
-	s.mux.HandleFunc("GET /api/v1/plugins/{id}/browse-dirs", s.requirePerm(auth.PermAdminPlugins, s.handleBrowsePluginDirs))
+	s.mux.HandleFunc("GET /api/v1/plugins/{id}/browse-dirs", s.requireAnyPerm([]string{auth.PermAdminPlugins, auth.PermAdminOrganize}, s.handleBrowsePluginDirs))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/auth/qr/start", s.requirePerm(auth.PermAdminPlugins, s.handleStartPluginQRAuth))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/auth/qr/status", s.requirePerm(auth.PermAdminPlugins, s.handlePollPluginQRAuth))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/logs", s.requirePerm(auth.PermAdminPlugins, s.handleGetPluginLogs))

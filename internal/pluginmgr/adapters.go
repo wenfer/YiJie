@@ -6,8 +6,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"yijie/internal/delivery"
 	"yijie/internal/discover"
@@ -17,10 +23,11 @@ import (
 
 // Compile-time interface conformance assertions.
 var (
-	_ delivery.StreamResolver          = (*StreamResolverAdapter)(nil)
-	_ kernel.CandidateResolver         = (*CandidateResolverAdapter)(nil)
-	_ kernel.TransferSubmitter         = (*TransferSubmitterAdapter)(nil)
-	_ discover.ExternalCatalogProvider = (*CatalogProviderAdapter)(nil)
+	_ delivery.StreamResolver                = (*StreamResolverAdapter)(nil)
+	_ kernel.CandidateResolver               = (*CandidateResolverAdapter)(nil)
+	_ kernel.TransferSubmitter               = (*TransferSubmitterAdapter)(nil)
+	_ discover.ExternalCatalogProvider       = (*CatalogProviderAdapter)(nil)
+	_ discover.ExternalCatalogDetailProvider = (*CatalogProviderAdapter)(nil)
 )
 
 // StreamResolverAdapter adapts Manager's StoragePlugin.ResolveStream to delivery.StreamResolver.
@@ -37,10 +44,15 @@ func (a *StreamResolverAdapter) ResolveStream(ctx context.Context, req delivery.
 	if a == nil || a.mgr == nil {
 		return nil, errors.New("plugin manager unavailable")
 	}
+	preferredMode := ""
+	if req.Extra != nil {
+		preferredMode = strings.TrimSpace(req.Extra["preferred_mode"])
+	}
 	resp, err := a.mgr.ResolveStream(ctx, req.ProviderID, pluginv2.ResolveStreamRequest{
-		RemoteRef:  req.RemoteRef,
-		ClientName: req.ClientName,
-		RemoteIP:   req.ClientIP,
+		RemoteRef:     req.RemoteRef,
+		ClientName:    req.ClientName,
+		RemoteIP:      req.ClientIP,
+		PreferredMode: preferredMode,
 	})
 	if err != nil {
 		return nil, err
@@ -140,7 +152,7 @@ func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req ke
 		}
 	}
 	if len(all) == 0 && lastErr != nil {
-		return nil, lastErr
+		return nil, wrapRateLimitError(lastErr)
 	}
 	return all, nil
 }
@@ -180,10 +192,12 @@ func (a *TransferSubmitterAdapter) SubmitTransfer(ctx context.Context, req kerne
 		WorkID:           req.WorkID,
 		ResourceToken:    req.Candidate.ResourceToken,
 		TargetProviderID: targetProvider,
+		TargetDir:        strings.TrimSpace(req.TargetDir),
 		Title:            req.Candidate.Title,
+		Options:          req.Options,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapRateLimitError(err)
 	}
 	return &kernel.TransferSubmitResult{
 		TransferPluginID: pluginID,
@@ -200,7 +214,7 @@ func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transf
 		TransferID: externalTaskID,
 	})
 	if err != nil {
-		return nil, err
+		return nil, wrapRateLimitError(err)
 	}
 
 	out := &kernel.TransferStatusResult{
@@ -215,6 +229,31 @@ func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transf
 	}
 
 	if out.State == kernel.AcqStateCompleted {
+		if len(resp.Artifacts) > 0 {
+			out.Artifacts = make([]kernel.TransferArtifact, 0, len(resp.Artifacts))
+			for _, art := range resp.Artifacts {
+				artRef := strings.TrimSpace(art.RemoteRef)
+				if artRef == "" {
+					continue
+				}
+				label := strings.TrimSpace(art.Name)
+				if label == "" && strings.TrimSpace(art.Path) != "" {
+					label = path.Base(strings.TrimSpace(art.Path))
+				}
+				if label == "" {
+					label = artRef
+				}
+				season, episode := parseSeasonEpisode(label, art.Path, artRef)
+				out.Artifacts = append(out.Artifacts, kernel.TransferArtifact{
+					RemoteRef:     artRef,
+					Label:         label,
+					SeasonNumber:  season,
+					EpisodeNumber: episode,
+					TechProfile:   mapTechProfile(art.TechProfile, art.SizeBytes),
+				})
+			}
+		}
+
 		ref := strings.TrimSpace(resp.RemoteRef)
 		var tp kernel.TechProfile
 		if len(resp.Artifacts) > 0 {
@@ -333,43 +372,146 @@ func (a *CatalogProviderAdapter) ListPluginFeeds(ctx context.Context) ([]discove
 		lastErr  error
 	)
 	for _, p := range plugins {
-		resp, lErr := a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
-			FeedID:   "trending",
-			Page:     1,
-			PageSize: 20,
-		})
-		if lErr != nil {
-			lastErr = lErr
-			continue
+		feedIDs := a.resolvePluginFeedIDs(ctx, p)
+		seenFeed := make(map[string]bool, len(feedIDs))
+		for _, requestedFeed := range feedIDs {
+			resp, lErr := a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
+				FeedID:   requestedFeed,
+				Page:     1,
+				PageSize: 20,
+			})
+			if (lErr != nil || len(resp.Items) == 0) && requestedFeed == "" {
+				// Graceful fallback for plugins that require an explicit default feed name.
+				resp, lErr = a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
+					FeedID:   "trending",
+					Page:     1,
+					PageSize: 20,
+				})
+			}
+			if lErr != nil {
+				lastErr = lErr
+				continue
+			}
+			if len(resp.Items) == 0 {
+				continue
+			}
+			feedID := strings.TrimSpace(resp.FeedID)
+			if feedID == "" {
+				feedID = strings.TrimSpace(requestedFeed)
+			}
+			if feedID == "" {
+				feedID = "default"
+			}
+			if seenFeed[feedID] {
+				continue
+			}
+			seenFeed[feedID] = true
+
+			items := make([]discover.ExternalCatalogItem, 0, len(resp.Items))
+			for _, wc := range resp.Items {
+				items = append(items, mapWorkCandidateToExternalItem(p, wc))
+			}
+			title := strings.TrimSpace(resp.Title)
+			if title == "" {
+				title = p.Name
+			}
+			sections = append(sections, discover.ExternalFeedSection{
+				PluginID:   p.ID,
+				PluginName: p.Name,
+				FeedID:     feedID,
+				Title:      title,
+				MediaType:  "all",
+				Items:      items,
+			})
 		}
-		if len(resp.Items) == 0 {
-			continue
-		}
-		items := make([]discover.ExternalCatalogItem, 0, len(resp.Items))
-		for _, wc := range resp.Items {
-			items = append(items, mapWorkCandidateToExternalItem(p, wc))
-		}
-		feedID := strings.TrimSpace(resp.FeedID)
-		if feedID == "" {
-			feedID = "trending"
-		}
-		title := strings.TrimSpace(resp.Title)
-		if title == "" {
-			title = p.Name
-		}
-		sections = append(sections, discover.ExternalFeedSection{
-			PluginID:   p.ID,
-			PluginName: p.Name,
-			FeedID:     feedID,
-			Title:      title,
-			MediaType:  "all",
-			Items:      items,
-		})
 	}
 	if len(sections) == 0 && lastErr != nil {
 		return nil, lastErr
 	}
 	return sections, nil
+}
+
+func (a *CatalogProviderAdapter) resolvePluginFeedIDs(ctx context.Context, p PluginRecord) []string {
+	cfg, err := a.mgr.GetMaskedConfig(ctx, p.ID)
+	if err == nil {
+		for _, key := range []string{"feed_ids", "feeds"} {
+			if raw := strings.TrimSpace(cfg[key]); raw != "" && raw != "******" {
+				var ids []string
+				for _, part := range strings.Split(raw, ",") {
+					if id := strings.TrimSpace(part); id != "" {
+						ids = append(ids, id)
+					}
+				}
+				if len(ids) > 0 {
+					return ids
+				}
+			}
+		}
+	}
+	return []string{""}
+}
+
+// GetPluginWorkDetail fetches detailed catalog metadata for a work from a specific running CatalogPlugin.
+func (a *CatalogProviderAdapter) GetPluginWorkDetail(ctx context.Context, pluginID, mediaType, externalID string) (*discover.ExternalCatalogItem, error) {
+	if a == nil || a.mgr == nil {
+		return nil, errors.New("plugin manager unavailable")
+	}
+	pluginID = strings.TrimSpace(pluginID)
+	externalID = strings.TrimSpace(externalID)
+	if pluginID == "" || externalID == "" {
+		return nil, errors.New("plugin_id and external_id required")
+	}
+	rec, err := a.mgr.GetPlugin(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	kind := ""
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "movie":
+		kind = "movie"
+	case "tv", "series":
+		kind = "series"
+	}
+	resp, err := a.mgr.GetWorkDetail(ctx, pluginID, pluginv2.GetWorkDetailRequest{
+		CanonicalKeys: canonicalKeysFromExternalID(externalID),
+		Kind:          kind,
+	})
+	if err != nil {
+		return nil, wrapRateLimitError(err)
+	}
+	item := mapWorkCandidateToExternalItem(*rec, resp.Work)
+	return &item, nil
+}
+
+func canonicalKeysFromExternalID(externalID string) pluginv2.CanonicalKeys {
+	id := strings.TrimSpace(externalID)
+	lower := strings.ToLower(id)
+	keys := pluginv2.CanonicalKeys{
+		Extra: map[string]string{"external_id": id},
+	}
+	switch {
+	case strings.HasPrefix(lower, "tmdb:"):
+		parts := strings.Split(id, ":")
+		keys.TMDB = strings.TrimSpace(parts[len(parts)-1])
+	case strings.HasPrefix(lower, "douban:"):
+		parts := strings.Split(id, ":")
+		keys.Douban = strings.TrimSpace(parts[len(parts)-1])
+	case strings.HasPrefix(lower, "bangumi:"):
+		parts := strings.Split(id, ":")
+		keys.Bangumi = strings.TrimSpace(parts[len(parts)-1])
+	case strings.HasPrefix(lower, "imdb:"):
+		parts := strings.Split(id, ":")
+		keys.IMDB = strings.TrimSpace(parts[len(parts)-1])
+	case strings.HasPrefix(lower, "tt"):
+		keys.IMDB = id
+	case strings.HasPrefix(lower, "plugin:"):
+		// Plugin-scoped slug/canonical key: passed via Extra["external_id"].
+	default:
+		keys.TMDB = id
+		keys.Douban = id
+		keys.Bangumi = id
+	}
+	return keys
 }
 
 func (a *CatalogProviderAdapter) SearchPluginCatalog(ctx context.Context, query, mediaType string, page int) ([]discover.ExternalCatalogItem, error) {
@@ -419,7 +561,7 @@ func (a *CatalogProviderAdapter) SearchPluginCatalog(ctx context.Context, query,
 		}
 	}
 	if len(all) == 0 && lastErr != nil {
-		return nil, lastErr
+		return nil, wrapRateLimitError(lastErr)
 	}
 	return all, nil
 }
@@ -447,4 +589,59 @@ func mapWorkCandidateToExternalItem(p PluginRecord, wc pluginv2.WorkCandidate) d
 		PosterURL:     strings.TrimSpace(wc.PosterURL),
 		BackdropURL:   strings.TrimSpace(wc.BackdropURL),
 	}
+}
+
+var seasonEpisodeRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s(\d{1,2})e(\d{1,3})(?:[^0-9]|$)`)
+
+func parseSeasonEpisode(candidates ...string) (int, int) {
+	for _, s := range candidates {
+		if m := seasonEpisodeRe.FindStringSubmatch(s); len(m) == 3 {
+			season, err1 := strconv.Atoi(m[1])
+			ep, err2 := strconv.Atoi(m[2])
+			if err1 == nil && err2 == nil {
+				return season, ep
+			}
+		}
+	}
+	return 0, 0
+}
+
+func isRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, kernel.ErrRateLimited) {
+		return true
+	}
+	if st, ok := status.FromError(err); ok && st.Code() == codes.ResourceExhausted {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, token := range []string{
+		"resourceexhausted",
+		"429",
+		"too many requests",
+		"rate limit",
+		"rate_limit",
+		"ratelimit",
+		"quota exceeded",
+		"限流",
+		"风控",
+		"请求过于频繁",
+	} {
+		if strings.Contains(lower, token) {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapRateLimitError(err error) error {
+	if err == nil || errors.Is(err, kernel.ErrRateLimited) {
+		return err
+	}
+	if isRateLimitError(err) {
+		return fmt.Errorf("%w: %v", kernel.ErrRateLimited, err)
+	}
+	return err
 }

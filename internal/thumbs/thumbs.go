@@ -75,18 +75,15 @@ func (s *Service) GenerateItemThumbnails(ctx context.Context, itemID, kind strin
 		return nil, ErrThrottledByPlayback
 	}
 
-	var srcID, srcKind, filePath, strmTarget string
+	var srcID, filePath, strmTarget string
 	var runtimeTicks int64
 	err := s.db.QueryRowContext(ctx, `
-		SELECT id, kind, file_path, COALESCE(strm_target,''), COALESCE(runtime_ticks,0)
+		SELECT id, file_path, COALESCE(strm_target,''), COALESCE(runtime_ticks,0)
 		FROM media_sources
-		WHERE item_id = ? AND missing = 0
+		WHERE item_id = ? AND missing = 0 AND kind = 'local'
 		ORDER BY created_at ASC LIMIT 1
-	`, itemID).Scan(&srcID, &srcKind, &filePath, &strmTarget, &runtimeTicks)
+	`, itemID).Scan(&srcID, &filePath, &strmTarget, &runtimeTicks)
 	if err != nil {
-		return nil, fmt.Errorf("未找到可用媒体来源: %w", err)
-	}
-	if srcKind != "local" {
 		return nil, errors.New("预览图任务仅支持本地或挂载路径媒体")
 	}
 	mediaPath := filePath

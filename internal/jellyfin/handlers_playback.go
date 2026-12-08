@@ -566,7 +566,7 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 		}
 
 		for i := range sources {
-			if sources[i].IsRemote && s.strm == nil {
+			if sources[i].IsRemote && s.delivery == nil && s.strm == nil {
 				writeJSON(w, http.StatusBadRequest, PlaybackInfoResponse{
 					MediaSources: []MediaSourceInfo{},
 					ErrorCode:    "NoCompatibleStream",
@@ -951,21 +951,19 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		SubtitleMethod:        subMethod,
 	})
 	if err != nil {
-		if s.delivery != nil {
-			clientName := ""
-			if sess != nil {
-				clientName = sess.Client.ClientName
-			}
-			_ = s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
-				WorkID:         src.effectiveWorkID(),
-				SourceID:       src.id,
-				ClientName:     clientName,
-				Decision:       delivery.DecisionTranscode,
-				FallbackReason: delivery.RedactText(err.Error()),
-				UpstreamStatus: http.StatusInternalServerError,
-				LatencyMs:      time.Since(startAt).Milliseconds(),
-			})
+		clientName := ""
+		if sess != nil {
+			clientName = sess.Client.ClientName
 		}
+		_ = s.deliveryEngine().RecordTrace(r.Context(), delivery.DeliveryTrace{
+			WorkID:         src.effectiveWorkID(),
+			SourceID:       src.id,
+			ClientName:     clientName,
+			Decision:       delivery.DecisionTranscode,
+			FallbackReason: delivery.RedactText(err.Error()),
+			UpstreamStatus: http.StatusInternalServerError,
+			LatencyMs:      time.Since(startAt).Milliseconds(),
+		})
 		switch {
 		case errors.Is(err, transcode.ErrConcurrencyLimit):
 			http.Error(w, "maximum transcoding sessions reached", http.StatusTooManyRequests)
@@ -981,12 +979,12 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		}
 		return
 	}
-	if s.delivery != nil {
+	{
 		clientName := ""
 		if sess != nil {
 			clientName = sess.Client.ClientName
 		}
-		_ = s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
+		_ = s.deliveryEngine().RecordTrace(r.Context(), delivery.DeliveryTrace{
 			WorkID:         src.effectiveWorkID(),
 			SourceID:       src.id,
 			ClientName:     clientName,
@@ -1181,59 +1179,21 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 		if src.strmTarget != "" {
 			localPath = src.strmTarget
 		}
-		if s.delivery != nil {
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.delivery.DeliverLocal(r.Context(), sw, r, dreq, localPath); err != nil {
-				if !sw.wroteHeader {
-					http.NotFound(w, r)
-				}
-				return
-			}
-			statusCode = sw.status
-			if sw.status >= 200 && sw.status < 300 && sess != nil {
-				s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
-			}
-		} else {
-			f, err := os.Open(localPath)
-			if err != nil {
-				// FR-09 / EX-07: target missing -> 404
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		if err := s.deliveryEngine().DeliverLocal(r.Context(), sw, r, dreq, localPath); err != nil {
+			if !sw.wroteHeader {
 				http.NotFound(w, r)
-				return
 			}
-			defer f.Close()
-			info, err := f.Stat()
-			if err != nil || info.IsDir() {
-				http.NotFound(w, r)
-				return
-			}
-			if ct := contentTypeForContainer(src.container); ct != "" {
-				w.Header().Set("Content-Type", ct)
-			}
-			// Wrap ResponseWriter to capture actual status code and bytes for telemetry & adaptive bandwidth estimation.
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			http.ServeContent(sw, r, filepath.Base(localPath), info.ModTime(), f)
-			statusCode = sw.status
-			if sw.status >= 200 && sw.status < 300 && sess != nil {
-				s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
-			}
+			return
+		}
+		statusCode = sw.status
+		if sw.status >= 200 && sw.status < 300 && sess != nil {
+			s.bw.RecordTransfer(sess.Client.DeviceID, remoteIP, sw.bytes, time.Since(startTime))
 		}
 
 	case "http_strm":
 		targetURL := src.effectiveTargetURL()
-		if s.delivery != nil {
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil {
-				if s.logger != nil {
-					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
-				}
-				if !sw.wroteHeader {
-					http.Error(w, "upstream stream delivery failed", http.StatusBadGateway)
-				}
-				statusCode = http.StatusBadGateway
-			} else {
-				statusCode = sw.status
-			}
-		} else if s.strm != nil {
+		if s.delivery == nil && s.strm != nil {
 			if err := s.strm.DeliverHTTPStrm(r.Context(), w, r, itemID, targetURL); err != nil {
 				if s.logger != nil {
 					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
@@ -1244,8 +1204,18 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 				statusCode = http.StatusFound
 			}
 		} else {
-			http.Redirect(w, r, targetURL, http.StatusFound)
-			statusCode = http.StatusFound
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			if err := s.deliveryEngine().DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil {
+				if s.logger != nil {
+					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
+				}
+				if !sw.wroteHeader {
+					http.Error(w, "upstream stream delivery failed", http.StatusBadGateway)
+				}
+				statusCode = http.StatusBadGateway
+			} else {
+				statusCode = sw.status
+			}
 		}
 
 	case "virtual_strm", "virtual":
@@ -1289,22 +1259,17 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 	case "live":
 		targetURL := src.effectiveTargetURL()
 		dreq.IsLive = true
-		if s.delivery != nil {
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeProxy); err != nil {
-				if s.logger != nil {
-					s.logger.Warn("live source delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
-				}
-				if !sw.wroteHeader {
-					http.Error(w, "live stream delivery failed", http.StatusBadGateway)
-				}
-				statusCode = http.StatusBadGateway
-			} else {
-				statusCode = sw.status
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		if err := s.deliveryEngine().DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeProxy); err != nil {
+			if s.logger != nil {
+				s.logger.Warn("live source delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
 			}
+			if !sw.wroteHeader {
+				http.Error(w, "live stream delivery failed", http.StatusBadGateway)
+			}
+			statusCode = http.StatusBadGateway
 		} else {
-			http.Redirect(w, r, targetURL, http.StatusFound)
-			statusCode = http.StatusFound
+			statusCode = sw.status
 		}
 
 	default:
@@ -1393,25 +1358,17 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 			localPath = src.strmTarget
 		}
 		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filepath.Base(localPath)))
-		if s.delivery != nil {
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.delivery.DeliverLocal(r.Context(), sw, r, dreq, localPath); err != nil && !sw.wroteHeader {
-				http.NotFound(w, r)
-			}
-			return
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		if err := s.deliveryEngine().DeliverLocal(r.Context(), sw, r, dreq, localPath); err != nil && !sw.wroteHeader {
+			http.NotFound(w, r)
 		}
-		http.ServeFile(w, r, localPath)
 		return
 	case "http_strm":
 		targetURL := src.effectiveTargetURL()
-		if s.delivery != nil {
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil && !sw.wroteHeader {
-				http.Error(w, "download delivery failed", http.StatusBadGateway)
-			}
-			return
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		if err := s.deliveryEngine().DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil && !sw.wroteHeader {
+			http.Error(w, "download delivery failed", http.StatusBadGateway)
 		}
-		http.Redirect(w, r, targetURL, http.StatusFound)
 		return
 	case "virtual_strm", "virtual":
 		if s.delivery != nil {
@@ -1430,14 +1387,10 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 	case "live":
 		targetURL := src.effectiveTargetURL()
 		dreq.IsLive = true
-		if s.delivery != nil {
-			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.delivery.DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil && !sw.wroteHeader {
-				http.Error(w, "download unavailable for live source", http.StatusBadGateway)
-			}
-			return
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		if err := s.deliveryEngine().DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeRedirect); err != nil && !sw.wroteHeader {
+			http.Error(w, "download unavailable for live source", http.StatusBadGateway)
 		}
-		http.Redirect(w, r, targetURL, http.StatusFound)
 		return
 	default:
 		http.Error(w, "download unavailable for media source", http.StatusBadGateway)
@@ -1890,25 +1843,6 @@ func (s *Server) getUserItemDataDTO(ctx context.Context, userID, itemID string) 
 		Played:                played != 0,
 		Key:                   itemID,
 		LastPlayedDate:        lastPlayed.String,
-	}
-}
-
-func contentTypeForContainer(c string) string {
-	switch strings.ToLower(c) {
-	case "mp4", "m4v":
-		return "video/mp4"
-	case "mkv":
-		return "video/x-matroska"
-	case "webm":
-		return "video/webm"
-	case "ts", "m2ts":
-		return "video/mp2t"
-	case "mov":
-		return "video/quicktime"
-	case "avi":
-		return "video/x-msvideo"
-	default:
-		return "application/octet-stream"
 	}
 }
 
