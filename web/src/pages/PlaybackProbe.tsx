@@ -108,7 +108,7 @@ export default function PlaybackProbe() {
     setTracesLoading(true)
     try {
       const workId = (workIdOverride ?? traceWorkFilter).trim()
-      const list = await listDeliveryTraces({ work_id: workId || undefined, limit: 50 })
+      const list = await listDeliveryTraces({ work_id: workId || undefined, limit: 5 })
       setTraces(list)
     } catch (e: any) {
       toast.err(e.message)
@@ -125,7 +125,7 @@ export default function PlaybackProbe() {
         api('/api/v1/system/settings'),
         api('/api/v1/transcode/sessions'),
         api<GPUSnapshot>('/api/v1/system/gpu').catch(() => null),
-        listDeliveryTraces({ work_id: traceWorkFilter.trim() || undefined, limit: 50 }).catch(() => [] as DeliveryTrace[]),
+        listDeliveryTraces({ work_id: traceWorkFilter.trim() || undefined, limit: 5 }).catch(() => [] as DeliveryTrace[]),
       ])
       setProbe(p)
       setSettings(s)
@@ -390,7 +390,10 @@ export default function PlaybackProbe() {
 
           <div className="card">
             <div className="card-header">
-              <h2>取流诊断</h2>
+              <div>
+                <h2>取流诊断</h2>
+                <div className="muted" style={{ fontSize: 12 }}>保留最近 5 条取流诊断记录</div>
+              </div>
               <form
                 className="row"
                 style={{ gap: 8 }}

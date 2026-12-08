@@ -425,7 +425,7 @@ export async function listDeliveryTraces(
 ): Promise<DeliveryTrace[]> {
   const qs = new URLSearchParams()
   if (params?.work_id) qs.set('work_id', params.work_id)
-  qs.set('limit', String(params?.limit ?? 50))
+  qs.set('limit', String(params?.limit ?? 5))
   const res = await api<{ items: DeliveryTrace[] }>(`/api/v1/delivery/traces?${qs.toString()}`, {
     signal
   })

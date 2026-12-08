@@ -257,6 +257,20 @@ func (e *Engine) ListTraces(ctx context.Context, filter TraceFilter) ([]Delivery
 	return e.traces.List(ctx, filter)
 }
 
+// PruneTraces trims persisted delivery_traces to the retention cap (default DefaultMaxDeliveryTraces = 5).
+func (e *Engine) PruneTraces(ctx context.Context) error {
+	if e == nil || e.traces == nil {
+		return nil
+	}
+	type tracePruner interface {
+		Prune(context.Context) error
+	}
+	if p, ok := e.traces.(tracePruner); ok {
+		return p.Prune(ctx)
+	}
+	return nil
+}
+
 // RecordTrace persists a delivery trace (e.g. from external transcoding flows) and invokes OnTrace.
 func (e *Engine) RecordTrace(ctx context.Context, trace DeliveryTrace) error {
 	if strings.TrimSpace(trace.CreatedAt) == "" {

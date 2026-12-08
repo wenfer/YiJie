@@ -895,6 +895,111 @@ func TestCacheListAndClear(t *testing.T) {
 	}
 }
 
+func TestDeliveryTracesStrictFiveRowCap(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	// 1. SQLiteTraceStore enforces strict 5-row cap on Record and via Engine.PruneTraces.
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	sqlStore := NewSQLiteTraceStore(db)
+	if err := sqlStore.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 12; i++ {
+		if err := sqlStore.Record(ctx, DeliveryTrace{
+			ID:             fmt.Sprintf("sql-%02d", i),
+			WorkID:         "w-cap",
+			SourceID:       fmt.Sprintf("s-%02d", i),
+			ClientName:     "WebCinema",
+			Decision:       DecisionDirect,
+			UpstreamStatus: http.StatusOK,
+			CreatedAt:      base.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+		}); err != nil {
+			t.Fatalf("SQLite Record %d failed: %v", i, err)
+		}
+	}
+
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_traces`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != DefaultMaxDeliveryTraces {
+		t.Fatalf("expected strictly %d rows in SQLite delivery_traces, got %d", DefaultMaxDeliveryTraces, count)
+	}
+
+	gotSQL, err := sqlStore.List(ctx, TraceFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotSQL) != DefaultMaxDeliveryTraces {
+		t.Fatalf("expected %d SQLite traces, got %d", DefaultMaxDeliveryTraces, len(gotSQL))
+	}
+	for idx, wantNum := range []int{12, 11, 10, 9, 8} {
+		wantID := fmt.Sprintf("sql-%02d", wantNum)
+		if gotSQL[idx].ID != wantID {
+			t.Fatalf("SQLite trace[%d] = %q, want %q (newest-first)", idx, gotSQL[idx].ID, wantID)
+		}
+	}
+
+	// Simulate pre-existing historical DB with >5 rows and confirm Engine.PruneTraces trims to 5.
+	for i := 13; i <= 16; i++ {
+		if _, err := db.ExecContext(ctx, `
+			INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at)
+			VALUES(?, 'w-legacy', 's-legacy', 'Infuse', 'direct', '', 200, 1, ?)
+		`, fmt.Sprintf("sql-%02d", i), base.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	eng := NewEngine(Options{DB: db})
+	if err := eng.PruneTraces(ctx); err != nil {
+		t.Fatalf("PruneTraces failed: %v", err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_traces`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != DefaultMaxDeliveryTraces {
+		t.Fatalf("expected PruneTraces to trim SQLite table to %d rows, got %d", DefaultMaxDeliveryTraces, count)
+	}
+	gotPruned, err := eng.ListTraces(ctx, TraceFilter{})
+	if err != nil || len(gotPruned) != DefaultMaxDeliveryTraces || gotPruned[0].ID != "sql-16" || gotPruned[4].ID != "sql-12" {
+		t.Fatalf("unexpected traces after PruneTraces: %+v err=%v", gotPruned, err)
+	}
+
+	// 2. MemoryTraceStore enforces the same strict 5-row cap by default.
+	memStore := NewMemoryTraceStore(0)
+	for i := 1; i <= 12; i++ {
+		if err := memStore.Record(ctx, DeliveryTrace{
+			ID:             fmt.Sprintf("mem-%02d", i),
+			WorkID:         "w-cap",
+			SourceID:       fmt.Sprintf("s-%02d", i),
+			ClientName:     "WebCinema",
+			Decision:       DecisionProxy,
+			UpstreamStatus: http.StatusOK,
+			CreatedAt:      base.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+		}); err != nil {
+			t.Fatalf("Memory Record %d failed: %v", i, err)
+		}
+	}
+	gotMem, err := memStore.List(ctx, TraceFilter{Limit: 100})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotMem) != DefaultMaxDeliveryTraces {
+		t.Fatalf("expected %d Memory traces, got %d", DefaultMaxDeliveryTraces, len(gotMem))
+	}
+	for idx, wantNum := range []int{12, 11, 10, 9, 8} {
+		wantID := fmt.Sprintf("mem-%02d", wantNum)
+		if gotMem[idx].ID != wantID {
+			t.Fatalf("Memory trace[%d] = %q, want %q (newest-first)", idx, gotMem[idx].ID, wantID)
+		}
+	}
+}
+
 type flushingResponseWriter struct {
 	header  http.Header
 	w       io.Writer

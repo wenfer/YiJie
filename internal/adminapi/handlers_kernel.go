@@ -1200,7 +1200,7 @@ func (s *Server) handleListDeliveryTraces(w http.ResponseWriter, r *http.Request
 		ClientName: strings.TrimSpace(q.Get("client_name")),
 		Decision:   strings.TrimSpace(q.Get("decision")),
 		OnlyErrors: q.Get("only_errors") == "1" || strings.EqualFold(q.Get("only_errors"), "true"),
-		Limit:      parseQueryInt(q.Get("limit"), 50),
+		Limit:      parseQueryInt(q.Get("limit"), delivery.DefaultMaxDeliveryTraces),
 		Offset:     parseQueryInt(q.Get("offset"), 0),
 	}
 

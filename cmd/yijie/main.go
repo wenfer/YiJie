@@ -181,6 +181,7 @@ func main() {
 		Budget:   rateBudget,
 	})
 	notifySvc := notify.NewService(database.DB, cfgMgr, deliveryEng.Guard(), eventBus)
+	_ = deliveryEng.PruneTraces(context.Background())
 	enrichmentSvc := kernel.NewEnrichmentPipeline(
 		database.DB,
 		workGraph,

@@ -18,6 +18,9 @@ const (
 	DecisionTranscode   = "transcode"
 )
 
+// DefaultMaxDeliveryTraces caps retained delivery_traces rows to prevent unbounded growth.
+const DefaultMaxDeliveryTraces = 5
+
 // Stream delivery modes returned by virtual storage providers or requested by callers.
 const (
 	ModeAuto     = ""
@@ -114,12 +117,29 @@ type TraceStore interface {
 
 // SQLiteTraceStore stores delivery traces in the canonical SQLite `delivery_traces` table.
 type SQLiteTraceStore struct {
-	db *sql.DB
+	db      *sql.DB
+	maxRows int
 }
 
-// NewSQLiteTraceStore creates a TraceStore backed by the provided SQLite connection.
+// NewSQLiteTraceStore creates a TraceStore backed by the provided SQLite connection
+// with the default strict retention cap (DefaultMaxDeliveryTraces = 5).
 func NewSQLiteTraceStore(db *sql.DB) *SQLiteTraceStore {
-	return &SQLiteTraceStore{db: db}
+	return NewSQLiteTraceStoreWithLimit(db, DefaultMaxDeliveryTraces)
+}
+
+// NewSQLiteTraceStoreWithLimit creates a TraceStore retaining at most maxRows newest traces.
+func NewSQLiteTraceStoreWithLimit(db *sql.DB, maxRows int) *SQLiteTraceStore {
+	if maxRows <= 0 {
+		maxRows = DefaultMaxDeliveryTraces
+	}
+	return &SQLiteTraceStore{db: db, maxRows: maxRows}
+}
+
+func (s *SQLiteTraceStore) effectiveMaxRows() int {
+	if s == nil || s.maxRows <= 0 {
+		return DefaultMaxDeliveryTraces
+	}
+	return s.maxRows
 }
 
 // EnsureSchema creates the canonical delivery_traces table and indexes if they do not exist yet.
@@ -143,13 +163,33 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 	return err
 }
 
-// Record inserts a redacted DeliveryTrace row into delivery_traces.
+// Record inserts a redacted DeliveryTrace row into delivery_traces and immediately prunes older rows
+// so the table never exceeds maxRows (default 5).
 func (s *SQLiteTraceStore) Record(ctx context.Context, trace DeliveryTrace) error {
 	trace = normalizeTrace(trace)
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`, trace.ID, trace.WorkID, trace.SourceID, trace.ClientName, trace.Decision, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt)
+	if err != nil {
+		return err
+	}
+	return s.Prune(ctx)
+}
+
+// Prune deletes older rows from delivery_traces so at most maxRows newest rows remain.
+func (s *SQLiteTraceStore) Prune(ctx context.Context) error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM delivery_traces
+		WHERE id NOT IN (
+			SELECT id FROM delivery_traces
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ?
+		)
+	`, s.effectiveMaxRows())
 	return err
 }
 
@@ -180,7 +220,7 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 
 	limit := f.Limit
 	if limit <= 0 {
-		limit = 50
+		limit = DefaultMaxDeliveryTraces
 	}
 	if limit > 500 {
 		limit = 500
@@ -221,15 +261,30 @@ type MemoryTraceStore struct {
 	traces     []DeliveryTrace
 }
 
-// NewMemoryTraceStore creates a bounded in-memory trace store (default 2000 entries).
+// NewMemoryTraceStore creates a bounded in-memory trace store (default DefaultMaxDeliveryTraces = 5).
 func NewMemoryTraceStore(maxEntries int) *MemoryTraceStore {
 	if maxEntries <= 0 {
-		maxEntries = 2000
+		maxEntries = DefaultMaxDeliveryTraces
 	}
 	return &MemoryTraceStore{
 		maxEntries: maxEntries,
-		traces:     make([]DeliveryTrace, 0, 64),
+		traces:     make([]DeliveryTrace, 0, maxEntries),
 	}
+}
+
+// Prune trims in-memory traces to at most maxEntries newest entries.
+func (m *MemoryTraceStore) Prune(_ context.Context) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.traces) > m.maxEntries {
+		drop := len(m.traces) - m.maxEntries
+		copy(m.traces, m.traces[drop:])
+		m.traces = m.traces[:m.maxEntries]
+	}
+	return nil
 }
 
 // Record appends a normalized, redacted trace into memory, evicting oldest entries past capacity.
@@ -253,7 +308,7 @@ func (m *MemoryTraceStore) List(_ context.Context, f TraceFilter) ([]DeliveryTra
 
 	limit := f.Limit
 	if limit <= 0 {
-		limit = 50
+		limit = DefaultMaxDeliveryTraces
 	}
 	if limit > 500 {
 		limit = 500
