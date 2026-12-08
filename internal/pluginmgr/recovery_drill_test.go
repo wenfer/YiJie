@@ -1,3 +1,5 @@
+//go:build linux
+
 package pluginmgr
 
 import (
@@ -10,10 +12,10 @@ import (
 	"yijie/internal/config"
 	"yijie/internal/db"
 	"yijie/internal/telemetry"
-	"yijie/sdk/plugin"
+	"yijie/sdk/pluginv2"
 )
 
-// TestStopServiceBackupAndRecoveryDrill exercises V0.1 FR-55 / EX-15 manual backup & recovery flow end-to-end.
+// TestStopServiceBackupAndRecoveryDrill exercises manual backup & recovery flow end-to-end.
 func TestStopServiceBackupAndRecoveryDrill(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -22,7 +24,7 @@ func TestStopServiceBackupAndRecoveryDrill(t *testing.T) {
 	safeBakDir := filepath.Join(tmp, "offsite_backup")
 	_ = os.MkdirAll(safeBakDir, 0o755)
 
-	// 1. Start initial instance and populate user, config, encrypted plugin secret, and media item.
+	// 1. Start initial instance and populate user, config, encrypted plugin secret.
 	cfg1, err := config.NewManager(cfgDir, dataDir)
 	if err != nil {
 		t.Fatal(err)
@@ -48,14 +50,14 @@ func TestStopServiceBackupAndRecoveryDrill(t *testing.T) {
 
 	dummyBin := filepath.Join(tmp, "dummy-plugin")
 	_ = os.WriteFile(dummyBin, []byte("#!/bin/sh\nsleep 1\n"), 0o755)
-	_, err = pm1.InstallFromBinary(ctx, plugin.Manifest{
+	_, err = pm1.InstallFromBinary(ctx, pluginv2.Manifest{
 		ID:              "drill-plugin",
 		Name:            "drill-plugin",
-		Version:         "0.1.0",
-		ContractVersion: "1.0",
+		Version:         "2.0.0",
+		ContractVersion: pluginv2.ContractVersion,
 		Entrypoint:      "dummy-plugin",
-		Capabilities:    []string{"L1.ListDir"},
-		ConfigSchema:    []plugin.ConfigField{{Key: "cookie", Label: "Cookie", Type: "secret"}},
+		Capabilities:    []string{pluginv2.CapabilityStorage},
+		ConfigSchema:    []pluginv2.ConfigField{{Key: "cookie", Label: "Cookie", Type: "secret"}},
 	}, dummyBin)
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +84,7 @@ func TestStopServiceBackupAndRecoveryDrill(t *testing.T) {
 	}
 	_ = d1.Close()
 
-	// 3. Simulate DB corruption (EX-15) and verify detection
+	// 3. Simulate DB corruption and verify detection
 	_ = os.Remove(cfg1.DBPath() + "-wal")
 	_ = os.Remove(cfg1.DBPath() + "-shm")
 	_ = os.WriteFile(cfg1.DBPath(), []byte("CORRUPTED_DB_BYTES"), 0o644)

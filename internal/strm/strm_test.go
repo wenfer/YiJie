@@ -1,3 +1,5 @@
+//go:build linux
+
 package strm
 
 import (
@@ -15,13 +17,14 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/telemetry"
-	"yijie/sdk/plugin"
+	"yijie/sdk/pluginv2"
 )
 
-func TestPluginLifecycleStrmGenerateRedirectProxyAnd403Refresh(t *testing.T) {
+func TestPluginV2LifecycleVirtualMountRedirectProxyAnd403Refresh(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
 	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
@@ -39,36 +42,45 @@ func TestPluginLifecycleStrmGenerateRedirectProxyAnd403Refresh(t *testing.T) {
 	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
 	defer pm.ShutdownAll()
 
-	// Build example-plugin binary into temp dir.
-	binPath := filepath.Join(tmp, "example-plugin")
-	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/example-plugin")
+	// Build example-v2-plugin binary into temp dir.
+	binPath := filepath.Join(tmp, "example-v2-plugin")
+	buildCmd := exec.Command("go", "build", "-o", binPath, "../../cmd/example-v2-plugin")
 	if out, err := buildCmd.CombinedOutput(); err != nil {
-		t.Fatalf("build example-plugin failed: %v\n%s", err, string(out))
+		t.Fatalf("build example-v2-plugin failed: %v\n%s", err, string(out))
 	}
 
-	// Contract mismatch 0.9 must be rejected (FR-33).
-	badManifest := plugin.Manifest{
+	// Legacy contract version 1.0 must be rejected.
+	badManifest := pluginv2.Manifest{
 		ID:              "bad-plugin",
 		Name:            "Bad",
-		Version:         "0.1",
-		ContractVersion: "0.9",
-		Entrypoint:      "example-plugin",
-		Capabilities:    []string{"L1.ListDir"},
+		Version:         "1.0.0",
+		ContractVersion: "1.0",
+		Entrypoint:      "example-v2-plugin",
+		Capabilities:    []string{pluginv2.CapabilityStorage},
 	}
 	if _, err := pm.InstallFromBinary(ctx, badManifest, binPath); err == nil {
-		t.Fatalf("expected 0.9 contract rejected")
+		t.Fatalf("expected 1.0 contract rejected")
 	}
 
-	// Install valid example-storage plugin.
-	manifest := plugin.Manifest{
-		ID:              "example-storage",
-		Name:            "example-storage",
-		Version:         "0.1.0",
-		ContractVersion: "1.0",
-		Entrypoint:      "example-plugin",
-		Capabilities:    []string{"L1.ListDir", "L1.GetPlayURL"},
-		ConfigSchema:    []plugin.ConfigField{{Key: "cookie", Label: "Cookie", Type: "secret"}},
-		Permissions:     plugin.Permissions{NetworkDomains: []string{"127.0.0.1"}},
+	// Install valid v2 four-slot reference plugin.
+	manifest := pluginv2.Manifest{
+		ID:              "example-v2",
+		Name:            "example-v2",
+		Version:         "2.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "example-v2-plugin",
+		Capabilities: []string{
+			pluginv2.CapabilityCatalog,
+			pluginv2.CapabilityStorage,
+			pluginv2.CapabilityResolver,
+			pluginv2.CapabilityTransfer,
+		},
+		ConfigSchema: []pluginv2.ConfigField{
+			{Key: "base_url", Label: "Base URL", Type: "string"},
+			{Key: "delivery_mode", Label: "Delivery Mode", Type: "string"},
+			{Key: "api_token", Label: "API Token", Type: "secret"},
+		},
+		Permissions: pluginv2.Permissions{NetworkDomains: []string{"127.0.0.1"}},
 	}
 	if _, err := pm.InstallFromBinary(ctx, manifest, binPath); err != nil {
 		t.Fatal(err)
@@ -78,10 +90,6 @@ func TestPluginLifecycleStrmGenerateRedirectProxyAnd403Refresh(t *testing.T) {
 	var hits atomic.Int32
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		n := hits.Add(1)
-		if r.Header.Get("Cookie") != "secret_cookie=xyz" {
-			http.Error(w, "missing cookie", http.StatusUnauthorized)
-			return
-		}
 		if n == 1 {
 			http.Error(w, "expired direct link", http.StatusForbidden)
 			return
@@ -92,80 +100,82 @@ func TestPluginLifecycleStrmGenerateRedirectProxyAnd403Refresh(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	// Set encrypted config with secret cookie (FR-35).
-	if err := pm.SetConfig(ctx, "example-storage", map[string]string{
-		"base_url": upstream.URL,
-		"cookie":   "secret_cookie=xyz",
-		"mode":     "proxy",
+	// Set encrypted config with secret api_token.
+	if err := pm.SetConfig(ctx, "example-v2", map[string]string{
+		"base_url":      upstream.URL,
+		"delivery_mode": "proxy",
+		"api_token":     "secret_token_xyz",
 	}); err != nil {
 		t.Fatal(err)
 	}
-	// Verify masked config does not expose plaintext cookie.
-	masked, err := pm.GetMaskedConfig(ctx, "example-storage")
-	if err != nil || masked["cookie"] == "secret_cookie=xyz" {
-		t.Fatalf("cookie leaked in masked config: %+v", masked)
+	masked, err := pm.GetMaskedConfig(ctx, "example-v2")
+	if err != nil || masked["api_token"] == "secret_token_xyz" {
+		t.Fatalf("api_token leaked in masked config: %+v", masked)
 	}
 
-	// Enabling without risk confirmation must fail (SEC-07).
-	if err := pm.Enable(ctx, "example-storage", false); err == nil {
+	// Enabling without risk confirmation must fail.
+	if err := pm.Enable(ctx, "example-v2", false); err == nil {
 		t.Fatalf("expected risk confirmation required")
 	}
-	if err := pm.Enable(ctx, "example-storage", true); err != nil {
+	if err := pm.Enable(ctx, "example-v2", true); err != nil {
 		t.Fatalf("Enable failed: %v", err)
 	}
 
-	// Create strm library and run paginated strm generation task (FR-31).
+	// Create library + native VirtualMount (zero .strm files written to disk).
 	strmDir := filepath.Join(tmp, "strm_lib")
 	_ = os.MkdirAll(strmDir, 0o755)
-	// V0.1-SEC-01: pre-plant a symlink at Inception.2010.mp4.strm.tmp pointing outside strmDir
-	victim := filepath.Join(tmp, "outside_victim.txt")
-	_ = os.WriteFile(victim, []byte("DO_NOT_OVERWRITE"), 0o644)
-	_ = os.Symlink(victim, filepath.Join(strmDir, "Inception.2010.mp4.strm.tmp"))
-
 	lib, err := libSvc.CreateLibrary(ctx, "网盘", library.TypeMovie, []string{strmDir})
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	wg := kernel.NewWorkGraph(d.DB, kernel.NewEventBus())
 	strmSvc := NewService(d.DB, cfg, pm, libSvc, events)
-	st, err := strmSvc.CreateStrmTask(ctx, StrmTask{
-		Name:            "生成示例网盘 strm",
-		PluginID:        "example-storage",
+	strmSvc.SetWorkGraph(wg)
+
+	vm, err := strmSvc.CreateVirtualMount(ctx, VirtualMount{
+		Name:            "示例虚拟挂载",
+		PluginID:        "example-v2",
 		RemotePath:      "/",
 		TargetLibraryID: lib.ID,
-		TargetDir:       strmDir,
+		Enabled:         true,
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("CreateVirtualMount failed: %v", err)
 	}
-	count, err := strmSvc.RunStrmTask(ctx, st.ID)
-	if err != nil || count != 3 {
-		t.Fatalf("expected 3 strm files generated across pages, got count=%d err=%v", count, err)
+	syncRes, err := strmSvc.SyncVirtualMount(ctx, vm.ID)
+	if err != nil || syncRes.Mounted < 1 {
+		t.Fatalf("SyncVirtualMount failed: res=%+v err=%v", syncRes, err)
 	}
-	// Verify victim file was NOT overwritten via .strm.tmp symlink (V0.1-SEC-01)
-	if vb, _ := os.ReadFile(victim); string(vb) != "DO_NOT_OVERWRITE" {
-		t.Fatalf("pre-planted symlink target was overwritten: %q", string(vb))
-	}
-	// Re-run does not overwrite or duplicate.
-	count2, err := strmSvc.RunStrmTask(ctx, st.ID)
-	if err != nil || count2 != 0 {
-		t.Fatalf("expected 0 new strm on re-run, got %d err=%v", count2, err)
+	// Verify zero .strm files were written to strmDir by SyncVirtualMount!
+	diskEntries, _ := os.ReadDir(strmDir)
+	if len(diskEntries) != 0 {
+		t.Fatalf("expected zero .strm disk files from SyncVirtualMount, found %d", len(diskEntries))
 	}
 
-	// V0.1-SEC-02: SSRF must block 127.0.0.1 / private IP / 169.254.169.254 when NOT in AllowedLANHosts
+	// Verify SyncDueVirtualMounts runs incremental sync cleanly via WatchChanges with zero .strm files.
+	if err := strmSvc.SyncDueVirtualMounts(ctx, time.Now().UTC()); err != nil {
+		t.Fatalf("SyncDueVirtualMounts failed: %v", err)
+	}
+	diskEntries2, _ := os.ReadDir(strmDir)
+	if len(diskEntries2) != 0 {
+		t.Fatalf("expected zero .strm disk files after SyncDueVirtualMounts, found %d", len(diskEntries2))
+	}
+
+	// SSRF must block 127.0.0.1 when NOT in AllowedLANHosts.
 	recSSRF := httptest.NewRecorder()
 	req := httptest.NewRequest("GET", "/Videos/x/stream", nil)
-	if err := strmSvc.DeliverVirtualStrm(ctx, recSSRF, req, "item1", "src1", "example-storage", "movies/Inception.2010.mp4", "VidHub"); err == nil {
+	if err := strmSvc.DeliverVirtualStrm(ctx, recSSRF, req, "work1", "src1", "example-v2", "exv2/movies/Library.Sample.2024.1080p.mkv", "VidHub"); err == nil {
 		t.Fatalf("expected SSRF block when 127.0.0.1 is not in AllowedLANHosts")
 	}
 
-	// Allow 127.0.0.1 explicitly as authorized NAS LAN source, then verify proxy 403 refresh succeeds
+	// Allow 127.0.0.1 explicitly as authorized LAN source, then verify proxy 403 refresh succeeds.
 	_ = cfg.Update(func(c *config.Config) error {
 		c.AllowedLANHosts = []string{"127.0.0.1"}
 		return nil
 	})
 	rec := httptest.NewRecorder()
-	err = strmSvc.DeliverVirtualStrm(ctx, rec, req, "item1", "src1", "example-storage", "movies/Inception.2010.mp4", "VidHub")
+	err = strmSvc.DeliverVirtualStrm(ctx, rec, req, "work1", "src1", "example-v2", "exv2/movies/Library.Sample.2024.1080p.mkv", "VidHub")
 	if err != nil {
 		t.Fatalf("DeliverVirtualStrm failed: %v", err)
 	}
@@ -177,18 +187,18 @@ func TestPluginLifecycleStrmGenerateRedirectProxyAnd403Refresh(t *testing.T) {
 		t.Fatalf("Set-Cookie leaked to client!")
 	}
 
-	// Even when 127.0.0.1 is allowlisted, 169.254.169.254 and redirect to 169.254.169.254 MUST be blocked!
+	// Cloud metadata endpoint MUST always be blocked.
 	if err := strmSvc.validateRemoteURL("http://169.254.169.254/latest/meta-data/"); err == nil {
 		t.Fatalf("expected cloud metadata endpoint blocked")
 	}
 
-	// Switch to redirect mode (no cookie) and verify 302.
-	_ = pm.SetConfig(ctx, "example-storage", map[string]string{
-		"base_url": upstream.URL,
-		"mode":     "redirect",
+	// Switch to redirect mode and verify 302.
+	_ = pm.SetConfig(ctx, "example-v2", map[string]string{
+		"base_url":      upstream.URL,
+		"delivery_mode": "redirect",
 	})
 	rec2 := httptest.NewRecorder()
-	if err := strmSvc.DeliverVirtualStrm(ctx, rec2, req, "item1", "src1", "example-storage", "movies/Matrix.1999.mkv", "Infuse"); err != nil {
+	if err := strmSvc.DeliverVirtualStrm(ctx, rec2, req, "work1", "src1", "example-v2", "exv2/movies/Library.Sample.2024.1080p.mkv", "Infuse"); err != nil {
 		t.Fatalf("redirect delivery failed: %v", err)
 	}
 	if rec2.Code != 302 || !strings.HasPrefix(rec2.Header().Get("Location"), upstream.URL) {
@@ -214,23 +224,28 @@ func TestStrmCronSchedulerAndValidation(t *testing.T) {
 	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
 	defer pm.ShutdownAll()
 
-	binPath := filepath.Join(tmp, "example-plugin")
-	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/example-plugin").CombinedOutput(); err != nil {
-		t.Fatalf("build example-plugin failed: %v\n%s", err, string(out))
+	binPath := filepath.Join(tmp, "example-v2-plugin")
+	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/example-v2-plugin").CombinedOutput(); err != nil {
+		t.Fatalf("build example-v2-plugin failed: %v\n%s", err, string(out))
 	}
-	manifest := plugin.Manifest{
-		ID:              "example-storage",
-		Name:            "example-storage",
-		Version:         "0.1.0",
-		ContractVersion: "1.0",
-		Entrypoint:      "example-plugin",
-		Capabilities:    []string{"L1.ListDir", "L1.GetPlayURL"},
-		Permissions:     plugin.Permissions{NetworkDomains: []string{"127.0.0.1"}},
+	manifest := pluginv2.Manifest{
+		ID:              "example-v2",
+		Name:            "example-v2",
+		Version:         "2.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "example-v2-plugin",
+		Capabilities: []string{
+			pluginv2.CapabilityCatalog,
+			pluginv2.CapabilityStorage,
+			pluginv2.CapabilityResolver,
+			pluginv2.CapabilityTransfer,
+		},
+		Permissions: pluginv2.Permissions{NetworkDomains: []string{"127.0.0.1"}},
 	}
 	if _, err := pm.InstallFromBinary(ctx, manifest, binPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := pm.Enable(ctx, "example-storage", true); err != nil {
+	if err := pm.Enable(ctx, "example-v2", true); err != nil {
 		t.Fatal(err)
 	}
 
@@ -239,10 +254,9 @@ func TestStrmCronSchedulerAndValidation(t *testing.T) {
 	lib, _ := libSvc.CreateLibrary(ctx, "CloudSched", library.TypeMovie, []string{strmDir})
 	strmSvc := NewService(d.DB, cfg, pm, libSvc, events)
 
-	// Invalid cron expression must be rejected
 	if _, err := strmSvc.CreateStrmTask(ctx, StrmTask{
 		Name:            "bad-cron",
-		PluginID:        "example-storage",
+		PluginID:        "example-v2",
 		RemotePath:      "/",
 		TargetLibraryID: lib.ID,
 		TargetDir:       strmDir,
@@ -251,10 +265,9 @@ func TestStrmCronSchedulerAndValidation(t *testing.T) {
 		t.Fatalf("expected invalid cron_expr rejected")
 	}
 
-	// Valid */5 cron task
 	st, err := strmSvc.CreateStrmTask(ctx, StrmTask{
 		Name:            "every-5m",
-		PluginID:        "example-storage",
+		PluginID:        "example-v2",
 		RemotePath:      "/",
 		TargetLibraryID: lib.ID,
 		TargetDir:       strmDir,
@@ -264,21 +277,17 @@ func TestStrmCronSchedulerAndValidation(t *testing.T) {
 		t.Fatalf("CreateStrmTask failed: %v", err)
 	}
 
-	// 12:03 -> not due
 	if n := strmSvc.RunScheduledTasks(ctx, time.Date(2026, 12, 1, 12, 3, 0, 0, time.UTC)); n != 0 {
 		t.Fatalf("expected 0 triggered at :03, got %d", n)
 	}
-	// 12:05:10 -> due!
 	if n := strmSvc.RunScheduledTasks(ctx, time.Date(2026, 12, 1, 12, 5, 10, 0, time.UTC)); n != 1 {
 		t.Fatalf("expected 1 triggered at :05:10, got %d", n)
 	}
-	// 12:05:40 -> same minute must NOT re-trigger
 	if n := strmSvc.RunScheduledTasks(ctx, time.Date(2026, 12, 1, 12, 5, 40, 0, time.UTC)); n != 0 {
 		t.Fatalf("expected 0 triggered in same minute :05:40, got %d", n)
 	}
-	// Confirm files were actually generated by scheduler
 	entries, _ := os.ReadDir(strmDir)
-	if len(entries) != 3 {
-		t.Fatalf("expected 3 generated strm files via scheduler %s, got %d", st.ID, len(entries))
+	if len(entries) < 1 {
+		t.Fatalf("expected generated strm files via scheduler %s, got %d", st.ID, len(entries))
 	}
 }

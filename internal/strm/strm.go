@@ -3,13 +3,9 @@ package strm
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -19,10 +15,12 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/crypto"
+	"yijie/internal/delivery"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/telemetry"
-	"yijie/sdk/plugin"
+	"yijie/sdk/pluginv2"
 )
 
 type StrmTask struct {
@@ -44,44 +42,31 @@ type StrmTask struct {
 }
 
 type DirectLinkCacheEntry struct {
-	CacheKey  string            `json:"cache_key"`
-	PluginID  string            `json:"plugin_id"`
-	FileID    string            `json:"file_id"`
-	URLMasked string            `json:"url_masked"` // SEC-02: never expose full direct link with query tokens in admin API
-	Mode      string            `json:"mode"`
-	Kind      string            `json:"kind"`
-	ExpiresAt string            `json:"expires_at"`
-	Status    string            `json:"status"`
-	LastError string            `json:"last_error,omitempty"`
-	UpdatedAt string            `json:"updated_at"`
+	CacheKey  string `json:"cache_key"`
+	PluginID  string `json:"plugin_id"`
+	FileID    string `json:"file_id"`
+	URLMasked string `json:"url_masked"` // SEC-02: never expose full direct link with query tokens in admin API
+	Mode      string `json:"mode"`
+	Kind      string `json:"kind"`
+	ExpiresAt string `json:"expires_at"`
+	Status    string `json:"status"`
+	LastError string `json:"last_error,omitempty"`
+	UpdatedAt string `json:"updated_at"`
 }
 
-type cachedLink struct {
-	URL       string
-	Headers   map[string]string
-	Mode      string
-	Kind      string
-	ExpiresAt time.Time
-}
-
-type flight struct {
-	wg  sync.WaitGroup
-	val *cachedLink
-	err error
-}
-
-// Service implements strm direct-link resolution, caching, 302/proxy delivery, and strm generation tasks (D11/D12).
+// Service manages native virtual mounts, compatibility .strm export tasks, and delegates
+// all HTTP/virtual stream delivery and SSRF checks to the Unified Delivery Engine.
 type Service struct {
-	db      *sql.DB
-	cfg     *config.Manager
-	plugins *pluginmgr.Manager
-	libSvc  *library.Service
-	events  *telemetry.EventStore
-	httpCli *http.Client
-	now     func() time.Time
+	db        *sql.DB
+	cfg       *config.Manager
+	plugins   *pluginmgr.Manager
+	libSvc    *library.Service
+	events    *telemetry.EventStore
+	delivery  *delivery.Engine
+	workGraph *kernel.WorkGraph
+	now       func() time.Time
 
-	sfMu      sync.Mutex
-	flights   map[string]*flight
+	mu        sync.RWMutex
 	taskMu    sync.Mutex
 	running   map[string]bool
 	lastFired map[string]time.Time
@@ -95,410 +80,151 @@ func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, lib
 		libSvc:    libSvc,
 		events:    events,
 		now:       func() time.Time { return time.Now().UTC() },
-		flights:   make(map[string]*flight),
 		running:   make(map[string]bool),
 		lastFired: make(map[string]time.Time),
 	}
-	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
-	tr := &http.Transport{
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return s.safeDialContext(ctx, dialer, network, addr)
+	s.delivery = delivery.NewEngine(delivery.Options{
+		DB:       db,
+		Resolver: pluginmgr.NewStreamResolverAdapter(plugins),
+		GuardOpts: delivery.GuardOptions{
+			AllowedLANHosts: func() []string {
+				if cfg == nil {
+					return nil
+				}
+				return cfg.Get().AllowedLANHosts
+			},
 		},
-		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: 15 * time.Second, // No total Client.Timeout so long streams aren't cut off at 30s (V0.1-FUNC-04)
-	}
-	s.httpCli = &http.Client{
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return errors.New("too many redirects")
+		ResolveTimeout: func() time.Duration {
+			if cfg == nil {
+				return 10 * time.Second
 			}
-			if err := s.validateRemoteURL(req.URL.String()); err != nil {
-				return err
+			sec := cfg.Get().PluginTimeoutSec
+			if sec <= 0 {
+				sec = 10
 			}
-			// Strip sensitive headers on cross-host redirects.
-			if len(via) > 0 && !strings.EqualFold(req.URL.Host, via[0].URL.Host) {
-				req.Header.Del("Cookie")
-				req.Header.Del("Authorization")
-			}
-			return nil
+			return time.Duration(sec) * time.Second
 		},
-	}
+		MaxLinkTTL: func() time.Duration {
+			if cfg == nil {
+				return time.Hour
+			}
+			sec := cfg.Get().DirectLinkMaxTTLSec
+			if sec <= 0 {
+				sec = 3600
+			}
+			return time.Duration(sec) * time.Second
+		},
+		Now: s.now,
+	})
 	return s
 }
 
-func (s *Service) WithClock(fn func() time.Time) { s.now = fn }
-
-// DeliverHTTPStrm validates scheme and redirects 302 to an http(s) strm target (FR-27).
-func (s *Service) DeliverHTTPStrm(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, targetURL string) error {
-	if err := s.validateRemoteURL(targetURL); err != nil {
-		return err
+func (s *Service) WithClock(fn func() time.Time) {
+	if fn == nil {
+		return
 	}
-	http.Redirect(w, r, targetURL, http.StatusFound)
-	return nil
+	s.mu.Lock()
+	s.now = fn
+	eng := s.delivery
+	s.mu.Unlock()
+	if eng != nil {
+		eng.WithClock(fn)
+	}
 }
 
-// ResolveTranscodeInput validates or resolves http_strm / virtual_strm URLs before passing to ffmpeg (FR-51 / V0.1-SEC-02).
+// SetDeliveryEngine attaches the shared Unified Delivery Engine so all modules share one cache, guard, and trace store.
+func (s *Service) SetDeliveryEngine(eng *delivery.Engine) {
+	if eng == nil {
+		return
+	}
+	s.mu.Lock()
+	s.delivery = eng
+	s.mu.Unlock()
+}
+
+// SetWorkGraph attaches the canonical WorkGraph used by SyncVirtualMount to mount virtual sources directly.
+func (s *Service) SetWorkGraph(wg *kernel.WorkGraph) {
+	s.mu.Lock()
+	s.workGraph = wg
+	s.mu.Unlock()
+}
+
+func (s *Service) deliveryEngine() *delivery.Engine {
+	s.mu.RLock()
+	eng := s.delivery
+	s.mu.RUnlock()
+	return eng
+}
+
+func (s *Service) getWorkGraph() *kernel.WorkGraph {
+	s.mu.RLock()
+	wg := s.workGraph
+	s.mu.RUnlock()
+	if wg != nil {
+		return wg
+	}
+	return kernel.NewWorkGraph(s.db, nil)
+}
+
+// DeliverHTTPStrm validates scheme and redirects 302 to an http(s) strm target via Delivery Engine.
+func (s *Service) DeliverHTTPStrm(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, targetURL string) error {
+	return s.deliveryEngine().DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
+		WorkID: itemID,
+	}, targetURL, nil, delivery.ModeRedirect)
+}
+
+// DeliverHTTPStrmProxy validates scheme and streams an http(s) strm target through the server via Delivery Engine.
+func (s *Service) DeliverHTTPStrmProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, targetURL string) error {
+	return s.deliveryEngine().DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
+		WorkID:     itemID,
+		ForceProxy: true,
+	}, targetURL, nil, delivery.ModeProxy)
+}
+
+// DeliverVirtualStrmProxy resolves a plugin:// virtual source and always proxies through the Delivery Engine.
+func (s *Service) DeliverVirtualStrmProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, sourceID, pluginID, fileID, clientName string) error {
+	return s.deliveryEngine().DeliverVirtual(ctx, w, r, delivery.DeliveryRequest{
+		WorkID:     itemID,
+		SourceID:   sourceID,
+		ProviderID: pluginID,
+		RemoteRef:  fileID,
+		ClientName: clientName,
+		ForceProxy: true,
+	})
+}
+
+// DeliverVirtualStrm resolves a plugin:// virtual source via the Unified Delivery Engine (singleflight + 302/proxy + 403 retry).
+func (s *Service) DeliverVirtualStrm(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, sourceID, pluginID, fileID, clientName string) error {
+	return s.deliveryEngine().DeliverVirtual(ctx, w, r, delivery.DeliveryRequest{
+		WorkID:     itemID,
+		SourceID:   sourceID,
+		ProviderID: pluginID,
+		RemoteRef:  fileID,
+		ClientName: clientName,
+	})
+}
+
+// ResolveTranscodeInput validates or resolves http_strm / virtual_strm / virtual URLs via the Unified Delivery Engine.
 func (s *Service) ResolveTranscodeInput(ctx context.Context, kind, strmTarget, pluginID, fileID, clientName string) (string, error) {
 	switch kind {
 	case "http_strm":
-		if err := s.validateRemoteURL(strmTarget); err != nil {
-			return "", err
-		}
-		return strmTarget, nil
-	case "virtual_strm":
-		cacheKey := crypto.StableGUID("dlink", pluginID+"|"+fileID+"|"+clientName)
-		link, _, err := s.resolveWithCoalesce(ctx, cacheKey, pluginID, fileID, clientName, false)
-		if err != nil {
-			return "", err
-		}
-		if err := s.validateRemoteURL(link.URL); err != nil {
-			return "", err
-		}
-		if len(link.Headers) > 0 {
-			return "", errors.New("plugin source requires non-forwardable custom headers and cannot be directly read by ffmpeg")
-		}
-		return link.URL, nil
+		return s.deliveryEngine().ResolveTranscodeInput(ctx, delivery.DeliveryRequest{}, strmTarget)
+	case "virtual_strm", "virtual":
+		return s.deliveryEngine().ResolveTranscodeInput(ctx, delivery.DeliveryRequest{
+			ProviderID: pluginID,
+			RemoteRef:  fileID,
+			ClientName: clientName,
+		}, "")
 	default:
 		return "", fmt.Errorf("unsupported remote kind %q", kind)
 	}
 }
 
-// DeliverVirtualStrm resolves a plugin:// virtual strm via TTL cache + singleflight + 302/proxy + 403 retry (FR-28~30 / DEC-03).
-func (s *Service) DeliverVirtualStrm(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, sourceID, pluginID, fileID, clientName string) error {
-	cacheKey := crypto.StableGUID("dlink", pluginID+"|"+fileID+"|"+clientName)
-
-	// Up to 3 total attempts: initial + max 2 refreshes on proxy 403 (FR-29 / DEC-03).
-	for attempt := 0; attempt < 3; attempt++ {
-		forceRefresh := attempt > 0
-		link, cacheHit, err := s.resolveWithCoalesce(ctx, cacheKey, pluginID, fileID, clientName, forceRefresh)
-		if err != nil {
-			if s.events != nil {
-				s.events.RecordEvent(ctx, "directlink_resolved", map[string]any{
-					"plugin_id": pluginID,
-					"cache_hit": cacheHit,
-					"refreshed": forceRefresh,
-					"success":   false,
-				})
-			}
-			return fmt.Errorf("插件 %s 解析直链失败: %s", pluginID, telemetry.RedactURLsInText(err.Error()))
-		}
-
-		if s.events != nil {
-			s.events.RecordEvent(ctx, "directlink_resolved", map[string]any{
-				"plugin_id": pluginID,
-				"cache_hit": cacheHit,
-				"refreshed": forceRefresh,
-				"mode":      link.Mode,
-				"success":   true,
-			})
-		}
-
-		if err := s.validateRemoteURL(link.URL); err != nil {
-			return fmt.Errorf("直链校验失败: %s", telemetry.RedactURLsInText(err.Error()))
-		}
-
-		// FR-30: force proxy when mode == "proxy" or required headers cannot be forwarded to client (e.g. Cookie/Authorization).
-		mustProxy := link.Mode == "proxy" || len(link.Headers) > 0
-		if !mustProxy {
-			http.Redirect(w, r, link.URL, http.StatusFound)
-			return nil
-		}
-
-		upstreamStatus, err := s.proxyStream(ctx, w, r, link)
-		if err == nil {
-			return nil
-		}
-		if upstreamStatus == http.StatusForbidden && attempt < 2 {
-			// DEC-03 / FR-29: invalidate cache and refresh up to 2 times on proxy 403.
-			s.invalidateCache(ctx, cacheKey, "upstream 403, refreshing")
-			continue
-		}
-		return fmt.Errorf("插件 %s 中转取流失败 (status=%d): %s", pluginID, upstreamStatus, telemetry.RedactURLsInText(err.Error()))
-	}
-	return fmt.Errorf("插件 %s 直链刷新重试耗尽", pluginID)
-}
-
-func (s *Service) resolveWithCoalesce(ctx context.Context, cacheKey, pluginID, fileID, clientName string, forceRefresh bool) (*cachedLink, bool, error) {
-	if !forceRefresh {
-		if c, ok := s.getCachedLink(ctx, cacheKey); ok {
-			return c, true, nil
-		}
-	}
-
-	s.sfMu.Lock()
-	if f, inFlight := s.flights[cacheKey]; inFlight && !forceRefresh {
-		s.sfMu.Unlock()
-		f.wg.Wait()
-		return f.val, false, f.err
-	}
-	f := &flight{}
-	f.wg.Add(1)
-	s.flights[cacheKey] = f
-	s.sfMu.Unlock()
-
-	defer func() {
-		f.wg.Done()
-		s.sfMu.Lock()
-		delete(s.flights, cacheKey)
-		s.sfMu.Unlock()
-	}()
-
-	cli, err := s.plugins.GetClient(pluginID)
-	if err != nil {
-		f.err = err
-		return nil, false, err
-	}
-
-	timeoutSec := s.cfg.Get().PluginTimeoutSec
-	if timeoutSec <= 0 {
-		timeoutSec = 10
-	}
-	callCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
-
-	callStart := time.Now()
-	resp, err := cli.GetPlayURL(callCtx, plugin.GetPlayURLRequest{
-		FileID:     fileID,
-		ClientName: clientName,
-	})
-	s.plugins.RecordPluginCall(ctx, pluginID, "L1", "GetPlayURL", err == nil, time.Since(callStart))
-	if err != nil {
-		s.markCacheInvalid(ctx, cacheKey, pluginID, fileID, err.Error())
-		f.err = err
-		return nil, false, err
-	}
-
-	now := s.now().UTC()
-	maxTTL := time.Duration(s.cfg.Get().DirectLinkMaxTTLSec) * time.Second
-	if maxTTL <= 0 {
-		maxTTL = 3600 * time.Second
-	}
-	exp := now.Add(maxTTL)
-	if resp.ExpiresAtUnix > 0 {
-		pluginExp := time.Unix(resp.ExpiresAtUnix, 0).UTC()
-		if pluginExp.Before(exp) {
-			exp = pluginExp
-		}
-	}
-	if !exp.After(now) {
-		exp = now.Add(30 * time.Second)
-	}
-
-	mode := resp.Mode
-	if mode != "proxy" {
-		mode = "redirect"
-	}
-	if len(resp.Headers) > 0 {
-		mode = "proxy"
-	}
-	kind := resp.Kind
-	if kind != "transcoded" {
-		kind = "original"
-	}
-
-	cl := &cachedLink{
-		URL:       resp.URL,
-		Headers:   resp.Headers,
-		Mode:      mode,
-		Kind:      kind,
-		ExpiresAt: exp,
-	}
-	s.saveCache(ctx, cacheKey, pluginID, fileID, cl)
-	f.val = cl
-	return cl, false, nil
-}
-
-func (s *Service) getCachedLink(ctx context.Context, cacheKey string) (*cachedLink, bool) {
-	var u, hdrRaw, mode, kind, expRaw, status string
-	err := s.db.QueryRowContext(ctx,
-		`SELECT url, headers_json, mode, kind, expires_at, status FROM direct_link_cache WHERE cache_key = ?`,
-		cacheKey,
-	).Scan(&u, &hdrRaw, &mode, &kind, &expRaw, &status)
-	if err != nil || status != "valid" {
-		return nil, false
-	}
-	exp, err := time.Parse(time.RFC3339Nano, expRaw)
-	if err != nil || !s.now().UTC().Before(exp) {
-		return nil, false
-	}
-	var hdrs map[string]string
-	_ = json.Unmarshal([]byte(hdrRaw), &hdrs)
-	return &cachedLink{URL: u, Headers: hdrs, Mode: mode, Kind: kind, ExpiresAt: exp}, true
-}
-
-func (s *Service) saveCache(ctx context.Context, cacheKey, pluginID, fileID string, cl *cachedLink) {
-	hdrRaw, _ := json.Marshal(cl.Headers)
-	now := s.now().UTC().Format(time.RFC3339Nano)
-	_, _ = s.db.ExecContext(ctx, `
-		INSERT INTO direct_link_cache(cache_key, plugin_id, file_id, url, headers_json, mode, kind, expires_at, status, last_error, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'valid', '', ?)
-		ON CONFLICT(cache_key) DO UPDATE SET
-			url = excluded.url,
-			headers_json = excluded.headers_json,
-			mode = excluded.mode,
-			kind = excluded.kind,
-			expires_at = excluded.expires_at,
-			status = 'valid',
-			last_error = '',
-			updated_at = excluded.updated_at
-	`, cacheKey, pluginID, fileID, cl.URL, string(hdrRaw), cl.Mode, cl.Kind, cl.ExpiresAt.Format(time.RFC3339Nano), now)
-}
-
-func (s *Service) invalidateCache(ctx context.Context, cacheKey, reason string) {
-	_, _ = s.db.ExecContext(ctx, `UPDATE direct_link_cache SET status = 'invalid', last_error = ?, updated_at = ? WHERE cache_key = ?`,
-		telemetry.RedactSensitive(reason), s.now().UTC().Format(time.RFC3339Nano), cacheKey)
-}
-
-func (s *Service) markCacheInvalid(ctx context.Context, cacheKey, pluginID, fileID, reason string) {
-	now := s.now().UTC().Format(time.RFC3339Nano)
-	_, _ = s.db.ExecContext(ctx, `
-		INSERT INTO direct_link_cache(cache_key, plugin_id, file_id, url, headers_json, mode, kind, expires_at, status, last_error, updated_at)
-		VALUES(?, ?, ?, '', '{}', 'redirect', 'original', ?, 'invalid', ?, ?)
-		ON CONFLICT(cache_key) DO UPDATE SET status = 'invalid', last_error = excluded.last_error, updated_at = excluded.updated_at
-	`, cacheKey, pluginID, fileID, now, telemetry.RedactSensitive(reason), now)
-}
-
-func (s *Service) proxyStream(ctx context.Context, w http.ResponseWriter, r *http.Request, link *cachedLink) (int, error) {
-	req, err := http.NewRequestWithContext(ctx, r.Method, link.URL, nil)
-	if err != nil {
-		return 0, err
-	}
-	if rng := r.Header.Get("Range"); rng != "" {
-		req.Header.Set("Range", rng)
-	}
-	for k, v := range link.Headers {
-		// Allowlist safe upstream headers only (no hop-by-hop injection).
-		lk := strings.ToLower(k)
-		if lk == "cookie" || lk == "authorization" || lk == "referer" || lk == "user-agent" {
-			req.Header.Set(k, v)
-		}
-	}
-
-	resp, err := s.httpCli.Do(req)
-	if err != nil {
-		return http.StatusBadGateway, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusForbidden {
-		return http.StatusForbidden, errors.New("upstream returned 403 Forbidden")
-	}
-	if resp.StatusCode >= 400 {
-		return resp.StatusCode, fmt.Errorf("upstream returned status %d", resp.StatusCode)
-	}
-
-	// Copy only safe content headers to client; NEVER leak Set-Cookie, Location, or upstream tokens (FR-30 / SEC-02).
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
-		if v := resp.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
-		}
-	}
-	w.WriteHeader(resp.StatusCode)
-	if r.Method == http.MethodHead {
-		return resp.StatusCode, nil
-	}
-	_, copyErr := io.Copy(w, resp.Body)
-	return resp.StatusCode, copyErr
-}
-
-// validateRemoteURL blocks non-http(s) schemes, cloud metadata endpoints, and unapproved private/loopback hosts (V0.1-SEC-02).
 func (s *Service) validateRemoteURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return errors.New("非法远程地址")
-	}
-	scheme := strings.ToLower(u.Scheme)
-	if scheme != "http" && scheme != "https" {
-		return fmt.Errorf("不支持的 URL scheme %q", u.Scheme)
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return errors.New("缺少远程主机名")
-	}
-	// Block cloud metadata hosts unconditionally.
-	if host == "169.254.169.254" || host == "metadata.google.internal" || host == "metadata.goog" {
-		return errors.New("禁止访问云元数据端点")
-	}
-	allowed := s.cfg.Get().AllowedLANHosts
-	if ip := net.ParseIP(host); ip != nil {
-		return checkRemoteIP(host, ip, allowed)
-	}
-	if host == "localhost" && !hostInAllowlist(host, allowed) {
-		return errors.New("禁止访问未授权的本地回环地址")
-	}
-	return nil
+	return s.deliveryEngine().Guard().ValidateHTTPURL(raw)
 }
 
-func (s *Service) safeDialContext(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, err
-	}
-	allowed := s.cfg.Get().AllowedLANHosts
-	if ip := net.ParseIP(host); ip != nil {
-		if err := checkRemoteIP(host, ip, allowed); err != nil {
-			return nil, err
-		}
-		return dialer.DialContext(ctx, network, addr)
-	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil || len(ips) == 0 {
-		return nil, fmt.Errorf("DNS 解析失败: %s", host)
-	}
-	for _, ipa := range ips {
-		if err := checkRemoteIP(host, ipa.IP, allowed); err != nil {
-			return nil, err
-		}
-	}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
-}
-
-func checkRemoteIP(host string, ip net.IP, allowedLAN []string) error {
-	if v4 := ip.To4(); v4 != nil {
-		ip = v4
-	}
-	if ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified() {
-		return errors.New("禁止访问链路本地或保留地址")
-	}
-	if len(ip) == 4 && ip[0] == 100 && ip[1] >= 64 && ip[1] <= 127 {
-		return errors.New("禁止访问 CGNAT 保留地址 (SSRF 防护)")
-	}
-	if ip.IsLoopback() || ip.IsPrivate() {
-		if hostInAllowlist(host, allowedLAN) || hostInAllowlist(ip.String(), allowedLAN) || ipInAllowedCIDR(ip, allowedLAN) {
-			return nil
-		}
-		return errors.New("禁止访问未授权的私网或回环地址 (SSRF 防护)")
-	}
-	return nil
-}
-
-func hostInAllowlist(host string, allowlist []string) bool {
-	h := strings.ToLower(strings.TrimSpace(host))
-	for _, a := range allowlist {
-		a = strings.ToLower(strings.TrimSpace(a))
-		if a == "" {
-			continue
-		}
-		if a == h || (strings.HasPrefix(a, "*.") && strings.HasSuffix(h, a[1:])) {
-			return true
-		}
-	}
-	return false
-}
-
-func ipInAllowedCIDR(ip net.IP, allowlist []string) bool {
-	for _, a := range allowlist {
-		if strings.Contains(a, "/") {
-			if _, cidr, err := net.ParseCIDR(strings.TrimSpace(a)); err == nil && cidr.Contains(ip) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// --- Strm Generation Tasks (D12 / FR-31) ---
+// --- Strm Compatibility Export Tasks (FR-31) ---
 
 func (s *Service) CreateStrmTask(ctx context.Context, t StrmTask) (*StrmTask, error) {
 	t.Name = strings.TrimSpace(t.Name)
@@ -588,7 +314,7 @@ func (s *Service) UpdateStrmTask(ctx context.Context, id string, t StrmTask) (*S
 	return &t, nil
 }
 
-// RunStrmTask fetches directory entries via L1 ListDir (paginated, non-overlapping) and creates virtual strm files without overwriting (FR-31).
+// RunStrmTask fetches directory entries via v2 StoragePlugin.ListDir and exports compatibility .strm files without overwriting.
 func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 	s.taskMu.Lock()
 	if s.running[taskID] {
@@ -610,12 +336,6 @@ func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 		FROM strm_tasks WHERE id = ?
 	`, taskID).Scan(&t.ID, &t.Name, &t.PluginID, &t.RemotePath, &t.TargetLibraryID, &t.TargetDir, &t.CronExpr, &en, &t.CheckpointCursor)
 	if err != nil {
-		return 0, err
-	}
-
-	cli, err := s.plugins.GetClient(t.PluginID)
-	if err != nil {
-		s.updateStrmTaskResult(ctx, taskID, "failed", err.Error(), 0, t.CheckpointCursor)
 		return 0, err
 	}
 
@@ -646,15 +366,12 @@ func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 				s.updateStrmTaskResult(context.Background(), taskID, "cancelled", ctx.Err().Error(), generated, saveCursor)
 				return generated, ctx.Err()
 			}
-			dirStart := time.Now()
-			resp, err := cli.ListDir(ctx, plugin.ListDirRequest{
+			resp, err := s.plugins.ListDir(ctx, t.PluginID, pluginv2.ListDirRequest{
 				Path:     cur.remotePath,
 				Cursor:   cursor,
 				PageSize: 100,
 			})
-			s.plugins.RecordPluginCall(ctx, t.PluginID, "L1", "ListDir", err == nil, time.Since(dirStart))
 			if err != nil {
-				// FR-31: upstream failure must NOT delete existing local .strm files.
 				saveCursor := ""
 				if cur.depth == 0 {
 					saveCursor = cursor
@@ -710,12 +427,10 @@ func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 				}
 
 				strmPath := filepath.Join(outDir, safeName+".strm")
-				// Do not overwrite existing strm files or dangling symlinks (FR-31 / V0.1-SEC-01).
 				if _, statErr := os.Lstat(strmPath); statErr == nil {
 					continue
 				}
-				content := fmt.Sprintf("plugin://%s/%s\n", t.PluginID, strings.TrimLeft(e.FileID, "/"))
-				// Use os.CreateTemp (O_CREATE|O_EXCL) so pre-planted .strm.tmp symlinks cannot be followed (V0.1-SEC-01).
+				content := fmt.Sprintf("plugin://%s/%s\n", t.PluginID, strings.TrimLeft(e.RemoteRef, "/"))
 				tmpFile, err := os.CreateTemp(outDir, ".yijie-strm-*.tmp")
 				if err != nil {
 					continue
@@ -755,7 +470,7 @@ func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
 	return generated, nil
 }
 
-// RunScheduledTasks evaluates enabled strm_tasks with cron_expr and triggers non-overlapping runs once per matched minute (FR-31).
+// RunScheduledTasks evaluates enabled strm_tasks with cron_expr and triggers non-overlapping runs once per matched minute.
 func (s *Service) RunScheduledTasks(ctx context.Context, now time.Time) int {
 	tasks, err := s.ListStrmTasks(ctx)
 	if err != nil {

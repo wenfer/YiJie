@@ -1,0 +1,340 @@
+syntax = "proto3";
+
+package yijie.plugin.v2;
+
+option go_package = "yijie/proto/yijie/plugin/v2;pluginv2";
+
+// PluginCore is implemented by every yijie.plugin.v2 plugin.
+// QRAuthStart and QRAuthPoll are optional and enabled when capability "auth.qrcode" is declared.
+service PluginCore {
+  rpc Handshake(HandshakeRequest) returns (HandshakeResponse);
+  rpc Health(HealthRequest) returns (HealthResponse);
+  rpc QRAuthStart(QRAuthStartRequest) returns (QRAuthStartResponse);
+  rpc QRAuthPoll(QRAuthPollRequest) returns (QRAuthPollResponse);
+}
+
+// CatalogPlugin provides discovery feeds, search, and authoritative canonical metadata (slot: "catalog").
+service CatalogPlugin {
+  rpc SearchCatalog(SearchCatalogRequest) returns (SearchCatalogResponse);
+  rpc GetWorkDetail(GetWorkDetailRequest) returns (GetWorkDetailResponse);
+  rpc ListFeed(ListFeedRequest) returns (ListFeedResponse);
+}
+
+// StoragePlugin exposes virtual/cloud directory sync and stream resolution (slot: "storage").
+service StoragePlugin {
+  rpc ListDir(ListDirRequest) returns (ListDirResponse);
+  rpc WatchChanges(WatchChangesRequest) returns (WatchChangesResponse);
+  rpc ResolveStream(ResolveStreamRequest) returns (ResolveStreamResponse);
+}
+
+// ResolverPlugin resolves canonical works into scored acquisition candidates (slot: "resolver").
+service ResolverPlugin {
+  rpc ResolveCandidates(ResolveCandidatesRequest) returns (ResolveCandidatesResponse);
+}
+
+// TransferPlugin executes cloud transfer or download bridge jobs carrying work_id (slot: "transfer").
+service TransferPlugin {
+  rpc SubmitTransfer(SubmitTransferRequest) returns (SubmitTransferResponse);
+  rpc GetTransferStatus(GetTransferStatusRequest) returns (GetTransferStatusResponse);
+  rpc CancelTransfer(CancelTransferRequest) returns (CancelTransferResponse);
+}
+
+// -----------------------------------------------------------------------------
+// Shared Domain Types
+// -----------------------------------------------------------------------------
+
+message CanonicalKeys {
+  string tmdb = 1;
+  string imdb = 2;
+  string douban = 3;
+  string bangumi = 4;
+  map<string, string> extra = 5;
+}
+
+message TechProfile {
+  string resolution = 1;              // e.g. "2160p", "1080p", "720p"
+  string video_codec = 2;             // e.g. "hevc", "av1", "h264"
+  string hdr = 3;                     // e.g. "dv", "hdr10", "hdr10+", "sdr"
+  string audio_codec = 4;             // e.g. "atmos", "truehd", "dts", "aac"
+  repeated string subtitle_tags = 5;  // e.g. ["zh-Hans", "zh-Hant", "en"]
+  string source_type = 6;             // e.g. "remux", "web-dl", "bluray"
+  string container = 7;               // e.g. "mkv", "mp4"
+  int64 size_bytes = 8;
+  int64 duration_sec = 9;
+}
+
+// -----------------------------------------------------------------------------
+// PluginCore Messages
+// -----------------------------------------------------------------------------
+
+message HandshakeRequest {
+  string core_version = 1;
+  string contract_version = 2; // must be "2.0"
+  map<string, string> config = 3;
+}
+
+message HandshakeResponse {
+  string plugin_id = 1;
+  string plugin_version = 2;
+  string contract_version = 3;
+  repeated string capabilities = 4;
+  map<string, string> metadata = 5;
+}
+
+message HealthRequest {}
+
+message HealthResponse {
+  bool healthy = 1;
+  string message = 2;
+  int64 rate_limit_reset_unix = 3; // optional upstream backoff hint
+}
+
+message QRAuthStartRequest {
+  string app = 1;
+}
+
+message QRAuthStartResponse {
+  string session_id = 1;
+  string qrcode_data = 2;
+  string qrcode_image = 3;
+  int64 expires_in_sec = 4;
+  string message = 5;
+}
+
+message QRAuthPollRequest {
+  string session_id = 1;
+}
+
+message QRAuthPollResponse {
+  string state = 1; // waiting, scanned, confirmed, canceled, expired, failed
+  string message = 2;
+  map<string, string> config_updates = 3;
+}
+
+// -----------------------------------------------------------------------------
+// CatalogPlugin Messages
+// -----------------------------------------------------------------------------
+
+message WorkCandidate {
+  string kind = 1; // movie, series, season, episode, video
+  CanonicalKeys canonical_keys = 2;
+  string title = 3;
+  string original_title = 4;
+  int32 year = 5;
+  string overview = 6;
+  string poster_url = 7;
+  string backdrop_url = 8;
+  double rating = 9;
+  repeated string genres = 10;
+  int32 season_count = 11;
+  int32 episode_count = 12;
+  map<string, string> extra = 13;
+}
+
+message EpisodeSummary {
+  int32 season_number = 1;
+  int32 episode_number = 2;
+  string title = 3;
+  string overview = 4;
+  string air_date = 5;
+  int64 runtime_sec = 6;
+}
+
+message SearchCatalogRequest {
+  string query = 1;
+  string kind = 2;
+  int32 year = 3;
+  int32 page = 4;
+  int32 page_size = 5;
+  string language = 6;
+}
+
+message SearchCatalogResponse {
+  repeated WorkCandidate items = 1;
+  int32 total = 2;
+  bool has_more = 3;
+}
+
+message GetWorkDetailRequest {
+  CanonicalKeys canonical_keys = 1;
+  string kind = 2;
+  string language = 3;
+}
+
+message GetWorkDetailResponse {
+  WorkCandidate work = 1;
+  repeated EpisodeSummary episodes = 2;
+}
+
+message ListFeedRequest {
+  string feed_id = 1; // e.g. "trending", "popular_movies", "popular_series"
+  string kind = 2;
+  int32 page = 3;
+  int32 page_size = 4;
+  string language = 5;
+}
+
+message ListFeedResponse {
+  string feed_id = 1;
+  string title = 2;
+  repeated WorkCandidate items = 3;
+  bool has_more = 4;
+}
+
+// -----------------------------------------------------------------------------
+// StoragePlugin Messages
+// -----------------------------------------------------------------------------
+
+message StorageEntry {
+  string remote_ref = 1;
+  string path = 2;
+  string name = 3;
+  bool is_dir = 4;
+  int64 size_bytes = 5;
+  int64 modified_unix = 6;
+  string sha1 = 7;
+  string mime_type = 8;
+  TechProfile tech_profile = 9;
+}
+
+message ListDirRequest {
+  string path = 1;
+  string remote_ref = 2;
+  string cursor = 3;
+  int32 page_size = 4;
+}
+
+message ListDirResponse {
+  repeated StorageEntry entries = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+  string change_cursor = 4;
+}
+
+message WatchChangesRequest {
+  string root_path = 1;
+  string cursor = 2;
+  int32 limit = 3;
+}
+
+message StorageChange {
+  string op = 1; // "upsert" or "delete"
+  StorageEntry entry = 2;
+  string remote_ref = 3;
+  int64 event_unix = 4;
+}
+
+message WatchChangesResponse {
+  repeated StorageChange changes = 1;
+  string next_cursor = 2;
+  bool has_more = 3;
+  bool reset_required = 4;
+}
+
+message ResolveStreamRequest {
+  string remote_ref = 1;
+  string client_name = 2;
+  string remote_ip = 3;
+  string preferred_mode = 4; // optional: "redirect" or "proxy"
+}
+
+message ResolveStreamResponse {
+  string url = 1;
+  int64 expires_at_unix = 2;
+  map<string, string> headers = 3;
+  string delivery_mode = 4; // "redirect" or "proxy"
+  string stream_kind = 5;   // "original" or "transcoded"
+  int64 size_bytes = 6;
+  string content_type = 7;
+}
+
+// -----------------------------------------------------------------------------
+// ResolverPlugin Messages
+// -----------------------------------------------------------------------------
+
+message EpisodeRange {
+  int32 season = 1;
+  int32 episode_start = 2;
+  int32 episode_end = 3;
+}
+
+message ResolveCandidatesRequest {
+  string work_id = 1;
+  string kind = 2; // movie, series, season, episode
+  CanonicalKeys canonical_keys = 3;
+  string title = 4;
+  string original_title = 5;
+  int32 year = 6;
+  EpisodeRange episode_range = 7;
+  int32 max_results = 8;
+}
+
+message ResourceCandidate {
+  string candidate_id = 1;
+  string title = 2;
+  string resource_token = 3;
+  string provider_hint = 4;
+  TechProfile tech_profile = 5;
+  double confidence = 6; // 0.0 - 1.0
+  int32 seeders = 7;
+  string release_group = 8;
+  map<string, string> extra = 9;
+}
+
+message ResolveCandidatesResponse {
+  repeated ResourceCandidate candidates = 1;
+}
+
+// -----------------------------------------------------------------------------
+// TransferPlugin Messages
+// -----------------------------------------------------------------------------
+
+message SubmitTransferRequest {
+  string work_id = 1;
+  string resource_token = 2;
+  string target_provider_id = 3;
+  string target_dir = 4;
+  string title = 5;
+  map<string, string> options = 6;
+}
+
+message SubmitTransferResponse {
+  string transfer_id = 1;
+  string state = 2; // queued, running, completed, failed, canceled
+  string message = 3;
+}
+
+message GetTransferStatusRequest {
+  string transfer_id = 1;
+}
+
+message BoundArtifact {
+  string remote_ref = 1;
+  string path = 2;
+  string name = 3;
+  int64 size_bytes = 4;
+  TechProfile tech_profile = 5;
+}
+
+message GetTransferStatusResponse {
+  string transfer_id = 1;
+  string work_id = 2;
+  string state = 3; // queued, running, completed, failed, canceled
+  double progress_pct = 4;
+  string message = 5;
+  string remote_ref = 6;
+  string target_provider_id = 7;
+  repeated BoundArtifact artifacts = 8;
+  string error_code = 9;
+}
+
+message CancelTransferRequest {
+  string transfer_id = 1;
+}
+
+message CancelTransferResponse {
+  string transfer_id = 1;
+  bool canceled = 2;
+  string state = 3;
+  string message = 4;
+}

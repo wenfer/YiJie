@@ -26,7 +26,7 @@ import (
 	"yijie/internal/crypto"
 	"yijie/internal/sandbox"
 	"yijie/internal/telemetry"
-	"yijie/sdk/plugin"
+	"yijie/sdk/pluginv2"
 )
 
 const (
@@ -36,28 +36,28 @@ const (
 	maxLogLines      = 200
 )
 
-var ErrCapabilityUnsupported = errors.New("插件未声明所需 L2 能力")
+var ErrCapabilityUnsupported = errors.New("插件未声明所需能力槽位")
 
 type PluginRecord struct {
-	ID              string               `json:"id"`
-	Name            string               `json:"name"`
-	Version         string               `json:"version"`
-	ContractVersion string               `json:"contract_version"`
-	Capabilities    []string             `json:"capabilities"`
-	Permissions     plugin.Permissions   `json:"permissions"`
-	ConfigSchema    []plugin.ConfigField `json:"config_schema"`
-	BinaryPath      string               `json:"binary_path"`
-	Status          string               `json:"status"` // installed, running, stopped, error, disabled, uninstalled
-	Enabled         bool                 `json:"enabled"`
-	RiskConfirmed   bool                 `json:"risk_confirmed"`
-	LastError       string               `json:"last_error,omitempty"`
-	InstalledAt     string               `json:"installed_at"`
-	UpdatedAt       string               `json:"updated_at"`
+	ID              string                 `json:"id"`
+	Name            string                 `json:"name"`
+	Version         string                 `json:"version"`
+	ContractVersion string                 `json:"contract_version"`
+	Capabilities    []string               `json:"capabilities"`
+	Permissions     pluginv2.Permissions   `json:"permissions"`
+	ConfigSchema    []pluginv2.ConfigField `json:"config_schema"`
+	BinaryPath      string                 `json:"binary_path"`
+	Status          string                 `json:"status"` // installed, running, stopped, error, disabled, uninstalled
+	Enabled         bool                   `json:"enabled"`
+	RiskConfirmed   bool                   `json:"risk_confirmed"`
+	LastError       string                 `json:"last_error,omitempty"`
+	InstalledAt     string                 `json:"installed_at"`
+	UpdatedAt       string                 `json:"updated_at"`
 }
 
 type runningProc struct {
 	cmd       *exec.Cmd
-	client    *plugin.Client
+	client    *pluginv2.Client
 	proxy     *sandbox.OutboundProxy
 	socket    string
 	sockDir   string
@@ -97,8 +97,8 @@ func (m *Manager) WithSandboxHelperBin(binPath string)         { m.sandboxHelper
 func (m *Manager) SandboxReport() sandbox.HostReport           { return m.sandboxHost }
 
 // InstallFromBinary installs a manifest + executable directly (useful for local/SDK development & tests).
-func (m *Manager) InstallFromBinary(ctx context.Context, manifest plugin.Manifest, srcBinPath string) (*PluginRecord, error) {
-	if err := plugin.ValidateManifest(manifest); err != nil {
+func (m *Manager) InstallFromBinary(ctx context.Context, manifest pluginv2.Manifest, srcBinPath string) (*PluginRecord, error) {
+	if err := pluginv2.ValidateManifest(manifest); err != nil {
 		return nil, err
 	}
 	var exists int
@@ -145,11 +145,11 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath string) (*
 	if err != nil {
 		return nil, fmt.Errorf("安装包缺少 manifest.json: %w", err)
 	}
-	var manifest plugin.Manifest
+	var manifest pluginv2.Manifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return nil, fmt.Errorf("解析 manifest.json 失败: %w", err)
 	}
-	if err := plugin.ValidateManifest(manifest); err != nil {
+	if err := pluginv2.ValidateManifest(manifest); err != nil {
 		return nil, err
 	}
 
@@ -160,7 +160,7 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath string) (*
 	return m.InstallFromBinary(ctx, manifest, entrySrc)
 }
 
-func (m *Manager) savePluginRow(ctx context.Context, manifest plugin.Manifest, binPath, status string) (*PluginRecord, error) {
+func (m *Manager) savePluginRow(ctx context.Context, manifest pluginv2.Manifest, binPath, status string) (*PluginRecord, error) {
 	capsJSON, _ := json.Marshal(manifest.Capabilities)
 	permsJSON, _ := json.Marshal(manifest.Permissions)
 	schemaJSON, _ := json.Marshal(manifest.ConfigSchema)
@@ -216,13 +216,9 @@ func (m *Manager) SetConfig(ctx context.Context, pluginID string, cfgMap map[str
 	}
 	// If running, re-handshake to apply updated config.
 	if c, ok := m.getClient(pluginID); ok {
-		cv := plugin.CurrentContractVersion
-		if p, pErr := m.GetPlugin(ctx, pluginID); pErr == nil && p.ContractVersion != "" {
-			cv = p.ContractVersion
-		}
-		_, _ = c.Handshake(ctx, plugin.HandshakeRequest{
+		_, _ = c.Handshake(ctx, pluginv2.HandshakeRequest{
 			CoreVersion:     config.AppVersion,
-			ContractVersion: cv,
+			ContractVersion: pluginv2.ContractVersion,
 			Config:          merged,
 		})
 	}
@@ -291,8 +287,8 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 	if err != nil {
 		return err
 	}
-	if !plugin.SupportedContracts[p.ContractVersion] {
-		return fmt.Errorf("契约版本 %s 不受支持", p.ContractVersion)
+	if strings.TrimSpace(p.ContractVersion) != pluginv2.ContractVersion {
+		return fmt.Errorf("契约版本 %s 不受支持（仅支持 yijie.plugin.v2 契约 %s）", p.ContractVersion, pluginv2.ContractVersion)
 	}
 	if !riskConfirmed && !p.RiskConfirmed {
 		return errors.New("启用第三方插件前必须先确认权限与风险声明（SEC-07）")
@@ -346,7 +342,7 @@ func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath 
 	if err != nil {
 		return fmt.Errorf("升级包缺少 manifest.json: %w", err)
 	}
-	var manifest plugin.Manifest
+	var manifest pluginv2.Manifest
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		return fmt.Errorf("解析升级包 manifest.json 失败: %w", err)
 	}
@@ -358,11 +354,11 @@ func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath 
 }
 
 // Upgrade replaces binary/manifest and rolls back to previous binary, manifest & config and disables on failure (FR-34 / DEC-05 / V0.1-FUNC-02).
-func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest plugin.Manifest, newBinPath string) error {
+func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest pluginv2.Manifest, newBinPath string) error {
 	if newManifest.ID != pluginID {
 		return errors.New("升级包插件 ID 与目标不匹配")
 	}
-	if err := plugin.ValidateManifest(newManifest); err != nil {
+	if err := pluginv2.ValidateManifest(newManifest); err != nil {
 		return err
 	}
 	oldRec, err := m.GetPlugin(ctx, pluginID)
@@ -486,7 +482,7 @@ func (m *Manager) ShutdownAll() {
 	}
 }
 
-func (m *Manager) GetClient(pluginID string) (*plugin.Client, error) {
+func (m *Manager) GetClient(pluginID string) (*pluginv2.Client, error) {
 	c, ok := m.getClient(pluginID)
 	if !ok {
 		return nil, fmt.Errorf("插件 %s 未运行或未安装", pluginID)
@@ -494,7 +490,7 @@ func (m *Manager) GetClient(pluginID string) (*plugin.Client, error) {
 	return c, nil
 }
 
-func (m *Manager) getClient(pluginID string) (*plugin.Client, bool) {
+func (m *Manager) getClient(pluginID string) (*pluginv2.Client, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	p, ok := m.procs[pluginID]
@@ -564,26 +560,40 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	cleanEnv := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"YIJIE_PLUGIN_SOCKET=unix://" + sockPath,
-		plugin.EnvOutboundProxySock + "=" + proxySock,
+		pluginv2.EnvOutboundProxySock + "=" + proxySock,
 		"GOMEMLIMIT=256MiB",
 	}
 
 	helperBin := m.resolveSandboxHelper()
 	var cmd *exec.Cmd
 	if helperBin != "" {
+		maxOpenFiles := uint64(512)
+		maxMemBytes := uint64(512 * 1024 * 1024)
+		maxPids := 64
+		if rl := p.Permissions.ResourceLimits; rl != nil {
+			if rl.MaxOpenFiles > 0 {
+				maxOpenFiles = min(rl.MaxOpenFiles, 4096)
+			}
+			if rl.MaxMemoryMB > 0 {
+				maxMemBytes = min(rl.MaxMemoryMB, 2048) * 1024 * 1024
+			}
+			if rl.MaxPids > 0 {
+				maxPids = min(rl.MaxPids, 256)
+			}
+		}
 		pol := sandbox.Policy{
 			PluginID:       pluginID,
 			WorkDir:        pluginDir,
 			DataDir:        pluginDir,
 			SockDir:        sockDir,
-			ReadDirs:       p.Permissions.ReadDirs,
-			WriteDirs:      p.Permissions.WriteDirs,
+			ReadDirs:       p.Permissions.ReadPaths,
+			WriteDirs:      p.Permissions.WritePaths,
 			EnableNetNS:    m.sandboxHost.NetworkNS.Available,
 			EnableLandlock: m.sandboxHost.Landlock.Available,
 			EnableSeccomp:  m.sandboxHost.Seccomp.Available,
-			MaxOpenFiles:   512,
-			MaxMemBytes:    512 * 1024 * 1024,
-			MaxPids:        64,
+			MaxOpenFiles:   maxOpenFiles,
+			MaxMemBytes:    maxMemBytes,
+			MaxPids:        maxPids,
 			Env:            cleanEnv,
 		}
 		polPath := filepath.Join(sockDir, "sandbox-policy.json")
@@ -626,20 +636,16 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	go captureLogs(rp, stderr)
 
 	// Wait briefly for unix socket to appear cleanly even under busy container/host startup.
-	var client *plugin.Client
+	var client *pluginv2.Client
 	deadline := time.Now().Add(6 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, stErr := os.Stat(sockPath); stErr == nil {
-			c, dErr := plugin.Dial("unix://" + sockPath)
+			c, dErr := pluginv2.Dial("unix://" + sockPath)
 			if dErr == nil {
-				cv := p.ContractVersion
-				if cv == "" {
-					cv = plugin.CurrentContractVersion
-				}
 				hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
-				_, hErr := c.Handshake(hCtx, plugin.HandshakeRequest{
+				_, hErr := c.Handshake(hCtx, pluginv2.HandshakeRequest{
 					CoreVersion:     config.AppVersion,
-					ContractVersion: cv,
+					ContractVersion: pluginv2.ContractVersion,
 					Config:          cfgMap,
 				})
 				hCancel()
@@ -908,7 +914,7 @@ func copyExecutable(src, dst string) error {
 	return os.Rename(tmp, dst)
 }
 
-func writeManifestFile(path string, m plugin.Manifest) error {
+func writeManifestFile(path string, m pluginv2.Manifest) error {
 	b, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -1028,81 +1034,193 @@ func (m *Manager) RecordPluginCall(ctx context.Context, pluginID, tier, method s
 	})
 }
 
-func (m *Manager) requireRunningCapability(ctx context.Context, pluginID, capability string) (*plugin.Client, error) {
+func (m *Manager) requireRunningCapability(ctx context.Context, pluginID, capability string) (*pluginv2.Client, error) {
 	rec, err := m.GetPlugin(ctx, pluginID)
 	if err != nil {
 		return nil, err
 	}
-	if !plugin.HasCapability(rec.Capabilities, capability) {
+	if !pluginv2.HasCapability(rec.Capabilities, capability) {
 		return nil, fmt.Errorf("%w: %s (%s)", ErrCapabilityUnsupported, capability, pluginID)
 	}
 	return m.GetClient(pluginID)
 }
 
-func (m *Manager) L2Search(ctx context.Context, pluginID, keyword, mediaType string) (*plugin.SearchResponse, error) {
-	cli, err := m.requireRunningCapability(ctx, pluginID, "L2.Search")
+// ListRunningByCapability returns installed plugins currently running and declaring the requested v2 slot.
+func (m *Manager) ListRunningByCapability(ctx context.Context, capability string) ([]PluginRecord, error) {
+	all, err := m.ListPlugins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var out []PluginRecord
+	for _, p := range all {
+		if !pluginv2.HasCapability(p.Capabilities, capability) {
+			continue
+		}
+		if _, ok := m.getClient(p.ID); ok {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+// --- Catalog Slot (yijie.plugin.v2.CatalogPlugin) ---
+
+func (m *Manager) SearchCatalog(ctx context.Context, pluginID string, req pluginv2.SearchCatalogRequest) (*pluginv2.SearchCatalogResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityCatalog)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	resp, err := cli.Search(ctx, plugin.SearchRequest{Keyword: keyword, MediaType: mediaType})
-	m.RecordPluginCall(ctx, pluginID, "L2", "Search", err == nil, time.Since(start))
+	resp, err := cli.SearchCatalog(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityCatalog, "SearchCatalog", err == nil, time.Since(start))
 	if err != nil {
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
 	return resp, nil
 }
 
-func (m *Manager) L2AddOffline(ctx context.Context, pluginID, resource, targetDir string) (*plugin.AddOfflineResponse, error) {
-	cli, err := m.requireRunningCapability(ctx, pluginID, "L2.AddOffline")
+func (m *Manager) GetWorkDetail(ctx context.Context, pluginID string, req pluginv2.GetWorkDetailRequest) (*pluginv2.GetWorkDetailResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityCatalog)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	resp, err := cli.AddOffline(ctx, plugin.AddOfflineRequest{Resource: resource, TargetDir: targetDir})
-	m.RecordPluginCall(ctx, pluginID, "L2", "AddOffline", err == nil, time.Since(start))
+	resp, err := cli.GetWorkDetail(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityCatalog, "GetWorkDetail", err == nil, time.Since(start))
 	if err != nil {
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
 	return resp, nil
 }
 
-func (m *Manager) L2Download(ctx context.Context, pluginID, resource, targetDir, filename string) (*plugin.DownloadResponse, error) {
-	cli, err := m.requireRunningCapability(ctx, pluginID, "L2.Download")
+func (m *Manager) ListFeed(ctx context.Context, pluginID string, req pluginv2.ListFeedRequest) (*pluginv2.ListFeedResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityCatalog)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	resp, err := cli.Download(ctx, plugin.DownloadRequest{Resource: resource, TargetDir: targetDir, Filename: filename})
-	m.RecordPluginCall(ctx, pluginID, "L2", "Download", err == nil, time.Since(start))
+	resp, err := cli.ListFeed(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityCatalog, "ListFeed", err == nil, time.Since(start))
 	if err != nil {
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
 	return resp, nil
 }
 
-func (m *Manager) L2TaskStatus(ctx context.Context, pluginID, taskID string) (*plugin.TaskStatusResponse, error) {
-	cli, err := m.requireRunningCapability(ctx, pluginID, "L2.TaskStatus")
+// --- Storage Slot (yijie.plugin.v2.StoragePlugin) ---
+
+func (m *Manager) ListDir(ctx context.Context, pluginID string, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityStorage)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	resp, err := cli.TaskStatus(ctx, plugin.TaskStatusRequest{TaskID: taskID})
-	m.RecordPluginCall(ctx, pluginID, "L2", "TaskStatus", err == nil, time.Since(start))
+	resp, err := cli.ListDir(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "ListDir", err == nil, time.Since(start))
 	if err != nil {
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
 	return resp, nil
 }
 
-func (m *Manager) StartQRAuth(ctx context.Context, pluginID, app string) (*plugin.QRAuthStartResponse, error) {
-	cli, err := m.requireRunningCapability(ctx, pluginID, "Auth.QRCode")
+func (m *Manager) WatchChanges(ctx context.Context, pluginID string, req pluginv2.WatchChangesRequest) (*pluginv2.WatchChangesResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityStorage)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	resp, err := cli.StartQRAuth(ctx, plugin.QRAuthStartRequest{App: app})
-	m.RecordPluginCall(ctx, pluginID, "Auth", "StartQRAuth", err == nil, time.Since(start))
+	resp, err := cli.WatchChanges(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "WatchChanges", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+func (m *Manager) ResolveStream(ctx context.Context, pluginID string, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityStorage)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.ResolveStream(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "ResolveStream", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+// --- Resolver Slot (yijie.plugin.v2.ResolverPlugin) ---
+
+func (m *Manager) ResolveCandidates(ctx context.Context, pluginID string, req pluginv2.ResolveCandidatesRequest) (*pluginv2.ResolveCandidatesResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityResolver)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.ResolveCandidates(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityResolver, "ResolveCandidates", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+// --- Transfer Slot (yijie.plugin.v2.TransferPlugin) ---
+
+func (m *Manager) SubmitTransfer(ctx context.Context, pluginID string, req pluginv2.SubmitTransferRequest) (*pluginv2.SubmitTransferResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityTransfer)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.SubmitTransfer(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityTransfer, "SubmitTransfer", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+func (m *Manager) GetTransferStatus(ctx context.Context, pluginID string, req pluginv2.GetTransferStatusRequest) (*pluginv2.GetTransferStatusResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityTransfer)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.GetTransferStatus(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityTransfer, "GetTransferStatus", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+func (m *Manager) CancelTransfer(ctx context.Context, pluginID string, req pluginv2.CancelTransferRequest) (*pluginv2.CancelTransferResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityTransfer)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.CancelTransfer(ctx, req)
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityTransfer, "CancelTransfer", err == nil, time.Since(start))
+	if err != nil {
+		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+	}
+	return resp, nil
+}
+
+// --- Optional QRAuth (auth.qrcode) ---
+
+func (m *Manager) StartQRAuth(ctx context.Context, pluginID, app string) (*pluginv2.QRAuthStartResponse, error) {
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityQRAuth)
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	resp, err := cli.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: app})
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityQRAuth, "QRAuthStart", err == nil, time.Since(start))
 	if err != nil {
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
@@ -1116,13 +1234,13 @@ type QRAuthPollResult struct {
 }
 
 func (m *Manager) PollQRAuth(ctx context.Context, pluginID, sessionID string) (*QRAuthPollResult, error) {
-	cli, err := m.requireRunningCapability(ctx, pluginID, "Auth.QRCode")
+	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityQRAuth)
 	if err != nil {
 		return nil, err
 	}
 	start := time.Now()
-	resp, err := cli.PollQRAuth(ctx, plugin.QRAuthPollRequest{SessionID: sessionID})
-	m.RecordPluginCall(ctx, pluginID, "Auth", "PollQRAuth", err == nil, time.Since(start))
+	resp, err := cli.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: sessionID})
+	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityQRAuth, "QRAuthPoll", err == nil, time.Since(start))
 	if err != nil {
 		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
 	}
@@ -1131,7 +1249,7 @@ func (m *Manager) PollQRAuth(ctx context.Context, pluginID, sessionID string) (*
 		State:   resp.State,
 		Message: resp.Message,
 	}
-	if resp.State == "confirmed" && len(resp.ConfigUpdates) > 0 {
+	if resp.State == pluginv2.QRAuthStateConfirmed && len(resp.ConfigUpdates) > 0 {
 		existing, decErr := m.decryptConfig(ctx, pluginID)
 		if decErr != nil {
 			existing = map[string]string{}
