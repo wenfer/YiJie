@@ -580,11 +580,6 @@ export default function SettingsPage() {
           {channels.length === 0 ? (
             <div className="empty-state">
               <div>暂无通知渠道</div>
-              <div className="empty-state-actions">
-                <button type="button" className="primary" onClick={openCreateChannelModal}>
-                  + 新建渠道
-                </button>
-              </div>
             </div>
           ) : (
             <div className="table-scroll" tabIndex={0} role="region" aria-label="事件通知渠道">

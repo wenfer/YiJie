@@ -16,6 +16,7 @@
   /* ---- 中性色（实色表面与语义文字） ---- */
   --bg-base: #f2f3f7;
   --surface: #ffffff;
+  --surface-elevated: #ffffff;
   --surface-subtle: #f7f8fa;
   --surface-translucent: rgba(255, 255, 255, 0.82);
   --glass-fill: var(--surface);
@@ -69,7 +70,8 @@
   --sidebar-w-desktop: 256px;
   --sidebar-w-collapsed: 68px;
   --content-max: 1840px;
-  --tabbar-h: calc(56px + env(safe-area-inset-bottom, 0px));
+  --tabbar-h: calc(64px + env(safe-area-inset-bottom, 0px));
+  --bottom-tabs-h: var(--tabbar-h);
 
   /* ---- 动效 ---- */
   --ease-apple: cubic-bezier(0.25, 0.1, 0.25, 1);
@@ -81,6 +83,7 @@
   --z-topbar: 40;
   --z-tabbar: 40;
   --z-sidebar: 50;
+  --z-modal: 1000;
   --z-toast: 1100;
 }
 
@@ -88,6 +91,7 @@
   :root {
     --bg-base: #000000;
     --surface: #1c1c1e;
+    --surface-elevated: #1c1c1e;
     --surface-subtle: #242426;
     --surface-translucent: rgba(28, 28, 30, 0.82);
     --glass-border: rgba(235, 235, 245, 0.16);
@@ -126,6 +130,7 @@
   :root {
     --bg-base: light-dark(#f2f3f7, #000000);
     --surface: light-dark(#ffffff, #1c1c1e);
+    --surface-elevated: light-dark(#ffffff, #1c1c1e);
     --surface-subtle: light-dark(#f7f8fa, #242426);
     --surface-translucent: light-dark(rgba(255, 255, 255, 0.82), rgba(28, 28, 30, 0.82));
     --glass-border: light-dark(rgba(60, 60, 67, 0.14), rgba(235, 235, 245, 0.16));

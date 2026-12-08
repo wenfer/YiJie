@@ -11,6 +11,8 @@ export default function SetupWizard({ onDone }: Props) {
   const [username, setUsername] = useState('admin')
   const [password, setPassword] = useState('')
   const [mediaDirs, setMediaDirs] = useState<string[]>([''])
+  const [libraryName, setLibraryName] = useState('电影')
+  const [libraryType, setLibraryType] = useState<'movie' | 'series' | 'other'>('movie')
   const [pickerIdx, setPickerIdx] = useState<number | null>(null)
   const [dirChecked, setDirChecked] = useState(false)
   const [probe, setProbe] = useState<any>(null)
@@ -82,13 +84,21 @@ export default function SetupWizard({ onDone }: Props) {
     setErr('')
     setSubmitting(true)
     try {
+      const dirs = getBoundDirs()
       await api('/api/v1/setup/complete', {
         method: 'POST',
         body: JSON.stringify({
           language: 'zh-CN',
           username: username.trim(),
           password,
-          media_dirs: getBoundDirs()
+          media_dirs: dirs,
+          ...(dirs.length > 0
+            ? {
+                media_path: dirs[0],
+                library_name: libraryName.trim() || '电影',
+                library_type: libraryType
+              }
+            : {})
         })
       })
       onDone()
@@ -215,6 +225,27 @@ export default function SetupWizard({ onDone }: Props) {
 
         {step === 2 && (
           <div>
+            <div className="settings-fields-2col" style={{ marginBottom: 12 }}>
+              <label>
+                初始媒体库名称
+                <input
+                  value={libraryName}
+                  onChange={(e) => setLibraryName(e.target.value)}
+                  placeholder="电影"
+                />
+              </label>
+              <label>
+                媒体库类型
+                <select
+                  value={libraryType}
+                  onChange={(e) => setLibraryType(e.target.value as 'movie' | 'series' | 'other')}
+                >
+                  <option value="movie">电影</option>
+                  <option value="series">剧集</option>
+                  <option value="other">其他视频</option>
+                </select>
+              </label>
+            </div>
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
               {mediaDirs.map((dir, idx) => (
                 <div key={idx} className="row" style={{ alignItems: 'flex-end', gap: 8 }}>
@@ -344,6 +375,12 @@ export default function SetupWizard({ onDone }: Props) {
             <div className="inset-panel">
               <div>服务器地址：<code>{window.location.origin}</code></div>
               <div>管理员账号：<code>{username}</code></div>
+              {getBoundDirs().length > 0 && (
+                <div>
+                  初始媒体库：<code>{libraryName.trim() || '电影'}</code>（
+                  {libraryType === 'series' ? '剧集' : libraryType === 'other' ? '其他视频' : '电影'}）
+                </div>
+              )}
               <div>绑定媒体目录：<code>{getBoundDirs().length > 0 ? getBoundDirs().join('、') : '（稍后配置）'}</code></div>
             </div>
             <div className="row" style={{ marginTop: 16, justifyContent: 'space-between' }}>

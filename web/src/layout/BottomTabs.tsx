@@ -7,7 +7,7 @@ interface BottomTabsProps {
   onNavigate: (key: NavKey) => void
 }
 
-/** 移动端底部毛玻璃 Tab 栏（<992px，CSS 控制显隐） */
+/** 移动端底部毛玻璃 Tab 栏（<900px，CSS 控制显隐） */
 export default function BottomTabs({ nav, currentUser, onNavigate }: BottomTabsProps) {
   const items = TAB_ITEMS.filter((it) => hasUserPerm(currentUser, it.requiredPerm))
   return (

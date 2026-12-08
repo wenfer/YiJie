@@ -1,7 +1,7 @@
 /* ============================================================
  * yijie Web 管理端 · 布局层
  * 依据设计方案第 2 节（移动优先断点）+ 第 6 节导航组件
- * Base(<992px)：底部 Tab 栏；≥992px：左侧毛玻璃侧边栏
+ * Base(<900px)：底部 Tab 栏；≥900px：左侧毛玻璃侧边栏
  * ============================================================ */
 
 .layout {
@@ -14,12 +14,12 @@
 .main {
   flex: 1;
   min-width: 0;
-  padding: 12px 12px calc(var(--tabbar-h) + 18px); /* 移动端为底部 Tab 留空间 */
+  padding: 12px 12px calc(76px + env(safe-area-inset-bottom, 0px)); /* 移动端为底部 Tab 留足空间 */
   max-width: 100%;
   overflow-x: auto;
 }
 
-@media (min-width: 992px) {
+@media (min-width: 900px) {
   .main {
     padding: 16px 22px 28px;
   }
@@ -34,7 +34,7 @@
 }
 
 /* ============================================================
- * 桌面侧边栏（≥992px 显示，<992px 隐藏）
+ * 桌面侧边栏（≥900px 显示，<900px 隐藏）
  * ============================================================ */
 
 .sidebar {
@@ -53,7 +53,7 @@
   transition: width var(--dur-base) var(--ease-apple);
 }
 
-@media (min-width: 992px) {
+@media (min-width: 900px) {
   .sidebar {
     display: flex;
   }
@@ -300,7 +300,7 @@
   pointer-events: none;
 }
 
-@media (min-width: 992px) {
+@media (min-width: 900px) {
   .topbar {
     display: none;
   }
@@ -322,7 +322,7 @@
 }
 
 /* ============================================================
- * 移动端底部 Tab 栏（<992px 显示）
+ * 移动端底部 Tab 栏（<900px 显示）
  * 5 Tab：仪表盘 · 媒体库 · 整理 · 播放 · 更多
  * ============================================================ */
 
@@ -340,7 +340,7 @@
   border-top: 1px solid var(--glass-hairline);
 }
 
-@media (min-width: 992px) {
+@media (min-width: 900px) {
   .tabbar {
     display: none;
   }

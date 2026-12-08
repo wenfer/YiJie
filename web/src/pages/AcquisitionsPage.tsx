@@ -179,9 +179,14 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     setEnriching(true)
     try {
       const res = await runEnrichmentBatch()
-      toast.ok(
-        `渐进富化完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
-      )
+      const summary = `渐进富化完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
+      if (res.failed > 0 && res.enriched === 0) {
+        toast.err(`渐进富化失败：${res.failed}/${res.processed} 项处理失败（跳过 ${res.skipped}）`)
+      } else if (res.failed > 0) {
+        toast.show(summary, 'info', 4500)
+      } else {
+        toast.ok(summary)
+      }
       await loadAll()
     } catch (e: any) {
       toast.err(e?.message || '执行渐进富化失败')
@@ -678,7 +683,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                         [it.id]: e.target.value
                                       }))
                                     }
-                                    style={{ minWidth: 136 }}
+                                    style={{ width: 'auto', minWidth: 112, maxWidth: 150 }}
                                   >
                                     {profiles.map((p) => (
                                       <option key={p.id} value={p.id}>
@@ -695,7 +700,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                   {intentStateLabel(it.state)}
                                 </span>
                                 {it.last_reason && (
-                                  <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                                  <div
+                                    className="muted"
+                                    style={{ fontSize: 12, marginTop: 4, maxWidth: 220, overflowWrap: 'anywhere' }}
+                                  >
                                     {it.last_reason}
                                   </div>
                                 )}
@@ -849,9 +857,6 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
             <div className="card">
               <div className="card-header">
                 <h2>画质策略</h2>
-                <button type="button" className="primary" onClick={openCreateProfileModal}>
-                  + 新建画质策略
-                </button>
               </div>
               {profiles.length === 0 ? (
                 <div className="empty-state">暂无画质策略</div>

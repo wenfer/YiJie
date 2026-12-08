@@ -238,7 +238,11 @@ export default function Dashboard() {
                     <tr key={job.id}>
                       <td data-label="任务" className="col-title">
                         <div><strong>{job.name}</strong></div>
-                        <div className="muted" style={{ fontSize: 12 }}><code>{job.id}</code></div>
+                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                          <code style={{ whiteSpace: 'nowrap', wordBreak: 'keep-all', overflowWrap: 'normal' }}>
+                            {job.id}
+                          </code>
+                        </div>
                       </td>
                       <td data-label="周期" className="col-nowrap">{formatInterval(job.interval_sec)}</td>
                       <td data-label="最近状态" className="col-text">

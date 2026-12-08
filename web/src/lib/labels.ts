@@ -39,6 +39,12 @@ export function scrapeStatusLabel(s?: string): string {
   switch (s) {
     case 'completed':
       return '已刮削'
+    case 'partial_failed':
+      return '部分刮削'
+    case 'scraping':
+      return '刮削中'
+    case 'unscraped':
+      return '未刮削'
     case 'pending':
       return '待刮削'
     case 'failed':
@@ -47,6 +53,25 @@ export function scrapeStatusLabel(s?: string): string {
       return '已跳过'
     default:
       return s || '未知'
+  }
+}
+
+export function syncStatusLabel(s?: string): string {
+  switch (s) {
+    case 'ok':
+    case 'synced':
+      return '已同步'
+    case 'syncing':
+      return '同步中'
+    case 'error':
+    case 'failed':
+      return '同步失败'
+    case 'idle':
+    case '':
+    case undefined:
+      return '空闲'
+    default:
+      return s
   }
 }
 

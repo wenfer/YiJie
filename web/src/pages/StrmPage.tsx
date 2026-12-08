@@ -9,6 +9,7 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
+import { syncStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
@@ -302,11 +303,6 @@ export default function StrmPage() {
           {mounts.length === 0 ? (
             <div className="empty-state">
               <div>暂无虚拟挂载</div>
-              <div className="empty-state-actions">
-                <button type="button" className="primary" onClick={openCreateMountModal}>
-                  + 新建虚拟挂载
-                </button>
-              </div>
             </div>
           ) : (
             <div className="table-scroll" tabIndex={0} role="region" aria-label="虚拟挂载列表">
@@ -348,7 +344,7 @@ export default function StrmPage() {
                                     : ''
                               }`}
                             >
-                              {m.last_status || 'idle'}
+                              {syncStatusLabel(m.last_status)}
                             </span>
                             {typeof m.mounted_count === 'number' && (
                               <span className="muted" style={{ fontSize: 12 }}>

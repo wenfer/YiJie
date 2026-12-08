@@ -1,7 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
 /**
- * Toast 系统：顶部浮动通知胶囊，支持悬停/聚焦暂停计时与显式关闭。
+ * Toast 系统：右下角浮动通知胶囊，支持悬停/聚焦暂停计时与显式关闭。
  * 用法：const toast = useToast(); toast.ok('已保存'); toast.err(e.message)
  */
 
@@ -76,7 +76,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const show = useCallback(
-    (text: string, kind: ToastKind = 'info', durationMs = 3000) => {
+    (text: string, kind: ToastKind = 'info', durationMs = 3200) => {
       const id = ++seq.current
       setItems((cur) => {
         if (cur.length >= 4) {
@@ -94,8 +94,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   const apiRef = useMemo<ToastApi>(
     () => ({
       show,
-      ok: (text, d) => show(text, 'ok', d ?? 3000),
-      err: (text, d) => show(text, 'err', d ?? 6000)
+      ok: (text, d) => show(text, 'ok', d ?? 3200),
+      err: (text, d) => show(text, 'err', d ?? 5000)
     }),
     [show]
   )
@@ -103,7 +103,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
   return (
     <ToastContext.Provider value={apiRef}>
       {children}
-      <div className="toast-viewport" aria-live="polite" aria-atomic="false">
+      <div className="toast-viewport" role="region" aria-label="系统通知" aria-live="polite" aria-atomic="false">
         {items.map((t) => (
           <div
             key={t.id}
