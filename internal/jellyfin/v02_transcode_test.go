@@ -32,6 +32,7 @@ func TestV02OnDemandHLSSeekSubtitleConversionAndThumbnails(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
 		c.TranscodeBackend = "software"
 		c.TranscodeFormat = "ts"
 		c.TranscodeMaxConcurrent = 2

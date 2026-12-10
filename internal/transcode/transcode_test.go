@@ -73,6 +73,7 @@ func TestHLSTSFMP4SeekFallbackConcurrencyLowDiskAndSubtitles(t *testing.T) {
 	// 2. D22 HLS TS + Subtitle Burn-in + D24 Injected Hardware Fallback -> software + alert (FR-49/EX-12)
 	mgr.InjectFailHW = true
 	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
 		c.TranscodeBackend = "vaapi"
 		c.TranscodeMaxConcurrent = 1
 		return nil
@@ -190,6 +191,7 @@ func TestD24TranscodeThrottlingSIGSTOPSIGCONT(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
 		c.TranscodeBackend = "software"
 		c.TranscodePreset = "slow" // ensure ffmpeg takes long enough to observe buffer-ahead throttling
 		c.TranscodeThrottleSecs = 4
@@ -346,6 +348,7 @@ func TestD25BitmapPGSSubtitleAndChineseTextBurnInPixelVerified(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
 		c.TranscodeBackend = "software"
 		c.TranscodeMaxConcurrent = 2
 		return nil

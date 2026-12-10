@@ -147,6 +147,7 @@ func TestExtendedBackendsAndHDRToneMapFiltersD50D51D52(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = cfg.Update(func(cc *config.Config) error {
+		cc.EnableTranscoding = true
 		cc.TranscodeBackend = "software"
 		cc.TranscodeMaxConcurrent = 2
 		return nil
