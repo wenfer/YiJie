@@ -732,13 +732,20 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         open={userModalOpen}
         title={editingUser ? `编辑用户 · ${editingUser.username}` : '新增用户'}
         width="min(640px, 100%)"
-        maxHeight="90vh"
         dismissOnBackdrop={uName.trim() === '' && uRemark.trim() === '' && !editingUser}
         onClose={() => setUserModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setUserModalOpen(false)}>取消</button>
+            <LoadingButton type="submit" form="users-user-form" className="primary" loading={uSaving} loadingText="保存中…">
+              {editingUser ? '保存' : '确认创建'}
+            </LoadingButton>
+          </>
+        }
       >
         {uModalErr && <div className="alert err" style={{ marginBottom: 0 }}>{uModalErr}</div>}
 
-        <form onSubmit={saveUserModal} className="config-fields" style={{ gap: 14 }}>
+        <form id="users-user-form" onSubmit={saveUserModal} className="config-fields" style={{ gap: 14 }}>
           <div className="settings-fields-2col">
             <label>
               用户名
@@ -892,12 +899,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             onChange={setUCanDelete}
           />
 
-          <div className="modal-footer">
-            <button type="button" onClick={() => setUserModalOpen(false)}>取消</button>
-            <LoadingButton type="submit" className="primary" loading={uSaving} loadingText="保存中…">
-              {editingUser ? '保存' : '确认创建'}
-            </LoadingButton>
-          </div>
         </form>
       </Modal>
 
@@ -905,13 +906,20 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         open={roleModalOpen}
         title={editingRole ? `角色权限 · ${editingRole.name}` : '新建自定义角色'}
         width="min(660px, 100%)"
-        maxHeight="90vh"
         dismissOnBackdrop={rName.trim() === '' && rDesc.trim() === '' && !editingRole}
         onClose={() => setRoleModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setRoleModalOpen(false)}>取消</button>
+            <button type="submit" form="users-role-form" className="primary" disabled={rSaving}>
+              {rSaving ? '保存中…' : (editingRole ? '保存角色权限' : '创建角色')}
+            </button>
+          </>
+        }
       >
         {rModalErr && <div className="alert err" style={{ marginBottom: 0 }}>{rModalErr}</div>}
 
-        <form onSubmit={saveRoleModal} className="config-fields" style={{ gap: 14 }}>
+        <form id="users-role-form" onSubmit={saveRoleModal} className="config-fields" style={{ gap: 14 }}>
           <div className="settings-fields-2col">
             <label>
               角色名称
@@ -982,12 +990,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
             </div>
           </div>
 
-          <div className="modal-footer">
-            <button type="button" onClick={() => setRoleModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={rSaving}>
-              {rSaving ? '保存中…' : (editingRole ? '保存角色权限' : '创建角色')}
-            </button>
-          </div>
         </form>
       </Modal>
 
@@ -996,11 +998,21 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         title={pwUser ? `修改密码 · ${pwUser.username}` : '修改密码'}
         width="min(440px, 100%)"
         onClose={() => setPwUser(null)}
+        footer={
+          pwUser ? (
+            <>
+              <button type="button" onClick={() => setPwUser(null)}>取消</button>
+              <button type="submit" form="users-password-form" className="primary" disabled={pwSaving}>
+                {pwSaving ? '保存中…' : '确认修改'}
+              </button>
+            </>
+          ) : undefined
+        }
       >
         {pwUser && (
           <>
             {pwErr && <div className="alert err" style={{ marginBottom: 0 }}>{pwErr}</div>}
-            <form onSubmit={submitPassword} className="config-fields" style={{ gap: 14 }}>
+            <form id="users-password-form" onSubmit={submitPassword} className="config-fields" style={{ gap: 14 }}>
               <label>
                 新密码（至少 4 位）
                 <input
@@ -1013,12 +1025,6 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                   required
                 />
               </label>
-              <div className="modal-footer">
-                <button type="button" onClick={() => setPwUser(null)}>取消</button>
-                <button type="submit" className="primary" disabled={pwSaving}>
-                  {pwSaving ? '保存中…' : '确认修改'}
-                </button>
-              </div>
             </form>
           </>
         )}

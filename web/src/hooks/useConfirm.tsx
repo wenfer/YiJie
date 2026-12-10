@@ -46,24 +46,26 @@ export function ConfirmProvider({ children }: { children: React.ReactNode }) {
         dismissOnBackdrop={false}
         initialFocusRef={cancelRef}
         onClose={() => settle(false)}
+        footer={
+          <>
+            <button
+              ref={cancelRef}
+              type="button"
+              onClick={() => settle(false)}
+            >
+              {opts?.cancelLabel || '取消'}
+            </button>
+            <button
+              type="button"
+              className={opts?.destructive ? 'danger-solid' : 'primary'}
+              onClick={() => settle(true)}
+            >
+              {opts?.confirmLabel || '确认'}
+            </button>
+          </>
+        }
       >
         {opts?.message && <p className="confirm-dialog-message">{opts.message}</p>}
-        <div className="modal-footer">
-          <button
-            ref={cancelRef}
-            type="button"
-            onClick={() => settle(false)}
-          >
-            {opts?.cancelLabel || '取消'}
-          </button>
-          <button
-            type="button"
-            className={opts?.destructive ? 'danger-solid' : 'primary'}
-            onClick={() => settle(true)}
-          >
-            {opts?.confirmLabel || '确认'}
-          </button>
-        </div>
       </Modal>
     </ConfirmContext.Provider>
   )

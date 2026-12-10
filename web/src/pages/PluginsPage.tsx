@@ -479,6 +479,14 @@ export default function PluginsPage() {
         title="安装插件"
         width="min(540px, 100%)"
         onClose={() => setInstallOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setInstallOpen(false)}>取消</button>
+            <LoadingButton type="submit" form="plugins-install-form" className="primary" loading={installing} loadingText="安装中…">
+              安装
+            </LoadingButton>
+          </>
+        }
       >
         {installErr && <div className="alert err" style={{ marginBottom: 0 }}>{installErr}</div>}
 
@@ -494,7 +502,7 @@ export default function PluginsPage() {
           />
         </div>
 
-        <form onSubmit={installArchive} className="config-fields">
+        <form id="plugins-install-form" onSubmit={installArchive} className="config-fields">
           {installMode === 'upload' ? (
             <FileDropzone
               accept=".tar.gz,.tgz,.zip"
@@ -516,14 +524,6 @@ export default function PluginsPage() {
             </label>
           )}
 
-          <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-            <div className="row" style={{ gap: 8 }}>
-              <button type="button" onClick={() => setInstallOpen(false)}>取消</button>
-              <LoadingButton type="submit" className="primary" loading={installing} loadingText="安装中…">
-                安装
-              </LoadingButton>
-            </div>
-          </div>
         </form>
       </Modal>
 
@@ -533,6 +533,23 @@ export default function PluginsPage() {
         subtitle={enableTarget ? `${enableTarget.id} · ${enableTarget.version}` : undefined}
         width="min(560px, 100%)"
         onClose={() => setEnableTarget(null)}
+        footer={
+          enableTarget ? (
+            <>
+              <button type="button" onClick={() => setEnableTarget(null)}>取消</button>
+              <LoadingButton
+                type="button"
+                className="primary"
+                loading={enabling}
+                loadingText="启用中…"
+                disabled={!riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
+                onClick={confirmEnable}
+              >
+                确认启用
+              </LoadingButton>
+            </>
+          ) : undefined
+        }
       >
         {enableTarget && (
           <>
@@ -609,21 +626,6 @@ export default function PluginsPage() {
               )}
             </div>
 
-            <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-              <div className="row" style={{ gap: 8 }}>
-                <button type="button" onClick={() => setEnableTarget(null)}>取消</button>
-                <LoadingButton
-                  type="button"
-                  className="primary"
-                  loading={enabling}
-                  loadingText="启用中…"
-                  disabled={!riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
-                  onClick={confirmEnable}
-                >
-                  确认启用
-                </LoadingButton>
-              </div>
-            </div>
           </>
         )}
       </Modal>
@@ -634,6 +636,27 @@ export default function PluginsPage() {
         subtitle={selected ? `${selected.id} · ${selected.version} · 联网域名：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
         width="min(660px, 100%)"
         onClose={() => setSelected(null)}
+        footer={
+          selected ? (
+            detailTab === 'config' && (selected.config_schema || []).length > 0 ? (
+              <>
+                <button type="button" onClick={() => setSelected(null)}>取消</button>
+                <LoadingButton type="submit" form="plugins-config-form" className="primary" loading={savingCfg} loadingText="保存中…">
+                  保存配置
+                </LoadingButton>
+              </>
+            ) : detailTab === 'upgrade' ? (
+              <>
+                <button type="button" onClick={() => setSelected(null)}>取消</button>
+                <LoadingButton type="submit" form="plugins-upgrade-form" className="primary" loading={upgrading} loadingText="升级中…">
+                  升级
+                </LoadingButton>
+              </>
+            ) : detailTab === 'logs' ? (
+              <button type="button" onClick={refreshLogs}>刷新日志</button>
+            ) : undefined
+          ) : undefined
+        }
       >
         {selected && (
           <>
@@ -656,7 +679,7 @@ export default function PluginsPage() {
             </div>
 
             {detailTab === 'config' && (
-              <form onSubmit={savePluginConfig} className="config-fields">
+              <form id="plugins-config-form" onSubmit={savePluginConfig} className="config-fields">
                 {selected.status !== 'running' && (selected.config_schema || []).some((f: any) => f.type === 'remote_dir' || f.auth_method === 'qrcode') && (
                   <div className="row" style={{ justifyContent: 'space-between', padding: '8px 12px', borderRadius: 8, background: 'var(--surface-subtle)', border: '1px solid var(--glass-hairline)' }}>
                     <span className="muted" style={{ fontSize: 12 }}>插件未运行</span>
@@ -763,21 +786,11 @@ export default function PluginsPage() {
                     )
                   })
                 )}
-                {(selected.config_schema || []).length > 0 && (
-                  <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-                    <div className="row" style={{ gap: 8 }}>
-                      <button type="button" onClick={() => setSelected(null)}>取消</button>
-                      <LoadingButton type="submit" className="primary" loading={savingCfg} loadingText="保存中…">
-                        保存配置
-                      </LoadingButton>
-                    </div>
-                  </div>
-                )}
               </form>
             )}
 
             {detailTab === 'upgrade' && (
-              <form onSubmit={upgradePlugin} className="config-fields">
+              <form id="plugins-upgrade-form" onSubmit={upgradePlugin} className="config-fields">
                 <div>
                   <SegmentedControl
                     options={[
@@ -815,23 +828,12 @@ export default function PluginsPage() {
                     />
                   </label>
                 )}
-                <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-                  <div className="row" style={{ gap: 8 }}>
-                    <button type="button" onClick={() => setSelected(null)}>取消</button>
-                    <LoadingButton type="submit" className="primary" loading={upgrading} loadingText="升级中…">
-                      升级
-                    </LoadingButton>
-                  </div>
-                </div>
               </form>
             )}
 
             {detailTab === 'logs' && (
               <div className="config-fields">
                 <div className="log-box">{logs.length ? logs.join('\n') : '暂无运行日志'}</div>
-                <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-                  <button type="button" onClick={refreshLogs}>刷新日志</button>
-                </div>
               </div>
             )}
           </>
@@ -843,6 +845,11 @@ export default function PluginsPage() {
         title="扫码登录"
         width="min(420px, 100%)"
         onClose={() => setQrFieldKey('')}
+        footer={
+          selected && Boolean(qrFieldKey) ? (
+            <button type="button" onClick={() => startQRLogin(qrFieldKey)}>刷新二维码</button>
+          ) : undefined
+        }
       >
         {selected && Boolean(qrFieldKey) && (
           <>
@@ -882,9 +889,6 @@ export default function PluginsPage() {
               </span>
             </div>
 
-            <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-              <button type="button" onClick={() => startQRLogin(qrFieldKey)}>刷新二维码</button>
-            </div>
           </>
         )}
       </Modal>

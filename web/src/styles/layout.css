@@ -16,7 +16,7 @@
   min-width: 0;
   padding: 12px 12px calc(76px + env(safe-area-inset-bottom, 0px)); /* 移动端为底部 Tab 留足空间 */
   max-width: 100%;
-  overflow-x: auto;
+  overflow-x: clip;
 }
 
 @media (min-width: 900px) {

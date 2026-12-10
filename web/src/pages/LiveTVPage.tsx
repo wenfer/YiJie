@@ -5,7 +5,7 @@ import { useConfirm } from '../hooks/useConfirm'
 import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
 import Pagination from '../components/Pagination'
-import { SkeletonCard } from '../components/Skeleton'
+import { Skeleton, SkeletonCard } from '../components/Skeleton'
 
 interface LiveSource {
   id: string
@@ -621,7 +621,11 @@ export default function LiveTVPage() {
         </div>
 
         {loadingChannels && channels.length === 0 ? (
-          <SkeletonCard />
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10, padding: '12px 0' }} role="status" aria-label="加载中">
+            <Skeleton style={{ width: '92%' }} />
+            <Skeleton style={{ width: '78%' }} />
+            <Skeleton style={{ width: '85%' }} />
+          </div>
         ) : channels.length === 0 ? (
           <div className="empty-state">暂无频道</div>
         ) : (
@@ -718,11 +722,18 @@ export default function LiveTVPage() {
         open={sourceModalOpen}
         title={editingSource ? '编辑直播源' : '导入直播源'}
         width="min(640px, 100%)"
-        maxHeight="90vh"
         dismissOnBackdrop={srcName.trim() === '' && srcUrl.trim() === '' && srcContent.trim() === '' && !editingSource}
         onClose={() => setSourceModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setSourceModalOpen(false)}>取消</button>
+            <button type="submit" form="livetv-source-form" className="primary" disabled={srcSaving}>
+              {srcSaving ? '保存并拉取中…' : (editingSource ? '保存修改' : '导入并拉取频道')}
+            </button>
+          </>
+        }
       >
-        <form onSubmit={saveSource} className="config-fields" style={{ gap: 14 }}>
+        <form id="livetv-source-form" onSubmit={saveSource} className="config-fields" style={{ gap: 14 }}>
           <div className="settings-fields-2col">
             <label>
               直播源名称
@@ -855,12 +866,6 @@ export default function LiveTVPage() {
             />
           </label>
 
-          <div className="modal-footer">
-            <button type="button" onClick={() => setSourceModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={srcSaving}>
-              {srcSaving ? '保存并拉取中…' : (editingSource ? '保存修改' : '导入并拉取频道')}
-            </button>
-          </div>
         </form>
       </Modal>
 
@@ -870,9 +875,19 @@ export default function LiveTVPage() {
         width="min(520px, 100%)"
         dismissOnBackdrop={false}
         onClose={() => setEditingChannel(null)}
+        footer={
+          editingChannel ? (
+            <>
+              <button type="button" onClick={() => setEditingChannel(null)}>取消</button>
+              <button type="submit" form="livetv-channel-form" className="primary" disabled={chSaving}>
+                {chSaving ? '保存中…' : '保存'}
+              </button>
+            </>
+          ) : undefined
+        }
       >
         {editingChannel && (
-          <form onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
+          <form id="livetv-channel-form" onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
             <div className="settings-fields-2col">
               <label>
                 频道名称
@@ -930,12 +945,6 @@ export default function LiveTVPage() {
               />
             </label>
 
-            <div className="modal-footer">
-              <button type="button" onClick={() => setEditingChannel(null)}>取消</button>
-              <button type="submit" className="primary" disabled={chSaving}>
-                {chSaving ? '保存中…' : '保存'}
-              </button>
-            </div>
           </form>
         )}
       </Modal>

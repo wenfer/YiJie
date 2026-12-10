@@ -37,7 +37,7 @@ body:has(.app-cinema) {
 
   --c-nav-h: 52px;
   --c-gutter: 20px;
-  --c-content-max: 100%;
+  --c-content-max: 1840px;
   --c-rail-fade: 40px;
 
   --c-radius-poster: 10px;
@@ -214,6 +214,13 @@ body:has(.app-cinema) .modal-dialog button.primary {
 body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   opacity: 0.9;
   background: var(--c-cta-bg);
+}
+
+.app-cinema .pagination-page-btn.active,
+.app-cinema .pagination-page-btn.active:hover:not(:disabled) {
+  background: var(--c-cta-bg);
+  color: var(--c-cta-ink);
+  border-color: var(--c-cta-bg);
 }
 
 /* High-contrast keyboard focus ring (9.06:1 dark / 5.28:1 light) */
@@ -944,6 +951,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 .cinema-rail-scroller.has-mask {
+  transition: --fade-start 160ms var(--c-ease), --fade-end 160ms var(--c-ease);
   -webkit-mask-image: linear-gradient(
     to right,
     transparent 0,
@@ -1026,6 +1034,11 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   width: 100%;
   min-width: 0;
   scroll-snap-align: start;
+}
+
+.cinema-poster-media {
+  position: relative;
+  width: 100%;
 }
 
 .cinema-poster-card.is-rail-item {
@@ -1240,6 +1253,10 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   padding: 0 2px;
 }
 
+.cinema-poster-meta.is-clickable {
+  cursor: pointer;
+}
+
 .cinema-poster-title {
   font-size: var(--c-text-card);
   line-height: 1.35;
@@ -1330,6 +1347,38 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 .cinema-quick-row:hover:not(:disabled) {
   background: var(--c-surface-hover);
   border-color: var(--c-hairline);
+}
+
+.modal-backdrop:has(.cinema-quick-search-body) {
+  align-items: flex-start;
+  padding-top: min(12vh, 84px);
+}
+
+.cinema-quick-search-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cinema-quick-play {
+  width: 34px;
+  min-width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: var(--c-radius-pill);
+  border: 0;
+  background: var(--c-cta-bg);
+  color: var(--c-cta-ink);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.cinema-quick-play:hover:not(:disabled) {
+  opacity: 0.9;
+  background: var(--c-cta-bg);
 }
 
 .cinema-quick-thumb {
@@ -1666,7 +1715,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   min-height: 440px;
   display: flex;
   align-items: flex-end;
-  overflow: hidden;
+  overflow: visible;
   background: #0f1115;
   margin-bottom: 36px;
 }

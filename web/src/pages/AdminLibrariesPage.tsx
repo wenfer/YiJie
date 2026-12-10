@@ -469,7 +469,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
 
   return (
     <div>
-      <div className="page-head">
+      <div className="page-header">
         <div>
           <h1>媒体库管理</h1>
           <p className="muted" style={{ margin: '4px 0 0' }}>
@@ -625,31 +625,31 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
             暂无任务记录
           </p>
         ) : (
-          <div className="table-wrap">
+          <div className="table-scroll">
             <table>
               <thead>
                 <tr>
                   <th>媒体库</th>
                   <th>任务类型</th>
                   <th>状态</th>
-                  <th>进度 / 结果</th>
-                  <th>开始时间</th>
+                  <th className="col-text">进度 / 结果</th>
+                  <th className="col-nowrap">开始时间</th>
                 </tr>
               </thead>
               <tbody>
                 {tasks.map((t) => (
                   <tr key={t.id}>
-                    <td><strong>{resolveTaskTarget(t)}</strong></td>
-                    <td>{taskKindLabel(t.kind)}</td>
-                    <td>{taskStatusTag(t.status)}</td>
-                    <td style={{ maxWidth: 380, wordBreak: 'break-word' }}>
+                    <td data-label="媒体库"><strong>{resolveTaskTarget(t)}</strong></td>
+                    <td data-label="任务类型">{taskKindLabel(t.kind)}</td>
+                    <td data-label="状态">{taskStatusTag(t.status)}</td>
+                    <td data-label="进度 / 结果" className="col-text" style={{ wordBreak: 'break-word' }}>
                       {t.error ? (
                         <span style={{ color: 'var(--danger-text)' }}>{t.error}</span>
                       ) : (
                         t.message || '—'
                       )}
                     </td>
-                    <td className="muted" style={{ whiteSpace: 'nowrap' }}>
+                    <td data-label="开始时间" className="muted col-nowrap">
                       {formatDateTime(t.started_at)}
                     </td>
                   </tr>
@@ -667,10 +667,18 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
         width="min(600px, 100%)"
         dismissOnBackdrop={libName.trim() === '' && libPaths.length === 0 && !coverFile && !removeCover && !editingLib}
         onClose={() => setModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
+            <button type="submit" form="admin-lib-form" className="primary" disabled={saving}>
+              {saving ? '保存中…' : editingLib ? '保存修改' : '创建媒体库'}
+            </button>
+          </>
+        }
       >
         {modalErr && <div className="alert err" style={{ marginBottom: 0 }}>{modalErr}</div>}
 
-        <form onSubmit={saveLib} className="config-fields" style={{ gap: 16 }}>
+        <form id="admin-lib-form" onSubmit={saveLib} className="config-fields" style={{ gap: 16 }}>
           <div className="settings-fields-2col">
             <label>
               媒体库名称
@@ -859,12 +867,6 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
             )}
           </div>
 
-          <div className="modal-footer">
-            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中…' : editingLib ? '保存修改' : '创建媒体库'}
-            </button>
-          </div>
         </form>
       </Modal>
 

@@ -477,10 +477,11 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               </span>
                               {seriesProgress && <span className="tag ok">{seriesProgress}</span>}
                             </div>
-                            <div className="row" style={{ gap: 8 }}>
+                            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
                               {profiles.length > 0 && (
                                 <select
                                   aria-label="画质策略"
+                                  title="画质策略"
                                   value={selectedProfile}
                                   onChange={(e) =>
                                     setProfileByIntent((prev) => ({
@@ -499,6 +500,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               {storagePlugins.length > 0 && (
                                 <select
                                   aria-label="保存位置"
+                                  title="保存位置"
                                   value={selectedProvider}
                                   onChange={(e) =>
                                     setTargetProviderByIntent((prev) => ({
@@ -606,11 +608,11 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                           )}
                                         </td>
                                         <td data-label="操作" className="col-actions">
-                                          <div className="table-actions">
-                                            <LoadingButton
-                                              type="button"
-                                              className="primary"
-                                              loading={busyKey === confirmKey}
+                                            <div className="table-actions">
+                                              <LoadingButton
+                                                type="button"
+                                                className="tinted"
+                                                loading={busyKey === confirmKey}
                                               loadingText="提交中…"
                                               onClick={() => handleConfirmCandidate(intent, idx, sc)}
                                             >
@@ -712,7 +714,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 {formatShortDateTime(it.updated_at)}
                               </td>
                               <td data-label="操作" className="col-actions">
-                                <div className="table-actions">
+                                <div className="table-actions wrap-compact">
                                   {it.projected_item_id && onPlayItem && (
                                     <button
                                       type="button"
@@ -775,7 +777,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                     <thead>
                       <tr>
                         <th className="col-title">作品 / 候选</th>
-                        <th className="col-nowrap">使用插件</th>
+                        <th className="col-tags">使用插件</th>
                         <th className="col-nowrap">状态</th>
                         <th className="col-nowrap">进度</th>
                         <th className="col-text">结果</th>
@@ -796,7 +798,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 </div>
                               )}
                             </td>
-                            <td data-label="使用插件" className="col-nowrap">
+                            <td data-label="使用插件" className="col-tags">
                               <div className="tag-group">
                                 {t.resolver_plugin_id && <span className="tag">{t.resolver_plugin_id}</span>}
                                 {t.transfer_plugin_id && <span className="tag">{t.transfer_plugin_id}</span>}
@@ -957,10 +959,18 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
         title={editingProfileId ? '编辑画质策略' : '新建画质策略'}
         width="min(620px, 100%)"
         onClose={() => setProfileModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setProfileModalOpen(false)}>取消</button>
+            <LoadingButton type="submit" form="acq-profile-form" className="primary" loading={pfSaving} loadingText="保存中…">
+              保存策略
+            </LoadingButton>
+          </>
+        }
       >
         {pfErr && <div className="alert err" style={{ marginBottom: 0 }}>{pfErr}</div>}
 
-        <form onSubmit={handleSaveProfile} className="config-fields" style={{ gap: 12 }}>
+        <form id="acq-profile-form" onSubmit={handleSaveProfile} className="config-fields" style={{ gap: 12 }}>
           <div className="settings-fields-2col">
             <label>
               策略名称
@@ -1102,14 +1112,6 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
             />
           </label>
 
-          <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-            <div className="row" style={{ gap: 8 }}>
-              <button type="button" onClick={() => setProfileModalOpen(false)}>取消</button>
-              <LoadingButton type="submit" className="primary" loading={pfSaving} loadingText="保存中…">
-                保存策略
-              </LoadingButton>
-            </div>
-          </div>
         </form>
       </Modal>
     </div>

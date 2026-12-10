@@ -262,6 +262,144 @@ export default function DiscoverDetailModal({
   const showFavFooterBtn = Boolean(onToggleFavorite) && (!inLibrary || isFavorited)
   const showDismissFooterBtn = allowDismiss && Boolean(onDismiss) && !inLibrary && !intent
   const showIntentControls = Boolean(onCreateIntent) && !inLibrary && !playableItemId
+  const hasFooter = Boolean(
+    !loading &&
+      !err &&
+      detail &&
+      (showFavFooterBtn ||
+        showDismissFooterBtn ||
+        showIntentControls ||
+        Boolean(intent) ||
+        extLinks.length > 0 ||
+        canJumpLocal ||
+        canPlayNow)
+  )
+
+  const modalFooter = hasFooter && detail ? (
+    <>
+      <div className="discover-detail-footer-left">
+        {showFavFooterBtn && (
+          <button
+            type="button"
+            className={`discover-fav-btn${isFavorited ? ' is-favorited' : ''}`}
+            disabled={favBusy}
+            aria-pressed={isFavorited}
+            onClick={handleToggleFav}
+          >
+            <IconHeart size={15} filled={isFavorited} />
+            <span>{isFavorited ? '已收藏' : '收藏'}</span>
+          </button>
+        )}
+        {showDismissFooterBtn && (
+          <button type="button" onClick={handleDismiss}>
+            不感兴趣
+          </button>
+        )}
+      </div>
+      <div className="discover-detail-footer-right">
+        {extLinks.map((lnk) => (
+          <a
+            key={lnk.key}
+            href={lnk.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="discover-ext-link"
+          >
+            {lnk.label}
+            <IconExternalLink size={13} />
+          </a>
+        ))}
+        {showIntentControls && !intent && (
+          <div className="discover-intent-group">
+            {detail.media_type === 'tv' && (
+              <select
+                aria-label="目标季数"
+                value={targetSeason}
+                onChange={(e) => setTargetSeason(Number(e.target.value) || 0)}
+                className="discover-intent-mode"
+              >
+                <option value={0}>全部季</option>
+                {Array.from(
+                  { length: Math.max(1, Math.min(30, detail.seasons_count || 10)) },
+                  (_, idx) => idx + 1
+                ).map((sn) => (
+                  <option key={sn} value={sn}>
+                    第 {sn} 季
+                  </option>
+                ))}
+              </select>
+            )}
+            <select
+              aria-label="入库模式"
+              value={autonomyMode}
+              onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
+              className="discover-intent-mode"
+            >
+              <option value="auto">自动入库</option>
+              <option value="manual">手动选源</option>
+            </select>
+            <button
+              type="button"
+              className="primary discover-intent-btn"
+              disabled={intentBusy}
+              onClick={handleCreateIntent}
+            >
+              <IconBookmark size={14} />
+              <span>
+                {intentBusy ? '添加中…' : detail.media_type === 'tv' ? '追更' : '想看'}
+              </span>
+            </button>
+          </div>
+        )}
+        {intent && !playableItemId && (
+          <div className="discover-intent-group">
+            <span className={intentStateTagClass(intent.state)}>
+              {intentStateLabel(intent.state)}
+            </span>
+            {(intent.total_episodes ?? 0) > 0 && (
+              <span className="tag ok">
+                已就绪 {intent.fulfilled_episodes ?? 0}/{intent.total_episodes} 集
+              </span>
+            )}
+            {onDeleteIntent && (
+              <button
+                type="button"
+                disabled={intentBusy}
+                onClick={handleDeleteIntent}
+              >
+                {detail.media_type === 'tv' ? '取消追更' : '取消想看'}
+              </button>
+            )}
+          </div>
+        )}
+        {canJumpLocal && playableItemId && (
+          <button
+            type="button"
+            className={canPlayNow ? undefined : 'primary'}
+            onClick={() => {
+              onClose()
+              onOpenLocalItem(playableItemId)
+            }}
+          >
+            查看详情
+          </button>
+        )}
+        {canPlayNow && playableItemId && (
+          <button
+            type="button"
+            className="primary discover-intent-btn"
+            onClick={() => {
+              onClose()
+              onPlayLocalItem?.(playableItemId)
+            }}
+          >
+            <IconPlayTriangle size={13} />
+            <span>立即播放</span>
+          </button>
+        )}
+      </div>
+    </>
+  ) : undefined
 
   return (
     <Modal
@@ -269,10 +407,12 @@ export default function DiscoverDetailModal({
       title={modalTitle}
       subtitle={modalSubtitle}
       width="min(820px, 100%)"
-      maxHeight="calc(100vh - 48px)"
+      bodyRef={bodyRef}
+      footer={modalFooter}
+      footerClassName="discover-detail-footer"
       onClose={onClose}
     >
-      <div ref={bodyRef} className="discover-detail-body">
+      <div className="discover-detail-body">
         {loading ? (
           <div className="discover-detail-skeleton" role="status" aria-label="加载中">
             <div className="discover-detail-skeleton-hero">
@@ -464,132 +604,6 @@ export default function DiscoverDetailModal({
                       }}
                     />
                   ))}
-                </div>
-              </div>
-            )}
-
-            {(showFavFooterBtn || showDismissFooterBtn || showIntentControls || Boolean(intent) || extLinks.length > 0 || canJumpLocal || canPlayNow) && (
-              <div className="modal-footer discover-detail-footer">
-                <div className="discover-detail-footer-left">
-                  {showFavFooterBtn && (
-                    <button
-                      type="button"
-                      className={`discover-fav-btn${isFavorited ? ' is-favorited' : ''}`}
-                      disabled={favBusy}
-                      aria-pressed={isFavorited}
-                      onClick={handleToggleFav}
-                    >
-                      <IconHeart size={15} filled={isFavorited} />
-                      <span>{isFavorited ? '已收藏' : '收藏'}</span>
-                    </button>
-                  )}
-                  {showDismissFooterBtn && (
-                    <button type="button" onClick={handleDismiss}>
-                      不感兴趣
-                    </button>
-                  )}
-                </div>
-                <div className="discover-detail-footer-right">
-                  {extLinks.map((lnk) => (
-                    <a
-                      key={lnk.key}
-                      href={lnk.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="discover-ext-link"
-                    >
-                      {lnk.label}
-                      <IconExternalLink size={13} />
-                    </a>
-                  ))}
-                  {showIntentControls && !intent && (
-                    <div className="discover-intent-group">
-                      {detail.media_type === 'tv' && (
-                        <select
-                          aria-label="目标季数"
-                          value={targetSeason}
-                          onChange={(e) => setTargetSeason(Number(e.target.value) || 0)}
-                          className="discover-intent-mode"
-                        >
-                          <option value={0}>全部季</option>
-                          {Array.from(
-                            { length: Math.max(1, Math.min(30, detail.seasons_count || 10)) },
-                            (_, idx) => idx + 1
-                          ).map((sn) => (
-                            <option key={sn} value={sn}>
-                              第 {sn} 季
-                            </option>
-                          ))}
-                        </select>
-                      )}
-                      <select
-                        aria-label="入库模式"
-                        value={autonomyMode}
-                        onChange={(e) => setAutonomyMode(e.target.value as AutonomyMode)}
-                        className="discover-intent-mode"
-                      >
-                        <option value="auto">自动入库</option>
-                        <option value="manual">手动选源</option>
-                      </select>
-                      <button
-                        type="button"
-                        className="primary discover-intent-btn"
-                        disabled={intentBusy}
-                        onClick={handleCreateIntent}
-                      >
-                        <IconBookmark size={14} />
-                        <span>
-                          {intentBusy ? '添加中…' : detail.media_type === 'tv' ? '追更' : '想看'}
-                        </span>
-                      </button>
-                    </div>
-                  )}
-                  {intent && !playableItemId && (
-                    <div className="discover-intent-group">
-                      <span className={intentStateTagClass(intent.state)}>
-                        {intentStateLabel(intent.state)}
-                      </span>
-                      {(intent.total_episodes ?? 0) > 0 && (
-                        <span className="tag ok">
-                          已就绪 {intent.fulfilled_episodes ?? 0}/{intent.total_episodes} 集
-                        </span>
-                      )}
-                      {onDeleteIntent && (
-                        <button
-                          type="button"
-                          disabled={intentBusy}
-                          onClick={handleDeleteIntent}
-                        >
-                          {detail.media_type === 'tv' ? '取消追更' : '取消想看'}
-                        </button>
-                      )}
-                    </div>
-                  )}
-                  {canJumpLocal && playableItemId && (
-                    <button
-                      type="button"
-                      className={canPlayNow ? undefined : 'primary'}
-                      onClick={() => {
-                        onClose()
-                        onOpenLocalItem(playableItemId)
-                      }}
-                    >
-                      查看详情
-                    </button>
-                  )}
-                  {canPlayNow && playableItemId && (
-                    <button
-                      type="button"
-                      className="primary discover-intent-btn"
-                      onClick={() => {
-                        onClose()
-                        onPlayLocalItem?.(playableItemId)
-                      }}
-                    >
-                      <IconPlayTriangle size={13} />
-                      <span>立即播放</span>
-                    </button>
-                  )}
                 </div>
               </div>
             )}

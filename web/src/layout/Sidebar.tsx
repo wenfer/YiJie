@@ -98,18 +98,6 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
             </button>
           </div>
         )}
-
-        {!inCinema && (
-          <button
-            type="button"
-            className="sidebar-mode-btn is-back"
-            title={collapsed ? '返回前台' : undefined}
-            onClick={() => onNavigate('libraries')}
-          >
-            <IconChevronLeft size={18} />
-            <span className="nav-item-label">返回前台</span>
-          </button>
-        )}
       </div>
 
       {inCinema ? (
@@ -161,17 +149,29 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
         </nav>
       )}
 
-      {inCinema && isAdmin && (
+      {( !inCinema || (inCinema && isAdmin) ) && (
         <div className="sidebar-footer">
-          <button
-            type="button"
-            className="sidebar-mode-btn"
-            title={collapsed ? '控制台' : undefined}
-            onClick={() => onNavigate('dashboard')}
-          >
-            <IconGear size={18} />
-            <span className="nav-item-label">控制台</span>
-          </button>
+          {!inCinema ? (
+            <button
+              type="button"
+              className="sidebar-mode-btn is-back"
+              title={collapsed ? '返回前台' : undefined}
+              onClick={() => onNavigate('libraries')}
+            >
+              <IconChevronLeft size={18} />
+              <span className="nav-item-label">返回前台</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="sidebar-mode-btn"
+              title={collapsed ? '控制台' : undefined}
+              onClick={() => onNavigate('dashboard')}
+            >
+              <IconGear size={18} />
+              <span className="nav-item-label">控制台</span>
+            </button>
+          )}
         </div>
       )}
     </aside>

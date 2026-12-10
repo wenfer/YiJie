@@ -1194,6 +1194,9 @@ export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, o
           subtitle={item.title}
           width="min(880px, 100%)"
           onClose={() => setAdminDrawerOpen(false)}
+          footer={
+            <button type="button" onClick={() => setAdminDrawerOpen(false)}>关闭</button>
+          }
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
             <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
@@ -1316,10 +1319,6 @@ export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, o
                 </div>
               </div>
             </div>
-          </div>
-
-          <div className="modal-footer">
-            <button type="button" onClick={() => setAdminDrawerOpen(false)}>关闭</button>
           </div>
         </Modal>
       )}
@@ -1774,6 +1773,14 @@ export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, o
         subtitle="将同时删除磁盘上的媒体文件"
         width="min(480px, 100%)"
         onClose={() => setDeleteOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setDeleteOpen(false)}>取消</button>
+            <button type="button" className="danger-solid" disabled={deleting} onClick={confirmDeleteMedia}>
+              {deleting ? '删除中…' : '确认删除'}
+            </button>
+          </>
+        }
       >
         <label className="row" style={{ gap: 8 }}>
           <input
@@ -1784,12 +1791,6 @@ export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, o
           />
           <span>同时删除所在文件夹</span>
         </label>
-        <div className="modal-footer">
-          <button type="button" onClick={() => setDeleteOpen(false)}>取消</button>
-          <button type="button" className="danger-solid" disabled={deleting} onClick={confirmDeleteMedia}>
-            {deleting ? '删除中…' : '确认删除'}
-          </button>
-        </div>
       </Modal>
     </div>
   )

@@ -117,7 +117,16 @@ export default function ScraperConfig() {
   }
 
   if (loading) {
-    return <SkeletonCard />
+    return (
+      <div>
+        <div className="page-header">
+          <div>
+            <h1 style={{ margin: 0 }}>刮削配置</h1>
+          </div>
+        </div>
+        <SkeletonCard />
+      </div>
+    )
   }
 
   return (
@@ -138,6 +147,18 @@ export default function ScraperConfig() {
                 <h3 className="config-group-title">策略与语言</h3>
               </div>
               <div className="config-fields">
+                <label className="toggle-card">
+                  <div>
+                    <div className="toggle-card-title">主源失败时切换备用源</div>
+                  </div>
+                  <input
+                    type="checkbox"
+                    className="switch-input"
+                    checked={fallbackEnabled}
+                    onChange={(e) => setFallbackEnabled(e.target.checked)}
+                  />
+                </label>
+
                 <label>
                   主刮削源
                   <select value={primaryProvider} onChange={(e) => setPrimaryProvider(e.target.value)}>
@@ -161,18 +182,6 @@ export default function ScraperConfig() {
                     value={proxyUrl}
                     onChange={(e) => setProxyUrl(e.target.value)}
                     placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
-                  />
-                </label>
-
-                <label className="toggle-card">
-                  <div>
-                    <div className="toggle-card-title">主源失败时切换备用源</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="switch-input"
-                    checked={fallbackEnabled}
-                    onChange={(e) => setFallbackEnabled(e.target.checked)}
                   />
                 </label>
               </div>

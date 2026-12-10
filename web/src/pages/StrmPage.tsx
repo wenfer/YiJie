@@ -507,10 +507,18 @@ export default function StrmPage() {
         title="添加挂载"
         width="min(560px, 100%)"
         onClose={() => setMountModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setMountModalOpen(false)}>取消</button>
+            <LoadingButton type="submit" form="strm-mount-form" className="primary" loading={mountSaving} loadingText="创建中…">
+              创建挂载
+            </LoadingButton>
+          </>
+        }
       >
         {mountErr && <div className="alert err" style={{ marginBottom: 0 }}>{mountErr}</div>}
 
-        <form onSubmit={saveMount} className="config-fields" style={{ gap: 14 }}>
+        <form id="strm-mount-form" onSubmit={saveMount} className="config-fields" style={{ gap: 14 }}>
           <label>
             挂载名称
             <input
@@ -586,14 +594,6 @@ export default function StrmPage() {
             />
           </label>
 
-          <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-            <div className="row" style={{ gap: 8 }}>
-              <button type="button" onClick={() => setMountModalOpen(false)}>取消</button>
-              <LoadingButton type="submit" className="primary" loading={mountSaving} loadingText="创建中…">
-                创建挂载
-              </LoadingButton>
-            </div>
-          </div>
         </form>
       </Modal>
 
@@ -613,10 +613,18 @@ export default function StrmPage() {
         width="min(620px, 100%)"
         dismissOnBackdrop={name.trim() === '' && !editingTask}
         onClose={() => setModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
+            <button type="submit" form="strm-task-form" className="primary" disabled={saving}>
+              {saving ? '保存中…' : editingTask ? '保存修改' : '创建任务'}
+            </button>
+          </>
+        }
       >
         {modalErr && <div className="alert err" style={{ marginBottom: 0 }}>{modalErr}</div>}
 
-        <form onSubmit={saveTask} className="config-fields" style={{ gap: 14 }}>
+        <form id="strm-task-form" onSubmit={saveTask} className="config-fields" style={{ gap: 14 }}>
           <div className="settings-fields-2col">
             <label>
               任务名称
@@ -701,12 +709,6 @@ export default function StrmPage() {
             />
           </label>
 
-          <div className="modal-footer">
-            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中…' : editingTask ? '保存修改' : '创建任务'}
-            </button>
-          </div>
         </form>
       </Modal>
 

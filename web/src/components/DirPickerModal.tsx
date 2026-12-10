@@ -88,6 +88,23 @@ export default function DirPickerModal({
       title={title}
       subtitle={isPlugin ? `插件：${pluginId}` : undefined}
       onClose={onClose}
+      footer={
+        <>
+          <button type="button" onClick={onClose}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="primary"
+            onClick={() => {
+              onSelect(currentPath)
+              onClose()
+            }}
+          >
+            选择此目录
+          </button>
+        </>
+      }
     >
       {!isPlugin && (
         <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
@@ -200,22 +217,6 @@ export default function DirPickerModal({
         <div className="inset-panel" style={{ fontSize: 13 }}>
           当前目录：<code>{currentPath}</code>
         </div>
-
-      <div className="modal-footer" style={{ paddingTop: 12 }}>
-        <button type="button" onClick={onClose}>
-          取消
-        </button>
-        <button
-          type="button"
-          className="primary"
-          onClick={() => {
-            onSelect(currentPath)
-            onClose()
-          }}
-        >
-          选择此目录
-        </button>
-      </div>
     </Modal>
   )
 }

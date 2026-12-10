@@ -346,7 +346,7 @@ export default function WatchOrganize() {
             <select
               value={taskStatusFilter}
               onChange={(e) => setTaskStatusFilter(e.target.value)}
-              style={{ width: 130, minHeight: 34, height: 34 }}
+              style={{ width: 130 }}
             >
               <option value="">全部状态</option>
               <option value="needs_confirm">待确认</option>
@@ -388,7 +388,11 @@ export default function WatchOrganize() {
                         <span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>
                           {organizeStatusLabel(t.status)}
                         </span>
-                        {t.reason ? <span className="muted" style={{ marginLeft: 6, fontSize: 12 }}>{t.reason}</span> : null}
+                        {t.reason ? (
+                          <div className="muted" style={{ fontSize: 12, marginTop: 4, maxWidth: 240, overflowWrap: 'anywhere' }}>
+                            {t.reason}
+                          </div>
+                        ) : null}
                       </td>
                       <td data-label="操作" className="col-actions">
                         <div className="table-actions">
@@ -424,10 +428,18 @@ export default function WatchOrganize() {
         width="min(600px, 100%)"
         dismissOnBackdrop={name.trim() === '' && sourcePath.trim() === '' && !editingDir}
         onClose={() => setModalOpen(false)}
+        footer={
+          <>
+            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
+            <LoadingButton type="submit" form="watch-dir-form" className="primary" loading={saving} loadingText="保存中…">
+              保存
+            </LoadingButton>
+          </>
+        }
       >
         {modalErr && <div className="alert err" style={{ marginBottom: 0 }}>{modalErr}</div>}
 
-        <form onSubmit={saveWatchDir} className="config-fields" style={{ gap: 14 }}>
+        <form id="watch-dir-form" onSubmit={saveWatchDir} className="config-fields" style={{ gap: 14 }}>
           <label>
             规则名称
             <input
@@ -507,12 +519,6 @@ export default function WatchOrganize() {
             />
           </label>
 
-          <div className="modal-footer">
-            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
-            <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中…">
-              保存
-            </LoadingButton>
-          </div>
         </form>
       </Modal>
 
@@ -521,6 +527,16 @@ export default function WatchOrganize() {
         title="确认媒体信息"
         width="min(540px, 100%)"
         onClose={() => setConfirmTask(null)}
+        footer={
+          confirmTask ? (
+            <>
+              <button type="button" onClick={() => setConfirmTask(null)}>取消</button>
+              <button type="submit" form="watch-confirm-form" className="primary" disabled={confirmSaving}>
+                {confirmSaving ? '确认中…' : '确认'}
+              </button>
+            </>
+          ) : undefined
+        }
       >
         {confirmTask && (
           <>
@@ -528,7 +544,7 @@ export default function WatchOrganize() {
               源文件：<code>{confirmTask.source_path}</code>
             </div>
 
-            <form onSubmit={submitConfirm} className="config-fields" style={{ gap: 14 }}>
+            <form id="watch-confirm-form" onSubmit={submitConfirm} className="config-fields" style={{ gap: 14 }}>
               <div>
                 <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
                   类型
@@ -557,12 +573,6 @@ export default function WatchOrganize() {
                 </label>
               </div>
 
-              <div className="modal-footer">
-                <button type="button" onClick={() => setConfirmTask(null)}>取消</button>
-                <button type="submit" className="primary" disabled={confirmSaving}>
-                  {confirmSaving ? '确认中…' : '确认'}
-                </button>
-              </div>
             </form>
           </>
         )}

@@ -84,6 +84,7 @@ export default function QuickSearchModal({
       initialFocusRef={inputRef}
       onClose={onClose}
     >
+      <div className="cinema-quick-search-body">
       <form
         onSubmit={(e) => {
           e.preventDefault()
@@ -156,6 +157,7 @@ export default function QuickSearchModal({
               {!it.missing && (
                 <button
                   type="button"
+                  className="cinema-quick-play"
                   aria-label={`播放 ${it.title}`}
                   onClick={() => {
                     onClose()
@@ -187,6 +189,7 @@ export default function QuickSearchModal({
           </button>
         </div>
       )}
+      </div>
     </Modal>
   )
 }

@@ -32,7 +32,9 @@ td code {
 /* 嵌套卡片内层用浅灰底区分 */
 .card .card,
 .glass .card,
-.card .glass {
+.card .glass,
+.card .summary-strip,
+.modal-body .card {
   background: var(--surface-muted);
   box-shadow: none;
   border-color: var(--glass-hairline);
@@ -971,7 +973,7 @@ table td .tag.tag-wrap {
   display: flex;
   align-items: stretch;
   gap: 8px;
-  margin-top: 6px;
+  margin-top: 4px;
 }
 
 .input-action-row input {
@@ -1093,6 +1095,10 @@ table td .tag.tag-wrap {
   margin-bottom: 12px;
 }
 
+.page-header h1 {
+  margin: 0;
+}
+
 .page-header.has-tabs {
   display: grid;
   grid-template-columns: 1fr auto;
@@ -1121,7 +1127,7 @@ table td .tag.tag-wrap {
   justify-self: end;
 }
 
-@media (min-width: 900px) {
+@media (min-width: 1120px) {
   .page-header.has-tabs {
     grid-template-columns: 1fr auto 1fr;
   }
@@ -1192,23 +1198,11 @@ table td .tag.tag-wrap {
   font-variant-numeric: tabular-nums;
 }
 
-/* 转码参数三栏分组网格 */
+/* 转码参数自适应分组网格 */
 .config-sections {
   display: grid;
-  grid-template-columns: 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 10px;
-}
-
-@media (min-width: 860px) {
-  .config-sections {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (min-width: 1280px) {
-  .config-sections {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
 }
 
 .config-group {
@@ -1260,7 +1254,7 @@ table td .tag.tag-wrap {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 7px 10px;
+  padding: 10px 12px;
   border-radius: var(--radius-md);
   border: 1px solid var(--glass-hairline);
   background: var(--surface);
@@ -1591,8 +1585,15 @@ table td .tag.tag-wrap {
   display: inline-flex;
   gap: 4px;
   padding: 3px;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: none;
   border-radius: var(--radius-md);
   background: rgba(120, 120, 128, 0.12);
+}
+
+.segmented-inline::-webkit-scrollbar {
+  display: none;
 }
 
 .segmented-inline button {
@@ -1857,6 +1858,15 @@ table td .tag.tag-wrap {
   height: 34px;
   padding: 0 10px;
   font-size: var(--text-xs);
+}
+
+@media (max-width: 639.98px) {
+  .pagination-edge-btn,
+  .pagination-num-btn:not(.active),
+  .pagination-ellipsis,
+  .pagination-jump {
+    display: none;
+  }
 }
 
 /* ============================================================
@@ -2445,7 +2455,7 @@ table td .tag.tag-wrap {
   gap: 12px;
 }
 
-@media (min-width: 1080px) {
+@media (min-width: 1360px) {
   .dashboard-main-grid {
     grid-template-columns: 1fr 1fr;
     align-items: start;
@@ -2453,7 +2463,7 @@ table td .tag.tag-wrap {
 }
 
 .toggle-card.compact {
-  padding: 10px 12px;
+  padding: 7px 10px;
 }
 
 @media (pointer: coarse) {
@@ -3065,6 +3075,18 @@ table td .tag.tag-wrap {
   text-decoration: none;
 }
 
+/* 移动端通用弹窗减边距，发现详情底部抽屉在其后覆盖生效 */
+@media (max-width: 767.98px) {
+  .modal-backdrop {
+    padding: 10px;
+  }
+
+  .modal-dialog {
+    padding: 16px;
+    gap: 12px;
+  }
+}
+
 /* 移动端底部抽屉式弹窗与触控适配 */
 @media (max-width: 767.98px) {
   .modal-backdrop:has(.discover-detail-body) {
@@ -3081,6 +3103,10 @@ table td .tag.tag-wrap {
 
   .discover-detail-poster {
     width: 96px;
+  }
+
+  .discover-detail-meta {
+    min-width: 0;
   }
 
   .discover-filter-row select {

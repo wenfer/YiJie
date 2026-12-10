@@ -10,6 +10,9 @@ interface ModalProps {
   dismissOnBackdrop?: boolean
   onClose: () => void
   initialFocusRef?: React.RefObject<HTMLElement | null>
+  bodyRef?: React.RefObject<HTMLDivElement | null>
+  footer?: React.ReactNode
+  footerClassName?: string
   children: React.ReactNode
 }
 
@@ -40,6 +43,9 @@ export default function Modal({
   dismissOnBackdrop = true,
   onClose,
   initialFocusRef,
+  bodyRef,
+  footer,
+  footerClassName,
   children
 }: ModalProps) {
   const titleId = useId()
@@ -161,7 +167,12 @@ export default function Modal({
             ×
           </button>
         </div>
-        <div className="modal-body">{children}</div>
+        <div ref={bodyRef} className="modal-body">{children}</div>
+        {footer && (
+          <div className={footerClassName ? `modal-footer ${footerClassName}` : 'modal-footer'}>
+            {footer}
+          </div>
+        )}
       </div>
     </div>,
     document.body

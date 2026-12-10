@@ -196,12 +196,13 @@ dialog.theater-dialog::backdrop {
 
 .theater-btn[aria-pressed='true'],
 .theater-btn[aria-expanded='true'] {
-  background: rgba(59, 130, 246, 0.85);
-  border-color: rgba(147, 197, 253, 0.65);
+  background: var(--c-accent, #e5a93c);
+  border-color: var(--c-accent, #e5a93c);
+  color: var(--c-cta-ink, #0f1115);
 }
 
 .theater-btn:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--c-accent, #e5a93c);
   outline-offset: 2px;
 }
 
@@ -283,7 +284,7 @@ input[type='range'].theater-volume-slider {
   --slider-track-radius: 999px;
   --slider-thumb-radius: 50%;
   --slider-track-color: transparent;
-  --slider-fill-color: #3b82f6;
+  --slider-fill-color: var(--c-accent, #e5a93c);
   --slider-thumb-color: #fff;
   --attr-min: 0;
   --attr-max: 100;
@@ -380,7 +381,7 @@ input[type='range'].theater-volume-slider:focus {
 
 input[type='range'].theater-scrubber:focus-visible,
 input[type='range'].theater-volume-slider:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--c-accent, #e5a93c);
   outline-offset: 2px;
 }
 
@@ -469,8 +470,9 @@ input[type='range'].theater-volume-slider:focus-visible {
 }
 
 .theater-skip-intro:hover {
-  background: #2563eb;
-  border-color: #60a5fa;
+  background: var(--c-accent, #e5a93c);
+  border-color: var(--c-accent, #e5a93c);
+  color: var(--c-cta-ink, #0f1115);
 }
 
 .theater-skip-intro:focus-visible,
@@ -478,7 +480,7 @@ input[type='range'].theater-volume-slider:focus-visible {
 .theater-menu-item:focus-visible,
 .theater-chip-btn:focus-visible,
 .theater-episode-row:focus-visible {
-  outline: 2px solid #60a5fa;
+  outline: 2px solid var(--c-accent, #e5a93c);
   outline-offset: 2px;
 }
 
@@ -604,9 +606,9 @@ input[type='range'].theater-volume-slider:focus-visible {
 }
 
 .theater-menu-item.active {
-  color: #60a5fa;
+  color: var(--c-accent, #e5a93c);
   font-weight: 700;
-  background: rgba(59, 130, 246, 0.14);
+  background: rgba(229, 169, 60, 0.14);
 }
 
 .theater-source-option {
@@ -633,8 +635,8 @@ input[type='range'].theater-volume-slider:focus-visible {
 }
 
 .theater-source-pill.is-cloud {
-  background: rgba(10, 132, 255, 0.24);
-  color: #60a5fa;
+  background: rgba(229, 169, 60, 0.22);
+  color: var(--c-accent, #e5a93c);
 }
 
 .theater-menu-section {
@@ -684,14 +686,16 @@ input[type='range'].theater-volume-slider:focus-visible {
 }
 
 .theater-chip-btn.active {
-  background: #2563eb;
-  border-color: #60a5fa;
+  background: var(--c-accent, #e5a93c);
+  border-color: var(--c-accent, #e5a93c);
+  color: var(--c-cta-ink, #0f1115);
+  font-weight: 600;
 }
 
 @media (pointer: coarse) {
   .theater-chip-btn,
   .theater-menu-item {
-    min-block-size: 40px;
+    min-block-size: 44px;
   }
 }
 
@@ -756,8 +760,8 @@ ul.theater-episode-list {
 }
 
 .theater-episode-row.active {
-  border-color: #3b82f6;
-  background: rgba(59, 130, 246, 0.18);
+  border-color: var(--c-accent, #e5a93c);
+  background: rgba(229, 169, 60, 0.16);
 }
 
 .theater-episode-head {
@@ -775,7 +779,7 @@ ul.theater-episode-list {
 
 .theater-episode-played {
   font-size: 11px;
-  color: #60a5fa;
+  color: var(--c-accent, #e5a93c);
 }
 
 .theater-ep-progress {
@@ -788,7 +792,7 @@ ul.theater-episode-list {
 .theater-ep-progress-fill {
   width: 100%;
   height: 100%;
-  background: #3b82f6;
+  background: var(--c-accent, #e5a93c);
   transform-origin: left;
   transform: scaleX(var(--ep-progress, 0));
 }

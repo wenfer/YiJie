@@ -412,43 +412,44 @@ export default function LiveTVWatchPage() {
       <div className={`livetv-watch-grid${drawerCollapsed ? ' is-drawer-collapsed' : ''}`}>
         {/* 主播放舞台 */}
         <section className="livetv-player-col" aria-label="直播播放器">
-          <div ref={stageRef} className="livetv-stage">
-            <video
-              ref={videoRef}
-              className="livetv-video"
-              playsInline
-              onClick={togglePlay}
-            />
+          <div ref={stageRef} className="livetv-stage-shell">
+            <div className="livetv-stage">
+              <video
+                ref={videoRef}
+                className="livetv-video"
+                playsInline
+                onClick={togglePlay}
+              />
 
-            {buffering && !streamErr && (
-              <div className="livetv-overlay" role="status" aria-label="正在缓冲直播流">
-                <span className="spinner" aria-hidden="true" />
-                <span>正在连接…</span>
-              </div>
-            )}
+              {buffering && !streamErr && (
+                <div className="livetv-overlay" role="status" aria-label="正在缓冲直播流">
+                  <span className="spinner" aria-hidden="true" />
+                  <span>正在连接…</span>
+                </div>
+              )}
 
-            {streamErr && (
-              <div className="livetv-overlay is-error" role="alert">
-                <div className="livetv-overlay-msg">{streamErr}</div>
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => setReloadNonce((n) => n + 1)}
-                >
-                  重新加载
-                </button>
-              </div>
-            )}
+              {streamErr && (
+                <div className="livetv-overlay is-error" role="alert">
+                  <div className="livetv-overlay-msg">{streamErr}</div>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => setReloadNonce((n) => n + 1)}
+                  >
+                    重新加载
+                  </button>
+                </div>
+              )}
 
-            {activeChannel && (
-              <div className="livetv-stage-badge" aria-hidden="true">
-                <span className="livetv-live-dot" />
-                <span>LIVE</span>
-              </div>
-            )}
-          </div>
+              {activeChannel && (
+                <div className="livetv-stage-badge" aria-hidden="true">
+                  <span className="livetv-live-dot" />
+                  <span>LIVE</span>
+                </div>
+              )}
+            </div>
 
-          <div className="livetv-controlbar">
+            <div className="livetv-controlbar">
             <div className="livetv-now-playing">
               <div className="livetv-now-title-row">
                 <span className="livetv-live-pill">
@@ -539,6 +540,7 @@ export default function LiveTVWatchPage() {
                   {isFullscreen ? <IconExitFullscreen size={18} /> : <IconFullscreen size={18} />}
                 </button>
               </div>
+            </div>
             </div>
           </div>
         </section>

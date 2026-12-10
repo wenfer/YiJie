@@ -1007,10 +1007,18 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             title={editingChannel ? '编辑通知渠道' : '新建通知渠道'}
             width="min(560px, 100%)"
             onClose={() => setChModalOpen(false)}
+            footer={
+              <>
+                <button type="button" onClick={() => setChModalOpen(false)}>取消</button>
+                <LoadingButton type="submit" form="settings-channel-form" className="primary" loading={chSaving} loadingText="保存中…">
+                  保存渠道
+                </LoadingButton>
+              </>
+            }
           >
             {chErr && <div className="alert err" style={{ marginBottom: 0 }}>{chErr}</div>}
 
-            <form onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
+            <form id="settings-channel-form" onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
               <div className="settings-fields-2col">
                 <label>
                   渠道名称
@@ -1084,14 +1092,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                 onChange={setChEnabled}
               />
 
-              <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-                <div className="row" style={{ gap: 8 }}>
-                  <button type="button" onClick={() => setChModalOpen(false)}>取消</button>
-                  <LoadingButton type="submit" className="primary" loading={chSaving} loadingText="保存中…">
-                    保存渠道
-                  </LoadingButton>
-                </div>
-              </div>
             </form>
           </Modal>
         </div>
@@ -1202,10 +1202,18 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             title={editingBot ? '编辑消息机器人' : '新建消息机器人'}
             width="min(560px, 100%)"
             onClose={() => setBotModalOpen(false)}
+            footer={
+              <>
+                <button type="button" onClick={() => setBotModalOpen(false)}>取消</button>
+                <LoadingButton type="submit" form="settings-bot-form" className="primary" loading={botSaving} loadingText="保存中…">
+                  保存机器人
+                </LoadingButton>
+              </>
+            }
           >
             {botErr && <div className="alert err" style={{ marginBottom: 0 }}>{botErr}</div>}
 
-            <form onSubmit={saveBot} className="config-fields" style={{ gap: 14 }}>
+            <form id="settings-bot-form" onSubmit={saveBot} className="config-fields" style={{ gap: 14 }}>
               <div className="settings-fields-2col">
                 <label>
                   机器人名称
@@ -1408,8 +1416,8 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
               )}
 
               {botTransport === 'webhook' && (
-                <div className="alert row" style={{ fontSize: 12, justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
-                  <div style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                <div className="alert row" style={{ fontSize: 12, justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 0 }}>
+                  <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
                     回调地址：
                     <code>
                       {editingBot?.webhook_path
@@ -1473,14 +1481,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                 onChange={setBotEnabled}
               />
 
-              <div className="modal-footer" style={{ justifyContent: 'flex-end' }}>
-                <div className="row" style={{ gap: 8 }}>
-                  <button type="button" onClick={() => setBotModalOpen(false)}>取消</button>
-                  <LoadingButton type="submit" className="primary" loading={botSaving} loadingText="保存中…">
-                    保存机器人
-                  </LoadingButton>
-                </div>
-              </div>
             </form>
           </Modal>
         </div>
@@ -1576,14 +1576,16 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                         </td>
                         <td data-label="绑定时间" className="col-nowrap">{formatShortDateTime(bd.created_at)}</td>
                         <td data-label="操作" className="col-actions">
-                          <button
-                            type="button"
-                            className="danger"
-                            disabled={botBusyKey === `unbind:${bd.id}`}
-                            onClick={() => handleDeleteBinding(bd)}
-                          >
-                            解绑
-                          </button>
+                          <div className="table-actions">
+                            <button
+                              type="button"
+                              className="danger"
+                              disabled={botBusyKey === `unbind:${bd.id}`}
+                              onClick={() => handleDeleteBinding(bd)}
+                            >
+                              解绑
+                            </button>
+                          </div>
                         </td>
                       </tr>
                     ))}
@@ -1656,7 +1658,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
           <div className="config-fields" style={{ marginTop: 14, gap: 16 }}>
             <section className="config-group">
-              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                 <h3 className="config-group-title">仅配置迁移（JSON）</h3>
                 <button type="button" onClick={exportConfigBundle}>导出配置包 (JSON)</button>
               </div>
@@ -1716,7 +1718,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             </section>
 
             <section className="config-group">
-              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
                 <div>
                   <h3 className="config-group-title">数据库备份</h3>
                   <p className="config-group-desc">目录：<code>{settings.backups_dir}</code></p>
@@ -1792,11 +1794,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
           )}
         </div>
 
-        <div className="card">
+        <div className="card" style={{ display: 'flex', flexDirection: 'column' }}>
           <div className="card-header">
             <h2>运行日志</h2>
           </div>
-          <div className="log-box" style={{ flex: 1 }}>{logs.length ? logs.join('\n') : '暂无日志'}</div>
+          <div className="log-box" style={{ flex: 1, minHeight: 280, maxHeight: 'none' }}>{logs.length ? logs.join('\n') : '暂无日志'}</div>
         </div>
       </div>
       )}

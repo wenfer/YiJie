@@ -30,7 +30,7 @@ interface FavoritesProps {
   onStateChange?: (state: FavoritesBrowseState) => void
 }
 
-const PAGE_SIZE = 20
+const PAGE_SIZE = 24
 
 const MEDIA_TABS: ReadonlyArray<{ value: DiscoverMediaTab; label: string }> = [
   { value: 'all', label: '全部' },

@@ -68,7 +68,7 @@ export default function Pagination({
         <div className="pagination-pages">
           <button
             type="button"
-            className="pagination-page-btn"
+            className="pagination-page-btn pagination-edge-btn"
             disabled={safePage <= 1}
             onClick={() => go(1)}
           >
@@ -89,7 +89,7 @@ export default function Pagination({
               <button
                 key={token}
                 type="button"
-                className={`pagination-page-btn${token === safePage ? ' active' : ''}`}
+                className={`pagination-page-btn pagination-num-btn${token === safePage ? ' active' : ''}`}
                 aria-current={token === safePage ? 'page' : undefined}
                 onClick={() => go(token)}
               >
@@ -107,7 +107,7 @@ export default function Pagination({
           </button>
           <button
             type="button"
-            className="pagination-page-btn"
+            className="pagination-page-btn pagination-edge-btn"
             disabled={safePage >= safeTotalPages}
             onClick={() => go(safeTotalPages)}
           >

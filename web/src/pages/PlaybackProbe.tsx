@@ -481,30 +481,25 @@ export default function PlaybackProbe() {
             <SkeletonCard />
           ) : (
             <div className="card">
-              <div className="card-header">
+              <div
+                className="card-header"
+                style={{ marginBottom: enableTranscoding && hwEnabled ? undefined : 0 }}
+              >
                 <h2>转码与硬件加速</h2>
-              </div>
-
-              <div className="config-fields" style={{ gap: 14 }}>
-                <label className="toggle-card">
-                  <div>
-                    <div className="toggle-card-title">按需转码</div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    className="switch-input"
-                    checked={enableTranscoding}
-                    disabled={transcodeSaving}
-                    onChange={(e) => handleToggleTranscoding(e.target.checked)}
-                  />
-                </label>
-
-                {enableTranscoding && (
-                  <>
-                    <label className="toggle-card">
-                      <div>
-                        <div className="toggle-card-title">硬件转码</div>
-                      </div>
+                <div className="row" style={{ gap: 18 }}>
+                  <label className="row" style={{ gap: 8, cursor: 'pointer', margin: 0 }}>
+                    <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>按需转码</span>
+                    <input
+                      type="checkbox"
+                      className="switch-input"
+                      checked={enableTranscoding}
+                      disabled={transcodeSaving}
+                      onChange={(e) => handleToggleTranscoding(e.target.checked)}
+                    />
+                  </label>
+                  {enableTranscoding && (
+                    <label className="row" style={{ gap: 8, cursor: 'pointer', margin: 0 }}>
+                      <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>硬件加速</span>
                       <input
                         type="checkbox"
                         className="switch-input"
@@ -513,129 +508,132 @@ export default function PlaybackProbe() {
                         onChange={(e) => handleToggleHWDecode(e.target.checked)}
                       />
                     </label>
-
-                    {hwEnabled && (
-                      <div className="config-fields" style={{ gap: 14 }}>
-                        {candidates.length === 0 ? (
-                          <div className="empty-state">
-                            <div>未检测到可用硬件解码设备</div>
-                          </div>
-                        ) : (
-                          <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
-                            <label
-                              className="row"
-                              style={{
-                                gap: 10,
-                                margin: 0,
-                                alignItems: 'center',
-                                flexWrap: 'nowrap',
-                                fontSize: 'var(--text-base)',
-                                fontWeight: 600,
-                                color: 'var(--text)'
-                              }}
-                            >
-                              <span style={{ whiteSpace: 'nowrap' }}>解码设备</span>
-                              <select
-                                aria-label="解码设备"
-                                value={selectedCandidateId}
-                                disabled={hwProbing}
-                                onChange={(e) => handleSelectCandidate(e.target.value)}
-                                style={{
-                                  width: 'min(380px, 100%)',
-                                  minWidth: 240,
-                                  maxWidth: 380,
-                                  minHeight: 36,
-                                  fontSize: 'var(--text-base)'
-                                }}
-                              >
-                                {candidates.map((c) => (
-                                  <option key={c.id} value={c.id}>
-                                    {c.label}
-                                  </option>
-                                ))}
-                              </select>
-                            </label>
-                            <div className="row" style={{ gap: 8 }}>
-                              <LoadingButton
-                                type="button"
-                                loading={hwProbing}
-                                loadingText="检测中…"
-                                disabled={!selectedCandidate}
-                                onClick={() => selectedCandidate && probeCandidate(selectedCandidate)}
-                              >
-                                重新检测
-                              </LoadingButton>
-                              <LoadingButton
-                                type="button"
-                                className="primary"
-                                loading={hwSaving}
-                                loadingText="保存中…"
-                                disabled={!selectedCandidate || hwProbing}
-                                onClick={handleSaveHWDecode}
-                              >
-                                保存
-                              </LoadingButton>
-                            </div>
-                          </div>
-                        )}
-
-                        {hwProbing && !hwProfile && (
-                          <div className="muted" style={{ fontSize: 'var(--text-sm)' }}>正在检测编解码能力…</div>
-                        )}
-
-                        {hwProfile && (
-                          <>
-                            {Array.isArray(hwProfile.codec_capabilities) && hwProfile.codec_capabilities.length > 0 && (
-                              <div className="table-scroll">
-                                <table>
-                                  <thead>
-                                    <tr>
-                                      <th className="col-nowrap">格式</th>
-                                      <th className="col-nowrap">解码</th>
-                                      <th className="col-nowrap">编码</th>
-                                    </tr>
-                                  </thead>
-                                  <tbody>
-                                    {hwProfile.codec_capabilities.map((row) => (
-                                      <tr key={row.codec}>
-                                        <td data-label="格式" className="col-nowrap">
-                                          <strong>{row.codec}</strong>
-                                        </td>
-                                        <td data-label="解码" className="col-nowrap">
-                                          <span className={`tag ${row.decode ? 'ok' : ''}`}>
-                                            {row.decode ? '支持' : '不支持'}
-                                          </span>
-                                        </td>
-                                        <td data-label="编码" className="col-nowrap">
-                                          <span className={`tag ${row.encode ? 'ok' : ''}`}>
-                                            {row.encode ? '支持' : '不支持'}
-                                          </span>
-                                        </td>
-                                      </tr>
-                                    ))}
-                                  </tbody>
-                                </table>
-                              </div>
-                            )}
-
-                            {!hwProfile.usable_v02 && hwProfile.reason && (
-                              <div className="inset-panel">
-                                <div>{hwProfile.reason}</div>
-                                {hwProfile.test_output_excerpt && (
-                                  <details style={{ marginTop: 6 }}>
-                                    <summary className="muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)' }}>查看诊断日志</summary>
-                                    <pre className="log-box" style={{ marginTop: 6, maxHeight: 140, padding: '8px 10px' }}>{hwProfile.test_output_excerpt}</pre>
-                                  </details>
-                                )}
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
-                  </>
-                )}
+                  )}
+                </div>
               </div>
+
+              {enableTranscoding && hwEnabled && (
+                <div className="config-fields" style={{ gap: 14 }}>
+                  {candidates.length === 0 ? (
+                    <div className="empty-state">
+                      <div>未找到支持的硬件</div>
+                    </div>
+                  ) : (
+                    <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
+                      <label
+                        className="row"
+                        style={{
+                          gap: 10,
+                          margin: 0,
+                          alignItems: 'center',
+                          flexWrap: 'wrap',
+                          flex: '1 1 260px',
+                          minWidth: 0,
+                          fontSize: 'var(--text-base)',
+                          fontWeight: 600,
+                          color: 'var(--text)'
+                        }}
+                      >
+                        <span style={{ whiteSpace: 'nowrap' }}>解码设备</span>
+                        <select
+                          aria-label="解码设备"
+                          value={selectedCandidateId}
+                          disabled={hwProbing}
+                          onChange={(e) => handleSelectCandidate(e.target.value)}
+                          style={{
+                            flex: '1 1 220px',
+                            minWidth: 0,
+                            width: '100%',
+                            maxWidth: 380,
+                            minHeight: 36,
+                            fontSize: 'var(--text-base)'
+                          }}
+                        >
+                          {candidates.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="row" style={{ gap: 8 }}>
+                        <LoadingButton
+                          type="button"
+                          loading={hwProbing}
+                          loadingText="检测中…"
+                          disabled={!selectedCandidate}
+                          onClick={() => selectedCandidate && probeCandidate(selectedCandidate)}
+                        >
+                          重新检测
+                        </LoadingButton>
+                        <LoadingButton
+                          type="button"
+                          className="primary"
+                          loading={hwSaving}
+                          loadingText="保存中…"
+                          disabled={!selectedCandidate || hwProbing}
+                          onClick={handleSaveHWDecode}
+                        >
+                          保存
+                        </LoadingButton>
+                      </div>
+                    </div>
+                  )}
+
+                  {hwProbing && !hwProfile && (
+                    <div className="muted" style={{ fontSize: 'var(--text-sm)' }}>正在检测编解码能力…</div>
+                  )}
+
+                  {hwProfile && (
+                    <>
+                      {Array.isArray(hwProfile.codec_capabilities) && hwProfile.codec_capabilities.length > 0 && (
+                        <div className="table-scroll">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th className="col-nowrap">格式</th>
+                                <th className="col-nowrap">解码</th>
+                                <th className="col-nowrap">编码</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {hwProfile.codec_capabilities.map((row) => (
+                                <tr key={row.codec}>
+                                  <td data-label="格式" className="col-nowrap">
+                                    <strong>{row.codec}</strong>
+                                  </td>
+                                  <td data-label="解码" className="col-nowrap">
+                                    <span className={`tag ${row.decode ? 'ok' : ''}`}>
+                                      {row.decode ? '支持' : '不支持'}
+                                    </span>
+                                  </td>
+                                  <td data-label="编码" className="col-nowrap">
+                                    <span className={`tag ${row.encode ? 'ok' : ''}`}>
+                                      {row.encode ? '支持' : '不支持'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {!hwProfile.usable_v02 && hwProfile.reason && (
+                        <div className="inset-panel">
+                          <div>{hwProfile.reason}</div>
+                          {hwProfile.test_output_excerpt && (
+                            <details style={{ marginTop: 6 }}>
+                              <summary className="muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)' }}>查看诊断日志</summary>
+                              <pre className="log-box" style={{ marginTop: 6, maxHeight: 140, padding: '8px 10px' }}>{hwProfile.test_output_excerpt}</pre>
+                            </details>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -847,48 +845,51 @@ export default function PlaybackProbe() {
                   <thead>
                     <tr>
                       <th className="col-nowrap">时间</th>
-                      <th className="col-nowrap">客户端</th>
-                      <th className="col-nowrap">播放方式</th>
-                      <th className="col-text">设备</th>
-                      <th className="col-nowrap">编码</th>
-                      <th className="col-nowrap">上游状态</th>
-                      <th className="col-nowrap">耗时</th>
+                      <th className="col-text">客户端 / 设备</th>
+                      <th className="col-nowrap">方式 / 编码</th>
+                      <th className="col-nowrap">状态 / 耗时</th>
                       <th className="col-text">回退原因</th>
-                      <th className="col-text">影片</th>
+                      <th className="col-nowrap">影片</th>
                     </tr>
                   </thead>
                   <tbody>
                     {traces.map((tr) => (
                       <tr key={tr.id}>
                         <td data-label="时间" className="col-nowrap">{formatShortDateTime(tr.created_at)}</td>
-                        <td data-label="客户端" className="col-nowrap">{tr.client_name || '-'}</td>
-                        <td data-label="播放方式" className="col-nowrap">
-                          <span className={deliveryDecisionTagClass(tr.decision)}>
-                            {deliveryDecisionLabel(tr.decision)}
-                          </span>
-                        </td>
-                        <td data-label="设备" className="col-text">
-                          {tr.device || '-'}
-                        </td>
-                        <td data-label="编码" className="col-nowrap">
-                          {tr.codec ? <code>{tr.codec}</code> : '-'}
-                        </td>
-                        <td data-label="上游状态" className="col-nowrap">
-                          {tr.upstream_status > 0 ? (
-                            <span className={upstreamStatusClass(tr.upstream_status)}>
-                              {tr.upstream_status}
-                            </span>
-                          ) : (
-                            '-'
+                        <td data-label="客户端 / 设备" className="col-text">
+                          <div>{tr.client_name || '-'}</div>
+                          {tr.device && (
+                            <div className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                              {tr.device}
+                            </div>
                           )}
                         </td>
-                        <td data-label="耗时" className="col-nowrap">
-                          {tr.latency_ms} ms
+                        <td data-label="方式 / 编码" className="col-nowrap">
+                          <div className="tag-group">
+                            <span className={deliveryDecisionTagClass(tr.decision)}>
+                              {deliveryDecisionLabel(tr.decision)}
+                            </span>
+                            {tr.codec && <code>{tr.codec}</code>}
+                          </div>
                         </td>
-                        <td data-label="回退原因" className="col-text">
+                        <td data-label="状态 / 耗时" className="col-nowrap">
+                          <div className="tag-group">
+                            {tr.upstream_status > 0 && (
+                              <span className={upstreamStatusClass(tr.upstream_status)}>
+                                {tr.upstream_status}
+                              </span>
+                            )}
+                            <span className="muted">{tr.latency_ms} ms</span>
+                          </div>
+                        </td>
+                        <td
+                          data-label="回退原因"
+                          className="col-text"
+                          style={{ maxWidth: 220, overflowWrap: 'anywhere' }}
+                        >
                           {tr.fallback_reason || '-'}
                         </td>
-                        <td data-label="影片" className="col-text">
+                        <td data-label="影片" className="col-nowrap">
                           <div style={{ fontSize: 'var(--text-xs)' }}>
                             {tr.work_id ? <code>{tr.work_id.slice(0, 12)}</code> : '-'}
                             {tr.source_id ? (

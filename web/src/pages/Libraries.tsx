@@ -10,7 +10,7 @@ import {
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { mediaTypeLabel } from '../lib/labels'
-import { hasUserPerm, navigateWithTransition, type AdminUserInfo, type NavKey } from '../layout/nav'
+import { navigateWithTransition, type AdminUserInfo, type NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
 import Pagination from '../components/Pagination'
 import CinemaRail from '../components/cinema/CinemaRail'
@@ -62,7 +62,6 @@ function formatResumeSubtitle(it: CinemaSpotlightItem): string {
 }
 
 export default function Libraries({
-  currentUser,
   onSelectItem,
   onPlayItem,
   onNavigate,
@@ -70,8 +69,6 @@ export default function Libraries({
   onBrowseStateChange,
   resetNonce
 }: Props) {
-  const canManageLibraries = hasUserPerm(currentUser, 'admin.libraries')
-
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
   const [resumeItems, setResumeItems] = useState<CinemaSpotlightItem[]>([])
@@ -86,7 +83,6 @@ export default function Libraries({
 
   const [search, setSearch] = useState(initialBrowseState?.search || '')
   const [searchApplied, setSearchApplied] = useState(initialBrowseState?.searchApplied || '')
-  const [onlyMissing, setOnlyMissing] = useState(Boolean(initialBrowseState?.onlyMissing))
   const [libFilter, setLibFilter] = useState(initialBrowseState?.libFilter || '')
 
   const itemsAbortRef = useRef<AbortController | null>(null)
@@ -132,7 +128,7 @@ export default function Libraries({
       nextPage = page,
       nextSize = pageSize,
       nextLib = libFilter,
-      nextMissing = onlyMissing,
+      _nextMissing = false,
       nextSearch = searchApplied,
       silent = false
     ) => {
@@ -144,7 +140,7 @@ export default function Libraries({
         const safePage = Math.max(1, nextPage)
         const off = (safePage - 1) * nextSize
         const itRes = await api(
-          `/api/v1/items?paged=1&limit=${nextSize}&offset=${off}&library_id=${encodeURIComponent(nextLib)}&missing=${nextMissing ? '1' : ''}&q=${encodeURIComponent(nextSearch)}`,
+          `/api/v1/items?paged=1&limit=${nextSize}&offset=${off}&library_id=${encodeURIComponent(nextLib)}&q=${encodeURIComponent(nextSearch)}`,
           { signal: controller.signal }
         )
         if (controller.signal.aborted) return
@@ -162,7 +158,7 @@ export default function Libraries({
         if (!silent && itemsAbortRef.current === controller) setItemsLoading(false)
       }
     },
-    [libFilter, onlyMissing, page, pageSize, searchApplied, toast]
+    [libFilter, page, pageSize, searchApplied, toast]
   )
 
   useEffect(() => {
@@ -174,7 +170,6 @@ export default function Libraries({
     setLibFilter('')
     setSearch('')
     setSearchApplied('')
-    setOnlyMissing(false)
     setPage(1)
     loadItems(1, pageSize, '', false, '')
   }, [resetNonce])
@@ -187,21 +182,21 @@ export default function Libraries({
       pageSize,
       search,
       searchApplied,
-      onlyMissing,
+      onlyMissing: false,
       itemsDisplayMode: 'poster'
     })
-  }, [libFilter, page, pageSize, search, searchApplied, onlyMissing, onBrowseStateChange])
+  }, [libFilter, page, pageSize, search, searchApplied, onBrowseStateChange])
 
   useEffect(() => {
     loadLibraries()
     loadAuxMeta()
-    loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
+    loadItems(page, pageSize, libFilter, false, searchApplied)
   }, [])
 
   const selectLibraryFilter = (libraryId: string, scrollToWall = false) => {
     setLibFilter(libraryId)
     setPage(1)
-    loadItems(1, pageSize, libraryId, onlyMissing, searchApplied)
+    loadItems(1, pageSize, libraryId, false, searchApplied)
     if (scrollToWall && wallRef.current) {
       wallRef.current.scrollIntoView({
         behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
@@ -232,11 +227,11 @@ export default function Libraries({
   const goToPage = (targetPage: number) => {
     const clamped = Math.min(Math.max(1, targetPage), totalPages)
     setPage(clamped)
-    loadItems(clamped, pageSize, libFilter, onlyMissing, searchApplied)
+    loadItems(clamped, pageSize, libFilter, false, searchApplied)
   }
 
   const isCompletelyEmpty =
-    !libsLoading && !itemsLoading && totalItems === 0 && !searchApplied && !libFilter && !onlyMissing
+    !libsLoading && !itemsLoading && totalItems === 0 && !searchApplied && !libFilter
 
   return (
     <div className="cinema-home-page">
@@ -409,7 +404,7 @@ export default function Libraries({
                   const nextQ = search.trim()
                   setSearchApplied(nextQ)
                   setPage(1)
-                  loadItems(1, pageSize, libFilter, onlyMissing, nextQ)
+                  loadItems(1, pageSize, libFilter, false, nextQ)
                 }}
               >
                 <input
@@ -428,26 +423,11 @@ export default function Libraries({
                       setSearch('')
                       setSearchApplied('')
                       setPage(1)
-                      loadItems(1, pageSize, libFilter, onlyMissing, '')
+                      loadItems(1, pageSize, libFilter, false, '')
                     }}
                   >
                     重置
                   </button>
-                )}
-                {canManageLibraries && (
-                  <label className="row" style={{ gap: 6, fontSize: 'var(--c-text-meta)' }}>
-                    <input
-                      type="checkbox"
-                      checked={onlyMissing}
-                      onChange={(e) => {
-                        const nextMissing = e.target.checked
-                        setOnlyMissing(nextMissing)
-                        setPage(1)
-                        loadItems(1, pageSize, libFilter, nextMissing, searchApplied)
-                      }}
-                    />
-                    仅看缺失
-                  </label>
                 )}
                 <select
                   aria-label="每页显示数量"
@@ -456,9 +436,9 @@ export default function Libraries({
                     const nextSize = parseInt(e.target.value, 10) || 24
                     setPageSize(nextSize)
                     setPage(1)
-                    loadItems(1, nextSize, libFilter, onlyMissing, searchApplied)
+                    loadItems(1, nextSize, libFilter, false, searchApplied)
                   }}
-                  style={{ width: 92 }}
+                  style={{ minWidth: 108, minHeight: 36, height: 36 }}
                 >
                   {PAGE_SIZE_OPTIONS.map((sz) => (
                     <option key={sz} value={sz}>
@@ -477,7 +457,7 @@ export default function Libraries({
             ) : items.length === 0 ? (
               <div className="cinema-empty-theater" style={{ margin: '24px auto' }}>
                 <div className="cinema-empty-title">没有匹配的影片</div>
-                {(libFilter || searchApplied || onlyMissing) && (
+                {(libFilter || searchApplied) && (
                   <button
                     type="button"
                     className="cinema-pill"
@@ -485,7 +465,6 @@ export default function Libraries({
                       setLibFilter('')
                       setSearch('')
                       setSearchApplied('')
-                      setOnlyMissing(false)
                       setPage(1)
                       loadItems(1, pageSize, '', false, '')
                     }}
