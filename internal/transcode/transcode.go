@@ -45,6 +45,7 @@ type SessionRequest struct {
 	SourceWidth         int
 	SourceHeight        int
 	SourceBitrate       int64
+	SourceVideoCodec    string
 	MaxWidth            int
 	MaxHeight           int
 	TargetWidth         int    // resolved output width (0 = keep source)
@@ -76,6 +77,9 @@ type SessionInfo struct {
 	Format           string `json:"format"`
 	RequestedBackend string `json:"requested_backend"`
 	ActualBackend    string `json:"actual_backend"`
+	DevicePath       string `json:"device_path,omitempty"`
+	SourceVideoCodec string `json:"source_video_codec,omitempty"`
+	TargetVideoCodec string `json:"target_video_codec,omitempty"`
 	FallbackReason   string `json:"fallback_reason,omitempty"`
 	Bitrate          int64  `json:"bitrate"`
 	VideoBitrate     int64  `json:"video_bitrate,omitempty"`
@@ -332,7 +336,17 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 	}
 
 	needsCPUFilter := (req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0)) || isDolbyVisionRange(req.DynamicRange)
-	stages := buildBackendLadder(requested, c.TranscodeDevice, needsCPUFilter, c.EnableExperimentalHWBackends)
+	allowVAAPIDecode := !needsCPUFilter && canUseVAAPIDecodeStage(req.SourceVideoCodec, req.DynamicRange)
+	var stages []string
+	if requested == "omx" {
+		if c.EnableExperimentalHWBackends && canUseOMXDecodeStage(req.SourceVideoCodec, req.DynamicRange) {
+			stages = []string{"omx_decode", "software"}
+		} else {
+			stages = []string{"software"}
+		}
+	} else {
+		stages = buildBackendLadderForRequest(requested, c.TranscodeDevice, needsCPUFilter, c.EnableExperimentalHWBackends, allowVAAPIDecode)
+	}
 	if len(stages) == 0 {
 		stages = []string{"software"}
 	}
@@ -432,6 +446,9 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		audioIdx = *req.AudioStreamIndex
 	}
 
+	targetCodec := resolveTargetVideoCodec(req, c, stage)
+	devicePath := resolveEffectiveStageDevice(c, stage)
+
 	as := &activeSession{
 		audioStreamIndex:    audioIdx,
 		subtitleFile:        req.SubtitleFile,
@@ -447,6 +464,9 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 			Format:           req.Format,
 			RequestedBackend: requested,
 			ActualBackend:    stage,
+			DevicePath:       devicePath,
+			SourceVideoCodec: req.SourceVideoCodec,
+			TargetVideoCodec: targetCodec,
 			FallbackReason:   fallbackReason,
 			Bitrate:          req.MaxBitrate,
 			VideoBitrate:     req.VideoBitrate,
@@ -899,15 +919,77 @@ func hasRockchipDevice() bool {
 	return false
 }
 
+func omxDecoderForCodec(sourceCodec string) string {
+	switch strings.ToLower(strings.TrimSpace(sourceCodec)) {
+	case "h264", "avc", "avc1":
+		return "h264_omx_dec"
+	case "hevc", "h265", "hev1", "hvc1":
+		return "hevc_omx_dec"
+	case "mpeg2video", "mpeg2":
+		return "mpeg2_omx_dec"
+	case "mpeg4":
+		return "mpeg4_omx_dec"
+	case "mpeg1video", "mpeg1":
+		return "mpeg1_omx_dec"
+	default:
+		return ""
+	}
+}
+
+func nativeSoftwareDecoderForCodec(sourceCodec string) string {
+	switch strings.ToLower(strings.TrimSpace(sourceCodec)) {
+	case "h264", "avc", "avc1":
+		return "h264"
+	case "hevc", "h265", "hev1", "hvc1":
+		return "hevc"
+	case "mpeg2video", "mpeg2":
+		return "mpeg2video"
+	case "mpeg4":
+		return "mpeg4"
+	default:
+		return ""
+	}
+}
+
+func canUseOMXDecodeStage(sourceCodec, dynRange string) bool {
+	if normalizeDynamicRange(dynRange) != "" {
+		return false
+	}
+	return omxDecoderForCodec(sourceCodec) != ""
+}
+
+func canUseVAAPIDecodeStage(sourceCodec, dynRange string) bool {
+	if normalizeDynamicRange(dynRange) != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(sourceCodec)) {
+	case "", "h264", "avc", "avc1", "mpeg2video", "mpeg2", "vc1", "wmv3", "mpeg4", "hevc", "h265", "vp8", "vp9", "av1":
+		return true
+	default:
+		return false
+	}
+}
+
+func vaapiStages(hasSubtitleBurnIn, allowVAAPIDecode bool) []string {
+	if hasSubtitleBurnIn {
+		return []string{"vaapi_upload", "software"}
+	}
+	if allowVAAPIDecode {
+		return []string{"vaapi", "vaapi_upload", "vaapi_decode", "software"}
+	}
+	return []string{"vaapi", "vaapi_upload", "software"}
+}
+
 func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowExperimental bool) []string {
+	return buildBackendLadderForRequest(requested, devicePath, hasSubtitleBurnIn, allowExperimental, !hasSubtitleBurnIn)
+}
+
+func buildBackendLadderForRequest(requested, devicePath string, hasSubtitleBurnIn, allowExperimental, allowVAAPIDecode bool) []string {
 	switch requested {
 	case "software", "sw", "libx264":
 		return []string{"software"}
 	case "vaapi":
-		if hasSubtitleBurnIn {
-			return []string{"vaapi_upload", "software"}
-		}
-		return []string{"vaapi", "vaapi_upload", "software"}
+		return vaapiStages(hasSubtitleBurnIn, allowVAAPIDecode)
 	case "qsv":
 		if !allowExperimental {
 			return []string{"software"}
@@ -931,6 +1013,11 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowEx
 			return []string{"software"}
 		}
 		return []string{"v4l2", "software"}
+	case "omx":
+		if !allowExperimental || !allowVAAPIDecode {
+			return []string{"software"}
+		}
+		return []string{"omx_decode", "software"}
 	default: // "auto"
 		if allowExperimental {
 			if _, err := os.Stat("/dev/nvidia0"); err == nil {
@@ -945,16 +1032,10 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowEx
 		}
 		if devicePath != "" {
 			if _, err := os.Stat(devicePath); err == nil {
-				if hasSubtitleBurnIn {
-					return []string{"vaapi_upload", "software"}
-				}
-				return []string{"vaapi", "vaapi_upload", "software"}
+				return vaapiStages(hasSubtitleBurnIn, allowVAAPIDecode)
 			}
 		} else if _, err := os.Stat("/dev/dri/renderD128"); err == nil {
-			if hasSubtitleBurnIn {
-				return []string{"vaapi_upload", "software"}
-			}
-			return []string{"vaapi", "vaapi_upload", "software"}
+			return vaapiStages(hasSubtitleBurnIn, allowVAAPIDecode)
 		}
 		return []string{"software"}
 	}
@@ -962,6 +1043,29 @@ func buildBackendLadder(requested, devicePath string, hasSubtitleBurnIn, allowEx
 
 // BuildFFmpegArgs constructs the full ffmpeg CLI invocation for the given backend stage, container format, seek offset, and subtitle burn-in.
 func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config, stage string) []string {
+	return buildFFmpegArgsWithSysfs(ffPath, outDir, req, c, stage, "/sys/class/drm")
+}
+
+func isAMDVAAPIDevice(device string) bool {
+	return isAMDVAAPIDeviceFrom("/sys/class/drm", device)
+}
+
+func isAMDVAAPIDeviceFrom(sysfsDRMRoot, device string) bool {
+	if sysfsDRMRoot == "" {
+		return false
+	}
+	base := filepath.Base(strings.TrimSpace(device))
+	if !strings.HasPrefix(base, "renderD") {
+		return false
+	}
+	b, err := os.ReadFile(filepath.Join(sysfsDRMRoot, base, "device", "vendor"))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(string(b)), "0x1002")
+}
+
+func buildFFmpegArgsWithSysfs(ffPath, outDir string, req SessionRequest, c config.Config, stage, sysfsDRMRoot string) []string {
 	args := []string{ffPath, "-y", "-hide_banner", "-loglevel", "error"}
 
 	device := strings.TrimSpace(c.TranscodeDevice)
@@ -969,16 +1073,28 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 		device = "/dev/dri/renderD128"
 	}
 	dynRange := normalizeDynamicRange(req.DynamicRange)
+	amdVAAPIHDR10 := stage == "vaapi" && dynRange == "HDR10" && isAMDVAAPIDeviceFrom(sysfsDRMRoot, device)
 
 	switch stage {
-	case "vaapi":
+	case "vaapi", "vaapi_decode":
 		args = append(args, "-init_hw_device", "vaapi=va:"+device, "-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi", "-hwaccel_device", "va")
+		if amdVAAPIHDR10 {
+			args = append(args, "-filter_hw_device", "va")
+		}
 	case "vaapi_upload":
-		args = append(args, "-init_hw_device", "vaapi=va:"+device)
+		args = append(args, "-init_hw_device", "vaapi=va:"+device, "-filter_hw_device", "va")
 	case "qsv":
-		args = append(args, "-init_hw_device", "qsv=hw", "-hwaccel", "qsv")
+		rawDev := strings.TrimSpace(c.TranscodeDevice)
+		if strings.HasPrefix(rawDev, "/dev/dri/renderD") && config.ValidateTranscodeDevice(rawDev) == nil {
+			args = append(args, "-init_hw_device", "vaapi=va:"+rawDev, "-init_hw_device", "qsv=hw@va", "-hwaccel", "qsv")
+		} else {
+			args = append(args, "-init_hw_device", "qsv=hw", "-hwaccel", "qsv")
+		}
 	case "nvenc":
 		args = append(args, "-hwaccel", "cuda")
+		if idx := nvidiaDeviceIndex(c.TranscodeDevice); idx != "" {
+			args = append(args, "-hwaccel_device", idx)
+		}
 	case "rkmpp":
 		if dynRange == "" {
 			args = append(args, "-init_hw_device", "rkmpp=rk", "-hwaccel", "rkmpp", "-hwaccel_output_format", "drm_prime", "-afbc", "rga")
@@ -992,6 +1108,16 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	if req.StartTicks > 0 {
 		sec := float64(req.StartTicks) / 10_000_000.0
 		args = append(args, "-ss", fmt.Sprintf("%.3f", sec))
+	}
+
+	if stage == "omx_decode" {
+		if dec := omxDecoderForCodec(req.SourceVideoCodec); dec != "" {
+			args = append(args, "-c:v", dec)
+		}
+	} else if stage == "software" {
+		if dec := nativeSoftwareDecoderForCodec(req.SourceVideoCodec); dec != "" {
+			args = append(args, "-c:v", dec)
+		}
 	}
 
 	args = append(args, "-i", req.InputPath)
@@ -1043,7 +1169,13 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 	} else {
 		switch stage {
 		case "vaapi":
-			if dynRange == "HDR10" {
+			if amdVAAPIHDR10 {
+				if needsScale {
+					vfParts = append(vfParts, fmt.Sprintf("scale_vaapi=w=%d:h=%d:format=p010,hwdownload,format=p010", req.TargetWidth, req.TargetHeight), cpuToneMapFilter(), "format=nv12,hwupload")
+				} else {
+					vfParts = append(vfParts, "hwdownload,format=p010", cpuToneMapFilter(), "format=nv12,hwupload")
+				}
+			} else if dynRange == "HDR10" {
 				vfParts = append(vfParts, "tonemap_vaapi=format=nv12:matrix=bt709:primaries=bt709:transfer=bt709")
 				if needsScale {
 					vfParts = append(vfParts, fmt.Sprintf("scale_vaapi=w=%d:h=%d:format=nv12", req.TargetWidth, req.TargetHeight))
@@ -1061,6 +1193,14 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 				vfParts = append(vfParts, scaleExpr)
 			}
 			vfParts = append(vfParts, "format=nv12,hwupload")
+		case "vaapi_decode":
+			if needsScale {
+				vfParts = append(vfParts, fmt.Sprintf("scale_vaapi=w=%d:h=%d:format=nv12,hwdownload,format=nv12", req.TargetWidth, req.TargetHeight))
+			} else if scaleExpr != "" {
+				vfParts = append(vfParts, "scale_vaapi=format=nv12,hwdownload,format=nv12", scaleExpr, "format=yuv420p")
+			} else {
+				vfParts = append(vfParts, "scale_vaapi=format=nv12,hwdownload,format=nv12")
+			}
 		case "rkmpp":
 			if dynRange != "" || len(vfParts) > 0 {
 				if dynRange != "" {
@@ -1179,6 +1319,166 @@ func BuildFFmpegArgs(ffPath, outDir string, req SessionRequest, c config.Config,
 
 	args = append(args, filepath.Join(outDir, "stream.m3u8"))
 	return args
+}
+
+// FormatCodecDisplay normalizes raw video codec names for diagnostic presentation.
+func FormatCodecDisplay(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "h264", "avc", "avc1":
+		return "H.264"
+	case "hevc", "h265", "hev1", "hvc1":
+		return "HEVC"
+	case "mpeg2video", "mpeg2":
+		return "MPEG-2"
+	case "mpeg4":
+		return "MPEG-4"
+	case "vc1", "wmv3":
+		return "VC-1"
+	case "vp8":
+		return "VP8"
+	case "vp9":
+		return "VP9"
+	case "av1", "av01":
+		return "AV1"
+	default:
+		return strings.ToUpper(strings.TrimSpace(raw))
+	}
+}
+
+// FormatTraceDeviceAndCodec builds concise human-readable device and codec strings for delivery_traces.
+func FormatTraceDeviceAndCodec(info SessionInfo) (device, codec string) {
+	dev := strings.TrimSpace(info.DevicePath)
+	switch strings.ToLower(strings.TrimSpace(info.ActualBackend)) {
+	case "vaapi":
+		if dev != "" {
+			device = fmt.Sprintf("VAAPI (%s)", dev)
+		} else {
+			device = "VAAPI"
+		}
+	case "vaapi_decode":
+		if dev != "" {
+			device = fmt.Sprintf("VAAPI 仅硬解 (%s)", dev)
+		} else {
+			device = "VAAPI 仅硬解"
+		}
+	case "vaapi_upload":
+		if dev != "" {
+			device = fmt.Sprintf("VAAPI 仅硬编 (%s)", dev)
+		} else {
+			device = "VAAPI 仅硬编"
+		}
+	case "qsv":
+		if dev != "" {
+			device = fmt.Sprintf("QSV (%s)", dev)
+		} else {
+			device = "QSV"
+		}
+	case "nvenc":
+		if dev != "" {
+			device = fmt.Sprintf("NVENC (%s)", dev)
+		} else {
+			device = "NVENC"
+		}
+	case "rkmpp", "rkmpp_upload":
+		if dev != "" {
+			device = fmt.Sprintf("RKMPP (%s)", dev)
+		} else {
+			device = "RKMPP"
+		}
+	case "v4l2":
+		if dev != "" {
+			device = fmt.Sprintf("V4L2 (%s)", dev)
+		} else {
+			device = "V4L2"
+		}
+	case "omx_decode":
+		if dev != "" {
+			device = fmt.Sprintf("OpenMAX IL 仅硬解 (%s)", dev)
+		} else {
+			device = "OpenMAX IL 仅硬解"
+		}
+	default:
+		device = "软件转码"
+	}
+
+	src := FormatCodecDisplay(info.SourceVideoCodec)
+	dst := FormatCodecDisplay(info.TargetVideoCodec)
+	if dst == "" {
+		dst = "H.264"
+	}
+	if src != "" {
+		codec = src + " → " + dst
+	} else {
+		codec = "→ " + dst
+	}
+	return device, codec
+}
+
+func resolveTargetVideoCodec(req SessionRequest, c config.Config, stage string) string {
+	if strings.EqualFold(strings.TrimSpace(req.VideoCodec), "av1") && c.EnableExperimentalHWBackends {
+		return "av1"
+	}
+	if (stage == "rkmpp" || stage == "rkmpp_upload") && strings.EqualFold(strings.TrimSpace(req.VideoCodec), "hevc") {
+		return "hevc"
+	}
+	return "h264"
+}
+
+func resolveEffectiveStageDevice(c config.Config, stage string) string {
+	raw := strings.TrimSpace(c.TranscodeDevice)
+	switch stage {
+	case "vaapi", "vaapi_decode", "vaapi_upload":
+		if raw != "" && config.ValidateTranscodeDevice(raw) == nil {
+			return raw
+		}
+		return "/dev/dri/renderD128"
+	case "qsv":
+		if strings.HasPrefix(raw, "/dev/dri/renderD") && config.ValidateTranscodeDevice(raw) == nil {
+			return raw
+		}
+		return ""
+	case "nvenc":
+		if strings.HasPrefix(raw, "/dev/nvidia") && config.ValidateTranscodeDevice(raw) == nil {
+			return raw
+		}
+		return "/dev/nvidia0"
+	case "rkmpp", "rkmpp_upload":
+		if raw != "" && config.ValidateTranscodeDevice(raw) == nil {
+			return raw
+		}
+		return "/dev/mpp_service"
+	case "v4l2":
+		if strings.HasPrefix(raw, "/dev/video") && config.ValidateTranscodeDevice(raw) == nil {
+			return raw
+		}
+		return ""
+	case "omx_decode":
+		if raw != "" && config.ValidateTranscodeDevice(raw) == nil {
+			return raw
+		}
+		return "/dev/hi_vdec"
+	default:
+		return ""
+	}
+}
+
+func nvidiaDeviceIndex(dev string) string {
+	d := strings.TrimSpace(dev)
+	if !strings.HasPrefix(d, "/dev/nvidia") {
+		return ""
+	}
+	suffix := strings.TrimPrefix(d, "/dev/nvidia")
+	if suffix == "" {
+		return ""
+	}
+	for i := 0; i < len(suffix); i++ {
+		if suffix[i] < '0' || suffix[i] > '9' {
+			return ""
+		}
+	}
+	return suffix
 }
 
 func isDolbyVisionRange(s string) bool {

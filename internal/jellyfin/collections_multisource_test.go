@@ -299,7 +299,7 @@ func TestSmartCollectionsBoxSetsAndMultiSourceSwitching(t *testing.T) {
 	}
 
 	traces, err := delEng.ListTraces(ctx, delivery.TraceFilter{WorkID: work.ID})
-	if err != nil || len(traces) != 2 {
-		t.Fatalf("expected 2 delivery traces after version switching, got len=%d err=%v", len(traces), err)
+	if err != nil || len(traces) != 1 {
+		t.Fatalf("expected 1 delivery trace (cloud version only, omitting direct local), got len=%d err=%v", len(traces), err)
 	}
 }

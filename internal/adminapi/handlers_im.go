@@ -1,11 +1,14 @@
 package adminapi
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 
+	"yijie/internal/auth"
 	"yijie/internal/bot"
 )
 
@@ -155,7 +158,33 @@ func (s *Server) handleCreateIMBindCode(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusUnauthorized, "未登录")
 		return
 	}
-	bc, err := s.bots.CreateBindCode(sess.User.ID)
+	var req struct {
+		UserID string `json:"user_id"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeErr(w, http.StatusBadRequest, "请求体格式无效")
+			return
+		}
+	}
+	targetUserID := strings.TrimSpace(req.UserID)
+	if targetUserID == "" || targetUserID == sess.User.ID {
+		targetUserID = sess.User.ID
+	} else {
+		if !sess.User.IsAdmin() && !sess.User.HasPermission(auth.PermAdminSettings) {
+			writeErr(w, http.StatusForbidden, "无权为其他用户生成绑定码")
+			return
+		}
+		if _, err := s.auth.GetUser(r.Context(), targetUserID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeErr(w, http.StatusNotFound, "用户不存在")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	bc, err := s.bots.CreateBindCode(targetUserID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return

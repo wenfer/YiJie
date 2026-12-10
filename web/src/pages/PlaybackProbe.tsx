@@ -1,5 +1,12 @@
-import React, { useEffect, useState } from 'react'
-import { api, listDeliveryTraces, type DeliveryTrace } from '../lib/api'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  api,
+  listDeliveryTraces,
+  probeHardwareTarget,
+  type DeliveryTrace,
+  type HardwareCandidate,
+  type HardwareProbeResult
+} from '../lib/api'
 import { formatShortDateTime } from '../lib/format'
 import { deliveryDecisionLabel, deliveryDecisionTagClass, transcodeSessionStatusLabel } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
@@ -46,6 +53,7 @@ function utilBarClass(pct: number): string {
 function effectiveModeLabel(mode?: string): string {
   if (mode === 'hw_full') return '硬件编解码'
   if (mode === 'hw_upload') return '硬件编码'
+  if (mode === 'hw_decode') return '硬件解码'
   return '软件转码'
 }
 
@@ -68,6 +76,11 @@ function upstreamStatusClass(status: number): string {
   return 'tag warn'
 }
 
+function isHardwareBackend(raw?: string): boolean {
+  const b = (raw || '').trim().toLowerCase()
+  return b === 'vaapi' || b === 'qsv' || b === 'nvenc' || b === 'rkmpp' || b === 'v4l2' || b === 'omx'
+}
+
 export default function PlaybackProbe() {
   const [tab, setTab] = useState<'live' | 'config'>('live')
   const [probe, setProbe] = useState<any>(null)
@@ -83,11 +96,17 @@ export default function PlaybackProbe() {
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
 
+  // Explicit Hardware Decode card state
+  const [hwEnabled, setHwEnabled] = useState(false)
+  const [selectedCandidateId, setSelectedCandidateId] = useState('')
+  const [hwProfile, setHwProfile] = useState<HardwareProbeResult | null>(null)
+  const [hwProbing, setHwProbing] = useState(false)
+  const [hwSaving, setHwSaving] = useState(false)
+  const autoHydratedRef = useRef(false)
+
+  // Transcode parameters tab state
   const [enableTranscoding, setEnableTranscoding] = useState(true)
   const [enableAdaptive, setEnableAdaptive] = useState(true)
-  const [enableExperimentalHW, setEnableExperimentalHW] = useState(false)
-  const [backend, setBackend] = useState('auto')
-  const [devicePath, setDevicePath] = useState('')
   const [format, setFormat] = useState('ts')
   const [preset, setPreset] = useState('veryfast')
   const [maxConc, setMaxConc] = useState('2')
@@ -117,11 +136,50 @@ export default function PlaybackProbe() {
     }
   }
 
-  const loadAll = async (rescan = false) => {
+  const candidates: HardwareCandidate[] = useMemo(() => {
+    const raw: HardwareCandidate[] = Array.isArray(probe?.hardware_candidates) ? probe.hardware_candidates : []
+    const savedBk = String(settings?.transcode_backend || '').toLowerCase()
+    const savedDev = String(settings?.transcode_device || '')
+    if (!isHardwareBackend(savedBk)) return raw
+    const targetId = `${savedBk}:${savedDev}`
+    if (raw.some((c) => c.id === targetId || (c.backend === savedBk && !savedDev))) {
+      return raw
+    }
+    const labelDev = savedDev ? ` (${savedDev})` : ''
+    return [
+      {
+        id: targetId,
+        backend: savedBk,
+        device_path: savedDev,
+        device_name: savedDev || savedBk.toUpperCase(),
+        label: `${savedBk.toUpperCase()}${labelDev}`
+      },
+      ...raw
+    ]
+  }, [probe?.hardware_candidates, settings?.transcode_backend, settings?.transcode_device])
+
+  const selectedCandidate = useMemo(() => {
+    if (!selectedCandidateId) return null
+    return candidates.find((c) => c.id === selectedCandidateId) || null
+  }, [candidates, selectedCandidateId])
+
+  const probeCandidate = async (cand: HardwareCandidate) => {
+    setHwProbing(true)
+    try {
+      const res = await probeHardwareTarget(cand.backend, cand.device_path)
+      setHwProfile(res)
+    } catch (e: any) {
+      toast.err(e?.message || '硬件能力探测失败')
+    } finally {
+      setHwProbing(false)
+    }
+  }
+
+  const loadAll = async () => {
     setLoading(true)
     try {
       const [p, s, sess, g, tr] = await Promise.all([
-        api('/api/v1/system/probe', { method: rescan ? 'POST' : 'GET' }),
+        api('/api/v1/system/probe'),
         api('/api/v1/system/settings'),
         api('/api/v1/transcode/sessions'),
         api<GPUSnapshot>('/api/v1/system/gpu').catch(() => null),
@@ -135,14 +193,32 @@ export default function PlaybackProbe() {
       if (s) {
         setEnableTranscoding(Boolean(s.enable_transcoding))
         setEnableAdaptive(s.enable_adaptive_transcoding !== false)
-        setEnableExperimentalHW(Boolean(s.enable_experimental_hw_backends))
-        setBackend(s.transcode_backend || 'auto')
-        setDevicePath(s.transcode_device || '')
         setFormat(s.transcode_format || 'ts')
         setPreset(s.transcode_preset || 'veryfast')
         setMaxConc(String(s.transcode_max_concurrent || 2))
         setThrottleSecs(String(s.transcode_throttle_secs || 30))
         setMinFreeMB(String(s.transcode_min_free_mb || 1024))
+
+        const activeBk = String(s.transcode_backend || '').toLowerCase()
+        const enabled = isHardwareBackend(activeBk)
+        setHwEnabled(enabled)
+        const cands: HardwareCandidate[] = Array.isArray(p?.hardware_candidates) ? p.hardware_candidates : []
+        if (enabled) {
+          const dev = String(s.transcode_device || '')
+          const matched =
+            cands.find((c) => c.backend === activeBk && (dev === '' || c.device_path === dev)) ||
+            { id: `${activeBk}:${dev}`, backend: activeBk, device_path: dev, device_name: dev, label: activeBk.toUpperCase() }
+          setSelectedCandidateId(matched.id)
+          if (s.transcode_hw_profile && typeof s.transcode_hw_profile === 'object') {
+            setHwProfile(s.transcode_hw_profile)
+          } else if (!autoHydratedRef.current) {
+            autoHydratedRef.current = true
+            void probeCandidate(matched)
+          }
+        } else {
+          setSelectedCandidateId('')
+          setHwProfile(null)
+        }
       }
       setErr('')
     } catch (e: any) {
@@ -160,7 +236,7 @@ export default function PlaybackProbe() {
     } catch (e: any) { toast.err(e.message) }
   }
 
-  useEffect(() => { loadAll(false) }, [])
+  useEffect(() => { loadAll() }, [])
 
   useEffect(() => {
     if (tab !== 'live') return
@@ -187,10 +263,12 @@ export default function PlaybackProbe() {
 
   const runBenchmark = async () => {
     setBenchLoading(true)
+    const benchBackend = hwEnabled && selectedCandidate ? selectedCandidate.backend : 'software'
+    const benchDevice = hwEnabled && selectedCandidate ? selectedCandidate.device_path : ''
     try {
       const r = await api('/api/v1/system/transcode/benchmark', {
         method: 'POST',
-        body: JSON.stringify({ backend, device_path: devicePath, preset }),
+        body: JSON.stringify({ backend: benchBackend, device_path: benchDevice, preset }),
       })
       setBench(r)
       toast.ok(`硬件转码测试完成（${r.backend} / ${effectiveModeLabel(r.effective_mode)}）`)
@@ -201,10 +279,80 @@ export default function PlaybackProbe() {
     }
   }
 
-  const handleToggleExperimental = (checked: boolean) => {
-    setEnableExperimentalHW(checked)
-    if (!checked && (backend === 'qsv' || backend === 'nvenc' || backend === 'rkmpp' || backend === 'v4l2')) {
-      setBackend('auto')
+  const handleToggleHWDecode = async (next: boolean) => {
+    setHwEnabled(next)
+    if (!next) {
+      setSelectedCandidateId('')
+      setHwProfile(null)
+      if (isHardwareBackend(settings?.transcode_backend)) {
+        setHwSaving(true)
+        try {
+          await api('/api/v1/system/settings', {
+            method: 'PUT',
+            body: JSON.stringify({
+              transcode_backend: 'software',
+              transcode_device: '',
+              transcode_hw_profile: null
+            })
+          })
+          setSettings((prev: any) => prev ? { ...prev, transcode_backend: 'software', transcode_device: '', transcode_hw_profile: null } : prev)
+          toast.ok('已关闭硬件解码')
+        } catch (e: any) {
+          toast.err(e?.message || '关闭硬件解码失败')
+        } finally {
+          setHwSaving(false)
+        }
+      }
+      return
+    }
+    if (!selectedCandidateId && candidates.length > 0) {
+      const first = candidates[0]
+      setSelectedCandidateId(first.id)
+      void probeCandidate(first)
+    }
+  }
+
+  const handleSelectCandidate = (nextId: string) => {
+    setSelectedCandidateId(nextId)
+    const cand = candidates.find((c) => c.id === nextId)
+    if (cand) {
+      void probeCandidate(cand)
+    }
+  }
+
+  const handleSaveHWDecode = async () => {
+    if (!selectedCandidate) {
+      toast.err('请先选择解码设备')
+      return
+    }
+    setHwSaving(true)
+    try {
+      const needExp = selectedCandidate.backend !== 'vaapi'
+      await api('/api/v1/system/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          enable_experimental_hw_backends: needExp,
+          transcode_backend: selectedCandidate.backend,
+          transcode_device: selectedCandidate.device_path,
+          transcode_hw_profile: hwProfile
+        })
+      })
+      setSettings((prev: any) =>
+        prev
+          ? {
+              ...prev,
+              enable_experimental_hw_backends: needExp,
+              transcode_backend: selectedCandidate.backend,
+              transcode_device: selectedCandidate.device_path,
+              transcode_hw_profile: hwProfile
+            }
+          : prev
+      )
+      toast.ok('硬件解码配置已保存')
+    } catch (e: any) {
+      toast.err(e?.message || '保存失败')
+    } finally {
+      setHwSaving(false)
     }
   }
 
@@ -217,9 +365,6 @@ export default function PlaybackProbe() {
         body: JSON.stringify({
           enable_transcoding: enableTranscoding,
           enable_adaptive_transcoding: enableAdaptive,
-          enable_experimental_hw_backends: enableExperimentalHW,
-          transcode_backend: backend,
-          transcode_device: devicePath,
           transcode_format: format,
           transcode_preset: preset,
           transcode_max_concurrent: parseNonNegInt(maxConc, 2),
@@ -227,7 +372,7 @@ export default function PlaybackProbe() {
           transcode_min_free_mb: parseNonNegInt(minFreeMB, 1024),
         }),
       })
-      toast.ok('转码与硬件配置已保存')
+      toast.ok('转码参数配置已保存')
     } catch (e: any) {
       toast.err(e.message)
     } finally {
@@ -243,8 +388,10 @@ export default function PlaybackProbe() {
     } catch (e: any) { toast.err(e.message) }
   }
 
-  const hwResults: any[] = probe?.hardware_results || []
-  const usableBackends = hwResults.filter((h) => h.usable_v02).map((h) => h.backend)
+  const savedHWActive = isHardwareBackend(settings?.transcode_backend)
+  const savedHWLabel = savedHWActive
+    ? `${String(settings.transcode_backend).toUpperCase()}${settings.transcode_device ? ` (${settings.transcode_device})` : ''}`
+    : '未开启（软解）'
 
   return (
     <div>
@@ -261,9 +408,6 @@ export default function PlaybackProbe() {
           ariaLabel="播放与诊断视图"
         />
         <div className="page-header-actions">
-          <button type="button" onClick={() => loadAll(true)} disabled={loading}>
-            {loading ? '探测中…' : '重新探测'}
-          </button>
           <button type="button" className="primary" onClick={runBenchmark} disabled={benchLoading}>
             {benchLoading ? '测试中…' : '转码测试'}
           </button>
@@ -278,10 +422,10 @@ export default function PlaybackProbe() {
             平台 <code>{probe.os}/{probe.arch}</code>
           </span>
           <span className="summary-strip-item">
-            模式 <span className={`tag ${probe.transcode_mode === 'on_demand_hls_v02' ? 'ok' : 'warn'}`}>{probe.transcode_mode === 'on_demand_hls_v02' ? '按需 HLS' : '仅直放'}</span>
+            模式 <span className={`tag ${probe.transcode_mode === 'on_demand_hls_v02' ? 'ok' : 'warn'}`}>{probe.transcode_mode === 'on_demand_hls_v02' ? '按需转码' : '仅直放'}</span>
           </span>
           <span className="summary-strip-item">
-            硬件加速 <strong>{usableBackends.length > 0 ? usableBackends.join(' / ') : '仅软解'}</strong>
+            硬件解码 <strong className={savedHWActive ? undefined : 'muted'}>{savedHWLabel}</strong>
           </span>
           <span className="summary-strip-item">
             ffmpeg <span className={`tag ${probe.ffmpeg_found ? 'ok' : 'warn'}`} title={probe.ffmpeg_found ? probe.ffmpeg_version : probe.ffmpeg_error}>{probe.ffmpeg_found ? shortToolVersion(probe.ffmpeg_version) : '缺失'}</span>
@@ -424,10 +568,12 @@ export default function PlaybackProbe() {
                       <th className="col-nowrap">时间</th>
                       <th className="col-nowrap">客户端</th>
                       <th className="col-nowrap">播放方式</th>
+                      <th className="col-text">设备</th>
+                      <th className="col-nowrap">编码</th>
                       <th className="col-nowrap">上游状态</th>
                       <th className="col-nowrap">耗时</th>
                       <th className="col-text">回退原因</th>
-                      <th className="col-text">作品 / 片源</th>
+                      <th className="col-text">影片</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -439,6 +585,12 @@ export default function PlaybackProbe() {
                           <span className={deliveryDecisionTagClass(tr.decision)}>
                             {deliveryDecisionLabel(tr.decision)}
                           </span>
+                        </td>
+                        <td data-label="设备" className="col-text">
+                          {tr.device || '-'}
+                        </td>
+                        <td data-label="编码" className="col-nowrap">
+                          {tr.codec ? <code>{tr.codec}</code> : '-'}
                         </td>
                         <td data-label="上游状态" className="col-nowrap">
                           {tr.upstream_status > 0 ? (
@@ -455,7 +607,7 @@ export default function PlaybackProbe() {
                         <td data-label="回退原因" className="col-text">
                           {tr.fallback_reason || '-'}
                         </td>
-                        <td data-label="作品 / 片源" className="col-text">
+                        <td data-label="影片" className="col-text">
                           <div style={{ fontSize: 12 }}>
                             {tr.work_id ? <code>{tr.work_id.slice(0, 12)}</code> : '-'}
                             {tr.source_id ? (
@@ -484,7 +636,7 @@ export default function PlaybackProbe() {
                       <th className="col-nowrap">会话 ID</th>
                       <th className="col-nowrap">格式</th>
                       <th className="col-nowrap">分辨率 / 码率</th>
-                      <th className="col-nowrap">请求/实际后端</th>
+                      <th className="col-nowrap">转码方式</th>
                       <th className="col-nowrap">状态</th>
                       <th className="col-actions">操作</th>
                     </tr>
@@ -498,7 +650,7 @@ export default function PlaybackProbe() {
                           <td data-label="会话 ID" className="col-nowrap"><code>{String(s.id || '').slice(0, 12)}</code></td>
                           <td data-label="格式" className="col-nowrap">{s.format}</td>
                           <td data-label="分辨率 / 码率" className="col-nowrap">{resLabel} · {brMbps}</td>
-                          <td data-label="请求/实际后端" className="col-nowrap">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
+                          <td data-label="转码方式" className="col-nowrap">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
                           <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : transcodeSessionStatusLabel(s.status)}</span></td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
@@ -528,7 +680,7 @@ export default function PlaybackProbe() {
                 <div className="bench-metric">
                   <div className="bench-metric-label">实际路径</div>
                   <div className="bench-metric-val">
-                    <span className={`tag ${bench.effective_mode === 'hw_full' || bench.effective_mode === 'hw_upload' ? 'ok' : 'warn'}`}>
+                    <span className={`tag ${bench.effective_mode === 'hw_full' || bench.effective_mode === 'hw_upload' || bench.effective_mode === 'hw_decode' ? 'ok' : 'warn'}`}>
                       {effectiveModeLabel(bench.effective_mode)}
                     </span>
                   </div>
@@ -562,57 +714,120 @@ export default function PlaybackProbe() {
           ) : (
             <div className="card">
               <div className="card-header">
-                <h2>硬件加速后端</h2>
+                <h2>硬件解码</h2>
+                <label className="row" style={{ gap: 10, cursor: 'pointer', margin: 0 }}>
+                  <span style={{ fontSize: 'var(--text-sm)', fontWeight: 500 }}>启用</span>
+                  <input
+                    type="checkbox"
+                    className="switch-input"
+                    checked={hwEnabled}
+                    disabled={hwSaving}
+                    onChange={(e) => handleToggleHWDecode(e.target.checked)}
+                  />
+                </label>
               </div>
-              <div className="table-scroll">
-                <table>
-                  <thead>
-                    <tr>
-                      <th className="col-nowrap">后端</th>
-                      <th className="col-nowrap">设备节点</th>
-                      <th className="col-nowrap">设备检测</th>
-                      <th className="col-tags">加速能力</th>
-                      <th className="col-wide">诊断说明</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {hwResults.map((h: any) => (
-                      <tr key={h.backend}>
-                        <td data-label="后端" className="col-nowrap">
-                          <div className="tag-group">
-                            <strong>{h.backend}</strong>
-                            {h.deprecated && <span className="tag warn">已弃用</span>}
-                          </div>
-                        </td>
-                        <td data-label="设备节点" className="col-nowrap"><code>{h.device_path || '-'}</code></td>
-                        <td data-label="设备检测" className="col-nowrap">
-                          <span className={`tag ${h.detected ? 'ok' : 'warn'}`}>
-                            {h.detected ? '已检测' : '未检测到'}
-                          </span>
-                        </td>
-                        <td data-label="加速能力" className="col-tags">
-                          <div className="tag-group">
-                            <span className={`tag ${h.usable_v02 ? 'ok' : 'warn'}`}>
-                              {h.usable_v02 ? (h.hevc10bit_hw_decode ? '硬解 + 硬编' : '仅硬编') : '仅软解'}
-                            </span>
-                            {h.av1_hw_encode && <span className="tag ok">AV1</span>}
-                            {h.hdr_tonemap_supported && <span className="tag">HDR 映射</span>}
-                          </div>
-                        </td>
-                        <td data-label="诊断说明" className="col-wide">
-                          <div>{h.capability_note ? `${h.capability_note}；` : ''}{h.reason}</div>
-                          {h.test_output_excerpt && (
+
+              {hwEnabled && (
+                <div className="config-fields" style={{ gap: 14 }}>
+                  {candidates.length === 0 ? (
+                    <div className="empty-state">
+                      <div>未检测到可用硬件解码设备</div>
+                    </div>
+                  ) : (
+                    <div className="row" style={{ gap: 10, alignItems: 'flex-end', flexWrap: 'wrap' }}>
+                      <label style={{ flex: '1 1 280px', margin: 0 }}>
+                        解码设备
+                        <select
+                          aria-label="解码设备"
+                          value={selectedCandidateId}
+                          disabled={hwProbing}
+                          onChange={(e) => handleSelectCandidate(e.target.value)}
+                        >
+                          {candidates.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              {c.label}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="row" style={{ gap: 8 }}>
+                        <LoadingButton
+                          type="button"
+                          loading={hwProbing}
+                          loadingText="检测中…"
+                          disabled={!selectedCandidate}
+                          onClick={() => selectedCandidate && probeCandidate(selectedCandidate)}
+                        >
+                          重新检测
+                        </LoadingButton>
+                        <LoadingButton
+                          type="button"
+                          className="primary"
+                          loading={hwSaving}
+                          loadingText="保存中…"
+                          disabled={!selectedCandidate || hwProbing}
+                          onClick={handleSaveHWDecode}
+                        >
+                          保存
+                        </LoadingButton>
+                      </div>
+                    </div>
+                  )}
+
+                  {hwProbing && !hwProfile && (
+                    <div className="muted" style={{ fontSize: 'var(--text-sm)' }}>正在检测编解码能力…</div>
+                  )}
+
+                  {hwProfile && (
+                    <>
+                      {Array.isArray(hwProfile.codec_capabilities) && hwProfile.codec_capabilities.length > 0 && (
+                        <div className="table-scroll">
+                          <table>
+                            <thead>
+                              <tr>
+                                <th className="col-nowrap">格式</th>
+                                <th className="col-nowrap">解码</th>
+                                <th className="col-nowrap">编码</th>
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {hwProfile.codec_capabilities.map((row) => (
+                                <tr key={row.codec}>
+                                  <td data-label="格式" className="col-nowrap">
+                                    <strong>{row.codec}</strong>
+                                  </td>
+                                  <td data-label="解码" className="col-nowrap">
+                                    <span className={`tag ${row.decode ? 'ok' : ''}`}>
+                                      {row.decode ? '支持' : '不支持'}
+                                    </span>
+                                  </td>
+                                  <td data-label="编码" className="col-nowrap">
+                                    <span className={`tag ${row.encode ? 'ok' : ''}`}>
+                                      {row.encode ? '支持' : '不支持'}
+                                    </span>
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {hwProfile.reason && (
+                        <div className="inset-panel">
+                          <div>{hwProfile.reason}</div>
+                          {hwProfile.test_output_excerpt && (
                             <details style={{ marginTop: 6 }}>
-                              <summary className="muted" style={{ cursor: 'pointer', fontSize: 12 }}>查看诊断日志</summary>
-                              <pre className="log-box" style={{ marginTop: 6, maxHeight: 140, padding: '8px 10px' }}>{h.test_output_excerpt}</pre>
+                              <summary className="muted" style={{ cursor: 'pointer', fontSize: 'var(--text-xs)' }}>查看诊断日志</summary>
+                              <pre className="log-box" style={{ marginTop: 6, maxHeight: 140, padding: '8px 10px' }}>{hwProfile.test_output_excerpt}</pre>
                             </details>
                           )}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </>
@@ -626,49 +841,18 @@ export default function PlaybackProbe() {
             <div className="config-sections">
               <section className="config-group">
                 <div className="config-group-header">
-                  <h3 className="config-group-title">硬件加速</h3>
+                  <h3 className="config-group-title">按需转码</h3>
                 </div>
                 <div className="config-fields">
                   <label className="toggle-card">
                     <div>
-                      <div className="toggle-card-title">按需转码</div>
+                      <div className="toggle-card-title">启用按需转码</div>
                     </div>
                     <input
                       type="checkbox"
                       className="switch-input"
                       checked={enableTranscoding}
                       onChange={(e) => setEnableTranscoding(e.target.checked)}
-                    />
-                  </label>
-                  <label>
-                    优先加速后端
-                    <select value={backend} onChange={(e) => setBackend(e.target.value)}>
-                      <option value="auto">自动</option>
-                      <option value="vaapi">VAAPI</option>
-                      <option value="qsv" disabled={!enableExperimentalHW}>Intel QSV</option>
-                      <option value="nvenc" disabled={!enableExperimentalHW}>NVIDIA NVENC</option>
-                      <option value="rkmpp" disabled={!enableExperimentalHW}>Rockchip MPP</option>
-                      <option value="v4l2" disabled={!enableExperimentalHW}>V4L2</option>
-                      <option value="software">软解</option>
-                    </select>
-                  </label>
-                  <label>
-                    设备节点路径
-                    <input
-                      value={devicePath}
-                      onChange={(e) => setDevicePath(e.target.value)}
-                      placeholder="留空自动识别 /dev/dri/renderD128"
-                    />
-                  </label>
-                  <label className="toggle-card">
-                    <div>
-                      <div className="toggle-card-title">启用实验性硬件加速</div>
-                    </div>
-                    <input
-                      type="checkbox"
-                      className="switch-input"
-                      checked={enableExperimentalHW}
-                      onChange={(e) => handleToggleExperimental(e.target.checked)}
                     />
                   </label>
                 </div>
@@ -687,7 +871,7 @@ export default function PlaybackProbe() {
                     </select>
                   </label>
                   <label>
-                    编码预设（Preset）
+                    编码速度
                     <select value={preset} onChange={(e) => setPreset(e.target.value)}>
                       <option value="ultrafast">ultrafast（最快）</option>
                       <option value="superfast">superfast</option>
@@ -698,7 +882,7 @@ export default function PlaybackProbe() {
                   </label>
                   <label className="toggle-card">
                     <div>
-                      <div className="toggle-card-title">自适应码率（ABR）</div>
+                      <div className="toggle-card-title">自动清晰度切换</div>
                     </div>
                     <input
                       type="checkbox"
@@ -716,15 +900,15 @@ export default function PlaybackProbe() {
                 </div>
                 <div className="config-fields">
                   <label>
-                    最大并发转码路数
+                    同时转码上限
                     <input type="number" min={1} max={16} value={maxConc} onChange={(e) => setMaxConc(e.target.value)} />
                   </label>
                   <label>
-                    节流缓冲（秒）
+                    转码缓冲（秒）
                     <input type="number" min={5} value={throttleSecs} onChange={(e) => setThrottleSecs(e.target.value)} />
                   </label>
                   <label>
-                    低磁盘暂停阈值（MB）
+                    磁盘剩余保护（MB）
                     <input type="number" min={100} value={minFreeMB} onChange={(e) => setMinFreeMB(e.target.value)} />
                   </label>
                 </div>

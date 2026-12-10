@@ -513,7 +513,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
         <div className="card" style={{ textAlign: 'center', padding: '40px 20px' }}>
           <h2 style={{ marginBottom: 8 }}>暂无媒体库</h2>
           <p className="muted" style={{ marginBottom: 16 }}>
-            创建一个媒体库并绑定影音目录，即可开始扫描入库与自动刮削。
+            添加媒体库并选择目录即可开始扫描
           </p>
           <button type="button" className="primary" onClick={openCreateModal}>
             + 新建媒体库
@@ -622,7 +622,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
 
         {tasks.length === 0 ? (
           <p className="muted" style={{ margin: 0, fontSize: 13 }}>
-            暂无近期扫描或刮削任务，可在上方媒体库卡片中一键触发。
+            暂无任务记录
           </p>
         ) : (
           <div className="table-wrap">

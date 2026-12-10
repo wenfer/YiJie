@@ -248,11 +248,28 @@ function Shell() {
   const [quickSearchOpen, setQuickSearchOpen] = useState(false)
   const [cinemaTheme, setCinemaTheme] = useState<CinemaTheme>(() => {
     try {
-      return window.localStorage.getItem('yijie_cinema_theme') === 'light' ? 'light' : 'dark'
+      const saved = window.localStorage.getItem('yijie_cinema_theme')
+      if (saved === 'auto' || saved === 'light' || saved === 'dark') return saved
+      return 'dark'
     } catch {
       return 'dark'
     }
   })
+  const [systemPrefersLight, setSystemPrefersLight] = useState<boolean>(() => {
+    try {
+      return window.matchMedia?.('(prefers-color-scheme: light)').matches ?? false
+    } catch {
+      return false
+    }
+  })
+  useEffect(() => {
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)')
+    if (!mq) return
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersLight(e.matches)
+    mq.addEventListener?.('change', onChange)
+    return () => mq.removeEventListener?.('change', onChange)
+  }, [])
+  const resolvedCinemaTheme = cinemaTheme === 'auto' ? (systemPrefersLight ? 'light' : 'dark') : cinemaTheme
   const scrolled = useScrolled()
   const toast = useToast()
 
@@ -502,7 +519,7 @@ function Shell() {
 
   if (inCinema) {
     return (
-      <div className="app-cinema" data-cinema-theme={cinemaTheme}>
+      <div className="app-cinema" data-cinema-theme={resolvedCinemaTheme}>
         <a href="#cinema-main" className="cinema-skip-link">
           跳到主要内容
         </a>
@@ -511,7 +528,7 @@ function Shell() {
         <CinemaTopBar
           nav={nav}
           scrolled={scrolled}
-          isOverHero={nav === 'libraries' || nav === 'detail'}
+          isOverHero={nav === 'detail'}
           currentUser={currentUser}
           cinemaTheme={cinemaTheme}
           onChangeTheme={handleChangeCinemaTheme}
@@ -551,7 +568,6 @@ function Shell() {
                   <div className="cinema-container">
                     <Discover
                       currentUser={currentUser}
-                      onNavigate={navigate}
                       onOpenLocalItem={(id: string) => {
                         detailOriginRef.current = 'discover'
                         navigate('detail', id)
@@ -580,7 +596,7 @@ function Shell() {
                 )}
                 {nav === 'tv' && (
                   <div className="cinema-container">
-                    <LiveTVWatchPage currentUser={currentUser} onNavigate={navigate} />
+                    <LiveTVWatchPage />
                   </div>
                 )}
                 {nav === 'detail' && (
@@ -695,7 +711,7 @@ function Shell() {
                 {nav === 'plugins' && <PluginsPage />}
                 {nav === 'playback' && <PlaybackProbe />}
                 {nav === 'users' && <UsersDevices currentUserId={currentUser?.id} />}
-                {nav === 'settings' && <SettingsPage />}
+                {nav === 'settings' && <SettingsPage currentUser={currentUser} />}
                 {nav === 'more' && <MorePage currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />}
               </Suspense>
             </PageErrorBoundary>

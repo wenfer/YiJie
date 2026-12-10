@@ -1214,6 +1214,7 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		SourceWidth:           src.width,
 		SourceHeight:          src.height,
 		SourceBitrate:         src.bitrate,
+		SourceVideoCodec:      src.videoCodec,
 		MaxWidth:              maxWidth,
 		MaxHeight:             maxHeight,
 		StartTicks:            startTicks,
@@ -1236,11 +1237,17 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 			statusCode = http.StatusBadRequest
 		}
 		if s.delivery != nil {
+			dev := strings.TrimSpace(c.TranscodeDevice)
+			if dev == "" {
+				dev = strings.TrimSpace(c.TranscodeBackend)
+			}
 			s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
 				WorkID:         src.workID,
 				SourceID:       src.id,
 				ClientName:     "YiJie Web",
 				Decision:       delivery.DecisionTranscode,
+				Device:         dev,
+				Codec:          transcode.FormatCodecDisplay(src.videoCodec),
 				FallbackReason: delivery.RedactText(err.Error()),
 				UpstreamStatus: statusCode,
 				LatencyMs:      time.Since(startAt).Milliseconds(),
@@ -1259,11 +1266,15 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.delivery != nil {
+		traceDevice, traceCodec := transcode.FormatTraceDeviceAndCodec(info)
 		s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
 			WorkID:         src.workID,
 			SourceID:       src.id,
 			ClientName:     "YiJie Web",
 			Decision:       delivery.DecisionTranscode,
+			Device:         traceDevice,
+			Codec:          traceCodec,
+			FallbackReason: info.FallbackReason,
 			UpstreamStatus: http.StatusOK,
 			LatencyMs:      time.Since(startAt).Milliseconds(),
 		})

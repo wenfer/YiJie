@@ -359,9 +359,9 @@ export default function PluginsPage() {
             协议 <code>yijie.plugin.v2</code>
           </span>
           <span className="summary-strip-item">
-            沙箱等级{' '}
+            安全隔离{' '}
             <span className={`tag ${sandboxInfo.level === 'strict' ? 'ok' : 'warn'}`}>
-              {sandboxInfo.level === 'strict' ? '严格隔离' : sandboxInfo.level || '降级隔离'}
+              {sandboxInfo.level === 'strict' ? '严格隔离' : sandboxInfo.level || '基础隔离'}
             </span>
           </span>
           <span className="summary-strip-item">
@@ -486,7 +486,7 @@ export default function PluginsPage() {
           <SegmentedControl
             options={[
               { value: 'upload', label: '上传安装包' },
-              { value: 'path', label: '服务端本地路径' }
+              { value: 'path', label: '服务器路径' }
             ]}
             value={installMode}
             onChange={(mode) => { setInstallMode(mode); setInstallErr('') }}
@@ -546,7 +546,7 @@ export default function PluginsPage() {
                 </div>
               </div>
               <div className="plugin-perm-row">
-                <span className="plugin-perm-label">网络白名单</span>
+                <span className="plugin-perm-label">允许联网域名</span>
                 <span>{(enableTarget.permissions?.network_domains || []).join(', ') || '无'}</span>
               </div>
               {readPathsOf(enableTarget.permissions).length > 0 && (
@@ -603,7 +603,7 @@ export default function PluginsPage() {
                     style={{ width: 'auto' }}
                   />
                   <span>
-                    当前沙箱隔离受限，仍要启用
+                    当前仅基础隔离，确认继续
                   </span>
                 </label>
               )}
@@ -631,7 +631,7 @@ export default function PluginsPage() {
       <Modal
         open={Boolean(selected)}
         title={selected?.name || '插件配置与详情'}
-        subtitle={selected ? `${selected.id} · ${selected.version} · 域名白名单：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
+        subtitle={selected ? `${selected.id} · ${selected.version} · 联网域名：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
         width="min(660px, 100%)"
         onClose={() => setSelected(null)}
       >

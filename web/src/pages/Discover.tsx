@@ -3,7 +3,7 @@ import { api, isAbortError, type AutonomyMode } from '../lib/api'
 import { intentStateLabel, intentStateTagClass } from '../lib/labels'
 import { useIntents } from '../hooks/useIntents'
 import { useToast } from '../hooks/useToast'
-import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
+import { type AdminUserInfo } from '../layout/nav'
 import {
   cardToFavoritePayload,
   resolveCardDetailTarget,
@@ -31,7 +31,6 @@ import '../components/discover/discover-cinema.css'
 
 interface DiscoverProps {
   currentUser: AdminUserInfo | null
-  onNavigate: (key: NavKey) => void
   onOpenLocalItem: (itemId: string) => void
   onPlayItem?: (itemId: string) => void
   initialState?: Partial<DiscoverBrowseState>
@@ -117,7 +116,6 @@ function ResultGridSkeleton() {
 
 export default function Discover({
   currentUser,
-  onNavigate,
   onOpenLocalItem,
   onPlayItem,
   initialState,
@@ -137,7 +135,6 @@ export default function Discover({
   const [status, setStatus] = useState<DiscoverStatusResponse | null>(null)
   const [statusLoading, setStatusLoading] = useState(true)
   const [statusErr, setStatusErr] = useState('')
-  const [degradedBannerDismissed, setDegradedBannerDismissed] = useState(false)
   const [filtersOpen, setFiltersOpen] = useState(
     Boolean(initialState?.genre || initialState?.yearKey || (initialState?.sort && initialState.sort !== 'recommended') || initialState?.hideInLibrary)
   )
@@ -178,7 +175,6 @@ export default function Discover({
   const scrollYRef = useRef(initialState?.scrollY || 0)
 
   const toast = useToast()
-  const canAccessLibraries = hasUserPerm(currentUser, 'admin.libraries')
 
   const isResultView = Boolean(
     searchApplied || genre || yearKey || sort !== 'recommended' || forceResultView
@@ -631,8 +627,6 @@ export default function Discover({
   }, [searchApplied, resultTitle, selectedGenreName])
 
   const showUnconfigured = !statusLoading && effectiveMode === 'unconfigured'
-  const showDegradedBanner =
-    effectiveMode === 'douban_only' && canAccessLibraries && !degradedBannerDismissed
   const showMediaTypeOnCards = mediaType === 'all' || mediaType === 'anime'
   const activeFilterCount =
     (genre ? 1 : 0) +
@@ -806,42 +800,12 @@ export default function Discover({
         )}
       </div>
 
-      {showDegradedBanner && (
-        <div className="alert warn discover-degraded-bar" role="status">
-          <span>尚未配置 TMDB API Key，部分筛选与详情不可用</span>
-          <div className="discover-degraded-actions">
-            <button type="button" onClick={() => onNavigate('scraper')}>
-              前往配置
-            </button>
-            <button
-              type="button"
-              className="discover-banner-close"
-              aria-label="关闭提示"
-              onClick={() => setDegradedBannerDismissed(true)}
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      )}
-
       {showUnconfigured ? (
         <div className="cinema-empty-surface">
           <EmptyState
             icon={<IconDiscover size={40} />}
             title="尚未配置数据源"
-            description={
-              canAccessLibraries
-                ? '请先在刮削配置中填写 TMDB API Key 或启用豆瓣数据源'
-                : '请联系管理员配置数据源'
-            }
-            actions={
-              canAccessLibraries ? (
-                <button type="button" className="primary" onClick={() => onNavigate('scraper')}>
-                  前往刮削配置
-                </button>
-              ) : undefined
-            }
+            description="请联系管理员配置数据源"
           />
         </div>
       ) : (
@@ -882,18 +846,16 @@ export default function Discover({
                             <span>播放</span>
                           </button>
                         )}
-                        {canAccessLibraries && (
-                          <button
-                            type="button"
-                            className="cinema-ghost-btn"
-                            onClick={() => {
-                              emitBrowseState(window.scrollY)
-                              onOpenLocalItem(it.projected_item_id!)
-                            }}
-                          >
-                            详情
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          className="cinema-ghost-btn"
+                          onClick={() => {
+                            emitBrowseState(window.scrollY)
+                            onOpenLocalItem(it.projected_item_id!)
+                          }}
+                        >
+                          详情
+                        </button>
                       </div>
                     )}
                   </div>
@@ -912,23 +874,16 @@ export default function Discover({
                   title="内容加载失败"
                   description={homeErr || statusErr}
                   actions={
-                    <>
-                      <button
-                        type="button"
-                        className="primary"
-                        onClick={() => {
-                          loadStatus()
-                          loadHome()
-                        }}
-                      >
-                        重试
-                      </button>
-                      {canAccessLibraries && (
-                        <button type="button" onClick={() => onNavigate('scraper')}>
-                          检查刮削配置
-                        </button>
-                      )}
-                    </>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => {
+                        loadStatus()
+                        loadHome()
+                      }}
+                    >
+                      重试
+                    </button>
                   }
                 />
               </div>
@@ -1001,16 +956,9 @@ export default function Discover({
                     title="内容加载失败"
                     description={searchErr}
                     actions={
-                      <>
-                        <button type="button" className="primary" onClick={loadSearch}>
-                          重试
-                        </button>
-                        {canAccessLibraries && (
-                          <button type="button" onClick={() => onNavigate('scraper')}>
-                            检查刮削配置
-                          </button>
-                        )}
-                      </>
+                      <button type="button" className="primary" onClick={loadSearch}>
+                        重试
+                      </button>
                     }
                   />
                 </div>

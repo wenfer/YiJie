@@ -287,18 +287,8 @@ func TestDeliverLocalRangeHEADAndMissing(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(traces) != 3 {
-		t.Fatalf("expected 3 traces, got %d", len(traces))
-	}
-	// Newest first: missing (404), HEAD (200), Range (206)
-	if traces[0].UpstreamStatus != http.StatusNotFound || traces[0].FallbackReason != "local_file_not_found" {
-		t.Fatalf("unexpected newest trace: %+v", traces[0])
-	}
-	if traces[1].Decision != DecisionDirect || traces[1].UpstreamStatus != http.StatusOK {
-		t.Fatalf("unexpected HEAD trace: %+v", traces[1])
-	}
-	if traces[2].Decision != DecisionDirect || traces[2].UpstreamStatus != http.StatusPartialContent {
-		t.Fatalf("unexpected Range trace: %+v", traces[2])
+	if len(traces) != 0 {
+		t.Fatalf("expected 0 traces for direct local delivery, got %+v", traces)
 	}
 }
 

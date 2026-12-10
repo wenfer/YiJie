@@ -190,6 +190,24 @@ func (s *Server) handleRunProbe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.probeData)
 }
 
+func (s *Server) handleProbeHardwareTarget(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Backend    string `json:"backend"`
+		DevicePath string `json:"device_path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := config.ValidateTranscodeDevice(req.DevicePath); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	c := s.cfg.Get()
+	res := probe.ProbeHardwareTarget(r.Context(), c.FFmpegPath, req.Backend, req.DevicePath)
+	writeJSON(w, http.StatusOK, res)
+}
+
 func (s *Server) handleGetGPUMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.gpuMon == nil {
 		writeJSON(w, http.StatusOK, probe.GPUSnapshot{GPUs: []probe.GPUMetric{}})
@@ -315,8 +333,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"enable_transcoding":              c.EnableTranscoding,
 		"enable_adaptive_transcoding":     c.EnableAdaptiveTranscoding,
 		"enable_experimental_hw_backends": c.EnableExperimentalHWBackends,
-		"transcode_backend":              c.TranscodeBackend,
-		"transcode_device":         c.TranscodeDevice,
+		"transcode_backend":               c.TranscodeBackend,
+		"transcode_device":                c.TranscodeDevice,
+		"transcode_hw_profile":            c.TranscodeHWProfile,
 		"transcode_format":         c.TranscodeFormat,
 		"transcode_preset":         c.TranscodePreset,
 		"transcode_max_concurrent": c.TranscodeMaxConcurrent,
@@ -368,9 +387,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		ResumeMinPct            *float64 `json:"resume_min_pct"`
 		EnableTranscoding            *bool    `json:"enable_transcoding"`
 		EnableAdaptiveTranscoding    *bool    `json:"enable_adaptive_transcoding"`
-		EnableExperimentalHWBackends *bool    `json:"enable_experimental_hw_backends"`
-		TranscodeBackend             *string  `json:"transcode_backend"`
-		TranscodeDevice         *string  `json:"transcode_device"`
+		EnableExperimentalHWBackends *bool            `json:"enable_experimental_hw_backends"`
+		TranscodeBackend             *string          `json:"transcode_backend"`
+		TranscodeDevice              *string          `json:"transcode_device"`
+		TranscodeHWProfile           *json.RawMessage `json:"transcode_hw_profile"`
 		TranscodeFormat         *string  `json:"transcode_format"`
 		TranscodePreset         *string  `json:"transcode_preset"`
 		TranscodeMaxConcurrent  *int     `json:"transcode_max_concurrent"`
@@ -497,7 +517,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.TranscodeBackend != nil && strings.TrimSpace(*req.TranscodeBackend) != "" {
 			bk := strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
-			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp" || bk == "v4l2") && !c.EnableExperimentalHWBackends {
+			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp" || bk == "v4l2" || bk == "omx") && !c.EnableExperimentalHWBackends {
 				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项", bk)
 			}
 			c.TranscodeBackend = bk
@@ -508,6 +528,14 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 			c.TranscodeDevice = dev
+		}
+		if req.TranscodeHWProfile != nil {
+			trimmed := strings.TrimSpace(string(*req.TranscodeHWProfile))
+			if trimmed == "" || trimmed == "null" {
+				c.TranscodeHWProfile = nil
+			} else {
+				c.TranscodeHWProfile = append(json.RawMessage(nil), *req.TranscodeHWProfile...)
+			}
 		}
 		if req.TranscodeFormat != nil && (*req.TranscodeFormat == "ts" || *req.TranscodeFormat == "fmp4") {
 			c.TranscodeFormat = *req.TranscodeFormat

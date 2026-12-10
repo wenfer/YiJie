@@ -306,35 +306,21 @@ func (e *Engine) recordTraceBestEffort(ctx context.Context, req DeliveryRequest,
 }
 
 // DeliverLocal serves a local media file with Range (206) / HEAD / ETag / ModTime semantics
-// and records a structured direct-delivery trace.
-func (e *Engine) DeliverLocal(ctx context.Context, w http.ResponseWriter, r *http.Request, req DeliveryRequest, filePath string) error {
-	started := time.Now()
+// without recording direct local stream traces into delivery_traces.
+func (e *Engine) DeliverLocal(_ context.Context, w http.ResponseWriter, r *http.Request, req DeliveryRequest, filePath string) error {
 	cleanPath := strings.TrimSpace(filePath)
 	if cleanPath == "" {
-		err := fmt.Errorf("local file path empty: %w", os.ErrNotExist)
-		e.recordTraceBestEffort(ctx, req, DecisionDirect, "local_path_empty", http.StatusNotFound, started)
-		return err
+		return fmt.Errorf("local file path empty: %w", os.ErrNotExist)
 	}
 
 	f, err := os.Open(cleanPath)
 	if err != nil {
-		status := http.StatusInternalServerError
-		reason := "local_open_failed"
-		if errors.Is(err, os.ErrNotExist) {
-			status = http.StatusNotFound
-			reason = "local_file_not_found"
-		} else if errors.Is(err, os.ErrPermission) {
-			status = http.StatusForbidden
-			reason = "local_file_permission_denied"
-		}
-		e.recordTraceBestEffort(ctx, req, DecisionDirect, reason, status, started)
 		return err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil || info.IsDir() {
-		e.recordTraceBestEffort(ctx, req, DecisionDirect, "local_file_not_found", http.StatusNotFound, started)
 		return fmt.Errorf("local media unavailable: %w", os.ErrNotExist)
 	}
 
@@ -346,14 +332,7 @@ func (e *Engine) DeliverLocal(ctx context.Context, w http.ResponseWriter, r *htt
 		w.Header().Set("Content-Type", ct)
 	}
 
-	sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-	http.ServeContent(sw, r, filepath.Base(cleanPath), info.ModTime(), f)
-
-	fallback := ""
-	if sw.status >= 400 {
-		fallback = fmt.Sprintf("http_status_%d", sw.status)
-	}
-	e.recordTraceBestEffort(ctx, req, DecisionDirect, fallback, sw.status, started)
+	http.ServeContent(w, r, filepath.Base(cleanPath), info.ModTime(), f)
 	return nil
 }
 

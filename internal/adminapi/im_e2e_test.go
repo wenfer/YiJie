@@ -99,7 +99,8 @@ func TestIMBotWebhookEndToEndSubscribeFlow(t *testing.T) {
 	defer tgMock.Close()
 
 	authSvc := auth.NewService(d.DB, cfg)
-	if _, err := authSvc.CreateUser(ctx, "imadmin", "AdminPass123!", auth.RoleAdmin); err != nil {
+	adminUser, err := authSvc.CreateUser(ctx, "imadmin", "AdminPass123!", auth.RoleAdmin)
+	if err != nil {
 		t.Fatal(err)
 	}
 	viewer, err := authSvc.CreateUser(ctx, "imviewer", "ViewerPass123!", auth.RoleUser)
@@ -187,8 +188,17 @@ func TestIMBotWebhookEndToEndSubscribeFlow(t *testing.T) {
 		t.Fatalf("expected non-empty webhook_path: %+v", createResp.Bot)
 	}
 
-	// 2. Viewer generates a 6-digit bind code.
-	codeRR := doAuthJSON(viewerTok, http.MethodPost, "/api/v1/im/bind-code", nil)
+	// 2. Bind-code RBAC & target user validation:
+	// 2a. Non-admin viewer cannot generate a bind code for another user (403).
+	if rr := doAuthJSON(viewerTok, http.MethodPost, "/api/v1/im/bind-code", map[string]any{"user_id": adminUser.ID}); rr.Code != http.StatusForbidden {
+		t.Fatalf("viewer bind-code for admin expected 403, got %d %s", rr.Code, rr.Body.String())
+	}
+	// 2b. Admin specifying nonexistent user gets 404.
+	if rr := doAuthJSON(adminTok, http.MethodPost, "/api/v1/im/bind-code", map[string]any{"user_id": "usr_nonexistent"}); rr.Code != http.StatusNotFound {
+		t.Fatalf("admin bind-code for missing user expected 404, got %d %s", rr.Code, rr.Body.String())
+	}
+	// 2c. Admin generates a 6-digit bind code on behalf of viewer.
+	codeRR := doAuthJSON(adminTok, http.MethodPost, "/api/v1/im/bind-code", map[string]any{"user_id": viewer.ID})
 	if codeRR.Code != http.StatusOK {
 		t.Fatalf("create bind-code failed: %d %s", codeRR.Code, codeRR.Body.String())
 	}

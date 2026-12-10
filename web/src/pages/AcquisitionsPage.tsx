@@ -453,7 +453,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                   <h2>待确认</h2>
                 </div>
                 {awaitingIntents.length === 0 ? (
-                  <div className="empty-state">暂无待确认候选</div>
+                  <div className="empty-state">暂无待确认项目</div>
                 ) : (
                   <div className="acq-confirm-list">
                     {awaitingIntents.map((intent) => {
@@ -498,7 +498,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               )}
                               {storagePlugins.length > 0 && (
                                 <select
-                                  aria-label="目标存储插件"
+                                  aria-label="保存位置"
                                   value={selectedProvider}
                                   onChange={(e) =>
                                     setTargetProviderByIntent((prev) => ({
@@ -507,7 +507,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                     }))
                                   }
                                 >
-                                  <option value="">自动选择目标存储</option>
+                                  <option value="">自动选择</option>
                                   {storagePlugins.map((p) => (
                                     <option key={p.id} value={p.id}>
                                       {p.name} ({p.id})
@@ -518,10 +518,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               <LoadingButton
                                 type="button"
                                 loading={busyKey === `reconcile:${intent.id}`}
-                                loadingText="解析中…"
+                                loadingText="搜索中…"
                                 onClick={() => handleReconcile(intent)}
                               >
-                                重新解析
+                                重新搜索
                               </LoadingButton>
                               <button
                                 type="button"
@@ -536,13 +536,13 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
 
                           {intent.last_reason && (
                             <div className="muted" style={{ fontSize: 12, marginTop: 6 }}>
-                              挂起原因：{intent.last_reason}
+                              等待原因：{intent.last_reason}
                             </div>
                           )}
 
                           {candidates.length === 0 ? (
                             <div className="muted" style={{ marginTop: 10 }}>
-                              暂无候选资源，可点击「重新解析」重试。
+                              暂无匹配资源
                             </div>
                           ) : (
                             <div
@@ -558,7 +558,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                     <th className="col-wide">候选资源</th>
                                     <th className="col-tags">规格</th>
                                     <th className="col-nowrap">体积</th>
-                                    <th className="col-nowrap">评分 / 置信度</th>
+                                    <th className="col-nowrap">匹配度</th>
                                     <th className="col-actions">操作</th>
                                   </tr>
                                 </thead>
@@ -590,7 +590,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                         <td data-label="体积" className="col-nowrap">
                                           {formatBytes(c.size_bytes)}
                                         </td>
-                                        <td data-label="评分 / 置信度" className="col-nowrap">
+                                        <td data-label="匹配度" className="col-nowrap">
                                           <div className="tag-group">
                                             <span className={`tag ${sc.eligible ? 'ok' : 'warn'}`}>
                                               {Number(sc.score || 0).toFixed(1)} 分
@@ -868,7 +868,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                         <th className="col-title">策略名称</th>
                         <th className="col-tags">分辨率 / 编码 / HDR</th>
                         <th className="col-tags">字幕与排除词</th>
-                        <th className="col-nowrap">体积 / 置信度</th>
+                        <th className="col-nowrap">体积 / 匹配度</th>
                         <th className="col-actions">操作</th>
                       </tr>
                     </thead>
@@ -920,7 +920,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 ))}
                               </div>
                             </td>
-                            <td data-label="体积 / 置信度" className="col-nowrap">
+                            <td data-label="体积 / 匹配度" className="col-nowrap">
                               <div>{sizeText}</div>
                               <div className="muted" style={{ fontSize: 12 }}>置信度 {confText}</div>
                             </td>
@@ -972,7 +972,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
               />
             </label>
             <label>
-              策略标识（ID）
+              策略编号
               <input
                 value={pfId}
                 onChange={(e) => setPfId(e.target.value)}

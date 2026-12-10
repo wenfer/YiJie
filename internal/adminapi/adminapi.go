@@ -460,6 +460,7 @@ func (s *Server) registerRoutes() {
 	// Probe, Transcode, Settings, Tasks, Logs, Backup, ContractTest (V0.1/V0.2)
 	s.mux.HandleFunc("GET /api/v1/system/probe", s.requirePerm(auth.PermAdminPlayback, s.handleGetProbe))
 	s.mux.HandleFunc("POST /api/v1/system/probe", s.requirePerm(auth.PermAdminPlayback, s.handleRunProbe))
+	s.mux.HandleFunc("POST /api/v1/system/probe/hardware", s.requirePerm(auth.PermAdminPlayback, s.handleProbeHardwareTarget))
 	s.mux.HandleFunc("GET /api/v1/system/gpu", s.requirePerm(auth.PermAdminPlayback, s.handleGetGPUMetrics))
 	s.mux.HandleFunc("POST /api/v1/system/transcode/benchmark", s.requirePerm(auth.PermAdminPlayback, s.handleTranscodeBenchmark))
 	s.mux.HandleFunc("GET /api/v1/transcode/sessions", s.requirePerm(auth.PermAdminPlayback, s.handleListTranscodeSessions))

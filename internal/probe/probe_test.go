@@ -85,3 +85,57 @@ func TestFormatQSVFailureReason(t *testing.T) {
 		t.Fatalf("unexpected generic QSV reason: %s", other)
 	}
 }
+
+func TestFormatVAAPIAndQSVDriverInitFailure(t *testing.T) {
+	ihdErr := "libva: /usr/lib/x86_64-linux-gnu/dri/iHD_drv_video.so init failed\nFailed to initialise VAAPI connection: 1 (operation failed)."
+	if !isVAAPIDriverInitFailure(ihdErr) {
+		t.Fatalf("expected isVAAPIDriverInitFailure=true for iHD init error")
+	}
+	i965Err := "libva: /usr/lib/x86_64-linux-gnu/dri/i965_drv_video.so init failed\nva_openDriver() returns -1"
+	if !isVAAPIDriverInitFailure(i965Err) {
+		t.Fatalf("expected isVAAPIDriverInitFailure=true for i965 init error")
+	}
+	if isVAAPIDriverInitFailure("No usable encoding entrypoint found for profile VAProfileH264Main") {
+		t.Fatalf("expected isVAAPIDriverInitFailure=false for entrypoint error")
+	}
+
+	vaReason := formatVAAPIFailureReason(ihdErr)
+	if !strings.Contains(vaReason, "intel-media-va-driver") {
+		t.Fatalf("expected Intel driver upgrade hint in VAAPI reason, got: %s", vaReason)
+	}
+	vaGeneric := formatVAAPIFailureReason("Failed to initialise VAAPI connection: -1")
+	if strings.Contains(vaGeneric, "intel-media-va-driver") || !strings.Contains(vaGeneric, "/dev/dri") {
+		t.Fatalf("expected generic VAAPI init hint, got: %s", vaGeneric)
+	}
+	amdInitReason := formatVAAPIFailureReason("libva: /usr/lib/x86_64-linux-gnu/dri/radeonsi_drv_video.so init failed\nFailed to initialise VAAPI connection: -1")
+	if !strings.Contains(amdInitReason, "mesa-va-drivers") || !strings.Contains(amdInitReason, "radeonsi") {
+		t.Fatalf("expected AMD Mesa init hint, got: %s", amdInitReason)
+	}
+	amdEntrypointReason := formatVAAPIFailureReason("No usable encoding entrypoint found for profile VAProfileH264Main")
+	if !strings.Contains(amdEntrypointReason, "mesa-va-drivers-freeworld") {
+		t.Fatalf("expected Mesa freeworld entrypoint hint, got: %s", amdEntrypointReason)
+	}
+
+	qsvReason := formatQSVFailureReason(ihdErr)
+	if !strings.Contains(qsvReason, "intel-media-va-driver") {
+		t.Fatalf("expected Intel VA-API hint in QSV reason, got: %s", qsvReason)
+	}
+	qsvDetail := formatQSVBenchmarkDetail(ihdErr)
+	if !strings.Contains(qsvDetail, "intel-media-va-driver") {
+		t.Fatalf("expected Intel VA-API hint in QSV benchmark detail, got: %s", qsvDetail)
+	}
+
+	caps := probeBackendCodecMatrix(t.Context(), "", BackendStatus{
+		Backend:           "VAAPI",
+		UsableV02:         false,
+		TestOutputExcerpt: "Failed to initialise VAAPI connection: 1 (operation failed).",
+	})
+	if len(caps) != len(canonicalCodecOrder) {
+		t.Fatalf("expected %d canonical codecs, got %d", len(canonicalCodecOrder), len(caps))
+	}
+	for _, c := range caps {
+		if c.Decode || c.Encode {
+			t.Fatalf("expected fast-fail empty capabilities, got %+v", c)
+		}
+	}
+}

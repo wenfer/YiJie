@@ -92,6 +92,8 @@ type DeliveryTrace struct {
 	SourceID       string `json:"source_id"`
 	ClientName     string `json:"client_name"`
 	Decision       string `json:"decision"`
+	Device         string `json:"device,omitempty"`
+	Codec          string `json:"codec,omitempty"`
 	FallbackReason string `json:"fallback_reason"`
 	UpstreamStatus int    `json:"upstream_status"`
 	LatencyMs      int64  `json:"latency_ms"`
@@ -100,13 +102,14 @@ type DeliveryTrace struct {
 
 // TraceFilter filters Console playback diagnostic queries against delivery_traces.
 type TraceFilter struct {
-	WorkID     string `json:"work_id,omitempty"`
-	SourceID   string `json:"source_id,omitempty"`
-	ClientName string `json:"client_name,omitempty"`
-	Decision   string `json:"decision,omitempty"`
-	OnlyErrors bool   `json:"only_errors,omitempty"`
-	Limit      int    `json:"limit,omitempty"`
-	Offset     int    `json:"offset,omitempty"`
+	WorkID        string `json:"work_id,omitempty"`
+	SourceID      string `json:"source_id,omitempty"`
+	ClientName    string `json:"client_name,omitempty"`
+	Decision      string `json:"decision,omitempty"`
+	ExcludeDirect bool   `json:"exclude_direct,omitempty"`
+	OnlyErrors    bool   `json:"only_errors,omitempty"`
+	Limit         int    `json:"limit,omitempty"`
+	Offset        int    `json:"offset,omitempty"`
 }
 
 // TraceStore persists and queries structured DeliveryTrace records.
@@ -151,6 +154,8 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 			source_id TEXT NOT NULL DEFAULT '',
 			client_name TEXT NOT NULL DEFAULT '',
 			decision TEXT NOT NULL CHECK (decision IN ('direct', 'redirect_302', 'proxy', 'transcode')),
+			device TEXT NOT NULL DEFAULT '',
+			codec TEXT NOT NULL DEFAULT '',
 			fallback_reason TEXT NOT NULL DEFAULT '',
 			upstream_status INTEGER NOT NULL DEFAULT 0,
 			latency_ms INTEGER NOT NULL DEFAULT 0,
@@ -168,9 +173,9 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 func (s *SQLiteTraceStore) Record(ctx context.Context, trace DeliveryTrace) error {
 	trace = normalizeTrace(trace)
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, trace.ID, trace.WorkID, trace.SourceID, trace.ClientName, trace.Decision, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt)
+		INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, device, codec, fallback_reason, upstream_status, latency_ms, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, trace.ID, trace.WorkID, trace.SourceID, trace.ClientName, trace.Decision, trace.Device, trace.Codec, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt)
 	if err != nil {
 		return err
 	}
@@ -213,6 +218,8 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 	if v := strings.TrimSpace(f.Decision); v != "" {
 		where = append(where, "decision = ?")
 		args = append(args, v)
+	} else if f.ExcludeDirect {
+		where = append(where, "decision != 'direct'")
 	}
 	if f.OnlyErrors {
 		where = append(where, "(upstream_status >= 400 OR fallback_reason != '')")
@@ -232,7 +239,7 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at
+		SELECT id, work_id, source_id, client_name, decision, COALESCE(device,''), COALESCE(codec,''), fallback_reason, upstream_status, latency_ms, created_at
 		FROM delivery_traces
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY created_at DESC, rowid DESC
@@ -246,7 +253,7 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 	out := make([]DeliveryTrace, 0)
 	for rows.Next() {
 		var t DeliveryTrace
-		if err := rows.Scan(&t.ID, &t.WorkID, &t.SourceID, &t.ClientName, &t.Decision, &t.FallbackReason, &t.UpstreamStatus, &t.LatencyMs, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.WorkID, &t.SourceID, &t.ClientName, &t.Decision, &t.Device, &t.Codec, &t.FallbackReason, &t.UpstreamStatus, &t.LatencyMs, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)
@@ -339,6 +346,9 @@ func (m *MemoryTraceStore) List(_ context.Context, f TraceFilter) ([]DeliveryTra
 		if decision != "" && t.Decision != decision {
 			continue
 		}
+		if decision == "" && f.ExcludeDirect && t.Decision == DecisionDirect {
+			continue
+		}
 		if f.OnlyErrors && t.UpstreamStatus < 400 && t.FallbackReason == "" {
 			continue
 		}
@@ -364,6 +374,8 @@ func normalizeTrace(t DeliveryTrace) DeliveryTrace {
 	default:
 		t.Decision = DecisionDirect
 	}
+	t.Device = strings.TrimSpace(t.Device)
+	t.Codec = strings.TrimSpace(t.Codec)
 	if t.FallbackReason != "" {
 		t.FallbackReason = RedactText(t.FallbackReason)
 	}

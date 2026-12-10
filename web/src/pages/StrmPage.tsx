@@ -128,7 +128,7 @@ export default function StrmPage() {
         library_id: mountLibId,
         enabled: mountEnabled
       })
-      toast.ok(`虚拟挂载「${mountName.trim()}」已创建`)
+      toast.ok(`挂载目录「${mountName.trim()}」已创建`)
       setMountModalOpen(false)
       await load()
     } catch (e: any) {
@@ -153,7 +153,7 @@ export default function StrmPage() {
 
   const removeMount = async (m: VirtualMount) => {
     const ok = await confirm({
-      title: `删除虚拟挂载「${m.name}」`,
+      title: `删除挂载「${m.name}」`,
       message: '仅移除挂载配置，不会删除云端原始文件。',
       confirmLabel: '删除挂载',
       destructive: true
@@ -162,7 +162,7 @@ export default function StrmPage() {
     setBusyKey(`del-mount:${m.id}`)
     try {
       await deleteVirtualMount(m.id)
-      toast.ok(`已删除虚拟挂载「${m.name}」`)
+      toast.ok(`已删除挂载「${m.name}」`)
       await load()
     } catch (e: any) {
       toast.err(e?.message || '删除失败')
@@ -251,14 +251,14 @@ export default function StrmPage() {
 
   const clearCache = async () => {
     const ok = await confirm({
-      title: '清空直链缓存',
+      title: '清空缓存',
       confirmLabel: '清空缓存',
       destructive: true
     })
     if (!ok) return
     try {
       const r = await api('/api/v1/strm/cache', { method: 'DELETE' })
-      toast.ok(`已清理 ${r.removed ?? 0} 条直链缓存`)
+      toast.ok(`已清理 ${r.removed ?? 0} 条播放缓存`)
       load()
     } catch (e: any) {
       toast.err(e.message)
@@ -272,8 +272,8 @@ export default function StrmPage() {
         <SegmentedControl
           className="page-header-tabs"
           options={[
-            { value: 'mounts', label: `虚拟挂载 (${mounts.length})` },
-            { value: 'cache', label: `直链缓存 (${cache.length})` },
+            { value: 'mounts', label: `挂载目录 (${mounts.length})` },
+            { value: 'cache', label: `播放缓存 (${cache.length})` },
             { value: 'strm', label: `.strm 导出 (${tasks.length})` }
           ]}
           value={tab}
@@ -284,7 +284,7 @@ export default function StrmPage() {
           <button type="button" onClick={load}>刷新</button>
           {tab === 'mounts' && (
             <button type="button" className="primary" onClick={openCreateMountModal}>
-              + 新建虚拟挂载
+              + 添加挂载
             </button>
           )}
           {tab === 'strm' && (
@@ -298,14 +298,14 @@ export default function StrmPage() {
       {tab === 'mounts' && (
         <div className="card">
           <div className="card-header">
-            <h2>虚拟挂载</h2>
+            <h2>挂载目录</h2>
           </div>
           {mounts.length === 0 ? (
             <div className="empty-state">
-              <div>暂无虚拟挂载</div>
+              <div>暂无挂载目录</div>
             </div>
           ) : (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="虚拟挂载列表">
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="挂载目录列表">
               <table>
                 <thead>
                   <tr>
@@ -392,7 +392,7 @@ export default function StrmPage() {
       {tab === 'cache' && (
         <div className="card">
           <div className="card-header">
-            <h2 style={{ margin: 0 }}>直链缓存</h2>
+            <h2 style={{ margin: 0 }}>播放缓存</h2>
             {cache.length > 0 && (
               <button type="button" onClick={clearCache}>清空缓存</button>
             )}
@@ -400,14 +400,14 @@ export default function StrmPage() {
           {cache.length === 0 ? (
             <div className="empty-state">暂无缓存记录</div>
           ) : (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="直链缓存">
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="播放缓存">
               <table>
                 <thead>
                   <tr>
                     <th className="col-nowrap">插件</th>
                     <th className="col-path">文件 ID</th>
                     <th className="col-nowrap">播放方式</th>
-                    <th className="col-url">直链地址</th>
+                    <th className="col-url">播放地址</th>
                     <th className="col-nowrap">状态</th>
                     <th className="col-nowrap">过期时间</th>
                   </tr>
@@ -418,9 +418,9 @@ export default function StrmPage() {
                       <td data-label="插件" className="col-nowrap">{c.plugin_id}</td>
                       <td data-label="文件 ID" className="col-path"><code>{c.file_id}</code></td>
                       <td data-label="播放方式" className="col-nowrap">
-                        {c.mode === 'proxy' ? '服务端中转' : c.mode === 'redirect' ? '302 重定向' : c.mode}
+                        {c.mode === 'proxy' ? '服务器转发' : c.mode === 'redirect' ? '直连播放' : c.mode}
                       </td>
-                      <td data-label="直链地址" className="col-url">
+                      <td data-label="播放地址" className="col-url">
                         <code className="cell-ellipsis" title={c.url_masked || ''}>
                           {c.url_masked || '-'}
                         </code>
@@ -504,7 +504,7 @@ export default function StrmPage() {
 
       <Modal
         open={mountModalOpen}
-        title="新建虚拟挂载"
+        title="添加挂载"
         width="min(560px, 100%)"
         onClose={() => setMountModalOpen(false)}
       >
@@ -576,7 +576,7 @@ export default function StrmPage() {
 
           <label className="toggle-card">
             <div>
-              <div className="toggle-card-title">启用虚拟挂载</div>
+              <div className="toggle-card-title">启用挂载</div>
             </div>
             <input
               type="checkbox"
@@ -697,7 +697,7 @@ export default function StrmPage() {
             <input
               value={cronExpr}
               onChange={(e) => setCronExpr(e.target.value)}
-              placeholder="如 */15 * * * *（留空仅手动运行）"
+              placeholder="如 */15 * * * *（留空为手动）"
             />
           </label>
 

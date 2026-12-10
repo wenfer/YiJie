@@ -381,16 +381,23 @@
   padding: 0;
   border-radius: 999px;
   border: 1px solid rgba(242, 244, 248, 0.16);
-  background: rgba(15, 17, 21, 0.78);
+  background: rgba(15, 17, 21, 0.84);
   color: #f2f4f8;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
   transition: background var(--c-dur-hover, 160ms) var(--c-ease, ease),
     color var(--c-dur-hover, 160ms) var(--c-ease, ease),
     border-color var(--c-dur-hover, 160ms) var(--c-ease, ease);
+}
+
+@media (pointer: coarse) {
+  .cinema-discover-act-btn {
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
+    min-height: 44px;
+  }
 }
 
 .cinema-discover-act-btn:hover:not(:disabled) {

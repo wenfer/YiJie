@@ -170,3 +170,71 @@ func TestGPUMonitorRockchip(t *testing.T) {
 		t.Fatalf("unexpected Rockchip metrics: %+v", g)
 	}
 }
+
+func TestGPUMonitorAMDAPUSysfsAndFdInfo(t *testing.T) {
+	tmp := t.TempDir()
+	cardDev := filepath.Join(tmp, "drm", "card0", "device")
+	_ = os.MkdirAll(filepath.Join(cardDev, "drm", "renderD128"), 0o755)
+	_ = os.MkdirAll(filepath.Join(cardDev, "hwmon", "hwmon0"), 0o755)
+	_ = os.WriteFile(filepath.Join(cardDev, "vendor"), []byte("0x1002\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardDev, "device"), []byte("0x15bf\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardDev, "mem_info_gtt_used"), []byte("536870912\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardDev, "mem_info_gtt_total"), []byte("4294967296\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardDev, "pp_dpm_sclk"), []byte("0: 400Mhz\n1: 1600Mhz *\n2: 2700Mhz\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardDev, "hwmon", "hwmon0", "temp1_input"), []byte("48500\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(cardDev, "hwmon", "hwmon0", "power1_average"), []byte("15400000\n"), 0o644)
+
+	fdDir := filepath.Join(tmp, "proc", "5150", "fdinfo")
+	_ = os.MkdirAll(fdDir, 0o755)
+	fd1 := "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-engine-gfx:\t0 ns\ndrm-engine-dec:\t1000000000 ns\ndrm-engine-enc:\t500000000 ns\n"
+	_ = os.WriteFile(filepath.Join(fdDir, "12"), []byte(fd1), 0o644)
+
+	curNow := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	m := &GPUMonitor{
+		sysfsDRMRoot:  filepath.Join(tmp, "drm"),
+		procRoot:      filepath.Join(tmp, "proc"),
+		devRoot:       filepath.Join(tmp, "dev"),
+		nvidiaSMIFn:   func(context.Context) (string, error) { return "", nil },
+		nowFn:         func() time.Time { return curNow },
+		prevFdClients: make(map[string]drmFdSample),
+	}
+
+	// Sample 1: baseline + static APU sysfs (PCI model name, GTT, pp_dpm_sclk, power).
+	s1 := m.Snapshot(context.Background(), []int{5150})
+	if !s1.Supported || len(s1.GPUs) != 1 {
+		t.Fatalf("expected 1 AMD APU, got %+v", s1)
+	}
+	g1 := s1.GPUs[0]
+	if g1.Name != "AMD Radeon 780M/760M" {
+		t.Fatalf("expected Radeon 780M/760M name, got %q", g1.Name)
+	}
+	if g1.MemoryUsedMB == nil || *g1.MemoryUsedMB != 512 || g1.MemoryTotalMB == nil || *g1.MemoryTotalMB != 4096 {
+		t.Fatalf("expected GTT fallback 512/4096 MB, got %+v / %+v", g1.MemoryUsedMB, g1.MemoryTotalMB)
+	}
+	if g1.FreqMHz == nil || *g1.FreqMHz != 1600 || g1.FreqMaxMHz == nil || *g1.FreqMaxMHz != 2700 {
+		t.Fatalf("expected Freq 1600/2700 MHz, got %+v / %+v", g1.FreqMHz, g1.FreqMaxMHz)
+	}
+	if g1.PowerW == nil || *g1.PowerW != 15.4 {
+		t.Fatalf("expected PowerW 15.4, got %+v", g1.PowerW)
+	}
+
+	// Sample 2 (+2s): dec +600ms => 30%, enc +300ms => 15%, video=max(30,15)=30%.
+	curNow = curNow.Add(2 * time.Second)
+	fd2 := "pos:\t0\ndrm-driver:\tamdgpu\ndrm-client-id:\t9\ndrm-engine-gfx:\t200000000 ns\ndrm-engine-dec:\t1600000000 ns\ndrm-engine-enc:\t800000000 ns\n"
+	_ = os.WriteFile(filepath.Join(fdDir, "12"), []byte(fd2), 0o644)
+
+	s2 := m.Snapshot(context.Background(), []int{5150})
+	g2 := s2.GPUs[0]
+	if g2.DecoderUtilPct == nil || *g2.DecoderUtilPct != 30 {
+		t.Fatalf("expected DecoderUtilPct=30, got %+v", g2.DecoderUtilPct)
+	}
+	if g2.EncoderUtilPct == nil || *g2.EncoderUtilPct != 15 {
+		t.Fatalf("expected EncoderUtilPct=15, got %+v", g2.EncoderUtilPct)
+	}
+	if g2.VideoUtilPct == nil || *g2.VideoUtilPct != 30 {
+		t.Fatalf("expected VideoUtilPct=30, got %+v", g2.VideoUtilPct)
+	}
+	if g2.GPUUtilPct == nil || *g2.GPUUtilPct != 10 {
+		t.Fatalf("expected GPUUtilPct=10 from drm-engine-gfx, got %+v", g2.GPUUtilPct)
+	}
+}

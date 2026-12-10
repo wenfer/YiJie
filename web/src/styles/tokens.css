@@ -10,6 +10,9 @@
   --primary: #007aff;
   --primary-hover: #0066d6;
   --primary-press: #004c99;
+  --primary-solid: #0066d6;
+  --primary-solid-hover: #0055b3;
+  --primary-solid-press: #004494;
   --primary-text: #0062cc;
   --primary-soft: rgba(0, 122, 255, 0.12);
 
@@ -39,6 +42,7 @@
   --warn: #ff9500;
   --warn-text: #b23b00;
   --danger: #ff3b30;
+  --danger-solid: #c40014;
   --danger-text: #c40014;
   --tag-ok-bg: rgba(52, 199, 89, 0.14);
   --tag-warn-bg: rgba(255, 149, 0, 0.14);
@@ -108,6 +112,9 @@
     --primary: #0a84ff;
     --primary-hover: #2994ff;
     --primary-press: #006be0;
+    --primary-solid: #006be0;
+    --primary-solid-hover: #005bc0;
+    --primary-solid-press: #004ca3;
     --primary-text: #5cb0ff;
     --primary-soft: rgba(10, 132, 255, 0.20);
 
@@ -116,6 +123,7 @@
     --warn: #ff9f0a;
     --warn-text: #ffb340;
     --danger: #ff453a;
+    --danger-solid: #d70015;
     --danger-text: #ff6961;
     --tag-ok-bg: rgba(52, 199, 89, 0.20);
     --tag-warn-bg: rgba(255, 159, 10, 0.20);
@@ -146,6 +154,9 @@
     --primary: light-dark(#007aff, #0a84ff);
     --primary-hover: light-dark(#0066d6, #2994ff);
     --primary-press: light-dark(#004c99, #006be0);
+    --primary-solid: light-dark(#0066d6, #006be0);
+    --primary-solid-hover: light-dark(#0055b3, #005bc0);
+    --primary-solid-press: light-dark(#004494, #004ca3);
     --primary-text: light-dark(#0062cc, #5cb0ff);
     --primary-soft: light-dark(rgba(0, 122, 255, 0.12), rgba(10, 132, 255, 0.20));
     --ok: light-dark(#34c759, #30d158);
@@ -153,6 +164,7 @@
     --warn: light-dark(#ff9500, #ff9f0a);
     --warn-text: light-dark(#b23b00, #ffb340);
     --danger: light-dark(#ff3b30, #ff453a);
+    --danger-solid: light-dark(#c40014, #d70015);
     --danger-text: light-dark(#c40014, #ff6961);
     --tag-ok-bg: light-dark(rgba(52, 199, 89, 0.14), rgba(52, 199, 89, 0.20));
     --tag-warn-bg: light-dark(rgba(255, 149, 0, 0.14), rgba(255, 159, 10, 0.20));
@@ -166,9 +178,13 @@
     --glass-hairline: rgba(0, 0, 0, 0.38);
     --text-secondary: #3a3a3c;
     --text-tertiary: #48484a;
+    --primary-solid: #004ea8;
+    --primary-solid-hover: #003e87;
+    --primary-solid-press: #00316b;
     --primary-text: #004ea8;
     --ok-text: #125824;
     --warn-text: #8f2d00;
+    --danger-solid: #a50011;
     --danger-text: #a50011;
   }
 
@@ -178,7 +194,11 @@
       --glass-hairline: rgba(255, 255, 255, 0.45);
       --text-secondary: #d1d1d6;
       --text-tertiary: #c7c7cc;
+      --primary-solid: #005ec9;
+      --primary-solid-hover: #0050ad;
+      --primary-solid-press: #004391;
       --primary-text: #82c4ff;
+      --danger-solid: #b80012;
     }
   }
 }

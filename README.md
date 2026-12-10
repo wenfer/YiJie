@@ -134,7 +134,7 @@ services:
       - "/dev/rkvdec"
 ```
 
-启动后进入 **Web 控制台 → 播放与诊断**，打开 **开启实验级硬解后端** 并选择 `rkmpp`（或 `auto`），再点击探测/硬解基准即可验证 RKMPP + RKRGA 管线。
+启动后进入 **Web 控制台 → 播放与诊断**，在「硬件解码」区域打开 **开启硬件解码**，选择 Rockchip MPP 设备并点击 **保存**，即可查看编解码能力表并启用 RKMPP + RKRGA 管线。更多硬件平台的驱动依赖与配置说明见 [硬件解码与转码指引](docs/hardware-decode-guide.md)。
 
 ---
 
@@ -194,4 +194,5 @@ make cross-build
 - [`yijie.plugin.v2` 插件开发指南](docs/plugin-v2-sdk.md)
 - [Jellyfin 12.4.0 协议兼容基线](docs/jellyfin-protocol.md)
 - [备份、升级保护与恢复指南](docs/recovery-guide.md)
+- [硬件解码与转码指引](docs/hardware-decode-guide.md)
 - [第三方依赖与开源许可说明](docs/THIRD_PARTY_LICENSES.md)

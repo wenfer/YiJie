@@ -13,10 +13,9 @@ import { mediaTypeLabel } from '../lib/labels'
 import { hasUserPerm, navigateWithTransition, type AdminUserInfo, type NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
 import Pagination from '../components/Pagination'
-import CinemaHero from '../components/cinema/CinemaHero'
 import CinemaRail from '../components/cinema/CinemaRail'
 import CinemaPosterCard from '../components/cinema/CinemaPosterCard'
-import { IconLibrary, IconMore } from '../components/icons'
+import { IconLibrary } from '../components/icons'
 
 export interface LibrariesBrowseState {
   viewMode: 'libraries' | 'items'
@@ -75,7 +74,6 @@ export default function Libraries({
 
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
-  const [spotlight, setSpotlight] = useState<CinemaSpotlightItem[]>([])
   const [resumeItems, setResumeItems] = useState<CinemaSpotlightItem[]>([])
   const [collections, setCollections] = useState<SmartCollection[]>([])
   const [activeCollectionId, setActiveCollectionId] = useState('')
@@ -111,7 +109,6 @@ export default function Libraries({
       getCinemaResume().catch(() => ({ spotlight: [], resume: [] }))
     ])
     setCollections(cols)
-    setSpotlight(resumeRes.spotlight)
     setResumeItems(resumeRes.resume)
   }, [])
 
@@ -238,20 +235,11 @@ export default function Libraries({
     loadItems(clamped, pageSize, libFilter, onlyMissing, searchApplied)
   }
 
-  const showHero = spotlight.length > 0 && !searchApplied
   const isCompletelyEmpty =
     !libsLoading && !itemsLoading && totalItems === 0 && !searchApplied && !libFilter && !onlyMissing
 
   return (
     <div className="cinema-home-page">
-      {showHero && (
-        <CinemaHero
-          items={spotlight}
-          onPlay={(it) => onPlayItem?.(it.id)}
-          onOpenDetail={(it) => openDetailSmooth(it.series_id || it.id)}
-        />
-      )}
-
       {isCompletelyEmpty ? (
         <div className="cinema-empty-theater">
           <IconLibrary size={40} />
@@ -259,19 +247,12 @@ export default function Libraries({
             片库暂无影片
           </h1>
           <p className="cinema-empty-desc">
-            {canManageLibraries
-              ? '前往发现页追更新片，或新建媒体库导入本地与网盘影片'
-              : '前往发现页浏览热门影视并添加想看清单'}
+            前往发现页浏览热门影视并添加想看清单
           </p>
           <div className="row" style={{ gap: 10, justifyContent: 'center', marginTop: 8 }}>
             {onNavigate && (
               <button type="button" className="primary" onClick={() => onNavigate('discover')}>
                 浏览发现
-              </button>
-            )}
-            {canManageLibraries && onNavigate && (
-              <button type="button" onClick={() => onNavigate('admin_libraries')}>
-                新建媒体库
               </button>
             )}
           </div>
@@ -308,22 +289,7 @@ export default function Libraries({
 
           {/* 2. 媒体库入口横轨 */}
           {libs.length > 0 && (
-            <CinemaRail
-              title="媒体库"
-              actions={
-                canManageLibraries && onNavigate ? (
-                  <button
-                    type="button"
-                    className="cinema-overflow-btn"
-                    aria-label="管理媒体库"
-                    onClick={() => onNavigate('admin_libraries')}
-                  >
-                    <IconMore size={16} />
-                    <span>管理</span>
-                  </button>
-                ) : undefined
-              }
-            >
+            <CinemaRail title="媒体库">
               <button
                 type="button"
                 className={`cinema-lib-card is-all${libFilter === '' ? ' is-active' : ''}`}

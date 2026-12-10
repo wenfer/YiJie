@@ -1195,13 +1195,14 @@ func (s *Server) syncVirtualMount(ctx context.Context, mountID string) (mounted,
 func (s *Server) handleListDeliveryTraces(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := delivery.TraceFilter{
-		WorkID:     strings.TrimSpace(q.Get("work_id")),
-		SourceID:   strings.TrimSpace(q.Get("source_id")),
-		ClientName: strings.TrimSpace(q.Get("client_name")),
-		Decision:   strings.TrimSpace(q.Get("decision")),
-		OnlyErrors: q.Get("only_errors") == "1" || strings.EqualFold(q.Get("only_errors"), "true"),
-		Limit:      parseQueryInt(q.Get("limit"), delivery.DefaultMaxDeliveryTraces),
-		Offset:     parseQueryInt(q.Get("offset"), 0),
+		WorkID:        strings.TrimSpace(q.Get("work_id")),
+		SourceID:      strings.TrimSpace(q.Get("source_id")),
+		ClientName:    strings.TrimSpace(q.Get("client_name")),
+		Decision:      strings.TrimSpace(q.Get("decision")),
+		ExcludeDirect: strings.TrimSpace(q.Get("decision")) == "",
+		OnlyErrors:    q.Get("only_errors") == "1" || strings.EqualFold(q.Get("only_errors"), "true"),
+		Limit:         parseQueryInt(q.Get("limit"), delivery.DefaultMaxDeliveryTraces),
+		Offset:        parseQueryInt(q.Get("offset"), 0),
 	}
 
 	var traces []delivery.DeliveryTrace

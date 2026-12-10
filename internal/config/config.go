@@ -87,9 +87,10 @@ type Config struct {
 	FFprobePath                  string   `json:"ffprobe_path,omitempty"`
 	EnableTranscoding            bool     `json:"enable_transcoding"`
 	EnableAdaptiveTranscoding    bool     `json:"enable_adaptive_transcoding"`
-	EnableExperimentalHWBackends bool     `json:"enable_experimental_hw_backends"`
-	TranscodeBackend             string   `json:"transcode_backend"`
-	TranscodeDevice              string   `json:"transcode_device,omitempty"`
+	EnableExperimentalHWBackends bool            `json:"enable_experimental_hw_backends"`
+	TranscodeBackend             string          `json:"transcode_backend"`
+	TranscodeDevice              string          `json:"transcode_device,omitempty"`
+	TranscodeHWProfile           json.RawMessage `json:"transcode_hw_profile,omitempty"`
 	TranscodeFormat              string   `json:"transcode_format"`
 	TranscodePreset              string   `json:"transcode_preset"`
 	TranscodeMaxConcurrent       int      `json:"transcode_max_concurrent"`
@@ -155,6 +156,9 @@ func (c Config) clone() Config {
 	}
 	if c.AllowedLANHosts != nil {
 		out.AllowedLANHosts = append([]string(nil), c.AllowedLANHosts...)
+	}
+	if len(c.TranscodeHWProfile) > 0 {
+		out.TranscodeHWProfile = append(json.RawMessage(nil), c.TranscodeHWProfile...)
 	}
 	return out
 }
@@ -395,13 +399,17 @@ func isASCIIDigits(s string) bool {
 	return true
 }
 
-// ValidateTranscodeDevice restricts hardware transcode device paths to known Linux render/video nodes.
+// ValidateTranscodeDevice restricts hardware transcode device paths to known Linux render/video/GPU nodes.
 func ValidateTranscodeDevice(dev string) error {
 	d := strings.TrimSpace(dev)
-	if d == "" || d == "/dev/mpp_service" || d == "/dev/rga" {
+	switch d {
+	case "", "/dev/mpp_service", "/dev/mpp-service", "/dev/vpu_service", "/dev/vpu-service", "/dev/hevc_service", "/dev/hevc-service", "/dev/rkvdec", "/dev/rga", "/dev/hi_vdec", "/dev/hi_venc":
 		return nil
 	}
 	if strings.HasPrefix(d, "/dev/dri/renderD") && isASCIIDigits(strings.TrimPrefix(d, "/dev/dri/renderD")) {
+		return nil
+	}
+	if strings.HasPrefix(d, "/dev/nvidia") && isASCIIDigits(strings.TrimPrefix(d, "/dev/nvidia")) {
 		return nil
 	}
 	if strings.HasPrefix(d, "/dev/video") && isASCIIDigits(strings.TrimPrefix(d, "/dev/video")) {

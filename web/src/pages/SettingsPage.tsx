@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import {
   api,
+  createIMBindCode,
   createIMBot,
   createNotificationChannel,
   deleteIMBinding,
@@ -14,6 +15,7 @@ import {
   testNotificationChannel,
   updateIMBot,
   updateNotificationChannel,
+  type IMBindCode,
   type IMBinding,
   type IMBot,
   type IMBotCredentials,
@@ -23,6 +25,7 @@ import {
   type NotificationChannelKind,
   type QualityProfile
 } from '../lib/api'
+import { type AdminUserInfo } from '../layout/nav'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { formatShortDateTime } from '../lib/format'
@@ -113,7 +116,7 @@ const NOTIFICATION_EVENTS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'intent.fulfilled', label: '入库完成' },
   { key: 'intent.awaiting_confirm', label: '待确认' },
   { key: 'intent.failed', label: '入库失败' },
-  { key: 'source.mounted', label: '新片源挂载' }
+  { key: 'source.mounted', label: '新影片入库' }
 ]
 
 function channelKindLabel(kind: string): string {
@@ -129,7 +132,7 @@ function parseNumber(raw: string, fallback: number, float = false): number {
   return Number.isFinite(n) ? n : fallback
 }
 
-export default function SettingsPage() {
+export default function SettingsPage({ currentUser }: { currentUser?: AdminUserInfo | null }) {
   const [tab, setTab] = useState<'general' | 'notifications' | 'backup' | 'ops'>('general')
   const [settings, setSettings] = useState<any>(null)
   const [channels, setChannels] = useState<NotificationChannel[]>([])
@@ -150,6 +153,12 @@ export default function SettingsPage() {
   const [chBusyKey, setChBusyKey] = useState('')
   const [bots, setBots] = useState<IMBot[]>([])
   const [bindings, setBindings] = useState<IMBinding[]>([])
+  const [bindUsers, setBindUsers] = useState<Array<{ id: string; username: string; disabled?: boolean }>>([])
+  const [bindTargetUserId, setBindTargetUserId] = useState(currentUser?.id || '')
+  const [bindCode, setBindCode] = useState<IMBindCode | null>(null)
+  const [bindCodeUserLabel, setBindCodeUserLabel] = useState('')
+  const [bindBusy, setBindBusy] = useState(false)
+  const [copiedBindCmd, setCopiedBindCmd] = useState(false)
   const [qualityProfiles, setQualityProfiles] = useState<QualityProfile[]>([])
   const [botModalOpen, setBotModalOpen] = useState(false)
   const [editingBot, setEditingBot] = useState<IMBot | null>(null)
@@ -205,16 +214,36 @@ export default function SettingsPage() {
     }
   }
 
+  const applyBindUsers = (rawUsers: any) => {
+    const active = (Array.isArray(rawUsers) ? rawUsers : [])
+      .filter((u: any) => u && !u.disabled)
+      .map((u: any) => ({ id: String(u.id), username: String(u.username || u.id), disabled: Boolean(u.disabled) }))
+    const list =
+      active.length > 0
+        ? active
+        : currentUser?.id
+          ? [{ id: currentUser.id, username: currentUser.username || currentUser.id }]
+          : []
+    setBindUsers(list)
+    setBindTargetUserId((prev) => {
+      if (prev && list.some((u) => u.id === prev)) return prev
+      if (currentUser?.id && list.some((u) => u.id === currentUser.id)) return currentUser.id
+      return list[0]?.id || ''
+    })
+  }
+
   const loadBotsAndBindings = async () => {
     try {
-      const [bList, bindList, qpList] = await Promise.all([
+      const [bList, bindList, qpList, usersList] = await Promise.all([
         listIMBots().catch(() => [] as IMBot[]),
         listIMBindings().catch(() => [] as IMBinding[]),
-        listQualityProfiles().catch(() => [] as QualityProfile[])
+        listQualityProfiles().catch(() => [] as QualityProfile[]),
+        api<Array<{ id: string; username: string; disabled?: boolean }>>('/api/v1/users').catch(() => [])
       ])
       setBots(bList)
       setBindings(bindList)
       setQualityProfiles(qpList)
+      applyBindUsers(usersList)
     } catch {
       // ignore
     }
@@ -222,7 +251,7 @@ export default function SettingsPage() {
 
   const load = async () => {
     try {
-      const [s, l, t, b, ch, imBots, imBindings, qpList, pluginsList] = await Promise.all([
+      const [s, l, t, b, ch, imBots, imBindings, qpList, pluginsList, usersList] = await Promise.all([
         api('/api/v1/system/settings'),
         api('/api/v1/system/logs'),
         api('/api/v1/system/tasks'),
@@ -231,13 +260,15 @@ export default function SettingsPage() {
         listIMBots().catch(() => [] as IMBot[]),
         listIMBindings().catch(() => [] as IMBinding[]),
         listQualityProfiles().catch(() => [] as QualityProfile[]),
-        api('/api/v1/plugins').catch(() => [] as any[])
+        api('/api/v1/plugins').catch(() => [] as any[]),
+        api<Array<{ id: string; username: string; disabled?: boolean }>>('/api/v1/users').catch(() => [])
       ])
       setSettings(s)
       setChannels(ch)
       setBots(imBots)
       setBindings(imBindings)
       setQualityProfiles(qpList)
+      applyBindUsers(usersList)
       const xferList = (Array.isArray(pluginsList) ? pluginsList : [])
         .filter((p: any) => Array.isArray(p?.capabilities) && p.capabilities.includes('transfer'))
         .map((p: any) => ({ id: String(p.id), name: String(p.name || p.id) }))
@@ -468,6 +499,34 @@ export default function SettingsPage() {
     }
   }
 
+  const handleGenerateBindCode = async () => {
+    setBindBusy(true)
+    setCopiedBindCmd(false)
+    try {
+      const targetId = bindTargetUserId || undefined
+      const bc = await createIMBindCode(targetId)
+      const targetUser = bindUsers.find((u) => u.id === bindTargetUserId)
+      setBindCode(bc)
+      setBindCodeUserLabel(targetUser?.username || currentUser?.username || '')
+    } catch (e: any) {
+      toast.err(e?.message || '生成绑定码失败')
+    } finally {
+      setBindBusy(false)
+    }
+  }
+
+  const handleCopyBindCmd = async () => {
+    if (!bindCode) return
+    try {
+      await navigator.clipboard.writeText(`/bind ${bindCode.code}`)
+      setCopiedBindCmd(true)
+      toast.ok('已复制绑定指令')
+    } catch {
+      setCopiedBindCmd(false)
+      toast.err('复制失败')
+    }
+  }
+
   const handleTestChannel = async (ch: NotificationChannel) => {
     setChBusyKey(`test:${ch.id}`)
     try {
@@ -602,9 +661,9 @@ export default function SettingsPage() {
       setUnifiedPreflight(rep)
       setPreflightRep(rep.config_preflight || null)
       if (!rep.valid) {
-        toast.err(`预检未通过：${(rep.errors || []).join('；')}`)
+        toast.err(`校验未通过：${(rep.errors || []).join('；')}`)
       } else {
-        toast.ok('预检通过，备份文件完整')
+        toast.ok('校验通过，备份文件完整')
       }
     } catch (e: any) { toast.err(e.message) }
   }
@@ -652,14 +711,14 @@ export default function SettingsPage() {
       })
       setPreflightRep(rep)
       if (!rep.valid) {
-        toast.err(`预检未通过：${(rep.errors || []).join('；')}`)
+        toast.err(`校验未通过：${(rep.errors || []).join('；')}`)
       } else {
         const extraParts = [
           typeof rep.quality_profiles_count === 'number' ? `${rep.quality_profiles_count} 个画质策略` : '',
-          typeof rep.virtual_mounts_count === 'number' ? `${rep.virtual_mounts_count} 个虚拟挂载` : ''
+          typeof rep.virtual_mounts_count === 'number' ? `${rep.virtual_mounts_count} 个挂载目录` : ''
         ].filter(Boolean)
         toast.ok(
-          `预检通过：${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录${extraParts.length ? `、${extraParts.join('、')}` : ''}`
+          `校验通过：${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录${extraParts.length ? `、${extraParts.join('、')}` : ''}`
         )
       }
     } catch (e: any) { toast.err(e.message) }
@@ -675,7 +734,7 @@ export default function SettingsPage() {
       setImportRep(rep)
       const extraApplied = [
         typeof rep.quality_profiles_applied === 'number' ? `${rep.quality_profiles_applied} 个画质策略` : '',
-        typeof rep.virtual_mounts_applied === 'number' ? `${rep.virtual_mounts_applied} 个虚拟挂载` : ''
+        typeof rep.virtual_mounts_applied === 'number' ? `${rep.virtual_mounts_applied} 个挂载目录` : ''
       ].filter(Boolean)
       toast.ok(
         `导入完成：${rep.libraries_applied} 个媒体库、${rep.watch_dirs_applied} 个监控目录${extraApplied.length ? `、${extraApplied.join('、')}` : ''}`
@@ -734,8 +793,8 @@ export default function SettingsPage() {
                 <label>
                   本地下载入库方式
                   <select value={localTransferIntakeMode} onChange={(e) => setLocalTransferIntakeMode(e.target.value)}>
-                    <option value="hardlink">硬链到媒体库（保种只读，跨盘回退原地挂载）</option>
-                    <option value="readonly_mount">原地只读挂载</option>
+                    <option value="hardlink">硬链接（推荐，不占双倍空间）</option>
+                    <option value="readonly_mount">直接使用原路径</option>
                     <option value="copy">复制到媒体库</option>
                     <option value="move">移动到媒体库</option>
                   </select>
@@ -762,7 +821,7 @@ export default function SettingsPage() {
 
             <section className="config-group">
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <h3 className="config-group-title">媒体目录白名单</h3>
+                <h3 className="config-group-title">允许访问的媒体目录</h3>
                 <button type="button" onClick={() => setDirPickerOpen(true)} style={{ flexShrink: 0 }}>
                   浏览添加
                 </button>
@@ -793,15 +852,15 @@ export default function SettingsPage() {
                 onChange={setEnableQuickConnect}
               />
               <label>
-                已播完判定阈值（%）
+                标记已看进度（%）
                 <input type="number" min={1} max={100} value={playedThresholdPct} onChange={(e) => setPlayedThresholdPct(e.target.value)} />
               </label>
               <label>
-                继续观看最小进度（%）
+                记录续播起点（%）
                 <input type="number" min={0} max={99} value={resumeMinPct} onChange={(e) => setResumeMinPct(e.target.value)} />
               </label>
               <label>
-                直链缓存时长（秒）
+                播放地址缓存（秒）
                 <input type="number" min={30} value={directLinkTTL} onChange={(e) => setDirectLinkTTL(e.target.value)} />
               </label>
               <label>
@@ -809,11 +868,11 @@ export default function SettingsPage() {
                 <input type="number" min={1} value={pluginTimeoutSec} onChange={(e) => setPluginTimeoutSec(e.target.value)} />
               </label>
               <label>
-                受信反代 IP/CIDR（逗号分隔）
+                反代服务器 IP（逗号分隔）
                 <input value={trustedProxiesText} onChange={(e) => setTrustedProxiesText(e.target.value)} placeholder="127.0.0.1, 172.17.0.0/16" />
               </label>
               <label>
-                允许访问的局域网主机（逗号分隔）
+                局域网放行地址（逗号分隔）
                 <input value={allowedLanHostsText} onChange={(e) => setAllowedLanHostsText(e.target.value)} placeholder="192.168.1.10" />
               </label>
             </div>
@@ -829,7 +888,7 @@ export default function SettingsPage() {
           open={dirPickerOpen}
           initialPath={mediaDirsText.split('\n').map(d => d.trim()).filter(Boolean).slice(-1)[0] || ''}
           mode="system"
-          title="添加绑定媒体目录"
+          title="添加媒体目录"
           onSelect={(dir) => {
             const current = mediaDirsText.split('\n').map(d => d.trim()).filter(Boolean)
             if (!current.includes(dir)) {
@@ -992,7 +1051,7 @@ export default function SettingsPage() {
               </label>
 
               <label>
-                签名密钥 / Token（可选）
+                签名密钥（可选）
                 <input
                   type="password"
                   value={chSecret}
@@ -1042,7 +1101,7 @@ export default function SettingsPage() {
             <div>
               <h2>消息机器人（私聊）</h2>
               <div className="muted" style={{ fontSize: 12 }}>
-                仅响应已绑定成员的私聊搜索、订阅与待确认选源。
+                仅已绑定成员可私聊使用
               </div>
             </div>
             <div className="row" style={{ gap: 8 }}>
@@ -1381,7 +1440,7 @@ export default function SettingsPage() {
                     value={botAutoMode}
                     onChange={(e) => setBotAutoMode(e.target.value === 'manual' ? 'manual' : 'auto')}
                   >
-                    <option value="auto">自动入库（低置信度再确认）</option>
+                    <option value="auto">自动入库（匹配不准时确认）</option>
                     <option value="manual">始终手动选源</option>
                   </select>
                 </label>
@@ -1400,11 +1459,11 @@ export default function SettingsPage() {
               </div>
 
               <label>
-                默认目标存储插件（可选）
+                默认保存位置（可选）
                 <input
                   value={botProviderID}
                   onChange={(e) => setBotProviderID(e.target.value)}
-                  placeholder="留空由插件候选决定，如 pan115-storage"
+                  placeholder="留空自动选择"
                 />
               </label>
 
@@ -1426,52 +1485,112 @@ export default function SettingsPage() {
           </Modal>
         </div>
 
-        {bindings.length > 0 && (
+        {(bots.length > 0 || bindings.length > 0) && (
           <div className="card" style={{ marginTop: 16 }}>
             <div className="card-header">
               <h2>已绑定成员</h2>
+              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                {bindUsers.length > 0 && (
+                  <select
+                    aria-label="选择成员"
+                    value={bindTargetUserId}
+                    onChange={(e) => setBindTargetUserId(e.target.value)}
+                    style={{ width: 'auto', minWidth: 132 }}
+                  >
+                    {bindUsers.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.username}
+                      </option>
+                    ))}
+                  </select>
+                )}
+                <LoadingButton
+                  type="button"
+                  className="primary"
+                  loading={bindBusy}
+                  loadingText="生成中…"
+                  onClick={handleGenerateBindCode}
+                >
+                  生成绑定码
+                </LoadingButton>
+              </div>
             </div>
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="已绑定成员">
-              <table>
-                <thead>
-                  <tr>
-                    <th className="col-title">成员账号</th>
-                    <th className="col-nowrap">平台</th>
-                    <th className="col-title">机器人</th>
-                    <th className="col-text">外部用户</th>
-                    <th className="col-nowrap">绑定时间</th>
-                    <th className="col-actions">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {bindings.map((bd) => (
-                    <tr key={bd.id}>
-                      <td data-label="成员账号" className="col-title">
-                        <strong>{bd.yijie_username || bd.yijie_user_id}</strong>
-                      </td>
-                      <td data-label="平台" className="col-nowrap">
-                        <span className="tag">{botPlatformLabel(bd.platform)}</span>
-                      </td>
-                      <td data-label="机器人" className="col-title">{bd.bot_name || bd.bot_id}</td>
-                      <td data-label="外部用户" className="col-text">
-                        <span>{bd.external_name ? `${bd.external_name} (${bd.external_user_id})` : bd.external_user_id}</span>
-                      </td>
-                      <td data-label="绑定时间" className="col-nowrap">{formatShortDateTime(bd.created_at)}</td>
-                      <td data-label="操作" className="col-actions">
-                        <button
-                          type="button"
-                          className="danger"
-                          disabled={botBusyKey === `unbind:${bd.id}`}
-                          onClick={() => handleDeleteBinding(bd)}
-                        >
-                          解绑
-                        </button>
-                      </td>
+
+            {bindCode && (
+              <div
+                className="alert row"
+                style={{
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  gap: 12,
+                  flexWrap: 'wrap',
+                  marginBottom: 14
+                }}
+              >
+                <div>
+                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                    绑定码（5 分钟内有效）{bindCodeUserLabel ? ` · 成员 ${bindCodeUserLabel}` : ''}
+                  </div>
+                  <div className="row" style={{ gap: 10, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 20, letterSpacing: 2 }}>{bindCode.code}</strong>
+                    <span className="muted" style={{ fontSize: 13 }}>
+                      私聊发送 <code>/bind {bindCode.code}</code>
+                    </span>
+                  </div>
+                </div>
+                <button type="button" onClick={handleCopyBindCmd}>
+                  {copiedBindCmd ? '已复制' : '复制指令'}
+                </button>
+              </div>
+            )}
+
+            {bindings.length === 0 ? (
+              <div className="empty-state">
+                <div>暂无已绑定成员</div>
+              </div>
+            ) : (
+              <div className="table-scroll" tabIndex={0} role="region" aria-label="已绑定成员">
+                <table>
+                  <thead>
+                    <tr>
+                      <th className="col-title">成员账号</th>
+                      <th className="col-nowrap">平台</th>
+                      <th className="col-title">机器人</th>
+                      <th className="col-text">外部用户</th>
+                      <th className="col-nowrap">绑定时间</th>
+                      <th className="col-actions">操作</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+                  </thead>
+                  <tbody>
+                    {bindings.map((bd) => (
+                      <tr key={bd.id}>
+                        <td data-label="成员账号" className="col-title">
+                          <strong>{bd.yijie_username || bd.yijie_user_id}</strong>
+                        </td>
+                        <td data-label="平台" className="col-nowrap">
+                          <span className="tag">{botPlatformLabel(bd.platform)}</span>
+                        </td>
+                        <td data-label="机器人" className="col-title">{bd.bot_name || bd.bot_id}</td>
+                        <td data-label="外部用户" className="col-text">
+                          <span>{bd.external_name ? `${bd.external_name} (${bd.external_user_id})` : bd.external_user_id}</span>
+                        </td>
+                        <td data-label="绑定时间" className="col-nowrap">{formatShortDateTime(bd.created_at)}</td>
+                        <td data-label="操作" className="col-actions">
+                          <button
+                            type="button"
+                            className="danger"
+                            disabled={botBusyKey === `unbind:${bd.id}`}
+                            onClick={() => handleDeleteBinding(bd)}
+                          >
+                            解绑
+                          </button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
           </div>
         )}
         </>
@@ -1483,7 +1602,7 @@ export default function SettingsPage() {
           <div>
             <h2>备份与迁移</h2>
             <div className="muted" style={{ fontSize: 12 }}>
-              包含媒体库、监控整理、画质策略与虚拟挂载；密钥与凭据不随包导出，恢复后需重新填写。
+              不含密钥与凭据，恢复后需重新填写
             </div>
           </div>
           <button type="button" className="primary" onClick={exportUnifiedBackup}>导出完整备份 (.tar.gz)</button>
@@ -1510,15 +1629,15 @@ export default function SettingsPage() {
 
           {unifiedBase64 && (
             <div className="row">
-              <span className="tag ok">已加载归档 ({Math.ceil(unifiedBase64.length * 0.75 / 1024)} KB)</span>
-              <button type="button" onClick={preflightUnified}>预检</button>
+              <span className="tag ok">已选择备份 ({Math.ceil(unifiedBase64.length * 0.75 / 1024)} KB)</span>
+              <button type="button" onClick={preflightUnified}>校验</button>
               <button type="button" className="primary" onClick={restoreUnified}>确认恢复</button>
             </div>
           )}
 
           {unifiedPreflight && (
             <div className={`alert ${unifiedPreflight.valid ? 'ok' : 'err'}`} style={{ marginBottom: 0 }}>
-              <strong>预检：{unifiedPreflight.valid ? '通过' : '已拦截'}</strong>
+              <strong>校验：{unifiedPreflight.valid ? '通过' : '未通过'}</strong>
               ｜数据库完整性：{unifiedPreflight.db_integrity_ok ? '正常' : '异常'}
             </div>
           )}
@@ -1550,16 +1669,16 @@ export default function SettingsPage() {
                   style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
                 />
                 <div className="row">
-                  <button type="button" disabled={!bundleText.trim()} onClick={preflightBundle}>预检配置包</button>
+                  <button type="button" disabled={!bundleText.trim()} onClick={preflightBundle}>校验配置</button>
                   <button type="button" className="primary" disabled={!bundleText.trim()} onClick={importBundle}>确认导入</button>
                 </div>
 
                 {preflightRep && (
                   <div className={`alert ${preflightRep.valid ? 'ok' : 'err'}`} style={{ marginBottom: 0 }}>
-                    <strong>预检：{preflightRep.valid ? '可导入' : '已拦截'}</strong>
+                    <strong>校验：{preflightRep.valid ? '通过' : '未通过'}</strong>
                     ｜媒体库 {preflightRep.libraries_count}｜监控 {preflightRep.watch_dirs_count}
                     {typeof preflightRep.quality_profiles_count === 'number' ? `｜画质策略 ${preflightRep.quality_profiles_count}` : ''}
-                    {typeof preflightRep.virtual_mounts_count === 'number' ? `｜虚拟挂载 ${preflightRep.virtual_mounts_count}` : ''}
+                    {typeof preflightRep.virtual_mounts_count === 'number' ? `｜挂载目录 ${preflightRep.virtual_mounts_count}` : ''}
                     ｜插件 {preflightRep.plugins_count}
                     {(preflightRep.warnings || []).length > 0 && <div>警告：{(preflightRep.warnings || []).join('；')}</div>}
                     {(preflightRep.errors || []).length > 0 && <div>错误：{(preflightRep.errors || []).join('；')}</div>}
@@ -1568,7 +1687,7 @@ export default function SettingsPage() {
 
                 {pendingCreds.length > 0 && (
                   <div>
-                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>补充凭据（可选）</div>
+                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>补填密钥（可选）</div>
                     <div className="form-grid">
                       {pendingCreds.map((pc: any) => (
                         <label key={pc.key}>
@@ -1589,8 +1708,8 @@ export default function SettingsPage() {
                   <div className="alert ok" style={{ marginBottom: 0 }}>
                     导入完成：媒体库 {importRep.libraries_applied}｜监控 {importRep.watch_dirs_applied}
                     {typeof importRep.quality_profiles_applied === 'number' ? `｜画质策略 ${importRep.quality_profiles_applied}` : ''}
-                    {typeof importRep.virtual_mounts_applied === 'number' ? `｜虚拟挂载 ${importRep.virtual_mounts_applied}` : ''}
-                    ｜补充凭据 {importRep.refilled_count ?? 0}
+                    {typeof importRep.virtual_mounts_applied === 'number' ? `｜挂载目录 ${importRep.virtual_mounts_applied}` : ''}
+                    ｜补填密钥 {importRep.refilled_count ?? 0}
                   </div>
                 )}
               </div>
@@ -1599,12 +1718,12 @@ export default function SettingsPage() {
             <section className="config-group">
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <div>
-                  <h3 className="config-group-title">本地数据库快照</h3>
+                  <h3 className="config-group-title">数据库备份</h3>
                   <p className="config-group-desc">目录：<code>{settings.backups_dir}</code></p>
                 </div>
-                <button type="button" onClick={triggerBackup}>立即创建快照</button>
+                <button type="button" onClick={triggerBackup}>立即备份</button>
               </div>
-              {backups.length === 0 ? <div className="empty-state" style={{ padding: '16px' }}>暂无本地数据库快照</div> : (
+              {backups.length === 0 ? <div className="empty-state" style={{ padding: '16px' }}>暂无数据库备份</div> : (
                 <div className="table-scroll">
                   <table>
                     <thead>

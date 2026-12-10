@@ -300,10 +300,55 @@ export interface DeliveryTrace {
   source_id: string
   client_name: string
   decision: DeliveryDecision
+  device?: string
+  codec?: string
   fallback_reason?: string
   upstream_status: number
   latency_ms: number
   created_at: string
+}
+
+export interface CodecCapability {
+  codec: string
+  decode: boolean
+  encode: boolean
+}
+
+export interface HardwareCandidate {
+  id: string
+  backend: string
+  device_path: string
+  device_name: string
+  label: string
+}
+
+export interface HardwareProbeResult {
+  backend: string
+  tier?: string
+  tier_label?: string
+  detected: boolean
+  usable_v02: boolean
+  hevc10bit_hw_decode?: boolean
+  h264_hw_decode?: boolean
+  h264_hw_encode?: boolean
+  hevc_hw_encode?: boolean
+  av1_hw_encode?: boolean
+  hdr_tonemap_supported?: boolean
+  device_path?: string
+  device_name?: string
+  codec_capabilities?: CodecCapability[]
+  decode_codecs?: string[]
+  encode_codecs?: string[]
+  reason: string
+  test_output_excerpt?: string
+  checked_at_utc?: string
+}
+
+export function probeHardwareTarget(backend: string, devicePath: string): Promise<HardwareProbeResult> {
+  return api<HardwareProbeResult>('/api/v1/system/probe/hardware', {
+    method: 'POST',
+    body: JSON.stringify({ backend, device_path: devicePath })
+  })
 }
 
 function unwrapItems<T>(res: { items?: T[] } | T[] | null | undefined): T[] {
@@ -747,19 +792,11 @@ export function deleteIMBinding(id: string): Promise<{ ok: boolean }> {
   })
 }
 
-export function createIMBindCode(): Promise<IMBindCode> {
-  return api<IMBindCode>('/api/v1/im/bind-code', { method: 'POST' })
-}
-
-export async function listMyIMBindings(signal?: AbortSignal): Promise<IMBinding[]> {
-  const res = await api<{ items: IMBinding[] }>('/api/v1/im/my-bindings', { signal })
-  return unwrapItems(res)
-}
-
-export function deleteMyIMBinding(id: string): Promise<{ ok: boolean }> {
-  return api<{ ok: boolean }>(`/api/v1/im/my-bindings/${encodeURIComponent(id)}`, {
-    method: 'DELETE'
-  })
+export function createIMBindCode(userId?: string): Promise<IMBindCode> {
+  return api<IMBindCode>(
+    '/api/v1/im/bind-code',
+    userId ? { method: 'POST', body: JSON.stringify({ user_id: userId }) } : { method: 'POST' }
+  )
 }
 
 /* ============================================================

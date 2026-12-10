@@ -60,7 +60,7 @@ button {
   min-height: 32px;
   min-width: 32px;
   border-radius: var(--radius-md);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   transition: background var(--dur-fast) var(--ease-apple),
     border-color var(--dur-fast) var(--ease-apple),
@@ -90,19 +90,19 @@ button:disabled {
   cursor: not-allowed;
 }
 
-/* 主按钮：#007AFF 实色 */
+/* 主按钮：WCAG AA 实色蓝 */
 button.primary {
-  background: var(--primary);
+  background: var(--primary-solid);
   color: #ffffff;
   border-color: transparent;
 }
 
 button.primary:hover:not(:disabled) {
-  background: var(--primary-hover);
+  background: var(--primary-solid-hover);
 }
 
 button.primary:active:not(:disabled) {
-  background: var(--primary-press);
+  background: var(--primary-solid-press);
 }
 
 /* 轻量高亮按钮：表格行内操作使用，避免整页多个实心主按钮抢焦点 */
@@ -142,7 +142,7 @@ button.danger:hover:not(:disabled) {
 
 /* 危险实色按钮（删除确认等） */
 button.danger-solid {
-  background: var(--danger);
+  background: var(--danger-solid);
   color: #ffffff;
   border-color: transparent;
 }
@@ -168,7 +168,7 @@ input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, te
   border-radius: var(--radius-md);
   background: var(--surface);
   color: var(--text);
-  font-size: 13px;
+  font-size: 0.8125rem;
   transition: border-color var(--dur-base) var(--ease-apple),
     box-shadow var(--dur-base) var(--ease-apple);
 }
@@ -194,7 +194,7 @@ input[type="radio"] {
 input:not([type="range"]):focus, select:focus, textarea:focus {
   outline: none;
   border-color: var(--primary);
-  box-shadow: 0 0 0 4px rgba(0, 122, 255, 0.20);
+  box-shadow: 0 0 0 4px var(--primary-soft);
 }
 
 input::placeholder, textarea::placeholder {
@@ -319,7 +319,7 @@ table {
   width: 100%;
   border-collapse: collapse;
   table-layout: auto;
-  font-size: 13px;
+  font-size: 0.8125rem;
 }
 
 th, td {
@@ -363,7 +363,7 @@ th, td {
   flex-shrink: 0;
   min-height: 28px;
   padding: 3px 9px;
-  font-size: 12px;
+  font-size: var(--text-xs);
 }
 
 @media (pointer: coarse) {
@@ -651,7 +651,7 @@ table td .tag.tag-wrap {
   background: #1d1d1f;
   color: #f5f5f7;
   border: 1px solid var(--glass-hairline);
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.6;
   padding: 14px 16px;
   border-radius: var(--radius-lg);
@@ -2204,7 +2204,7 @@ table td .tag.tag-wrap {
 }
 
 .media-info-label {
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 700;
   color: var(--text-secondary);
   letter-spacing: 0.02em;
@@ -2331,7 +2331,7 @@ table td .tag.tag-wrap {
   background: var(--surface-muted);
   color: var(--text);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
+  font-size: var(--text-xs);
   line-height: 1.55;
   max-height: 460px;
   overflow: auto;
@@ -2486,39 +2486,6 @@ table td .tag.tag-wrap {
 /* ============================================================
  * 发现（Discover）页面与详情弹窗样式
  * ============================================================ */
-
-.discover-degraded-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.discover-degraded-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-}
-
-.discover-banner-close {
-  width: 28px;
-  min-width: 28px;
-  height: 28px;
-  min-height: 28px;
-  padding: 0;
-  border: none;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  color: inherit;
-  font-size: 1rem;
-  line-height: 1;
-}
-
-.discover-banner-close:hover:not(:disabled) {
-  background: rgba(120, 120, 128, 0.16);
-}
 
 .discover-toolbar-card {
   display: flex;
@@ -2788,7 +2755,7 @@ table td .tag.tag-wrap {
 }
 
 .discover-card-reason {
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--primary-text);
   white-space: nowrap;
   overflow: hidden;
@@ -3045,7 +3012,7 @@ table td .tag.tag-wrap {
 
 .discover-cast-role {
   width: 100%;
-  font-size: 11px;
+  font-size: 0.6875rem;
   color: var(--text-secondary);
   white-space: nowrap;
   overflow: hidden;
@@ -3085,7 +3052,7 @@ table td .tag.tag-wrap {
   border: 1px solid var(--glass-hairline);
   background: var(--surface);
   color: var(--text);
-  font-size: 13px;
+  font-size: 0.8125rem;
   font-weight: 600;
   text-decoration: none;
   transition: background var(--dur-fast) var(--ease-apple),
@@ -3136,8 +3103,7 @@ table td .tag.tag-wrap {
     inset: -5px;
   }
 
-  .discover-search-clear,
-  .discover-banner-close {
+  .discover-search-clear {
     width: 40px;
     min-width: 40px;
     height: 40px;

@@ -25,7 +25,7 @@ body:has(.app-cinema) {
   --c-hairline-strong: rgba(242, 244, 248, 0.14);
   --c-ink-1: #f2f4f8;
   --c-ink-2: #a4aab8;
-  --c-ink-3: #7f8696;
+  --c-ink-3: #8d94a5;
   --c-hero-ink: #f2f4f8;
   --c-hero-ink-2: rgba(242, 244, 248, 0.8);
   --c-cta-bg: #f2f4f8;
@@ -136,6 +136,34 @@ body:has(.app-cinema[data-cinema-theme='light']) {
   --tag-err-bg: rgba(198, 48, 44, 0.12);
   --shadow-card: 0 1px 3px rgba(18, 21, 28, 0.06);
   --shadow-float: 0 12px 32px rgba(18, 21, 28, 0.14);
+}
+
+@media (prefers-contrast: more) {
+  .app-cinema,
+  body:has(.app-cinema) {
+    --c-hairline: rgba(242, 244, 248, 0.24);
+    --c-hairline-strong: rgba(242, 244, 248, 0.42);
+    --c-ink-2: #d2d7e2;
+    --c-ink-3: #bcc3d2;
+    --c-accent: #f3c15f;
+    --text-secondary: var(--c-ink-2);
+    --text-tertiary: var(--c-ink-3);
+    --glass-border: var(--c-hairline-strong);
+    --glass-hairline: var(--c-hairline);
+  }
+
+  .app-cinema[data-cinema-theme='light'],
+  body:has(.app-cinema[data-cinema-theme='light']) {
+    --c-hairline: rgba(18, 21, 28, 0.28);
+    --c-hairline-strong: rgba(18, 21, 28, 0.46);
+    --c-ink-2: #2d323d;
+    --c-ink-3: #3e4554;
+    --c-accent: #6e4600;
+    --text-secondary: var(--c-ink-2);
+    --text-tertiary: var(--c-ink-3);
+    --glass-border: var(--c-hairline-strong);
+    --glass-hairline: var(--c-hairline);
+  }
 }
 
 @media (min-width: 768px) {
@@ -264,7 +292,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   opacity: 1;
 }
 
-.app-cinema:not(:has(.cinema-hero)):not(:has(.cinema-detail-hero)) .cinema-topbar::before {
+.app-cinema:not(:has(.cinema-detail-hero)) .cinema-topbar::before {
   opacity: 1;
 }
 
@@ -314,10 +342,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 /* Keep topbar text bright over full-bleed Hero before scroll in Light Mode */
-.app-cinema[data-cinema-theme='light']:has(.cinema-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-brand,
-.app-cinema[data-cinema-theme='light']:has(.cinema-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-nav-link,
-.app-cinema[data-cinema-theme='light']:has(.cinema-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-search-trigger,
-.app-cinema[data-cinema-theme='light']:has(.cinema-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-avatar-btn,
 .app-cinema[data-cinema-theme='light']:has(.cinema-detail-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-brand,
 .app-cinema[data-cinema-theme='light']:has(.cinema-detail-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-nav-link,
 .app-cinema[data-cinema-theme='light']:has(.cinema-detail-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-search-trigger,
@@ -325,7 +349,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   color: var(--c-hero-ink);
 }
 
-.app-cinema[data-cinema-theme='light']:has(.cinema-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-search-trigger,
 .app-cinema[data-cinema-theme='light']:has(.cinema-detail-hero) .cinema-topbar.is-over-hero:not(.is-scrolled) .cinema-search-trigger {
   background: rgba(15, 17, 21, 0.36);
   border-color: rgba(242, 244, 248, 0.22);
@@ -432,7 +455,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
     border-radius: 5px;
     border: 1px solid var(--c-hairline-strong);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 11px;
+    font-size: 0.6875rem;
     color: var(--c-ink-3);
   }
 }
@@ -477,7 +500,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   position: absolute;
   top: calc(100% + 8px);
   right: 0;
-  width: 232px;
+  width: 248px;
   padding: 8px;
   border-radius: 14px;
   background: var(--c-surface);
@@ -529,9 +552,9 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   border: 0;
   background: transparent;
   color: var(--c-ink-2);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 500;
-  padding: 4px 10px;
+  padding: 4px 8px;
   min-height: 26px;
   min-width: 0;
   border-radius: 6px;
@@ -541,6 +564,17 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   background: var(--c-surface-hover);
   color: var(--c-ink-1);
   font-weight: 600;
+}
+
+@media (pointer: coarse) {
+  .cinema-account-popover {
+    width: min(296px, calc(100vw - 24px));
+  }
+  .cinema-theme-pill {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 6px 10px;
+  }
 }
 
 .cinema-menu-item {
@@ -613,7 +647,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   border-radius: var(--c-radius-control);
   background: transparent;
   color: var(--c-ink-3);
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 500;
   line-height: 16px;
   white-space: nowrap;
@@ -643,7 +677,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 .cinema-main.has-hero,
-.cinema-main:has(.cinema-hero),
 .cinema-main:has(.cinema-detail-hero) {
   padding-top: 0;
 }
@@ -673,37 +706,8 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 /* ============================================================
- * Full-Bleed Cinema Hero Spotlight (58vh desktop / 52vh mobile)
+ * Shared Detail Hero Backdrop & Media (used by MediaDetail)
  * ============================================================ */
-
-.cinema-hero {
-  position: relative;
-  width: 100%;
-  min-height: 360px;
-  height: 52vh;
-  max-height: 560px;
-  display: flex;
-  align-items: flex-end;
-  overflow: hidden;
-  background: #0f1115;
-  margin-bottom: 32px;
-}
-
-@media (min-width: 900px) {
-  .cinema-hero {
-    min-height: 440px;
-    height: 58vh;
-    max-height: 640px;
-    margin-bottom: 40px;
-  }
-}
-
-@media (min-width: 1600px) {
-  .cinema-hero {
-    height: 60vh;
-    max-height: 720px;
-  }
-}
 
 .cinema-hero-media {
   position: absolute;
@@ -768,18 +772,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   }
 }
 
-.cinema-hero-content {
-  position: relative;
-  z-index: 2;
-  width: 100%;
-  max-width: var(--c-content-max);
-  margin: 0 auto;
-  padding: calc(var(--c-nav-h) + 24px) var(--c-gutter) 32px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
 .cinema-hero-title {
   margin: 0;
   font-size: var(--c-text-hero);
@@ -820,7 +812,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   border: 1px solid rgba(242, 244, 248, 0.18);
   background: rgba(15, 17, 21, 0.52);
   color: var(--c-hero-ink);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
@@ -829,27 +821,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   background: var(--c-surface-hover);
   border-color: var(--c-hairline-strong);
   color: var(--c-ink-1);
-}
-
-.cinema-hero-overview {
-  margin: 0;
-  font-size: var(--c-text-body);
-  line-height: 1.55;
-  color: var(--c-hero-ink-2);
-  max-width: 62ch;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-}
-
-.cinema-hero-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 16px;
-  margin-top: 8px;
 }
 
 .cinema-hero-actions {
@@ -906,40 +877,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 .cinema-hero-secondary:hover:not(:disabled) {
   background: rgba(242, 244, 248, 0.16);
   border-color: rgba(242, 244, 248, 0.42);
-}
-
-.cinema-hero-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.cinema-hero-dot {
-  width: 24px;
-  min-width: 24px;
-  height: 24px;
-  min-height: 24px;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.cinema-hero-dot::after {
-  content: '';
-  width: 8px;
-  height: 4px;
-  border-radius: 4px;
-  background: rgba(242, 244, 248, 0.36);
-  transition: width var(--c-dur-hover) var(--c-ease),
-    background var(--c-dur-hover) var(--c-ease);
-}
-
-.cinema-hero-dot[aria-selected='true']::after {
-  width: 20px;
-  background: var(--c-accent);
 }
 
 /* ============================================================
@@ -1228,13 +1165,11 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 .cinema-poster-badge {
   padding: 2px 7px;
   border-radius: 6px;
-  background: rgba(15, 17, 21, 0.78);
+  background: rgba(15, 17, 21, 0.84);
   color: #f2f4f8;
-  font-size: 11px;
+  font-size: 0.6875rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
 }
 
 .cinema-poster-badge.is-rating {
@@ -1454,7 +1389,6 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
  * ============================================================ */
 
 /* Full-bleed edge-to-edge breakout from .cinema-container */
-.cinema-container > .cinema-home-page > .cinema-hero,
 .cinema-container > .cinema-detail-page > .cinema-detail-hero {
   width: calc(100% + var(--c-gutter) * 2);
   margin-inline: calc(var(--c-gutter) * -1);
@@ -1547,7 +1481,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 .cinema-lib-card-count {
-  font-size: 12px;
+  font-size: 0.75rem;
   font-variant-numeric: tabular-nums;
   color: rgba(242, 244, 248, 0.72);
 }
@@ -1842,7 +1776,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   border: 1px solid rgba(242, 244, 248, 0.18);
   background: rgba(15, 17, 21, 0.52);
   color: rgba(242, 244, 248, 0.84);
-  font-size: 12px;
+  font-size: 0.75rem;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   transition: border-color var(--c-dur-hover) var(--c-ease),
@@ -1912,7 +1846,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 .cinema-cast-role {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--c-ink-3);
   line-height: 1.3;
   max-width: 100%;
@@ -1937,7 +1871,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 }
 
 .cinema-fact-label {
-  font-size: 12px;
+  font-size: 0.75rem;
   color: var(--c-ink-3);
 }
 

@@ -147,7 +147,7 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  元数据语言偏好
+                  首选语言
                   <input
                     value={langsText}
                     onChange={(e) => setLangsText(e.target.value)}
@@ -166,7 +166,7 @@ export default function ScraperConfig() {
 
                 <label className="toggle-card">
                   <div>
-                    <div className="toggle-card-title">多源自动回退</div>
+                    <div className="toggle-card-title">主源失败时切换备用源</div>
                   </div>
                   <input
                     type="checkbox"

@@ -174,7 +174,7 @@ export default function WatchOrganize() {
   const runAction = async (id: string, action: 'execute' | 'rollback') => {
     try {
       await api(`/api/v1/organize/tasks/${id}/${action}`, { method: 'POST' })
-      toast.ok(action === 'execute' ? '已执行整理' : '已回滚')
+      toast.ok(action === 'execute' ? '已执行整理' : '已撤销')
       load()
     } catch (e: any) { toast.err(e.message) }
   }
@@ -312,7 +312,7 @@ export default function WatchOrganize() {
                 <tr>
                   <th className="col-path">源文件</th>
                   <th className="col-title">识别结果</th>
-                  <th className="col-nowrap">归属媒体库</th>
+                  <th className="col-nowrap">目标媒体库</th>
                   <th className="col-path">目标路径</th>
                   <th className="col-nowrap">状态</th>
                 </tr>
@@ -324,7 +324,7 @@ export default function WatchOrganize() {
                     <tr key={idx}>
                       <td data-label="源文件" className="col-path"><code>{p.source_path}</code></td>
                       <td data-label="识别结果" className="col-title">{p.parsed_title} {p.parsed_year ? `(${p.parsed_year})` : ''}</td>
-                      <td data-label="归属媒体库" className="col-nowrap">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">未关联</span>}</td>
+                      <td data-label="目标媒体库" className="col-nowrap">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">未关联</span>}</td>
                       <td data-label="目标路径" className="col-path"><code>{p.target_path || '-'}</code></td>
                       <td data-label="状态" className="col-nowrap">{p.conflict ? <span className="tag warn">冲突跳过</span> : p.needs_confirm ? <span className="tag warn">待确认</span> : p.target_path ? <span className="tag ok">可执行</span> : <span className="tag err tag-wrap">{p.reason || '不可用'}</span>}</td>
                     </tr>
@@ -353,7 +353,7 @@ export default function WatchOrganize() {
               <option value="pending">待执行</option>
               <option value="completed">已完成</option>
               <option value="failed">失败</option>
-              <option value="rolled_back">已回滚</option>
+              <option value="rolled_back">已撤销</option>
             </select>
             {pendingCount > 0 && (
               <button type="button" className="primary" onClick={executeAllPending}>
@@ -368,7 +368,7 @@ export default function WatchOrganize() {
               <thead>
                 <tr>
                   <th className="col-title">标题</th>
-                  <th className="col-nowrap">归属媒体库</th>
+                  <th className="col-nowrap">目标媒体库</th>
                   <th className="col-nowrap">方式</th>
                   <th className="col-path">目标路径</th>
                   <th className="col-text">状态</th>
@@ -381,7 +381,7 @@ export default function WatchOrganize() {
                   return (
                     <tr key={t.id}>
                       <td data-label="标题" className="col-title">{t.parsed_title}</td>
-                      <td data-label="归属媒体库" className="col-nowrap">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">-</span>}</td>
+                      <td data-label="目标媒体库" className="col-nowrap">{libName ? <span className="tag ok">{libName}</span> : <span className="muted">-</span>}</td>
                       <td data-label="方式" className="col-nowrap">{organizeModeLabel(t.actual_mode || t.planned_mode)}</td>
                       <td data-label="目标路径" className="col-path"><code>{t.target_path || '-'}</code></td>
                       <td data-label="状态" className="col-text">
@@ -490,14 +490,14 @@ export default function WatchOrganize() {
               <input type="number" min={0} value={minSizeMB} onChange={(e) => setMinSizeMB(e.target.value)} />
             </label>
             <label>
-              写入稳定等待（秒）
+              文件稳定等待（秒）
               <input type="number" min={1} value={stableSeconds} onChange={(e) => setStableSeconds(e.target.value)} />
             </label>
           </div>
 
           <label className="toggle-card">
             <div>
-              <div className="toggle-card-title">文件稳定后自动执行</div>
+              <div className="toggle-card-title">自动整理</div>
             </div>
             <input
               type="checkbox"

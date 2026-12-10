@@ -86,7 +86,7 @@ export function organizeStatusLabel(s?: string): string {
     case 'failed':
       return '失败'
     case 'rolled_back':
-      return '已回滚'
+      return '已撤销'
     default:
       return s || '未知'
   }
@@ -217,9 +217,9 @@ export function deliveryDecisionLabel(d?: string): string {
     case 'direct':
       return '本地直放'
     case 'redirect_302':
-      return '302 重定向'
+      return '直连播放'
     case 'proxy':
-      return '服务端中转'
+      return '服务器转发'
     case 'transcode':
       return '转码播放'
     default:
@@ -259,9 +259,9 @@ export function probeStatusLabel(s?: string): string {
   switch (s) {
     case 'ok':
     case 'completed':
-      return '已探测'
+      return '已检测'
     case 'pending':
-      return '待探测'
+      return '待检测'
     case 'failed':
     case 'error':
       return '失败'

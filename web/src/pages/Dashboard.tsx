@@ -195,7 +195,7 @@ export default function Dashboard() {
       {scheduler && (scheduler.jobs.length > 0 || scheduler.rate_budgets.length > 0) && (
         <div className="card" style={{ marginTop: 12 }}>
           <div className="card-header">
-            <h2 style={{ margin: 0 }}>定时任务与限流</h2>
+            <h2 style={{ margin: 0 }}>后台任务</h2>
           </div>
 
           {scheduler.rate_budgets.length > 0 && (

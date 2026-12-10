@@ -1,6 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isAbortError, listCinemaLiveChannels, type CinemaLiveChannel } from '../lib/api'
-import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
 import {
   IconExitFullscreen,
   IconFullscreen,
@@ -13,11 +12,6 @@ import {
 } from '../components/icons'
 import { SkeletonCard } from '../components/Skeleton'
 import './live-tv-watch.css'
-
-interface LiveTVWatchPageProps {
-  currentUser?: AdminUserInfo | null
-  onNavigate?: (key: NavKey) => void
-}
 
 const VOL_STORAGE_KEY = 'yijie_livetv_volume'
 
@@ -32,7 +26,7 @@ function loadSavedVolume(): number {
   return 0.85
 }
 
-export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatchPageProps) {
+export default function LiveTVWatchPage() {
   const [channels, setChannels] = useState<CinemaLiveChannel[]>([])
   const [groups, setGroups] = useState<string[]>([])
   const [selectedGroup, setSelectedGroup] = useState('')
@@ -55,8 +49,6 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<any>(null)
   const volumeRef = useRef<HTMLInputElement | null>(null)
-
-  const canManageLiveTV = hasUserPerm(currentUser, 'admin.livetv')
 
   const destroyHls = useCallback(() => {
     const inst = hlsRef.current
@@ -404,17 +396,6 @@ export default function LiveTVWatchPage({ currentUser, onNavigate }: LiveTVWatch
             <div style={{ marginTop: 8, fontWeight: 600, color: 'var(--c-ink-1, var(--text))' }}>
               暂无直播频道
             </div>
-            {canManageLiveTV && onNavigate && (
-              <div className="empty-state-actions">
-                <button
-                  type="button"
-                  className="primary"
-                  onClick={() => onNavigate('livetv')}
-                >
-                  前往控制台配置直播源
-                </button>
-              </div>
-            )}
           </div>
         </div>
       </div>

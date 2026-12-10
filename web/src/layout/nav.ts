@@ -53,7 +53,7 @@ export type NavSurface = 'cinema' | 'console'
 export type NavGroup = 'cinema' | 'console_ops' | 'console_storage' | 'console_system'
 
 export const CONSOLE_GROUPS: Array<{ key: NavGroup; label: string }> = [
-  { key: 'console_ops', label: '调度' },
+  { key: 'console_ops', label: '概览与任务' },
   { key: 'console_storage', label: '存储与插件' },
   { key: 'console_system', label: '诊断与系统' }
 ]

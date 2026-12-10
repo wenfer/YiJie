@@ -486,7 +486,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                   <th className="col-title">用户名</th>
                   <th className="col-nowrap">角色</th>
                   <th className="col-text">媒体库授权</th>
-                  <th className="col-tags">能力与限制</th>
+                  <th className="col-tags">权限与限制</th>
                   <th className="col-nowrap">状态</th>
                   <th className="col-actions">操作</th>
                 </tr>
@@ -528,7 +528,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                           </div>
                         )}
                       </td>
-                      <td data-label="能力与限制" className="col-tags">
+                      <td data-label="权限与限制" className="col-tags">
                         <div className="row" style={{ gap: 4, flexWrap: 'wrap' }}>
                           {isAdminUser ? (
                             <span className="tag ok">全权限</span>
@@ -651,7 +651,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         <>
           <div className="card">
             <div className="card-header">
-              <h2>QuickConnect 授权</h2>
+              <h2>快捷码登录（QuickConnect）</h2>
             </div>
             <form onSubmit={authorizeQuickConnect} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
               <input

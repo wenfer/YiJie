@@ -184,16 +184,13 @@ func TestJellyfinDeliveryEngineAndWorkGraphMirroring(t *testing.T) {
 		t.Fatalf("local range stream failed: code=%d body=%q", respL.StatusCode, lBuf.String())
 	}
 
-	// Verify both delivery traces recorded against canonical work.ID
+	// Verify virtual proxy delivery trace recorded against canonical work.ID (local direct stream is omitted)
 	traces, err := delEng.ListTraces(ctx, delivery.TraceFilter{WorkID: work.ID})
-	if err != nil || len(traces) != 2 {
-		t.Fatalf("expected 2 delivery traces for work %s, got len=%d err=%v", work.ID, len(traces), err)
+	if err != nil || len(traces) != 1 {
+		t.Fatalf("expected 1 delivery trace for work %s, got len=%d err=%v", work.ID, len(traces), err)
 	}
-	if traces[0].Decision != delivery.DecisionDirect || traces[0].UpstreamStatus != http.StatusPartialContent {
-		t.Fatalf("expected newest trace to be local direct 206, got %+v", traces[0])
-	}
-	if traces[1].Decision != delivery.DecisionProxy || traces[1].SourceID != vSrc.ID {
-		t.Fatalf("expected virtual proxy trace, got %+v", traces[1])
+	if traces[0].Decision != delivery.DecisionProxy || traces[0].SourceID != vSrc.ID {
+		t.Fatalf("expected virtual proxy trace, got %+v", traces[0])
 	}
 
 	// 3. Favorite + Progress + Played mutations mirror into WorkGraph user_work_state

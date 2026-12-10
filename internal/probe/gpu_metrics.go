@@ -43,8 +43,18 @@ type GPUSnapshot struct {
 }
 
 type drmFdSample struct {
+	driver   string // "intel" | "amd"
 	videoNs  int64
+	decodeNs int64
+	encodeNs int64
 	renderNs int64
+}
+
+type drmVendorEngineUtil struct {
+	videoPct  *float64
+	decodePct *float64
+	encodePct *float64
+	renderPct *float64
 }
 
 // GPUMonitor samples non-privileged GPU metrics across NVIDIA, AMD, Intel, and Rockchip devices.
@@ -101,6 +111,13 @@ func (m *GPUMonitor) Snapshot(ctx context.Context, activeFFmpegPIDs []int) GPUSn
 	// 3. Rockchip MPP / VPU if present.
 	if rk := m.collectRockchipLocked(); rk != nil {
 		gpus = append(gpus, *rk)
+	}
+
+	// 4. ARM Mali devfreq fallback when no DRM/Rockchip metrics were collected.
+	if len(gpus) == 0 {
+		if mali := m.collectMaliDevfreqLocked(); mali != nil {
+			gpus = append(gpus, *mali)
+		}
 	}
 
 	sort.Slice(gpus, func(i, j int) bool {
@@ -239,51 +256,78 @@ func (m *GPUMonitor) collectDRMCardsLocked(now time.Time, activePIDs []int) []GP
 		}
 	}
 
+	var intelUtil, amdUtil drmVendorEngineUtil
+	if len(intelCards) > 0 || len(amdCards) > 0 {
+		intelUtil, amdUtil = m.sampleDRMEngineUtilLocked(now, activePIDs, len(intelCards) > 0, len(amdCards) > 0)
+	}
+
 	var out []GPUMetric
 	for _, card := range amdCards {
-		if g := m.readAMDCard(card, len(amdCards) > 1); g != nil {
+		if g := m.readAMDCard(card, len(amdCards) > 1, amdUtil, len(activePIDs) > 0); g != nil {
 			out = append(out, *g)
 		}
 	}
 
-	var intelVideoPct, intelRenderPct *float64
-	if len(intelCards) > 0 {
-		intelVideoPct, intelRenderPct = m.sampleIntelEngineUtilLocked(now, activePIDs)
-	}
 	for _, card := range intelCards {
-		if g := m.readIntelCard(card, len(intelCards) > 1, intelVideoPct, intelRenderPct); g != nil {
+		if g := m.readIntelCard(card, len(intelCards) > 1, intelUtil.videoPct, intelUtil.renderPct); g != nil {
 			out = append(out, *g)
 		}
 	}
 	return out
 }
 
-func (m *GPUMonitor) readAMDCard(card string, multi bool) *GPUMetric {
+func (m *GPUMonitor) readAMDCard(card string, multi bool, util drmVendorEngineUtil, hasActivePIDs bool) *GPUMetric {
 	cardDir := filepath.Join(m.sysfsDRMRoot, card)
 	devDir := filepath.Join(cardDir, "device")
 
+	fallbackName := "AMD GPU"
+	if model := lookupAMDPCIModelName(readTrimmedFile(filepath.Join(devDir, "device"))); model != "" {
+		fallbackName = model
+	}
+
 	g := &GPUMetric{
-		ID:         "amd:" + card,
-		Vendor:     "amd",
-		Name:       resolveDRMCardName(devDir, "AMD GPU", card, multi),
-		DevicePath: resolveRenderNodePath(devDir, m.devRoot),
+		ID:           "amd:" + card,
+		Vendor:       "amd",
+		Name:         resolveDRMCardName(devDir, fallbackName, card, multi),
+		DevicePath:   resolveRenderNodePath(devDir, m.devRoot),
+		VideoUtilPct: util.videoPct,
+	}
+	if util.decodePct != nil && (*util.decodePct > 0 || hasActivePIDs) {
+		g.DecoderUtilPct = util.decodePct
+	}
+	if util.encodePct != nil && (*util.encodePct > 0 || hasActivePIDs) {
+		g.EncoderUtilPct = util.encodePct
 	}
 
 	if v := parseOptionalFloat(readTrimmedFile(filepath.Join(devDir, "gpu_busy_percent"))); v != nil {
 		clamped := clampPct(*v)
 		g.GPUUtilPct = &clamped
+	} else if util.renderPct != nil && *util.renderPct > 0 {
+		g.GPUUtilPct = util.renderPct
 	}
+
 	usedB := parseOptionalInt64(readTrimmedFile(filepath.Join(devDir, "mem_info_vram_used")))
 	totalB := parseOptionalInt64(readTrimmedFile(filepath.Join(devDir, "mem_info_vram_total")))
+	if totalB == nil || *totalB <= 0 {
+		usedB = parseOptionalInt64(readTrimmedFile(filepath.Join(devDir, "mem_info_gtt_used")))
+		totalB = parseOptionalInt64(readTrimmedFile(filepath.Join(devDir, "mem_info_gtt_total")))
+	}
 	if usedB != nil && totalB != nil && *totalB > 0 {
 		usedMB := *usedB / (1024 * 1024)
 		totalMB := *totalB / (1024 * 1024)
 		g.MemoryUsedMB = &usedMB
 		g.MemoryTotalMB = &totalMB
 	}
-	g.TempC = readHwmonTempC(filepath.Join(devDir, "hwmon"))
 
-	if g.GPUUtilPct == nil && g.MemoryTotalMB == nil && g.TempC == nil {
+	hwmonDir := filepath.Join(devDir, "hwmon")
+	g.TempC = readHwmonTempC(hwmonDir)
+	g.FreqMHz, g.FreqMaxMHz = parseAMDPPDPMFreqMHz(readTrimmedFile(filepath.Join(devDir, "pp_dpm_sclk")))
+	if g.FreqMHz == nil {
+		g.FreqMHz = readHwmonFreqMHz(hwmonDir)
+	}
+	g.PowerW = readHwmonPowerW(hwmonDir)
+
+	if g.GPUUtilPct == nil && g.VideoUtilPct == nil && g.MemoryTotalMB == nil && g.TempC == nil && g.FreqMHz == nil && g.PowerW == nil && g.DevicePath == "" {
 		return nil
 	}
 	return g
@@ -323,12 +367,19 @@ func (m *GPUMonitor) readIntelCard(card string, multi bool, videoPct, renderPct 
 	return g
 }
 
-func (m *GPUMonitor) sampleIntelEngineUtilLocked(now time.Time, activePIDs []int) (videoPct *float64, renderPct *float64) {
+func (m *GPUMonitor) sampleDRMEngineUtilLocked(now time.Time, activePIDs []int, wantIntel, wantAMD bool) (intelUtil, amdUtil drmVendorEngineUtil) {
 	if len(activePIDs) == 0 || m.procRoot == "" {
 		m.prevFdTime = time.Time{}
 		clear(m.prevFdClients)
-		zero := 0.0
-		return &zero, nil
+		if wantIntel {
+			zero := 0.0
+			intelUtil.videoPct = &zero
+		}
+		if wantAMD {
+			zero := 0.0
+			amdUtil.videoPct = &zero
+		}
+		return intelUtil, amdUtil
 	}
 
 	curClients := make(map[string]drmFdSample)
@@ -353,46 +404,117 @@ func (m *GPUMonitor) sampleIntelEngineUtilLocked(now time.Time, activePIDs []int
 			if !ok {
 				continue
 			}
-			if driver != "" && driver != "i915" && driver != "xe" {
+			vendorKey := ""
+			switch driver {
+			case "i915", "xe", "":
+				if wantIntel {
+					vendorKey = "intel"
+				}
+			case "amdgpu":
+				if wantAMD {
+					vendorKey = "amd"
+				}
+			}
+			if vendorKey == "" {
 				continue
 			}
-			key := strconv.Itoa(pid) + ":" + clientID
+			sample.driver = vendorKey
+			key := vendorKey + ":" + strconv.Itoa(pid) + ":" + clientID
 			if clientID == "" {
-				key = strconv.Itoa(pid) + ":fd:" + ent.Name()
+				key = vendorKey + ":" + strconv.Itoa(pid) + ":fd:" + ent.Name()
 			}
 			// Deduplicate identical drm-client-id across multiple fds in the same process.
-			if prev, exists := curClients[key]; !exists || sample.videoNs > prev.videoNs || sample.renderNs > prev.renderNs {
-				curClients[key] = sample
+			if prev, exists := curClients[key]; exists {
+				if prev.videoNs > sample.videoNs {
+					sample.videoNs = prev.videoNs
+				}
+				if prev.decodeNs > sample.decodeNs {
+					sample.decodeNs = prev.decodeNs
+				}
+				if prev.encodeNs > sample.encodeNs {
+					sample.encodeNs = prev.encodeNs
+				}
+				if prev.renderNs > sample.renderNs {
+					sample.renderNs = prev.renderNs
+				}
 			}
+			curClients[key] = sample
 		}
 	}
 
-	var outVideo float64
-	var outRender float64
-	if !m.prevFdTime.IsZero() && now.After(m.prevFdTime) && len(m.prevFdClients) > 0 {
-		elapsedNs := float64(now.Sub(m.prevFdTime).Nanoseconds())
+	var iVideoNs, iRenderNs int64
+	var aVideoNs, aDecodeNs, aEncodeNs, aRenderNs int64
+	hasDelta := !m.prevFdTime.IsZero() && now.After(m.prevFdTime) && len(m.prevFdClients) > 0
+	var elapsedNs float64
+	if hasDelta {
+		elapsedNs = float64(now.Sub(m.prevFdTime).Nanoseconds())
 		if elapsedNs > 0 {
-			var deltaVideoNs, deltaRenderNs int64
 			for key, cur := range curClients {
 				prev, ok := m.prevFdClients[key]
 				if !ok {
 					continue
 				}
-				if d := cur.videoNs - prev.videoNs; d > 0 {
-					deltaVideoNs += d
-				}
-				if d := cur.renderNs - prev.renderNs; d > 0 {
-					deltaRenderNs += d
+				switch cur.driver {
+				case "intel":
+					if d := cur.videoNs - prev.videoNs; d > 0 {
+						iVideoNs += d
+					}
+					if d := cur.renderNs - prev.renderNs; d > 0 {
+						iRenderNs += d
+					}
+				case "amd":
+					if d := cur.videoNs - prev.videoNs; d > 0 {
+						aVideoNs += d
+					}
+					if d := cur.decodeNs - prev.decodeNs; d > 0 {
+						aDecodeNs += d
+					}
+					if d := cur.encodeNs - prev.encodeNs; d > 0 {
+						aEncodeNs += d
+					}
+					if d := cur.renderNs - prev.renderNs; d > 0 {
+						aRenderNs += d
+					}
 				}
 			}
-			outVideo = clampPct(float64(deltaVideoNs) * 100.0 / elapsedNs)
-			outRender = clampPct(float64(deltaRenderNs) * 100.0 / elapsedNs)
+		} else {
+			hasDelta = false
 		}
+	}
+
+	if wantIntel {
+		v := 0.0
+		r := 0.0
+		if hasDelta {
+			v = clampPct(float64(iVideoNs) * 100.0 / elapsedNs)
+			r = clampPct(float64(iRenderNs) * 100.0 / elapsedNs)
+		}
+		intelUtil.videoPct = &v
+		intelUtil.renderPct = &r
+	}
+	if wantAMD {
+		v := 0.0
+		if hasDelta {
+			dec := clampPct(float64(aDecodeNs) * 100.0 / elapsedNs)
+			enc := clampPct(float64(aEncodeNs) * 100.0 / elapsedNs)
+			ren := clampPct(float64(aRenderNs) * 100.0 / elapsedNs)
+			v = clampPct(float64(aVideoNs) * 100.0 / elapsedNs)
+			if dec > v {
+				v = dec
+			}
+			if enc > v {
+				v = enc
+			}
+			amdUtil.decodePct = &dec
+			amdUtil.encodePct = &enc
+			amdUtil.renderPct = &ren
+		}
+		amdUtil.videoPct = &v
 	}
 
 	m.prevFdTime = now
 	m.prevFdClients = curClients
-	return &outVideo, &outRender
+	return intelUtil, amdUtil
 }
 
 func parseDRMFdInfo(content string) (driver string, clientID string, sample drmFdSample, ok bool) {
@@ -411,12 +533,22 @@ func parseDRMFdInfo(content string) (driver string, clientID string, sample drmF
 		case "drm-client-id":
 			clientID = v
 			hasDRM = true
-		case "drm-engine-video", "drm-engine-video-enhance", "drm-engine-vcs", "drm-engine-vecs":
+		case "drm-engine-dec", "drm-engine-uvd", "drm-engine-vcn_dec", "drm-engine-vcn_unified":
+			if ns, okNs := parseFdInfoNanoseconds(v); okNs {
+				sample.decodeNs += ns
+				hasDRM = true
+			}
+		case "drm-engine-enc", "drm-engine-enc_1", "drm-engine-vce", "drm-engine-vcn_enc":
+			if ns, okNs := parseFdInfoNanoseconds(v); okNs {
+				sample.encodeNs += ns
+				hasDRM = true
+			}
+		case "drm-engine-video", "drm-engine-video-enhance", "drm-engine-vcs", "drm-engine-vecs", "drm-engine-vcn", "drm-engine-vpe":
 			if ns, okNs := parseFdInfoNanoseconds(v); okNs {
 				sample.videoNs += ns
 				hasDRM = true
 			}
-		case "drm-engine-render", "drm-engine-rcs":
+		case "drm-engine-render", "drm-engine-rcs", "drm-engine-gfx":
 			if ns, okNs := parseFdInfoNanoseconds(v); okNs {
 				sample.renderNs += ns
 				hasDRM = true
@@ -505,6 +637,53 @@ func (m *GPUMonitor) collectRockchipLocked() *GPUMetric {
 	return g
 }
 
+func (m *GPUMonitor) collectMaliDevfreqLocked() *GPUMetric {
+	if m.devRoot == "" || m.sysfsDevfreqRoot == "" {
+		return nil
+	}
+	maliDev := filepath.Join(m.devRoot, "mali0")
+	if _, err := os.Stat(maliDev); err != nil {
+		return nil
+	}
+	entries, err := os.ReadDir(m.sysfsDevfreqRoot)
+	if err != nil {
+		return nil
+	}
+
+	g := &GPUMetric{
+		ID:         "arm:mali0",
+		Vendor:     "arm",
+		Name:       "ARM Mali GPU",
+		DevicePath: maliDev,
+	}
+	for _, ent := range entries {
+		low := strings.ToLower(ent.Name())
+		if !strings.Contains(low, "gpufreq") && !strings.Contains(low, "mali") {
+			continue
+		}
+		dfDir := filepath.Join(m.sysfsDevfreqRoot, ent.Name())
+		if g.GPUUtilPct == nil {
+			g.GPUUtilPct = parseDevfreqLoadPct(readTrimmedFile(filepath.Join(dfDir, "load")))
+		}
+		if g.FreqMHz == nil {
+			if hz := parseOptionalInt64(readTrimmedFile(filepath.Join(dfDir, "cur_freq"))); hz != nil && *hz > 0 {
+				mhz := int(*hz / 1_000_000)
+				g.FreqMHz = &mhz
+			}
+		}
+		if g.FreqMaxMHz == nil {
+			if hz := parseOptionalInt64(readTrimmedFile(filepath.Join(dfDir, "max_freq"))); hz != nil && *hz > 0 {
+				mhz := int(*hz / 1_000_000)
+				g.FreqMaxMHz = &mhz
+			}
+		}
+	}
+	if g.FreqMHz == nil && g.GPUUtilPct == nil {
+		return nil
+	}
+	return g
+}
+
 func isDRMCardName(name string) bool {
 	if !strings.HasPrefix(name, "card") || len(name) <= 4 {
 		return false
@@ -564,6 +743,83 @@ func readHwmonTempC(hwmonRoot string) *float64 {
 		if milli := parseOptionalFloat(readTrimmedFile(filepath.Join(hwmonRoot, ent.Name(), "temp1_input"))); milli != nil {
 			c := math.Round((*milli/1000.0)*10.0) / 10.0
 			return &c
+		}
+	}
+	return nil
+}
+
+func parseAMDPPDPMFreqMHz(raw string) (cur, max *int) {
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var curVal, maxVal int
+	for _, line := range strings.Split(raw, "\n") {
+		trim := strings.TrimSpace(line)
+		if trim == "" {
+			continue
+		}
+		isCur := strings.Contains(trim, "*")
+		for _, tok := range strings.Fields(strings.ReplaceAll(trim, "*", "")) {
+			low := strings.ToLower(tok)
+			if !strings.HasSuffix(low, "mhz") {
+				continue
+			}
+			numStr := strings.TrimSuffix(low, "mhz")
+			if v, err := strconv.Atoi(numStr); err == nil && v > 0 {
+				if isCur {
+					curVal = v
+				}
+				if v > maxVal {
+					maxVal = v
+				}
+			}
+		}
+	}
+	if curVal > 0 {
+		cur = &curVal
+	}
+	if maxVal > 0 {
+		max = &maxVal
+	}
+	return cur, max
+}
+
+func readHwmonFreqMHz(hwmonRoot string) *int {
+	entries, err := os.ReadDir(hwmonRoot)
+	if err != nil {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, ent := range entries {
+		if !strings.HasPrefix(ent.Name(), "hwmon") {
+			continue
+		}
+		if hz := parseOptionalInt64(readTrimmedFile(filepath.Join(hwmonRoot, ent.Name(), "freq1_input"))); hz != nil && *hz > 0 {
+			mhz := int(*hz / 1_000_000)
+			if mhz > 0 {
+				return &mhz
+			}
+		}
+	}
+	return nil
+}
+
+func readHwmonPowerW(hwmonRoot string) *float64 {
+	entries, err := os.ReadDir(hwmonRoot)
+	if err != nil {
+		return nil
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	for _, ent := range entries {
+		if !strings.HasPrefix(ent.Name(), "hwmon") {
+			continue
+		}
+		dir := filepath.Join(hwmonRoot, ent.Name())
+		for _, name := range []string{"power1_average", "power1_input"} {
+			if uw := parseOptionalFloat(readTrimmedFile(filepath.Join(dir, name))); uw != nil && *uw > 0 {
+				w := math.Round((*uw/1_000_000.0)*10.0) / 10.0
+				return &w
+			}
 		}
 	}
 	return nil

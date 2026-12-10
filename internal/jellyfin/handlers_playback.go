@@ -941,6 +941,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		SourceWidth:           src.width,
 		SourceHeight:          src.height,
 		SourceBitrate:         src.bitrate,
+		SourceVideoCodec:      src.videoCodec,
 		MaxWidth:              maxWidth,
 		MaxHeight:             maxHeight,
 		StartTicks:            startTicks,
@@ -955,11 +956,17 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		if sess != nil {
 			clientName = sess.Client.ClientName
 		}
+		dev := strings.TrimSpace(c.TranscodeDevice)
+		if dev == "" {
+			dev = strings.TrimSpace(c.TranscodeBackend)
+		}
 		_ = s.deliveryEngine().RecordTrace(r.Context(), delivery.DeliveryTrace{
 			WorkID:         src.effectiveWorkID(),
 			SourceID:       src.id,
 			ClientName:     clientName,
 			Decision:       delivery.DecisionTranscode,
+			Device:         dev,
+			Codec:          transcode.FormatCodecDisplay(src.videoCodec),
 			FallbackReason: delivery.RedactText(err.Error()),
 			UpstreamStatus: http.StatusInternalServerError,
 			LatencyMs:      time.Since(startAt).Milliseconds(),
@@ -984,11 +991,15 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		if sess != nil {
 			clientName = sess.Client.ClientName
 		}
+		traceDevice, traceCodec := transcode.FormatTraceDeviceAndCodec(info)
 		_ = s.deliveryEngine().RecordTrace(r.Context(), delivery.DeliveryTrace{
 			WorkID:         src.effectiveWorkID(),
 			SourceID:       src.id,
 			ClientName:     clientName,
 			Decision:       delivery.DecisionTranscode,
+			Device:         traceDevice,
+			Codec:          traceCodec,
+			FallbackReason: info.FallbackReason,
 			UpstreamStatus: http.StatusOK,
 			LatencyMs:      time.Since(startAt).Milliseconds(),
 		})
