@@ -547,7 +547,7 @@ export function runSchedulerJob(id: string): Promise<{ ok: boolean }> {
  * M3 Notifications & Progressive Enrichment
  * ============================================================ */
 
-export type NotificationChannelKind = 'webhook' | 'telegram' | 'feishu' | 'wecom'
+export type NotificationChannelKind = 'webhook' | 'telegram' | 'feishu' | 'wecom' | 'dingtalk'
 
 export interface NotificationChannel {
   id: string
@@ -625,6 +625,140 @@ export function runEnrichmentBatch(): Promise<EnrichmentBatchResult> {
   return api<EnrichmentBatchResult>('/api/v1/enrichment/run', {
     method: 'POST',
     timeoutMs: 120_000
+  })
+}
+
+/* ============================================================
+ * IM Private-Chat Bots & User Bindings
+ * ============================================================ */
+
+export type IMBotPlatform = 'telegram' | 'feishu' | 'dingtalk' | 'wecom'
+export type IMBotTransport = 'long_poll' | 'stream' | 'webhook'
+
+export interface IMBotCredentials {
+  bot_token?: string
+  webhook_secret?: string
+  app_id?: string
+  app_secret?: string
+  verification_token?: string
+  encrypt_key?: string
+  client_id?: string
+  client_secret?: string
+  robot_code?: string
+  corp_id?: string
+  agent_id?: string
+  corp_secret?: string
+  token?: string
+  encoding_aes_key?: string
+}
+
+export interface IMBotSettings {
+  default_autonomy_mode?: 'auto' | 'manual'
+  default_quality_profile_id?: string
+  default_target_provider_id?: string
+  default_target_library_id?: string
+}
+
+export interface IMBot {
+  id: string
+  name: string
+  platform: IMBotPlatform
+  transport: IMBotTransport
+  settings: IMBotSettings
+  enabled: boolean
+  status: string
+  last_error?: string
+  has_credentials: boolean
+  credential_summary?: string
+  binding_count: number
+  webhook_path?: string
+  created_at: string
+  updated_at: string
+}
+
+export interface SaveIMBotPayload {
+  name: string
+  platform?: IMBotPlatform
+  transport: IMBotTransport
+  credentials: IMBotCredentials
+  settings: IMBotSettings
+  enabled: boolean
+}
+
+export interface IMBinding {
+  id: string
+  bot_id: string
+  bot_name?: string
+  platform: IMBotPlatform
+  external_user_id: string
+  external_chat_id?: string
+  external_name?: string
+  yijie_user_id: string
+  yijie_username?: string
+  created_at: string
+}
+
+export interface IMBindCode {
+  code: string
+  expires_at: string
+  expires_in_sec: number
+}
+
+export async function listIMBots(signal?: AbortSignal): Promise<IMBot[]> {
+  const res = await api<{ items: IMBot[] }>('/api/v1/im/bots', { signal })
+  return unwrapItems(res)
+}
+
+export function createIMBot(payload: SaveIMBotPayload): Promise<{ bot: IMBot }> {
+  return api<{ bot: IMBot }>('/api/v1/im/bots', {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function updateIMBot(id: string, payload: SaveIMBotPayload): Promise<{ bot: IMBot }> {
+  return api<{ bot: IMBot }>(`/api/v1/im/bots/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function deleteIMBot(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/im/bots/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export function testIMBot(id: string): Promise<{ ok: boolean; message?: string }> {
+  return api<{ ok: boolean; message?: string }>(
+    `/api/v1/im/bots/${encodeURIComponent(id)}/test`,
+    { method: 'POST' }
+  )
+}
+
+export async function listIMBindings(signal?: AbortSignal): Promise<IMBinding[]> {
+  const res = await api<{ items: IMBinding[] }>('/api/v1/im/bindings', { signal })
+  return unwrapItems(res)
+}
+
+export function deleteIMBinding(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/im/bindings/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
+  })
+}
+
+export function createIMBindCode(): Promise<IMBindCode> {
+  return api<IMBindCode>('/api/v1/im/bind-code', { method: 'POST' })
+}
+
+export async function listMyIMBindings(signal?: AbortSignal): Promise<IMBinding[]> {
+  const res = await api<{ items: IMBinding[] }>('/api/v1/im/my-bindings', { signal })
+  return unwrapItems(res)
+}
+
+export function deleteMyIMBinding(id: string): Promise<{ ok: boolean }> {
+  return api<{ ok: boolean }>(`/api/v1/im/my-bindings/${encodeURIComponent(id)}`, {
+    method: 'DELETE'
   })
 }
 

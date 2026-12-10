@@ -237,6 +237,31 @@ func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
 		t.Fatalf("FR-57 expected 200 after opting into experimental backends, got %d: %s", expOkRec.Code, expOkRec.Body.String())
 	}
 
+	// Local transfer intake mode settings validation (GET/PUT).
+	intakeBadReq := httptest.NewRequest("PUT", "/api/v1/system/settings", bytes.NewReader([]byte(`{"local_transfer_intake_mode":"bad_mode"}`)))
+	intakeBadReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	intakeBadRec := httptest.NewRecorder()
+	srv.ServeHTTP(intakeBadRec, intakeBadReq)
+	if intakeBadRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid local_transfer_intake_mode, got %d", intakeBadRec.Code)
+	}
+	intakeOkReq := httptest.NewRequest("PUT", "/api/v1/system/settings", bytes.NewReader([]byte(`{"local_transfer_intake_mode":"readonly_mount","default_transfer_plugin_id":"qbittorrent-transfer"}`)))
+	intakeOkReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	intakeOkRec := httptest.NewRecorder()
+	srv.ServeHTTP(intakeOkRec, intakeOkReq)
+	if intakeOkRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 saving valid local_transfer_intake_mode, got %d: %s", intakeOkRec.Code, intakeOkRec.Body.String())
+	}
+	intakeGetReq := httptest.NewRequest("GET", "/api/v1/system/settings", nil)
+	intakeGetReq.Header.Set("Authorization", "Bearer "+setupRes.Token)
+	intakeGetRec := httptest.NewRecorder()
+	srv.ServeHTTP(intakeGetRec, intakeGetReq)
+	if intakeGetRec.Code != http.StatusOK ||
+		!strings.Contains(intakeGetRec.Body.String(), `"local_transfer_intake_mode":"readonly_mount"`) ||
+		!strings.Contains(intakeGetRec.Body.String(), `"default_transfer_plugin_id":"qbittorrent-transfer"`) {
+		t.Fatalf("expected GET settings to return readonly_mount and default_transfer_plugin_id, got %d: %s", intakeGetRec.Code, intakeGetRec.Body.String())
+	}
+
 	// NFR-09: Prometheus /metrics requires admin auth (401/403 rejected) and serves exposition text when authorized.
 	mUnauth := httptest.NewRecorder()
 	srv.ServeHTTP(mUnauth, httptest.NewRequest("GET", "/metrics", nil))

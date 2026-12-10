@@ -37,7 +37,7 @@ body:has(.app-cinema) {
 
   --c-nav-h: 52px;
   --c-gutter: 20px;
-  --c-content-max: 1680px;
+  --c-content-max: 100%;
   --c-rail-fade: 40px;
 
   --c-radius-poster: 10px;
@@ -147,7 +147,7 @@ body:has(.app-cinema[data-cinema-theme='light']) {
 @media (min-width: 900px) {
   .app-cinema {
     --c-nav-h: 64px;
-    --c-gutter: 48px;
+    --c-gutter: clamp(40px, 3.2vw, 72px);
   }
 }
 
@@ -661,6 +661,11 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   padding: 0 var(--c-gutter);
 }
 
+.cinema-container .cinema-container {
+  padding-inline: 0;
+  max-width: none;
+}
+
 .cinema-section-stack {
   display: flex;
   flex-direction: column;
@@ -690,6 +695,13 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
     height: 58vh;
     max-height: 640px;
     margin-bottom: 40px;
+  }
+}
+
+@media (min-width: 1600px) {
+  .cinema-hero {
+    height: 60vh;
+    max-height: 720px;
   }
 }
 
@@ -734,6 +746,26 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
       rgba(15, 17, 21, 0.36) 54%,
       rgba(15, 17, 21, 0.52) 100%
     );
+}
+
+@media (min-width: 1600px) {
+  .cinema-hero-media::after {
+    background:
+      linear-gradient(
+        to right,
+        rgba(15, 17, 21, 0.9) 0%,
+        rgba(15, 17, 21, 0.62) 26%,
+        rgba(15, 17, 21, 0.22) 48%,
+        transparent 70%
+      ),
+      linear-gradient(
+        to top,
+        var(--c-canvas) 0%,
+        rgba(15, 17, 21, 0.84) 16%,
+        rgba(15, 17, 21, 0.36) 54%,
+        rgba(15, 17, 21, 0.52) 100%
+      );
+  }
 }
 
 .cinema-hero-content {
@@ -1075,6 +1107,18 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   }
 }
 
+@media (min-width: 1920px) {
+  .cinema-poster-card.is-rail-item {
+    flex: 0 0 196px;
+  }
+}
+
+@media (min-width: 2560px) {
+  .cinema-poster-card.is-rail-item {
+    flex: 0 0 210px;
+  }
+}
+
 .cinema-poster-card.is-resume {
   flex: 0 0 264px;
 }
@@ -1082,6 +1126,18 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 @media (min-width: 900px) {
   .cinema-poster-card.is-resume {
     flex: 0 0 304px;
+  }
+}
+
+@media (min-width: 1920px) {
+  .cinema-poster-card.is-resume {
+    flex: 0 0 340px;
+  }
+}
+
+@media (min-width: 2560px) {
+  .cinema-poster-card.is-resume {
+    flex: 0 0 372px;
   }
 }
 
@@ -1270,7 +1326,7 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   text-overflow: ellipsis;
 }
 
-/* 6–7 column Cinema Poster Wall */
+/* Fluid Cinema Poster Wall (2 cols mobile -> auto-fill across wide & ultrawide screens) */
 .cinema-poster-wall {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1285,26 +1341,29 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 
 @media (min-width: 768px) {
   .cinema-poster-wall {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
     gap: 20px 16px;
-  }
-}
-
-@media (min-width: 1080px) {
-  .cinema-poster-wall {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
 }
 
 @media (min-width: 1280px) {
   .cinema-poster-wall {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+    gap: 22px 18px;
   }
 }
 
-@media (min-width: 1536px) {
+@media (min-width: 1920px) {
   .cinema-poster-wall {
-    grid-template-columns: repeat(7, minmax(0, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(196px, 1fr));
+    gap: 24px 20px;
+  }
+}
+
+@media (min-width: 2560px) {
+  .cinema-poster-wall {
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 26px 22px;
   }
 }
 
@@ -1397,9 +1456,8 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 /* Full-bleed edge-to-edge breakout from .cinema-container */
 .cinema-container > .cinema-home-page > .cinema-hero,
 .cinema-container > .cinema-detail-page > .cinema-detail-hero {
-  width: 100vw;
-  margin-left: calc(50% - 50vw);
-  margin-right: calc(50% - 50vw);
+  width: calc(100% + var(--c-gutter) * 2);
+  margin-inline: calc(var(--c-gutter) * -1);
 }
 
 /* ---- Library Entry Cover Cards (16:9 in CinemaRail) ---- */
@@ -1422,6 +1480,18 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 @media (min-width: 900px) {
   .cinema-lib-card {
     flex: 0 0 236px;
+  }
+}
+
+@media (min-width: 1920px) {
+  .cinema-lib-card {
+    flex: 0 0 268px;
+  }
+}
+
+@media (min-width: 2560px) {
+  .cinema-lib-card {
+    flex: 0 0 296px;
   }
 }
 
@@ -1558,6 +1628,12 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   background: var(--c-surface);
   color: var(--c-ink-1);
   font-size: var(--c-text-meta);
+}
+
+@media (min-width: 1600px) {
+  .cinema-wall-search {
+    width: 280px;
+  }
 }
 
 /* ---- Admin-Only Subtle Overflow Trigger & Popover ---- */
@@ -1702,6 +1778,12 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
 @media (min-width: 768px) {
   .cinema-detail-poster-wrap {
     width: 220px;
+  }
+}
+
+@media (min-width: 1920px) {
+  .cinema-detail-poster-wrap {
+    width: 248px;
   }
 }
 
@@ -1863,18 +1945,5 @@ body:has(.app-cinema) .modal-dialog button.primary:hover:not(:disabled) {
   font-size: var(--c-text-meta);
   color: var(--c-ink-2);
   font-variant-numeric: tabular-nums;
-}
-
-/* Library Manage List inside Admin Modal */
-.cinema-manage-lib-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 10px;
-  border: 1px solid var(--c-hairline);
-  background: var(--c-canvas);
 }
 

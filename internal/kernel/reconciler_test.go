@@ -3,6 +3,7 @@ package kernel_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -481,5 +482,174 @@ func TestReconcilerEventListenerAndRateBudgetProtection(t *testing.T) {
 			cur, _ := rec.GetIntent(ctx, intEvt.ID)
 			t.Fatalf("timed out waiting for event-driven fulfillment, current intent=%+v", cur)
 		}
+	}
+}
+
+type fakeLocalIntake struct {
+	calls int
+	err   error
+}
+
+func (f *fakeLocalIntake) IntakeLocalFile(_ context.Context, req kernel.LocalIntakeRequest) (*kernel.LocalIntakeResult, error) {
+	f.calls++
+	if f.err != nil {
+		return nil, f.err
+	}
+	return &kernel.LocalIntakeResult{
+		FinalPath: "/library" + req.SourcePath,
+		RootPath:  "/library",
+		LibraryID: req.TargetLibraryID,
+		ModeUsed:  "hardlink",
+		SizeBytes: 2048,
+	}, nil
+}
+
+func TestReconcilerLocalArtifactsIntakeAndFailureHandling(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+	seedUserAndLibrary(t, d, "u1", "lib_series")
+	bus := kernel.NewEventBus()
+	defer bus.Close()
+	graph := kernel.NewWorkGraph(d.DB, bus)
+
+	// Series + 2 local episode artifacts should mount with SourceKindLocal and post-intake FilePath.
+	series, err := graph.UpsertWork(ctx, kernel.UpsertWorkInput{
+		Kind:          kernel.WorkKindSeries,
+		CanonicalKeys: kernel.CanonicalKeys{TMDB: "9527"},
+		Title:         "Andor",
+		Year:          2022,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res := &fakeResolver{
+		candidates: []kernel.Candidate{
+			{
+				CandidateID:   "qb_c1",
+				Title:         "Andor.S01.1080p.WEB-DL",
+				Resolution:    "1080p",
+				Codec:         "hevc",
+				Confidence:    0.96,
+				ResourceToken: "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567",
+				ProviderHint:  "qbittorrent-transfer",
+			},
+		},
+	}
+	xfer := &fakeTransfer{
+		pollStates: []kernel.TransferStatusResult{
+			{
+				State:       kernel.AcqStateCompleted,
+				ProgressPct: 100,
+				Artifacts: []kernel.TransferArtifact{
+					{
+						SourceKind:    kernel.SourceKindLocal,
+						RemoteRef:     "deadbeef/Andor.S01E01.mkv",
+						LocalPath:     "/downloads/Andor.S01E01.mkv",
+						Label:         "Andor.S01E01.mkv",
+						SeasonNumber:  1,
+						EpisodeNumber: 1,
+					},
+					{
+						SourceKind:    kernel.SourceKindLocal,
+						RemoteRef:     "deadbeef/Andor.S01E02.mkv",
+						LocalPath:     "/downloads/Andor.S01E02.mkv",
+						Label:         "Andor.S01E02.mkv",
+						SeasonNumber:  1,
+						EpisodeNumber: 2,
+					},
+				},
+			},
+		},
+	}
+	intake := &fakeLocalIntake{}
+	rec := kernel.NewReconciler(d.DB, graph, bus, kernel.ReconcilerConfig{
+		Resolver:    res,
+		Transfer:    xfer,
+		LocalIntake: intake,
+	})
+
+	intent, err := rec.CreateIntent(ctx, kernel.CreateIntentInput{
+		UserID:           "u1",
+		WorkID:           series.ID,
+		IntentType:       kernel.IntentSubscribe,
+		AutonomyMode:     kernel.AutonomyAuto,
+		TargetProviderID: "qbittorrent-transfer",
+		TargetLibraryID:  "lib_series",
+		TargetSeason:     1,
+		TargetEpisodes:   []int{1, 2},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reconcileOut, err := rec.ReconcileIntent(ctx, intent.ID)
+	if err != nil || reconcileOut.Task == nil {
+		t.Fatalf("ReconcileIntent failed: %v", err)
+	}
+	polled, err := rec.PollAcquisition(ctx, reconcileOut.Task.ID)
+	if err != nil {
+		t.Fatalf("PollAcquisition local artifacts failed: %v", err)
+	}
+	if polled.State != kernel.AcqStateCompleted || intake.calls != 2 {
+		t.Fatalf("expected completed task with 2 intake calls, got state=%s calls=%d", polled.State, intake.calls)
+	}
+
+	// Verify episodes exist and mounted sources have SourceKindLocal + post-intake FilePath.
+	eps, err := graph.ListWorks(ctx, kernel.ListWorksFilter{
+		Kind:         kernel.WorkKindEpisode,
+		ParentWorkID: series.ID,
+	})
+	if err != nil || len(eps) != 2 {
+		t.Fatalf("expected 2 episodes mounted, got %d err=%v", len(eps), err)
+	}
+	for _, ep := range eps {
+		srcs, sErr := graph.ListSources(ctx, ep.ID, false)
+		if sErr != nil || len(srcs) != 1 {
+			t.Fatalf("expected 1 source for episode %d, got %+v err=%v", ep.EpisodeNumber, srcs, sErr)
+		}
+		if srcs[0].SourceKind != kernel.SourceKindLocal || !strings.HasPrefix(srcs[0].FilePath, "/library/downloads/") {
+			t.Fatalf("unexpected local episode source: %+v", srcs[0])
+		}
+	}
+
+	// Intake failure must keep task non-completed.
+	failFilm, _ := graph.UpsertWork(ctx, kernel.UpsertWorkInput{
+		Kind:          kernel.WorkKindMovie,
+		CanonicalKeys: kernel.CanonicalKeys{TMDB: "9528"},
+		Title:         "BadPathMovie",
+	})
+	failXfer := &fakeTransfer{
+		pollStates: []kernel.TransferStatusResult{
+			{
+				State:       kernel.AcqStateCompleted,
+				ProgressPct: 100,
+				MountedAsset: &kernel.TransferMountedAsset{
+					ProviderID: "qbittorrent-transfer",
+					SourceKind: kernel.SourceKindLocal,
+					RemoteRef:  "badhash/bad.mkv",
+					FilePath:   "/forbidden/bad.mkv",
+				},
+			},
+		},
+	}
+	failRec := kernel.NewReconciler(d.DB, graph, bus, kernel.ReconcilerConfig{
+		Resolver:    res,
+		Transfer:    failXfer,
+		LocalIntake: &fakeLocalIntake{err: errors.New("outside allowed root")},
+	})
+	failIntent, _ := failRec.CreateIntent(ctx, kernel.CreateIntentInput{
+		UserID:           "u1",
+		WorkID:           failFilm.ID,
+		IntentType:       kernel.IntentWant,
+		AutonomyMode:     kernel.AutonomyAuto,
+		TargetProviderID: "qbittorrent-transfer",
+	})
+	failOut, _ := failRec.ReconcileIntent(ctx, failIntent.ID)
+	if _, pErr := failRec.PollAcquisition(ctx, failOut.Task.ID); pErr == nil {
+		t.Fatalf("expected PollAcquisition error when local intake rejects path")
+	}
+	curTask, _ := failRec.GetAcquisitionTask(ctx, failOut.Task.ID)
+	if curTask.State == kernel.AcqStateCompleted {
+		t.Fatalf("task must remain uncompleted after intake error")
 	}
 }

@@ -2,7 +2,7 @@
 
 - **Status**: Accepted
 - **Date**: 2026-12-08
-- **Scope**: `internal/delivery/**`, `delivery_traces` schema integration, Wave 2 migration of `internal/jellyfin`, `internal/strm`, and `internal/livetv`
+- **Scope**: `internal/delivery/**`, `delivery_traces` schema integration, and integration across `internal/jellyfin`, `internal/strm`, `internal/livetv`, and Console diagnostics
 
 ## Context
 
@@ -25,7 +25,7 @@ Introduce a single, cross-platform `internal/delivery` package that consolidates
 
 2. **Decoupled Contracts & Trace Persistence (`types.go`)**:
    - `StreamResolver` interface decouples the engine from plugin runtime transport (`pluginmgr`), allowing `yijie.plugin.v2` `StoragePlugin.ResolveStream` adapters and deterministic test doubles.
-   - `TraceStore` interface with `SQLiteTraceStore` targeting the canonical `delivery_traces` table (`id`, `work_id`, `source_id`, `client_name`, `decision`, `fallback_reason`, `upstream_status`, `latency_ms`, `created_at`) and a bounded `MemoryTraceStore` fallback when DB is `nil`.
+   - `TraceStore` interface with `SQLiteTraceStore` targeting the canonical `delivery_traces` table (`id`, `work_id`, `source_id`, `client_name`, `decision`, `fallback_reason`, `upstream_status`, `latency_ms`, `created_at`, capped synchronously to the latest 5 rows via `DefaultMaxDeliveryTraces = 5`) and a bounded `MemoryTraceStore` fallback when DB is `nil`.
 
 3. **Unified Delivery Engine (`engine.go`)**:
    - `DeliverLocal`: serves local files via `http.ServeContent` with accurate container MIME typing, full `Range` (206) and `HEAD` support, and `direct` trace recording.
@@ -37,4 +37,4 @@ Introduce a single, cross-platform `internal/delivery` package that consolidates
 
 - **Security invariants**: No module outside `internal/delivery` should implement a parallel streaming proxy or SSRF validator. Upstream requests only forward allowlisted headers (`Cookie`, `Authorization`, `Referer`, `User-Agent`); downstream responses only copy allowlisted content headers (`Content-Type`, `Content-Length`, `Content-Range`, `Accept-Ranges`) and never leak `Set-Cookie` or `Location`.
 - **Observability**: Every local, virtual, and remote/live delivery attempt emits a structured `DeliveryTrace` (with redacted error/fallback details) persisted to `delivery_traces` and optionally forwarded via `OnTrace` to the kernel Event Bus.
-- **Migration**: Wave 2 wires `internal/jellyfin`, `internal/strm`, `internal/livetv`, and Console diagnostics APIs to `internal/delivery.Engine`, retiring duplicate proxy and SSRF helpers.
+- **Integration**: `internal/jellyfin`, `internal/strm`, `internal/livetv`, and Console diagnostics APIs are wired to `internal/delivery.Engine`, retiring duplicate proxy and SSRF helpers and keeping `delivery_traces` bounded to the latest 5 records.

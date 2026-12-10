@@ -91,3 +91,33 @@ func TestConfigSecretsEncryptedAtRest(t *testing.T) {
 		t.Fatalf("expected decrypted secrets in memory, got tmdb=%q douban=%q", got.TMDBAPIKey, got.DoubanCookie)
 	}
 }
+
+func TestLocalTransferIntakeModeValidation(t *testing.T) {
+	tmp := t.TempDir()
+	mgr, err := NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mgr.Get().LocalTransferIntakeMode != LocalTransferIntakeHardlink {
+		t.Fatalf("expected default hardlink mode, got %q", mgr.Get().LocalTransferIntakeMode)
+	}
+	for _, valid := range []string{
+		LocalTransferIntakeReadonlyMount,
+		LocalTransferIntakeCopy,
+		LocalTransferIntakeMove,
+		LocalTransferIntakeHardlink,
+	} {
+		if err := mgr.Update(func(c *Config) error {
+			c.LocalTransferIntakeMode = valid
+			return nil
+		}); err != nil {
+			t.Fatalf("expected mode %q valid, got %v", valid, err)
+		}
+	}
+	if err := mgr.Update(func(c *Config) error {
+		c.LocalTransferIntakeMode = "invalid_mode"
+		return nil
+	}); err == nil {
+		t.Fatalf("expected invalid local_transfer_intake_mode rejected")
+	}
+}

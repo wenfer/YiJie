@@ -405,3 +405,85 @@ func TestHTTPClientViaOutboundProxySocketAndPermissions(t *testing.T) {
 	}
 	okResp.Body.Close()
 }
+
+func TestGetTransferStatusLocalStorageRoundTrip(t *testing.T) {
+	srv, err := NewServer(validV2Manifest(), &fullTestPlugin{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+
+	sock := shortTempSocket(t, "local.sock")
+	lis, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lis.Close()
+	go func() { _ = srv.Serve(lis) }()
+
+	cli, err := Dial("unix://" + sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// Also verify JSON marshaling/unmarshaling preserves StorageKind & LocalPath while keeping default empty compatible.
+	raw, err := json.Marshal(GetTransferStatusResponse{
+		TransferID:       "tx-1",
+		WorkID:           "w-1",
+		State:            TransferStateCompleted,
+		ProgressPct:      100,
+		TargetProviderID: "qbittorrent-transfer",
+		StorageKind:      StorageKindLocal,
+		LocalPath:        "/downloads/Dune.2024.mkv",
+		Artifacts: []BoundArtifact{
+			{
+				RemoteRef:   "deadbeef/Dune.2024.mkv",
+				Path:        "Dune.2024.mkv",
+				Name:        "Dune.2024.mkv",
+				SizeBytes:   4096,
+				StorageKind: StorageKindLocal,
+				LocalPath:   "/downloads/Dune.2024.mkv",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal failed: %v", err)
+	}
+	var decoded GetTransferStatusResponse
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal failed: %v", err)
+	}
+	if decoded.StorageKind != StorageKindLocal || decoded.LocalPath != "/downloads/Dune.2024.mkv" {
+		t.Fatalf("unexpected decoded top-level local fields: %+v", decoded)
+	}
+	if len(decoded.Artifacts) != 1 || decoded.Artifacts[0].StorageKind != StorageKindLocal || decoded.Artifacts[0].LocalPath != "/downloads/Dune.2024.mkv" {
+		t.Fatalf("unexpected decoded artifact local fields: %+v", decoded.Artifacts)
+	}
+
+	var compat GetTransferStatusResponse
+	if err := json.Unmarshal([]byte(`{"transfer_id":"tx-0","state":"completed","remote_ref":"115://abc"}`), &compat); err != nil {
+		t.Fatalf("unmarshal legacy response: %v", err)
+	}
+	if compat.StorageKind != "" || compat.LocalPath != "" {
+		t.Fatalf("expected legacy empty storage_kind/local_path, got %+v", compat)
+	}
+}
+
+func TestStartTestPluginHelper(t *testing.T) {
+	cli := StartTestPlugin(t, validV2Manifest(), &fullTestPlugin{})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	hs, err := cli.Handshake(ctx, HandshakeRequest{
+		CoreVersion:     "test",
+		ContractVersion: ContractVersion,
+	})
+	if err != nil || hs.PluginID != validV2Manifest().ID {
+		t.Fatalf("Handshake via StartTestPlugin failed: %+v err=%v", hs, err)
+	}
+	h, err := cli.Health(ctx)
+	if err != nil || !h.Healthy {
+		t.Fatalf("Health via StartTestPlugin failed: %+v err=%v", h, err)
+	}
+}

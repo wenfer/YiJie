@@ -24,11 +24,15 @@ export default function CinemaHero({ items, onPlay, onOpenDetail }: CinemaHeroPr
   const safeIndex = activeIndex < items.length ? activeIndex : 0
   const current = items[safeIndex]
   const hasBackdrop = Boolean(current.has_backdrop)
+  const backdropBase = `/Items/${encodeURIComponent(current.id)}/Images/Backdrop`
   const imgSrc = hasBackdrop
-    ? `/Items/${encodeURIComponent(current.id)}/Images/Backdrop?maxWidth=1600`
+    ? `${backdropBase}?maxWidth=1920`
     : current.has_poster
       ? `/Items/${encodeURIComponent(current.id)}/Images/Primary?maxWidth=720`
       : ''
+  const imgSrcSet = hasBackdrop
+    ? `${backdropBase}?maxWidth=1280 1280w, ${backdropBase}?maxWidth=1920 1920w, ${backdropBase}?maxWidth=2560 2560w`
+    : undefined
 
   const posSec = Math.floor((current.position_ticks || 0) / 10_000_000)
   const hasResume = posSec >= 5
@@ -45,9 +49,11 @@ export default function CinemaHero({ items, onPlay, onOpenDetail }: CinemaHeroPr
           <img
             key={current.id}
             src={imgSrc}
+            srcSet={imgSrcSet}
+            sizes={hasBackdrop ? '100vw' : undefined}
             alt=""
-            width={1600}
-            height={900}
+            width={1920}
+            height={1080}
             decoding="async"
             fetchPriority="high"
             className={`cinema-hero-img${!hasBackdrop ? ' is-poster-fallback' : ''}`}

@@ -12,7 +12,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -201,6 +203,7 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 
 	type captured struct {
 		path    string
+		query   string
 		headers http.Header
 		body    []byte
 	}
@@ -210,7 +213,7 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		mu.Lock()
-		got[r.URL.Path] = captured{path: r.URL.Path, headers: r.Header.Clone(), body: b}
+		got[r.URL.Path] = captured{path: r.URL.Path, query: r.URL.RawQuery, headers: r.Header.Clone(), body: b}
 		mu.Unlock()
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"ok":true}`))
@@ -226,6 +229,7 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 
 	const webhookSecret = "whsec_test_12345"
 	const feishuSecret = "feishu_sign_key_abc"
+	const dingSecret = "SEC_ding_secret_xyz"
 
 	chWebhook, err := svc.CreateChannel(ctx, CreateChannelInput{
 		Name:     "Webhook",
@@ -262,9 +266,18 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := svc.CreateChannel(ctx, CreateChannelInput{
+		Name:     "DingTalk",
+		Kind:     KindDingTalk,
+		Endpoint: srv.URL + "/robot/send?access_token=ding_tok_123",
+		Secret:   dingSecret,
+		Events:   []string{EventIntentFulfilled},
+	}); err != nil {
+		t.Fatal(err)
+	}
 
 	res := svc.DispatchEvent(ctx, EventIntentFulfilled, "入库完成", "《沙丘2》已可播", map[string]any{"work_id": "wrk_1"})
-	if res.Attempted != 4 || res.Succeeded != 4 || res.Failed != 0 {
+	if res.Attempted != 5 || res.Succeeded != 5 || res.Failed != 0 {
 		t.Fatalf("unexpected dispatch result: %+v", res)
 	}
 
@@ -317,6 +330,30 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 	}
 	if err := json.Unmarshal(wc.body, &wcPayload); err != nil || wcPayload.MsgType != "markdown" || !strings.HasPrefix(wcPayload.Markdown.Content, "**入库完成**\n") {
 		t.Fatalf("unexpected wecom payload: %s", string(wc.body))
+	}
+
+	// 5. Verify DingTalk markdown payload + timestamp/HMAC sign query params
+	dt := got["/robot/send"]
+	dtQuery, err := url.ParseQuery(dt.query)
+	if err != nil {
+		t.Fatalf("parse dingtalk query: %v", err)
+	}
+	wantDingTS := strconv.FormatInt(fixedNow.UTC().UnixMilli(), 10)
+	dtMac := hmac.New(sha256.New, []byte(dingSecret))
+	_, _ = dtMac.Write([]byte(wantDingTS + "\n" + dingSecret))
+	wantDingSign := base64.StdEncoding.EncodeToString(dtMac.Sum(nil))
+	if dtQuery.Get("timestamp") != wantDingTS || dtQuery.Get("sign") != wantDingSign || dtQuery.Get("access_token") != "ding_tok_123" {
+		t.Fatalf("dingtalk query/sign mismatch: got=%v wantTS=%s wantSign=%s", dtQuery, wantDingTS, wantDingSign)
+	}
+	var dtPayload struct {
+		MsgType  string `json:"msgtype"`
+		Markdown struct {
+			Title string `json:"title"`
+			Text  string `json:"text"`
+		} `json:"markdown"`
+	}
+	if err := json.Unmarshal(dt.body, &dtPayload); err != nil || dtPayload.MsgType != "markdown" || dtPayload.Markdown.Title != "入库完成" || !strings.Contains(dtPayload.Markdown.Text, "《沙丘2》已可播") {
+		t.Fatalf("unexpected dingtalk payload: %s", string(dt.body))
 	}
 
 	// Delete channel works and returns ErrNotFound on second delete.

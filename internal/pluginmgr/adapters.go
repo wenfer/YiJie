@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -177,7 +178,27 @@ func (a *TransferSubmitterAdapter) SubmitTransfer(ctx context.Context, req kerne
 		return nil, errors.New("no running transfer-capable v2 plugin available")
 	}
 
-	pluginID := pickTransferPlugin(transferPlugins, req.TargetProviderID, req.Candidate.ProviderHint, req.Candidate.ResolverPluginID)
+	tokenScheme := pluginv2.ExtractResourceTokenScheme(req.Candidate.ResourceToken)
+	compatible := make([]PluginRecord, 0, len(transferPlugins))
+	for _, p := range transferPlugins {
+		if pluginv2.SupportsTransferScheme(p.TransferSchemes, tokenScheme) {
+			compatible = append(compatible, p)
+		}
+	}
+
+	if explicitID := strings.TrimSpace(req.TargetProviderID); explicitID != "" {
+		for _, p := range transferPlugins {
+			if p.ID == explicitID && !pluginv2.SupportsTransferScheme(p.TransferSchemes, tokenScheme) {
+				return nil, fmt.Errorf("指定的下载/转存插件 %q 不支持 %s 协议（仅支持: %s）", explicitID, tokenScheme, strings.Join(p.TransferSchemes, ", "))
+			}
+		}
+	}
+	if len(compatible) == 0 {
+		return nil, fmt.Errorf("没有支持 %s 协议的运行中下载/转存插件", tokenScheme)
+	}
+
+	defaultID := a.mgr.DefaultTransferPluginID()
+	pluginID := pickTransferPlugin(compatible, tokenScheme, req.TargetProviderID, req.Candidate.ProviderHint, req.Candidate.ResolverPluginID, defaultID)
 	targetProvider := strings.TrimSpace(req.TargetProviderID)
 	if targetProvider == "" {
 		targetProvider = strings.TrimSpace(req.Candidate.ProviderHint)
@@ -227,23 +248,40 @@ func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transf
 	}
 
 	if out.State == kernel.AcqStateCompleted {
+		topKind := normalizeStorageKind(resp.StorageKind)
 		if len(resp.Artifacts) > 0 {
 			out.Artifacts = make([]kernel.TransferArtifact, 0, len(resp.Artifacts))
 			for _, art := range resp.Artifacts {
+				artLocal := strings.TrimSpace(art.LocalPath)
 				artRef := strings.TrimSpace(art.RemoteRef)
+				if artRef == "" && artLocal != "" {
+					artRef = artLocal
+				}
 				if artRef == "" {
 					continue
 				}
+				artKind := topKind
+				if strings.TrimSpace(art.StorageKind) != "" {
+					artKind = normalizeStorageKind(art.StorageKind)
+				} else if artLocal != "" {
+					artKind = kernel.SourceKindLocal
+				}
+
 				label := strings.TrimSpace(art.Name)
 				if label == "" && strings.TrimSpace(art.Path) != "" {
 					label = path.Base(strings.TrimSpace(art.Path))
+				}
+				if label == "" && artLocal != "" {
+					label = filepath.Base(artLocal)
 				}
 				if label == "" {
 					label = artRef
 				}
 				season, episode := parseSeasonEpisode(label, art.Path, artRef)
 				out.Artifacts = append(out.Artifacts, kernel.TransferArtifact{
+					SourceKind:    artKind,
 					RemoteRef:     artRef,
+					LocalPath:     artLocal,
 					Label:         label,
 					SeasonNumber:  season,
 					EpisodeNumber: episode,
@@ -252,6 +290,7 @@ func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transf
 			}
 		}
 
+		topLocal := strings.TrimSpace(resp.LocalPath)
 		ref := strings.TrimSpace(resp.RemoteRef)
 		var tp kernel.TechProfile
 		if len(resp.Artifacts) > 0 {
@@ -259,24 +298,51 @@ func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transf
 			if ref == "" {
 				ref = strings.TrimSpace(art.RemoteRef)
 			}
+			if topLocal == "" {
+				topLocal = strings.TrimSpace(art.LocalPath)
+			}
 			tp = mapTechProfile(art.TechProfile, art.SizeBytes)
 		}
-		if ref != "" {
+		if ref == "" && topLocal != "" {
+			ref = topLocal
+		}
+		if ref != "" || topLocal != "" {
 			providerID := strings.TrimSpace(resp.TargetProviderID)
 			if providerID == "" {
 				providerID = transferPluginID
 			}
+			assetKind := topKind
+			if assetKind == "" || (topKind == kernel.SourceKindVirtual && topLocal != "") {
+				if topLocal != "" {
+					assetKind = kernel.SourceKindLocal
+				} else {
+					assetKind = kernel.SourceKindVirtual
+				}
+			}
+			filePath := topLocal
+			if assetKind != kernel.SourceKindLocal {
+				filePath = fmt.Sprintf("virtual://%s/%s", providerID, strings.TrimLeft(ref, "/"))
+			}
 			out.MountedAsset = &kernel.TransferMountedAsset{
 				ProviderID:  providerID,
-				SourceKind:  kernel.SourceKindVirtual,
+				SourceKind:  assetKind,
 				RemoteRef:   ref,
-				FilePath:    fmt.Sprintf("virtual://%s/%s", providerID, strings.TrimLeft(ref, "/")),
+				FilePath:    filePath,
 				TechProfile: tp,
 				Priority:    100,
 			}
 		}
 	}
 	return out, nil
+}
+
+func normalizeStorageKind(raw string) kernel.SourceKind {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case pluginv2.StorageKindLocal:
+		return kernel.SourceKindLocal
+	default:
+		return kernel.SourceKindVirtual
+	}
 }
 
 func (a *TransferSubmitterAdapter) CancelTransfer(ctx context.Context, transferPluginID, externalTaskID string) error {
@@ -289,19 +355,27 @@ func (a *TransferSubmitterAdapter) CancelTransfer(ctx context.Context, transferP
 	return err
 }
 
-func pickTransferPlugin(running []PluginRecord, preferred ...string) string {
+func pickTransferPlugin(compatible []PluginRecord, tokenScheme string, preferred ...string) string {
 	for _, cand := range preferred {
 		cand = strings.TrimSpace(cand)
 		if cand == "" {
 			continue
 		}
-		for _, p := range running {
+		for _, p := range compatible {
 			if p.ID == cand {
 				return p.ID
 			}
 		}
 	}
-	return running[0].ID
+	// Prefer a plugin that explicitly declares support for tokenScheme over a legacy wildcard plugin.
+	if tokenScheme != "" {
+		for _, p := range compatible {
+			if len(p.TransferSchemes) > 0 && pluginv2.SupportsTransferScheme(p.TransferSchemes, tokenScheme) {
+				return p.ID
+			}
+		}
+	}
+	return compatible[0].ID
 }
 
 func mapTransferState(st string) kernel.AcquisitionState {

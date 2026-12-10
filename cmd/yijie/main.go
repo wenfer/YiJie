@@ -17,6 +17,7 @@ import (
 
 	"yijie/internal/adminapi"
 	"yijie/internal/auth"
+	"yijie/internal/bot"
 	"yijie/internal/cfgpkg"
 	"yijie/internal/config"
 	"yijie/internal/contract"
@@ -176,11 +177,24 @@ func main() {
 		},
 	})
 	reconciler := kernel.NewReconciler(database.DB, workGraph, eventBus, kernel.ReconcilerConfig{
-		Resolver: pluginmgr.NewCandidateResolverAdapter(pm),
-		Transfer: pluginmgr.NewTransferSubmitterAdapter(pm),
-		Budget:   rateBudget,
+		Resolver:    pluginmgr.NewCandidateResolverAdapter(pm),
+		Transfer:    pluginmgr.NewTransferSubmitterAdapter(pm),
+		Budget:      rateBudget,
+		LocalIntake: orgSvc,
 	})
 	notifySvc := notify.NewService(database.DB, cfgMgr, deliveryEng.Guard(), eventBus)
+	botMgr := bot.NewManager(bot.Deps{
+		DB:         database.DB,
+		Cfg:        cfgMgr,
+		Auth:       authSvc,
+		Discover:   discoverSvc,
+		WorkGraph:  workGraph,
+		Reconciler: reconciler,
+		Plugins:    pm,
+		RateBudget: rateBudget,
+		EventBus:   eventBus,
+		Guard:      deliveryEng.Guard(),
+	})
 	_ = deliveryEng.PruneTraces(context.Background())
 	enrichmentSvc := kernel.NewEnrichmentPipeline(
 		database.DB,
@@ -231,6 +245,7 @@ func main() {
 		Scheduler:   scheduler,
 		Collections: collectionsSvc,
 		Notify:      notifySvc,
+		Bots:        botMgr,
 		Enrichment:  enrichmentSvc,
 		Transcode:   transcodeMgr,
 		Thumbs:     thumbSvc,
@@ -285,6 +300,13 @@ func main() {
 
 	stopNotifyListener := notifySvc.StartEventListener(ctx)
 	defer stopNotifyListener()
+
+	if err := botMgr.StartAll(ctx); err != nil {
+		slog.Warn("start im bots failed", "err", err.Error())
+	}
+	defer botMgr.Shutdown()
+	stopBotListener := botMgr.StartEventListener(ctx)
+	defer stopBotListener()
 
 	stopEnrichListener := enrichmentSvc.StartEventListener(ctx)
 	defer stopEnrichListener()

@@ -43,6 +43,7 @@ type PluginRecord struct {
 	Version         string                 `json:"version"`
 	ContractVersion string                 `json:"contract_version"`
 	Capabilities    []string               `json:"capabilities"`
+	TransferSchemes []string               `json:"transfer_schemes,omitempty"`
 	Permissions     pluginv2.Permissions   `json:"permissions"`
 	ConfigSchema    []pluginv2.ConfigField `json:"config_schema"`
 	BinaryPath      string                 `json:"binary_path"`
@@ -92,7 +93,15 @@ func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, l
 	}
 }
 
-func (m *Manager) WithClock(fn func() time.Time)              { m.now = fn }
+func (m *Manager) WithClock(fn func() time.Time) { m.now = fn }
+
+// DefaultTransferPluginID returns the configured global default transfer plugin ID, if any.
+func (m *Manager) DefaultTransferPluginID() string {
+	if m == nil || m.cfg == nil {
+		return ""
+	}
+	return strings.TrimSpace(m.cfg.Get().DefaultTransferPluginID)
+}
 func (m *Manager) WithSandboxHost(rep sandbox.HostReport)      { m.sandboxHost = rep }
 func (m *Manager) WithSandboxHelperBin(binPath string)         { m.sandboxHelperBin = binPath }
 func (m *Manager) SandboxReport() sandbox.HostReport           { return m.sandboxHost }
@@ -569,11 +578,13 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	proxySock := filepath.Join(sockDir, "out.sock")
 
 	var proxy *sandbox.OutboundProxy
-	var allowedLAN []string
-	if m.cfg != nil {
-		allowedLAN = m.cfg.Get().AllowedLANHosts
+	allowedLANFn := func() []string {
+		if m.cfg == nil {
+			return nil
+		}
+		return m.cfg.Get().AllowedLANHosts
 	}
-	proxy, pErr := sandbox.StartOutboundProxy(proxySock, p.Permissions.NetworkDomains, allowedLAN, func(target, reason string) {
+	proxy, pErr := sandbox.StartOutboundProxyDynamic(proxySock, p.Permissions.NetworkDomains, allowedLANFn, func(target, reason string) {
 		if m.logger != nil {
 			m.logger.Warn("plugin sandbox egress blocked", "plugin_id", pluginID, "target", telemetry.RedactURLsInText(target), "reason", reason)
 		}
@@ -903,6 +914,21 @@ func loadPluginSandboxMeta(pluginDir string) *pluginv2.SandboxMeta {
 	return m.Sandbox
 }
 
+func loadPluginTransferSchemes(pluginDir string) []string {
+	raw, err := os.ReadFile(filepath.Join(pluginDir, "manifest.json"))
+	if err != nil {
+		return nil
+	}
+	var m pluginv2.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil
+	}
+	if len(m.TransferSchemes) == 0 {
+		return nil
+	}
+	return append([]string(nil), m.TransferSchemes...)
+}
+
 func validateHandshakeResponse(rec *PluginRecord, resp *pluginv2.HandshakeResponse) error {
 	if rec == nil || resp == nil {
 		return errors.New("插件握手响应为空")
@@ -947,6 +973,7 @@ func (m *Manager) GetPlugin(ctx context.Context, id string) (*PluginRecord, erro
 	_ = json.Unmarshal([]byte(schemaRaw), &p.ConfigSchema)
 	p.Enabled = enabled != 0
 	p.RiskConfirmed = riskConfirmed != 0
+	p.TransferSchemes = loadPluginTransferSchemes(filepath.Dir(p.BinaryPath))
 	return &p, nil
 }
 
@@ -972,6 +999,7 @@ func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 			_ = json.Unmarshal([]byte(schemaRaw), &p.ConfigSchema)
 			p.Enabled = enabled != 0
 			p.RiskConfirmed = riskConfirmed != 0
+			p.TransferSchemes = loadPluginTransferSchemes(filepath.Dir(p.BinaryPath))
 			out = append(out, p)
 		}
 	}

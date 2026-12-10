@@ -24,7 +24,7 @@
 
 ## 2. 接口清单（P0 / P1 / P2）
 
-### P0（必须 100% 通过）
+### P0（核心接口）
 - `UDP :7359` 局域网发现（响应 `Id`, `Name`, `Address`, `EndpointAddress`）
 - `GET /System/Info/Public`
 - `GET /System/Ping`、`POST /System/Ping`
@@ -44,7 +44,7 @@
 - `POST /UserPlayedItems/{itemId}`、`DELETE /UserPlayedItems/{itemId}`（及 `/Users/{userId}/PlayedItems/{itemId}`）
 - `POST /Sessions/Capabilities`、`POST /Sessions/Capabilities/Full`（均返回 `204`）
 
-### P1（目标 ≥ 95%，全部落地）
+### P1（常用扩展接口）
 - `GET /UserItems/Resume`、`GET /Users/{userId}/Items/Resume`
 - `GET /Shows/NextUp`
 - `GET /Items/Latest`、`GET /Users/{userId}/Items/Latest`（**必须返回扁平数组**）
@@ -62,6 +62,8 @@
   - `GET /Items?ParentId=<boxsetsViewId>` / `GET /Items?IncludeItemTypes=BoxSet` 返回基于 `user_work_state`、`work_intents` 与片库状态生成的 4 组智能合集（`我的收藏`、`追更与想看已就绪`、`高分精选`、`最近入库`）；支持 `GET /Items/{boxsetId}` 与 `GET /Items?ParentId=<boxsetId>` 浏览和直接播放合集内条目。
 - **多源版本切换（`MediaSources`）**：
   - `PlaybackInfo` 与条目详情返回同一 `Canonical Work` 下所有健康/降级片源（按 `health_state` 与 `priority DESC` 排序），并以 `[本地]` / `[云端]` / `[直播]` + 分辨率/HDR/编码命名，支持播放器通过 `?MediaSourceId=` 直接切换本地与云端片源。
+- **直播频道（Live TV）**：
+  - `GET /LiveTv/Info`、`GET /LiveTv/Channels`、`GET /LiveTv/Channels/{channelId}`、`GET /LiveTv/Programs`、`POST /LiveTv/Programs`、`GET /LiveTv/Programs/Recommended`（频道播放统一通过 `/Videos/{itemId}/stream` 走 Delivery Engine）。
 
 ### P2（兜底兼容）
 - `POST /Users/{userId}/PlayingItems/{itemId}`、`POST /Users/{userId}/PlayingItems/{itemId}/Progress`、`DELETE /Users/{userId}/PlayingItems/{itemId}`

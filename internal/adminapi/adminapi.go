@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"yijie/internal/auth"
+	"yijie/internal/bot"
 	"yijie/internal/cfgpkg"
 	"yijie/internal/config"
 	"yijie/internal/delivery"
@@ -53,6 +54,7 @@ type Server struct {
 	scheduler   *kernel.KernelScheduler
 	collections *kernel.SmartCollections
 	notify      *notify.Service
+	bots        *bot.Manager
 	enrichment  *kernel.EnrichmentPipeline
 	transcode   *transcode.Manager
 	thumbs    *thumbs.Service
@@ -94,6 +96,7 @@ type Deps struct {
 	Scheduler             *kernel.KernelScheduler
 	Collections           *kernel.SmartCollections
 	Notify                *notify.Service
+	Bots                  *bot.Manager
 	Enrichment            *kernel.EnrichmentPipeline
 	Transcode             *transcode.Manager
 	Thumbs                *thumbs.Service
@@ -149,6 +152,25 @@ func NewServer(d Deps) *Server {
 		}
 		noti = notify.NewService(d.DB, d.Cfg, guard, bus)
 	}
+	botsMgr := d.Bots
+	if botsMgr == nil && d.DB != nil && d.Cfg != nil {
+		var guard *delivery.Guard
+		if del != nil {
+			guard = del.Guard()
+		}
+		botsMgr = bot.NewManager(bot.Deps{
+			DB:         d.DB,
+			Cfg:        d.Cfg,
+			Auth:       d.Auth,
+			Discover:   disc,
+			WorkGraph:  wg,
+			Reconciler: rec,
+			Plugins:    d.Plugins,
+			RateBudget: d.RateBudget,
+			EventBus:   bus,
+			Guard:      guard,
+		})
+	}
 	enr := d.Enrichment
 	if enr == nil && d.DB != nil && wg != nil {
 		enr = kernel.NewEnrichmentPipeline(d.DB, wg, bus, d.RateBudget, nil, nil)
@@ -172,6 +194,7 @@ func NewServer(d Deps) *Server {
 		scheduler:   d.Scheduler,
 		collections: cols,
 		notify:      noti,
+		bots:        botsMgr,
 		enrichment:  enr,
 		transcode:   d.Transcode,
 		thumbs:    d.Thumbs,
@@ -342,6 +365,20 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/notifications/channels/{id}", s.requirePerm(auth.PermAdminSettings, s.handleUpdateNotificationChannel))
 	s.mux.HandleFunc("DELETE /api/v1/notifications/channels/{id}", s.requirePerm(auth.PermAdminSettings, s.handleDeleteNotificationChannel))
 	s.mux.HandleFunc("POST /api/v1/notifications/channels/{id}/test", s.requirePerm(auth.PermAdminSettings, s.handleTestNotificationChannel))
+
+	// IM Private Bots & User Bindings (Bots gated on PermAdminSettings; personal bind codes on WebSession; webhooks platform-signed)
+	s.mux.HandleFunc("GET /api/v1/im/bots", s.requirePerm(auth.PermAdminSettings, s.handleListIMBots))
+	s.mux.HandleFunc("POST /api/v1/im/bots", s.requirePerm(auth.PermAdminSettings, s.handleCreateIMBot))
+	s.mux.HandleFunc("PUT /api/v1/im/bots/{id}", s.requirePerm(auth.PermAdminSettings, s.handleUpdateIMBot))
+	s.mux.HandleFunc("DELETE /api/v1/im/bots/{id}", s.requirePerm(auth.PermAdminSettings, s.handleDeleteIMBot))
+	s.mux.HandleFunc("POST /api/v1/im/bots/{id}/test", s.requirePerm(auth.PermAdminSettings, s.handleTestIMBot))
+	s.mux.HandleFunc("GET /api/v1/im/bindings", s.requirePerm(auth.PermAdminSettings, s.handleListIMBindings))
+	s.mux.HandleFunc("DELETE /api/v1/im/bindings/{id}", s.requirePerm(auth.PermAdminSettings, s.handleDeleteIMBinding))
+	s.mux.HandleFunc("POST /api/v1/im/bind-code", s.requireWebSession(s.handleCreateIMBindCode))
+	s.mux.HandleFunc("GET /api/v1/im/my-bindings", s.requireWebSession(s.handleListMyIMBindings))
+	s.mux.HandleFunc("DELETE /api/v1/im/my-bindings/{id}", s.requireWebSession(s.handleDeleteMyIMBinding))
+	s.mux.HandleFunc("GET /api/v1/im/webhook/{id}", s.handleIMWebhook)
+	s.mux.HandleFunc("POST /api/v1/im/webhook/{id}", s.handleIMWebhook)
 	s.mux.HandleFunc("POST /api/v1/enrichment/run", s.requirePerm(auth.PermAdminOrganize, s.handleRunEnrichmentBatch))
 	s.mux.HandleFunc("GET /api/v1/virtual-mounts", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleListVirtualMounts))
 	s.mux.HandleFunc("POST /api/v1/virtual-mounts", s.requirePerm(auth.PermAdminOrganize, s.handleCreateVirtualMount))

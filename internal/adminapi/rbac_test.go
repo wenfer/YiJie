@@ -277,6 +277,16 @@ func TestM1ToM3KernelRBACAndIntentOwnershipIsolation(t *testing.T) {
 		{http.MethodDelete, "/api/v1/notifications/channels/nc_missing"},
 		{http.MethodPost, "/api/v1/notifications/channels/nc_missing/test"},
 		{http.MethodPost, "/api/v1/enrichment/run"},
+		{http.MethodGet, "/api/v1/im/bots"},
+		{http.MethodPost, "/api/v1/im/bots"},
+		{http.MethodPut, "/api/v1/im/bots/bot_missing"},
+		{http.MethodDelete, "/api/v1/im/bots/bot_missing"},
+		{http.MethodPost, "/api/v1/im/bots/bot_missing/test"},
+		{http.MethodGet, "/api/v1/im/bindings"},
+		{http.MethodDelete, "/api/v1/im/bindings/imb_missing"},
+		{http.MethodPost, "/api/v1/im/bind-code"},
+		{http.MethodGet, "/api/v1/im/my-bindings"},
+		{http.MethodDelete, "/api/v1/im/my-bindings/imb_missing"},
 	}
 	for _, rt := range allRoutes {
 		if rr := doReq("", rt.method, rt.path, nil); rr.Code != http.StatusUnauthorized {
@@ -311,10 +321,27 @@ func TestM1ToM3KernelRBACAndIntentOwnershipIsolation(t *testing.T) {
 		{http.MethodDelete, "/api/v1/notifications/channels/nc_missing"},
 		{http.MethodPost, "/api/v1/notifications/channels/nc_missing/test"},
 		{http.MethodPost, "/api/v1/enrichment/run"},
+		{http.MethodGet, "/api/v1/im/bots"},
+		{http.MethodPost, "/api/v1/im/bots"},
+		{http.MethodPut, "/api/v1/im/bots/bot_missing"},
+		{http.MethodDelete, "/api/v1/im/bots/bot_missing"},
+		{http.MethodPost, "/api/v1/im/bots/bot_missing/test"},
+		{http.MethodGet, "/api/v1/im/bindings"},
+		{http.MethodDelete, "/api/v1/im/bindings/imb_missing"},
 	}
 	for _, rt := range forbiddenForViewer {
 		if rr := doReq(viewerTok, rt.method, rt.path, nil); rr.Code != http.StatusForbidden {
 			t.Fatalf("viewer %s %s: expected 403, got %d (%s)", rt.method, rt.path, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Viewer CAN generate personal bind codes and list own bindings (any active web session).
+	for _, rt := range []struct{ method, path string }{
+		{http.MethodPost, "/api/v1/im/bind-code"},
+		{http.MethodGet, "/api/v1/im/my-bindings"},
+	} {
+		if rr := doReq(viewerTok, rt.method, rt.path, nil); rr.Code != http.StatusOK {
+			t.Fatalf("viewer %s %s: expected 200, got %d (%s)", rt.method, rt.path, rr.Code, rr.Body.String())
 		}
 	}
 
@@ -351,6 +378,8 @@ func TestM1ToM3KernelRBACAndIntentOwnershipIsolation(t *testing.T) {
 		{http.MethodPost, "/api/v1/system/scheduler/noop_job/run"},
 		{http.MethodGet, "/api/v1/notifications/channels"},
 		{http.MethodPost, "/api/v1/enrichment/run"},
+		{http.MethodGet, "/api/v1/im/bots"},
+		{http.MethodGet, "/api/v1/im/bindings"},
 	} {
 		if rr := doReq(adminTok, rt.method, rt.path, nil); rr.Code != http.StatusOK {
 			t.Fatalf("admin %s %s: expected 200, got %d (%s)", rt.method, rt.path, rr.Code, rr.Body.String())

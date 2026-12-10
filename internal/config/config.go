@@ -17,7 +17,26 @@ const (
 	AppName     = "YiJie"
 	JellyfinVer = "12.4.0"
 	DefaultPort = 8096
+
+	LocalTransferIntakeHardlink      = "hardlink"
+	LocalTransferIntakeReadonlyMount = "readonly_mount"
+	LocalTransferIntakeCopy          = "copy"
+	LocalTransferIntakeMove          = "move"
 )
+
+// NormalizeLocalTransferIntakeMode normalizes and validates local downloader intake mode.
+func NormalizeLocalTransferIntakeMode(raw string) (string, bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return LocalTransferIntakeHardlink, true
+	}
+	switch v {
+	case LocalTransferIntakeHardlink, LocalTransferIntakeReadonlyMount, LocalTransferIntakeCopy, LocalTransferIntakeMove:
+		return v, true
+	default:
+		return "", false
+	}
+}
 
 // Build metadata injected at link time via -ldflags -X.
 var (
@@ -48,6 +67,8 @@ type Config struct {
 	DoubanBaseURL                string   `json:"douban_base_url,omitempty"`
 	MetadataLanguages            []string `json:"metadata_languages"`
 	MinFreeSpaceMB               int64    `json:"min_free_space_mb"`
+	LocalTransferIntakeMode      string   `json:"local_transfer_intake_mode"`
+	DefaultTransferPluginID      string   `json:"default_transfer_plugin_id,omitempty"`
 	WatchStableSeconds           int      `json:"watch_stable_seconds"`
 	WatchMinSizeMB               int64    `json:"watch_min_size_mb"`
 	DirectLinkMaxTTLSec          int      `json:"direct_link_max_ttl_sec"`
@@ -92,6 +113,7 @@ func DefaultConfig() Config {
 		EnableDouban:            true,
 		MetadataLanguages:       []string{"zh-CN", "en-US"},
 		MinFreeSpaceMB:          500,
+		LocalTransferIntakeMode: LocalTransferIntakeHardlink,
 		WatchStableSeconds:      15,
 		WatchMinSizeMB:          50,
 		DirectLinkMaxTTLSec:     3600,
@@ -233,6 +255,11 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 	if cfg.FFprobePath == "" {
 		cfg.FFprobePath = "ffprobe"
 	}
+	if mode, ok := NormalizeLocalTransferIntakeMode(cfg.LocalTransferIntakeMode); ok {
+		cfg.LocalTransferIntakeMode = mode
+	} else {
+		cfg.LocalTransferIntakeMode = LocalTransferIntakeHardlink
+	}
 	m.cfg = cfg.clone()
 	if needSave {
 		if err := writeFileAtomic(cfgPath, m.cfg, m.masterKey); err != nil {
@@ -254,6 +281,12 @@ func (m *Manager) Update(fn func(*Config) error) error {
 	next := m.cfg.clone()
 	if err := fn(&next); err != nil {
 		return err
+	}
+	next.DefaultTransferPluginID = strings.TrimSpace(next.DefaultTransferPluginID)
+	if mode, ok := NormalizeLocalTransferIntakeMode(next.LocalTransferIntakeMode); ok {
+		next.LocalTransferIntakeMode = mode
+	} else {
+		return fmt.Errorf("不支持的本地下载入库方式: %q", next.LocalTransferIntakeMode)
 	}
 	if next.ServerID == "" {
 		next.ServerID = m.cfg.ServerID

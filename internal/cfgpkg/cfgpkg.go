@@ -47,6 +47,8 @@ type ExportSettings struct {
 	DoubanBaseURL           string   `json:"douban_base_url,omitempty"`
 	MetadataLanguages       []string `json:"metadata_languages"`
 	MinFreeSpaceMB          int64    `json:"min_free_space_mb"`
+	LocalTransferIntakeMode string   `json:"local_transfer_intake_mode,omitempty"`
+	DefaultTransferPluginID string   `json:"default_transfer_plugin_id,omitempty"`
 	WatchStableSeconds      int      `json:"watch_stable_seconds"`
 	WatchMinSizeMB          int64    `json:"watch_min_size_mb"`
 	DirectLinkMaxTTLSec     int      `json:"direct_link_max_ttl_sec"`
@@ -152,6 +154,17 @@ type ExportNotificationChannel struct {
 	RequiresSecretReentry bool     `json:"requires_secret_reentry"`
 }
 
+// ExportIMBot carries non-sensitive bot metadata only;
+// encrypted credentials (BotToken/AppSecret/AESKey) are NEVER exported (zero-trust).
+type ExportIMBot struct {
+	Name                  string `json:"name"`
+	Platform              string `json:"platform"`
+	Transport             string `json:"transport"`
+	SettingsJSON          string `json:"settings_json,omitempty"`
+	Enabled               bool   `json:"enabled"`
+	RequiresSecretReentry bool   `json:"requires_secret_reentry"`
+}
+
 // CredentialPrompt instructs an administrator which redacted credentials must be re-entered after import.
 type CredentialPrompt struct {
 	Key      string `json:"key"`      // e.g. "system:tmdb_api_key", "plugin:<id>:<field>", or "notification:<kind>:<name>"
@@ -182,6 +195,7 @@ type ConfigBundle struct {
 	QualityProfiles      []ExportQualityProfile      `json:"quality_profiles,omitempty"`
 	VirtualMounts        []ExportVirtualMount        `json:"virtual_mounts,omitempty"`
 	NotificationChannels []ExportNotificationChannel `json:"notification_channels,omitempty"`
+	IMBots               []ExportIMBot               `json:"im_bots,omitempty"`
 	PendingCredentials   []CredentialPrompt          `json:"pending_credentials"`
 }
 
@@ -198,6 +212,7 @@ type PreflightReport struct {
 	QualityProfilesCount      int                `json:"quality_profiles_count"`
 	VirtualMountsCount        int                `json:"virtual_mounts_count"`
 	NotificationChannelsCount int                `json:"notification_channels_count"`
+	IMBotsCount               int                `json:"im_bots_count"`
 	RequiredCredentials       []CredentialPrompt `json:"required_credentials"`
 }
 
@@ -255,6 +270,8 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			DoubanBaseURL:           c.DoubanBaseURL,
 			MetadataLanguages:       append([]string(nil), c.MetadataLanguages...),
 			MinFreeSpaceMB:          c.MinFreeSpaceMB,
+			LocalTransferIntakeMode: c.LocalTransferIntakeMode,
+			DefaultTransferPluginID: c.DefaultTransferPluginID,
 			WatchStableSeconds:      c.WatchStableSeconds,
 			WatchMinSizeMB:          c.WatchMinSizeMB,
 			DirectLinkMaxTTLSec:     c.DirectLinkMaxTTLSec,
@@ -496,6 +513,33 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		_ = ncRows.Close()
 	}
 
+	// Zero-trust export: never query or serialize im_bots.credentials_enc.
+	botRows, botErr := s.db.QueryContext(ctx, `
+		SELECT name, platform, transport, settings_json, enabled
+		FROM im_bots ORDER BY created_at ASC
+	`)
+	if botErr == nil {
+		for botRows.Next() {
+			var bm ExportIMBot
+			var en int
+			if botRows.Scan(&bm.Name, &bm.Platform, &bm.Transport, &bm.SettingsJSON, &en) == nil {
+				bm.Enabled = en != 0
+				bm.RequiresSecretReentry = true
+				b.IMBots = append(b.IMBots, bm)
+				b.PendingCredentials = append(b.PendingCredentials, CredentialPrompt{
+					Key:      "im_bot:" + bm.Platform + ":" + bm.Name,
+					Scope:    "im_bot",
+					TargetID: bm.Name,
+					FieldKey: "credentials",
+					Label:    fmt.Sprintf("消息机器人 %s (%s)", bm.Name, bm.Platform),
+					Required: false,
+					Reason:   "消息机器人凭据未随配置包导出，导入后请在运维台重新填写",
+				})
+			}
+		}
+		_ = botRows.Close()
+	}
+
 	sum, err := computeBundleChecksum(*b)
 	if err != nil {
 		return nil, err
@@ -519,6 +563,7 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 		QualityProfilesCount:      len(bundle.QualityProfiles),
 		VirtualMountsCount:        len(bundle.VirtualMounts),
 		NotificationChannelsCount: len(bundle.NotificationChannels),
+		IMBotsCount:               len(bundle.IMBots),
 		RequiredCredentials:       append([]CredentialPrompt(nil), bundle.PendingCredentials...),
 	}
 	if rep.RequiredCredentials == nil {
@@ -622,6 +667,9 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 
 	for _, nc := range bundle.NotificationChannels {
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("通知渠道 %s (%s) 需在导入后重新配置推送地址与密钥（导出包不包含任何明文/密文凭据）", nc.Name, nc.Kind))
+	}
+	for _, bm := range bundle.IMBots {
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("消息机器人 %s (%s) 需在导入后重新配置凭据（导出包不包含任何明文/密文凭据）", bm.Name, bm.Platform))
 	}
 
 	if len(rep.Errors) > 0 {
@@ -874,6 +922,10 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		if es.WatchMinSizeMB >= 0 {
 			c.WatchMinSizeMB = es.WatchMinSizeMB
 		}
+		if mode, ok := config.NormalizeLocalTransferIntakeMode(es.LocalTransferIntakeMode); ok {
+			c.LocalTransferIntakeMode = mode
+		}
+		c.DefaultTransferPluginID = strings.TrimSpace(es.DefaultTransferPluginID)
 		if es.DirectLinkMaxTTLSec > 0 {
 			c.DirectLinkMaxTTLSec = es.DirectLinkMaxTTLSec
 		}

@@ -295,7 +295,9 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"douban_cookie_masked":           maskedDoubanCookie,
 		"douban_base_url":                c.DoubanBaseURL,
 		"metadata_languages":             c.MetadataLanguages,
-		"min_free_space_mb":        c.MinFreeSpaceMB,
+		"min_free_space_mb":              c.MinFreeSpaceMB,
+		"local_transfer_intake_mode":     c.LocalTransferIntakeMode,
+		"default_transfer_plugin_id":     c.DefaultTransferPluginID,
 		"watch_stable_seconds":     c.WatchStableSeconds,
 		"watch_min_size_mb":        c.WatchMinSizeMB,
 		"direct_link_max_ttl_sec":  c.DirectLinkMaxTTLSec,
@@ -355,6 +357,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		DoubanBaseURL           *string   `json:"douban_base_url"`
 		MetadataLanguages       []string `json:"metadata_languages"`
 		MinFreeSpaceMB          *int64   `json:"min_free_space_mb"`
+		LocalTransferIntakeMode *string  `json:"local_transfer_intake_mode"`
+		DefaultTransferPluginID *string  `json:"default_transfer_plugin_id"`
 		WatchStableSeconds      *int     `json:"watch_stable_seconds"`
 		WatchMinSizeMB          *int64   `json:"watch_min_size_mb"`
 		DirectLinkMaxTTLSec     *int     `json:"direct_link_max_ttl_sec"`
@@ -447,6 +451,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.MinFreeSpaceMB != nil && *req.MinFreeSpaceMB > 0 {
 			c.MinFreeSpaceMB = *req.MinFreeSpaceMB
+		}
+		if req.LocalTransferIntakeMode != nil {
+			mode, ok := config.NormalizeLocalTransferIntakeMode(*req.LocalTransferIntakeMode)
+			if !ok {
+				return fmt.Errorf("不支持的本地下载入库方式: %q", *req.LocalTransferIntakeMode)
+			}
+			c.LocalTransferIntakeMode = mode
+		}
+		if req.DefaultTransferPluginID != nil {
+			c.DefaultTransferPluginID = strings.TrimSpace(*req.DefaultTransferPluginID)
 		}
 		if req.WatchStableSeconds != nil && *req.WatchStableSeconds > 0 {
 			c.WatchStableSeconds = *req.WatchStableSeconds

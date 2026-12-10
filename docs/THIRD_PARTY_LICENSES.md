@@ -12,13 +12,13 @@
 | `google.golang.org/protobuf` | `v1.36.12` | BSD-3-Clause | 契约序列化 |
 | `github.com/google/uuid` | `v1.6.0` | BSD-3-Clause | ID 生成 |
 
-## 2. Web 管理端依赖（打包嵌入静态资源）
+## 2. Web 前端依赖（打包嵌入静态资源）
 
 | 包名 | 版本（`web/package.json`） | 许可证 |
 |---|---|---|
 | `react` / `react-dom` | `^19.3.1` | MIT |
 | `hls.js` | `^1.7.4` | Apache-2.0 |
-| `vite` / `@vitejs/plugin-react`（构建期） | `^8.4.1` / `^6.3.0` | MIT |
+| `vite`（构建期） | `^8.4.1` | MIT |
 | `typescript`（构建期） | `^7.0.2` | Apache-2.0 |
 
 ## 3. 外部媒体处理工具分发边界

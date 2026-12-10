@@ -9,13 +9,10 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
-import { mediaTypeLabel, scanStatusLabel } from '../lib/labels'
+import { mediaTypeLabel } from '../lib/labels'
 import { hasUserPerm, navigateWithTransition, type AdminUserInfo, type NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
-import DirPickerModal from '../components/DirPickerModal'
-import Modal from '../components/Modal'
 import Pagination from '../components/Pagination'
-import LoadingButton from '../components/LoadingButton'
 import CinemaHero from '../components/cinema/CinemaHero'
 import CinemaRail from '../components/cinema/CinemaRail'
 import CinemaPosterCard from '../components/cinema/CinemaPosterCard'
@@ -50,12 +47,6 @@ function libraryCoverUrl(lib: any): string {
   return `/Items/${lib.id}/Images/Primary?maxWidth=720${tag}`
 }
 
-function scanIntervalLabel(mins?: number): string {
-  if (!mins) return '手动扫描'
-  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
-  return `每 ${mins} 分钟`
-}
-
 function formatResumeSubtitle(it: CinemaSpotlightItem): string {
   const parts: string[] = []
   if (it.series_name && it.season_number && it.episode_number) {
@@ -81,8 +72,6 @@ export default function Libraries({
   resetNonce
 }: Props) {
   const canManageLibraries = hasUserPerm(currentUser, 'admin.libraries')
-  const canManageOrganize = hasUserPerm(currentUser, 'admin.organize')
-  const canReadSettings = hasUserPerm(currentUser, 'admin.settings')
 
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
@@ -90,8 +79,6 @@ export default function Libraries({
   const [resumeItems, setResumeItems] = useState<CinemaSpotlightItem[]>([])
   const [collections, setCollections] = useState<SmartCollection[]>([])
   const [activeCollectionId, setActiveCollectionId] = useState('')
-  const [needsConfirmCount, setNeedsConfirmCount] = useState(0)
-  const [boundDirs, setBoundDirs] = useState<string[]>([])
 
   const [items, setItems] = useState<any[]>([])
   const [itemsLoading, setItemsLoading] = useState(true)
@@ -104,45 +91,9 @@ export default function Libraries({
   const [onlyMissing, setOnlyMissing] = useState(Boolean(initialBrowseState?.onlyMissing))
   const [libFilter, setLibFilter] = useState(initialBrowseState?.libFilter || '')
 
-  // Admin library management modal & create/edit modal
-  const [manageModalOpen, setManageModalOpen] = useState(false)
-  const [modalOpen, setModalOpen] = useState(false)
-  const [editingLib, setEditingLib] = useState<any>(null)
-  const [libName, setLibName] = useState('')
-  const [libType, setLibType] = useState('movie')
-  const [scanIntervalMins, setScanIntervalMins] = useState(0)
-  const [libPaths, setLibPaths] = useState<string[]>([])
-  const [pathDraft, setPathDraft] = useState('')
-  const [coverFile, setCoverFile] = useState<File | null>(null)
-  const [coverObjectUrl, setCoverObjectUrl] = useState('')
-  const [removeCover, setRemoveCover] = useState(false)
-  const [generatingCover, setGeneratingCover] = useState(false)
-  const [saving, setSaving] = useState(false)
-  const [modalErr, setModalErr] = useState('')
-  const coverInputRef = useRef<HTMLInputElement | null>(null)
-
-  const [pickerOpen, setPickerOpen] = useState(false)
-  const [scrapeSubmitting, setScrapeSubmitting] = useState<Record<string, boolean>>({})
-  const [scrapeTasks, setScrapeTasks] = useState<Record<string, { message: string }>>({})
-  const prevScrapingIdsRef = useRef<string[]>([])
-  const scanPollBusyRef = useRef(false)
   const itemsAbortRef = useRef<AbortController | null>(null)
   const wallRef = useRef<HTMLElement | null>(null)
-  const libsSnapshotRef = useRef<any[]>([])
-  const browseParamsRef = useRef({ page, pageSize, libFilter, onlyMissing, searchApplied })
-  browseParamsRef.current = { page, pageSize, libFilter, onlyMissing, searchApplied }
   const toast = useToast()
-  const confirm = useConfirm()
-
-  useEffect(() => {
-    if (!coverFile) {
-      setCoverObjectUrl('')
-      return
-    }
-    const url = URL.createObjectURL(coverFile)
-    setCoverObjectUrl(url)
-    return () => URL.revokeObjectURL(url)
-  }, [coverFile])
 
   const openDetailSmooth = useCallback(
     (itemId: string, posterEl?: HTMLElement | null) => {
@@ -155,27 +106,21 @@ export default function Libraries({
   )
 
   const loadAuxMeta = useCallback(async () => {
-    const [nc, sys, cols, resumeRes] = await Promise.all([
-      canManageOrganize ? api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null) : Promise.resolve(null),
-      canReadSettings ? api('/api/v1/system/settings').catch(() => null) : Promise.resolve(null),
+    const [cols, resumeRes] = await Promise.all([
       listCollections().catch(() => [] as SmartCollection[]),
       getCinemaResume().catch(() => ({ spotlight: [], resume: [] }))
     ])
-    if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
-    if (Array.isArray(sys?.media_dirs)) setBoundDirs(sys.media_dirs)
     setCollections(cols)
     setSpotlight(resumeRes.spotlight)
     setResumeItems(resumeRes.resume)
-  }, [canManageOrganize, canReadSettings])
+  }, [])
 
   const loadLibraries = useCallback(
     async (silent = false) => {
       if (!silent) setLibsLoading(true)
       try {
         const l = await api('/api/v1/libraries')
-        const next = Array.isArray(l) ? l : []
-        libsSnapshotRef.current = next
-        setLibs(next)
+        setLibs(Array.isArray(l) ? l : [])
       } catch (e: any) {
         if (!silent) toast.err(e.message)
       } finally {
@@ -250,100 +195,11 @@ export default function Libraries({
     })
   }, [libFilter, page, pageSize, search, searchApplied, onlyMissing, onBrowseStateChange])
 
-  const refreshScrapeTasks = useCallback(async () => {
-    if (!canManageLibraries) return
-    const list = await api('/api/v1/system/tasks').catch(() => null)
-    if (!Array.isArray(list)) return
-    const next: Record<string, { message: string }> = {}
-    for (const t of list) {
-      if (
-        t &&
-        t.kind === 'library_scrape' &&
-        t.status === 'running' &&
-        typeof t.key === 'string' &&
-        t.key.startsWith('scrape:')
-      ) {
-        const libId = t.key.slice('scrape:'.length)
-        next[libId] = { message: t.message || '正在批量刮削…' }
-      }
-    }
-    const nextIds = Object.keys(next)
-    const finished = prevScrapingIdsRef.current.some((id) => !next[id])
-    prevScrapingIdsRef.current = nextIds
-    setScrapeTasks(next)
-    if (finished) {
-      const cur = browseParamsRef.current
-      loadLibraries(true)
-      loadAuxMeta()
-      loadItems(cur.page, cur.pageSize, cur.libFilter, cur.onlyMissing, cur.searchApplied, true)
-      toast.ok('批量刮削完成')
-    }
-  }, [canManageLibraries, loadAuxMeta, loadItems, loadLibraries, toast])
-
   useEffect(() => {
     loadLibraries()
     loadAuxMeta()
     loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
-    refreshScrapeTasks()
   }, [])
-
-  const hasRunningScrape = Object.keys(scrapeTasks).length > 0
-  const hasScanningLib = libs.some((l) => l.scan_status === 'scanning')
-
-  useEffect(() => {
-    if (!hasRunningScrape) return
-    const timer = setInterval(() => {
-      refreshScrapeTasks()
-    }, 1500)
-    return () => clearInterval(timer)
-  }, [hasRunningScrape, refreshScrapeTasks])
-
-  useEffect(() => {
-    if (!hasScanningLib) return
-    const timer = setInterval(async () => {
-      if (scanPollBusyRef.current) return
-      scanPollBusyRef.current = true
-      try {
-        const l = await api('/api/v1/libraries')
-        const next = Array.isArray(l) ? l : []
-        const prevMap = new Map(libsSnapshotRef.current.map((item) => [item.id, item]))
-        let changed = next.length !== libsSnapshotRef.current.length
-        let countsChanged = next.length !== libsSnapshotRef.current.length
-        let scanFinished = false
-        for (const item of next) {
-          const prev = prevMap.get(item.id)
-          if (!prev) {
-            changed = true
-            countsChanged = true
-            continue
-          }
-          if (prev.scan_status === 'scanning' && item.scan_status !== 'scanning') scanFinished = true
-          if (prev.item_count !== item.item_count) countsChanged = true
-          if (
-            prev.scan_status !== item.scan_status ||
-            prev.item_count !== item.item_count ||
-            prev.name !== item.name ||
-            prev.cover_tag !== item.cover_tag
-          ) {
-            changed = true
-          }
-        }
-        libsSnapshotRef.current = next
-        if (changed) setLibs(next)
-
-        const cur = browseParamsRef.current
-        if (countsChanged || scanFinished) {
-          loadItems(cur.page, cur.pageSize, cur.libFilter, cur.onlyMissing, cur.searchApplied, true)
-          loadAuxMeta()
-        }
-      } catch {
-        // silent background poll
-      } finally {
-        scanPollBusyRef.current = false
-      }
-    }, 2500)
-    return () => clearInterval(timer)
-  }, [hasScanningLib, loadAuxMeta, loadItems])
 
   const selectLibraryFilter = (libraryId: string, scrollToWall = false) => {
     setLibFilter(libraryId)
@@ -354,209 +210,6 @@ export default function Libraries({
         behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
         block: 'start'
       })
-    }
-  }
-
-  const addPath = (raw: string) => {
-    const clean = raw.trim()
-    if (!clean) return
-    setLibPaths((prev) => (prev.includes(clean) ? prev : [...prev, clean]))
-  }
-
-  const removePath = (target: string) => {
-    setLibPaths((prev) => prev.filter((p) => p !== target))
-  }
-
-  const resetCoverDraft = () => {
-    setCoverFile(null)
-    setRemoveCover(false)
-    if (coverInputRef.current) coverInputRef.current.value = ''
-  }
-
-  const openCreateModal = () => {
-    setEditingLib(null)
-    setLibName('')
-    setLibType('movie')
-    setScanIntervalMins(0)
-    setLibPaths([])
-    setPathDraft('')
-    resetCoverDraft()
-    setModalErr('')
-    setModalOpen(true)
-  }
-
-  const openEditModal = (lib: any) => {
-    setEditingLib(lib)
-    setLibName(lib.name || '')
-    setLibType(lib.type || 'movie')
-    setScanIntervalMins(Number(lib.scan_interval_mins || 0))
-    setLibPaths(Array.isArray(lib.paths) ? [...lib.paths] : [])
-    setPathDraft('')
-    resetCoverDraft()
-    setModalErr('')
-    setModalOpen(true)
-  }
-
-  const onSelectCoverFile = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0]
-    if (!f) return
-    if (f.size > 10 * 1024 * 1024) {
-      setModalErr('封面图片不能超过 10 MB')
-      e.target.value = ''
-      return
-    }
-    setModalErr('')
-    setCoverFile(f)
-    setRemoveCover(false)
-  }
-
-  const generateAutoCover = async () => {
-    if (!editingLib?.id || generatingCover) return
-    setGeneratingCover(true)
-    setModalErr('')
-    try {
-      const res = await api<{ cover_tag?: string; cover_auto?: boolean }>(
-        `/api/v1/libraries/${editingLib.id}/cover/generate`,
-        { method: 'POST' }
-      )
-      setCoverFile(null)
-      setRemoveCover(false)
-      if (coverInputRef.current) coverInputRef.current.value = ''
-      setEditingLib((prev: any) =>
-        prev
-          ? {
-              ...prev,
-              has_cover: true,
-              cover_auto: res?.cover_auto ?? true,
-              cover_tag: res?.cover_tag || prev.cover_tag
-            }
-          : prev
-      )
-      toast.ok('已生成封面')
-      await loadLibraries(true)
-    } catch (e: any) {
-      toast.err(e.message)
-    } finally {
-      setGeneratingCover(false)
-    }
-  }
-
-  const saveLib = async (e: React.FormEvent) => {
-    e.preventDefault()
-    const pendingDraft = pathDraft.trim()
-    const paths =
-      pendingDraft && !libPaths.includes(pendingDraft) ? [...libPaths, pendingDraft] : libPaths
-    if (paths.length === 0) {
-      setModalErr('请至少添加一个媒体库目录路径')
-      return
-    }
-    setSaving(true)
-    setModalErr('')
-    try {
-      let targetId = editingLib?.id || ''
-      if (editingLib) {
-        await api(`/api/v1/libraries/${editingLib.id}`, {
-          method: 'PUT',
-          body: JSON.stringify({ name: libName.trim(), paths, scan_interval_mins: scanIntervalMins })
-        })
-      } else {
-        const created = await api('/api/v1/libraries', {
-          method: 'POST',
-          body: JSON.stringify({
-            name: libName.trim(),
-            type: libType,
-            paths,
-            scan_interval_mins: scanIntervalMins
-          })
-        })
-        targetId = created?.id || ''
-      }
-
-      if (targetId && coverFile) {
-        const fd = new FormData()
-        fd.append('file', coverFile)
-        await api(`/api/v1/libraries/${targetId}/cover`, { method: 'POST', body: fd })
-      } else if (editingLib && removeCover && editingLib.has_cover) {
-        await api(`/api/v1/libraries/${editingLib.id}/cover`, { method: 'DELETE' })
-      }
-
-      toast.ok(editingLib ? '媒体库已更新' : '媒体库创建成功')
-      setModalOpen(false)
-      resetCoverDraft()
-      await loadLibraries(true)
-      loadAuxMeta()
-      loadItems(page, pageSize, libFilter, onlyMissing, searchApplied)
-    } catch (e: any) {
-      setModalErr(e.message)
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const scanLib = async (id: string) => {
-    try {
-      await api(`/api/v1/libraries/${id}/scan`, { method: 'POST' })
-      toast.ok('已触发增量扫描')
-      setTimeout(() => loadLibraries(true), 600)
-    } catch (e: any) {
-      toast.err(e.message)
-    }
-  }
-
-  const isLibScraping = (id: string) => Boolean(scrapeSubmitting[id] || scrapeTasks[id])
-
-  const scrapeLib = async (id: string) => {
-    if (isLibScraping(id)) return
-    setScrapeSubmitting((prev) => ({ ...prev, [id]: true }))
-    try {
-      await api(`/api/v1/libraries/${id}/scrape`, { method: 'POST' })
-      setScrapeTasks((prev) => ({ ...prev, [id]: { message: '正在准备批量刮削…' } }))
-      if (!prevScrapingIdsRef.current.includes(id)) {
-        prevScrapingIdsRef.current = [...prevScrapingIdsRef.current, id]
-      }
-      toast.ok('已开始批量刮削')
-      refreshScrapeTasks()
-    } catch (e: any) {
-      toast.err(e.message)
-      refreshScrapeTasks()
-    } finally {
-      setScrapeSubmitting((prev) => {
-        const next = { ...prev }
-        delete next[id]
-        return next
-      })
-    }
-  }
-
-  const cleanupMissing = async (id: string) => {
-    try {
-      const res = await api(`/api/v1/libraries/${id}/cleanup-missing`, { method: 'POST' })
-      toast.ok(`已清理 ${res.removed} 条缺失记录`)
-      loadLibraries(true)
-      loadItems(page, pageSize, libFilter, onlyMissing, searchApplied, true)
-    } catch (e: any) {
-      toast.err(e.message)
-    }
-  }
-
-  const deleteLib = async (l: any) => {
-    const ok = await confirm({
-      title: `删除媒体库「${l.name}」`,
-      confirmLabel: '删除媒体库',
-      destructive: true
-    })
-    if (!ok) return
-    try {
-      await api(`/api/v1/libraries/${l.id}`, { method: 'DELETE' })
-      toast.ok(`已删除媒体库「${l.name}」`)
-      const nextLib = libFilter === l.id ? '' : libFilter
-      if (nextLib !== libFilter) setLibFilter(nextLib)
-      loadLibraries(true)
-      loadAuxMeta()
-      setPage(1)
-      loadItems(1, pageSize, nextLib, onlyMissing, searchApplied)
-    } catch (e: any) {
-      toast.err(e.message)
     }
   }
 
@@ -585,8 +238,6 @@ export default function Libraries({
     loadItems(clamped, pageSize, libFilter, onlyMissing, searchApplied)
   }
 
-  const modalPreviewUrl = coverObjectUrl || (!removeCover ? libraryCoverUrl(editingLib) : '')
-  const hasModalCover = Boolean(modalPreviewUrl)
   const showHero = spotlight.length > 0 && !searchApplied
   const isCompletelyEmpty =
     !libsLoading && !itemsLoading && totalItems === 0 && !searchApplied && !libFilter && !onlyMissing
@@ -618,8 +269,8 @@ export default function Libraries({
                 浏览发现
               </button>
             )}
-            {canManageLibraries && (
-              <button type="button" onClick={openCreateModal}>
+            {canManageLibraries && onNavigate && (
+              <button type="button" onClick={() => onNavigate('admin_libraries')}>
                 新建媒体库
               </button>
             )}
@@ -660,27 +311,16 @@ export default function Libraries({
             <CinemaRail
               title="媒体库"
               actions={
-                canManageLibraries ? (
-                  <div className="row" style={{ gap: 8 }}>
-                    {canManageOrganize && needsConfirmCount > 0 && onNavigate && (
-                      <button
-                        type="button"
-                        className="cinema-pill"
-                        onClick={() => onNavigate('organize')}
-                      >
-                        {needsConfirmCount} 条待整理
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      className="cinema-overflow-btn"
-                      aria-label="管理媒体库"
-                      onClick={() => setManageModalOpen(true)}
-                    >
-                      <IconMore size={16} />
-                      <span>管理</span>
-                    </button>
-                  </div>
+                canManageLibraries && onNavigate ? (
+                  <button
+                    type="button"
+                    className="cinema-overflow-btn"
+                    aria-label="管理媒体库"
+                    onClick={() => onNavigate('admin_libraries')}
+                  >
+                    <IconMore size={16} />
+                    <span>管理</span>
+                  </button>
                 ) : undefined
               }
             >
@@ -928,300 +568,6 @@ export default function Libraries({
           </section>
         </div>
       )}
-
-      {/* 管理员专属：媒体库管理抽屉弹窗 */}
-      {canManageLibraries && (
-        <Modal
-          open={manageModalOpen}
-          title="管理媒体库"
-          width="min(700px, 100%)"
-          onClose={() => setManageModalOpen(false)}
-        >
-          <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
-            <span className="muted" style={{ fontSize: 13 }}>
-              共 {libs.length} 个媒体库 · {totalLibItemCount} 条媒体
-            </span>
-            <button
-              type="button"
-              className="primary"
-              onClick={() => {
-                setManageModalOpen(false)
-                openCreateModal()
-              }}
-            >
-              + 新建媒体库
-            </button>
-          </div>
-
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {libs.map((l) => (
-              <div key={l.id} className="cinema-manage-lib-row">
-                <div style={{ minWidth: 0 }}>
-                  <div className="row" style={{ gap: 8 }}>
-                    <strong>{l.name}</strong>
-                    <span className="tag">{mediaTypeLabel(l.type)}</span>
-                    <span className="tag">{scanIntervalLabel(l.scan_interval_mins)}</span>
-                    {(l.scan_status === 'scanning' || l.scan_status === 'failed') && (
-                      <span className={`tag ${l.scan_status === 'scanning' ? 'warn' : 'err'}`}>
-                        {scanStatusLabel(l.scan_status)}
-                      </span>
-                    )}
-                  </div>
-                  {(l.paths || []).length > 0 && (
-                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      <code>{(l.paths || []).join(' , ')}</code>
-                    </div>
-                  )}
-                  {isLibScraping(l.id) && (
-                    <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
-                      {scrapeTasks[l.id]?.message || '正在刮削…'}
-                    </div>
-                  )}
-                </div>
-
-                <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                  <button type="button" onClick={() => scanLib(l.id)}>扫描</button>
-                  <button type="button" disabled={isLibScraping(l.id)} onClick={() => scrapeLib(l.id)}>
-                    {isLibScraping(l.id) ? '刮削中…' : '刮削'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setManageModalOpen(false)
-                      openEditModal(l)
-                    }}
-                  >
-                    编辑
-                  </button>
-                  <button type="button" onClick={() => cleanupMissing(l.id)}>清理缺失</button>
-                  <button type="button" className="danger" onClick={() => deleteLib(l)}>删除</button>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="modal-footer">
-            <button type="button" onClick={() => setManageModalOpen(false)}>关闭</button>
-          </div>
-        </Modal>
-      )}
-
-      {/* 新建 / 编辑媒体库弹窗 */}
-      <Modal
-        open={modalOpen}
-        title={editingLib ? '编辑媒体库' : '新建媒体库'}
-        width="min(600px, 100%)"
-        dismissOnBackdrop={libName.trim() === '' && libPaths.length === 0 && !coverFile && !removeCover && !editingLib}
-        onClose={() => setModalOpen(false)}
-      >
-        {modalErr && <div className="alert err" style={{ marginBottom: 0 }}>{modalErr}</div>}
-
-        <form onSubmit={saveLib} className="config-fields" style={{ gap: 16 }}>
-          <div className="settings-fields-2col">
-            <label>
-              媒体库名称
-              <input
-                value={libName}
-                onChange={(e) => setLibName(e.target.value)}
-                placeholder="如：电影 / 剧集"
-                required
-              />
-            </label>
-            <div>
-              <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
-                媒体类型
-              </span>
-              <div className="segmented-full" role="radiogroup" aria-label="媒体类型">
-                {[
-                  { value: 'movie', label: '电影' },
-                  { value: 'series', label: '剧集' },
-                  { value: 'other', label: '其他' }
-                ].map((opt) => (
-                  <button
-                    key={opt.value}
-                    type="button"
-                    role="radio"
-                    disabled={Boolean(editingLib)}
-                    aria-checked={libType === opt.value}
-                    className={libType === opt.value ? 'active' : ''}
-                    onClick={() => setLibType(opt.value)}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-
-          <div>
-            <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600, marginBottom: 4 }}>
-              媒体库封面
-            </span>
-            <div className="library-cover-editor">
-              <div className="library-cover-preview">
-                {hasModalCover ? (
-                  <img src={modalPreviewUrl} alt="媒体库封面预览" />
-                ) : (
-                  <span>未设置封面</span>
-                )}
-              </div>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8, flex: '1 1 200px' }}>
-                <div className="row" style={{ flexWrap: 'wrap' }}>
-                  <input
-                    ref={coverInputRef}
-                    type="file"
-                    accept="image/jpeg,image/png,image/webp,image/gif"
-                    onChange={onSelectCoverFile}
-                    style={{ display: 'none' }}
-                  />
-                  <button type="button" onClick={() => coverInputRef.current?.click()}>
-                    {hasModalCover ? '更换封面' : '选择封面图片'}
-                  </button>
-                  {editingLib && (
-                    <LoadingButton
-                      type="button"
-                      className="tinted"
-                      loading={generatingCover}
-                      loadingText="生成中…"
-                      onClick={generateAutoCover}
-                    >
-                      {hasModalCover ? '重新生成封面' : '自动生成封面'}
-                    </LoadingButton>
-                  )}
-                  {hasModalCover && (
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => {
-                        setCoverFile(null)
-                        setRemoveCover(true)
-                        if (coverInputRef.current) coverInputRef.current.value = ''
-                      }}
-                    >
-                      移除封面
-                    </button>
-                  )}
-                </div>
-                <span className="field-hint">JPG / PNG / WebP / GIF，最大 10 MB</span>
-              </div>
-            </div>
-          </div>
-
-          <label>
-            定时扫描
-            <select value={scanIntervalMins} onChange={(e) => setScanIntervalMins(parseInt(e.target.value, 10) || 0)}>
-              <option value={0}>仅手动</option>
-              <option value={30}>每 30 分钟</option>
-              <option value={60}>每 1 小时</option>
-              <option value={360}>每 6 小时</option>
-              <option value={1440}>每天（24 小时）</option>
-            </select>
-          </label>
-
-          <div>
-            <label>
-              添加目录路径
-              <div className="input-action-row">
-                <input
-                  value={pathDraft}
-                  onChange={(e) => setPathDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault()
-                      if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                      addPath(pathDraft)
-                      setPathDraft('')
-                    }
-                  }}
-                  placeholder="/media/movies"
-                />
-                <button
-                  type="button"
-                  onClick={() => {
-                    addPath(pathDraft)
-                    setPathDraft('')
-                  }}
-                >
-                  添加
-                </button>
-                <button type="button" onClick={() => setPickerOpen(true)}>
-                  浏览目录
-                </button>
-              </div>
-            </label>
-          </div>
-
-          {boundDirs.length > 0 && (
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <span className="muted" style={{ fontSize: 12 }}>快捷选择：</span>
-              {boundDirs.map((dir) => {
-                const added = libPaths.includes(dir)
-                return (
-                  <button
-                    key={dir}
-                    type="button"
-                    onClick={() => (added ? removePath(dir) : addPath(dir))}
-                    style={{
-                      minHeight: 30,
-                      padding: '4px 10px',
-                      fontSize: 12,
-                      borderColor: added ? 'var(--primary)' : undefined,
-                      color: added ? 'var(--primary-text)' : undefined,
-                      background: added ? 'var(--primary-soft)' : undefined
-                    }}
-                  >
-                    {added ? `✓ ${dir}` : `+ ${dir}`}
-                  </button>
-                )
-              })}
-            </div>
-          )}
-
-          <div>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                已选目录
-              </span>
-              <span className="muted" style={{ fontSize: 12 }}>
-                {libPaths.length} 个路径
-              </span>
-            </div>
-            {libPaths.length === 0 ? (
-              <div className="path-list-empty">尚未添加目录</div>
-            ) : (
-              <ul className="path-list" style={{ maxHeight: 200, overflowY: 'auto' }}>
-                {libPaths.map((p) => (
-                  <li key={p} className="path-list-item">
-                    <div className="path-list-main">
-                      <IconLibrary size={14} />
-                      <code>{p}</code>
-                    </div>
-                    <button type="button" className="path-remove-btn" onClick={() => removePath(p)}>
-                      移除
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div className="modal-footer">
-            <button type="button" onClick={() => setModalOpen(false)}>取消</button>
-            <button type="submit" className="primary" disabled={saving}>
-              {saving ? '保存中…' : editingLib ? '保存修改' : '创建媒体库'}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      <DirPickerModal
-        open={pickerOpen}
-        initialPath={libPaths[libPaths.length - 1] || boundDirs[0] || ''}
-        mode="system"
-        title="选择媒体库目录"
-        onSelect={(dir) => addPath(dir)}
-        onClose={() => setPickerOpen(false)}
-      />
     </div>
   )
 }

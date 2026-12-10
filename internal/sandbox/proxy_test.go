@@ -119,3 +119,75 @@ func TestOutboundProxySSRFAndCrossHostHeaderStrip(t *testing.T) {
 		t.Fatalf("expected Authorization stripped on cross-host redirect, got %q", a)
 	}
 }
+
+func TestOutboundProxyDynamicAllowedLANHosts(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "yj-sbx-dyn-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	proxySock := filepath.Join(sockDir, "dyn.sock")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("LAN_OK"))
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+
+	var allowLAN atomic.Bool
+	proxy, err := StartOutboundProxyDynamic(
+		proxySock,
+		[]string{"*"},
+		func() []string {
+			if allowLAN.Load() {
+				return []string{u.Hostname()}
+			}
+			return nil
+		},
+		nil,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer proxy.Close()
+
+	proxyURL, _ := url.Parse("http://yijie-proxy")
+	dialer := &net.Dialer{Timeout: 3 * time.Second}
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy: http.ProxyURL(proxyURL),
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, "unix", proxySock)
+			},
+		},
+	}
+
+	// Initially loopback is blocked when dynamic list is empty.
+	if resp, gErr := client.Get(srv.URL); gErr == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 before adding host to dynamic LAN allowlist, got %d", resp.StatusCode)
+		}
+	}
+
+	// Enabling dynamic LAN allowlist immediately allows access without proxy restart.
+	allowLAN.Store(true)
+	resp, gErr := client.Get(srv.URL)
+	if gErr != nil {
+		t.Fatalf("expected request allowed after dynamic update, got %v", gErr)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "LAN_OK" {
+		t.Fatalf("unexpected response after dynamic allow: status=%d body=%q", resp.StatusCode, string(body))
+	}
+
+	// Cloud metadata IP must remain blocked even with wildcard domain and dynamic LAN allowed.
+	if metaResp, mErr := client.Get("http://169.254.169.254/latest/meta-data/"); mErr == nil {
+		_ = metaResp.Body.Close()
+		if metaResp.StatusCode == http.StatusOK {
+			t.Fatalf("expected metadata endpoint always blocked")
+		}
+	}
+}

@@ -15,6 +15,7 @@ const (
 	KindTelegram = "telegram"
 	KindFeishu   = "feishu"
 	KindWeCom    = "wecom"
+	KindDingTalk = "dingtalk"
 )
 
 // Supported domain notification event names.
@@ -80,7 +81,7 @@ type DispatchResult struct {
 // ValidKind reports whether kind is a supported notification channel kind.
 func ValidKind(kind string) bool {
 	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case KindWebhook, KindTelegram, KindFeishu, KindWeCom:
+	case KindWebhook, KindTelegram, KindFeishu, KindWeCom, KindDingTalk:
 		return true
 	default:
 		return false

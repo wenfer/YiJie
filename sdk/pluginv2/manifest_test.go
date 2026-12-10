@@ -189,3 +189,54 @@ func TestCapabilityAndPermissionHelpers(t *testing.T) {
 		t.Fatalf("expected relative path denied")
 	}
 }
+
+func TestTransferSchemesValidationAndMatching(t *testing.T) {
+	m := validV2Manifest()
+	m.Capabilities = []string{CapabilityTransfer}
+	m.TransferSchemes = []string{"magnet", "torrent+base64", "https"}
+	if err := ValidateManifest(m); err != nil {
+		t.Fatalf("expected valid transfer_schemes manifest, got %v", err)
+	}
+
+	dupM := m
+	dupM.TransferSchemes = []string{"magnet", "MAGNET"}
+	if err := ValidateManifest(dupM); err == nil {
+		t.Fatalf("expected duplicate transfer_schemes rejected")
+	}
+
+	badM := m
+	badM.TransferSchemes = []string{"bad scheme"}
+	if err := ValidateManifest(badM); err == nil {
+		t.Fatalf("expected invalid transfer_schemes entry rejected")
+	}
+
+	cases := []struct {
+		token string
+		want  string
+	}{
+		{"magnet:?xt=urn:btih:abc", "magnet"},
+		{"torrent+base64:AAAA", "torrent+base64"},
+		{"HTTPS://example.com/file.mkv", "https"},
+		{"ed2k://|file|a.mkv|1|2|/", "ed2k"},
+		{"tok_opaque_123", ""},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := ExtractResourceTokenScheme(tc.token); got != tc.want {
+			t.Fatalf("ExtractResourceTokenScheme(%q) = %q, want %q", tc.token, got, tc.want)
+		}
+	}
+
+	if !SupportsTransferScheme(nil, "torrent+base64") {
+		t.Fatalf("empty declared schemes should act as wildcard")
+	}
+	if !SupportsTransferScheme([]string{"magnet", "torrent+base64"}, "torrent+base64") {
+		t.Fatalf("expected exact scheme match")
+	}
+	if SupportsTransferScheme([]string{"magnet", "ed2k"}, "torrent+base64") {
+		t.Fatalf("expected unsupported scheme rejected")
+	}
+	if !SupportsTransferScheme([]string{"*"}, "thunder") {
+		t.Fatalf("expected wildcard scheme match")
+	}
+}

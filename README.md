@@ -18,15 +18,15 @@
   - 通过 Catalog / Storage / Resolver / Transfer 四槽正交契约对接外部片单源、网盘存储（如维护于独立仓库 [wenfer/YiJie-plugins](https://github.com/wenfer/YiJie-plugins) 的 115 / OpenList 插件）、资源解析与入库执行。
   - 云端片源以虚拟存储源原生同步入库并支持直链 302 / 服务端中转；插件运行于独立进程与 Linux 5 层 OS 沙箱及 UDS 出站白名单代理之中。
 - **直播源（Live TV）与统一交付引擎**
-  - 支持导入 M3U / M3U8 / TXT 直播源并通过 Jellyfin Live TV 接口输出；本地直放、网盘 302/中转（含 403 自动降级）、直播转流与自适应硬件转码统一收敛于 Delivery Engine，支持 VAAPI / QSV / NVENC / RKMPP 硬件加速与全链路诊断。
+  - 支持导入 M3U / M3U8 / TXT 直播源并在内置 Web 影院（`/tv`）与 Jellyfin Live TV 接口中统一播放；本地直放、网盘 302/中转（含 403 自动降级）、直播转流与自适应硬件转码统一收敛于 Delivery Engine，支持 VAAPI / QSV / NVENC / RKMPP 硬件加速，`delivery_traces` 保留最新 5 条全链路取流诊断记录。
 - **多用户权限与双面 Web 体验**
-  - 支持 1–5 人家庭轻量多用户与精细化权限隔离，管理端接口（`/api/v1/*`）与播放器端接口严格 Token 隔离；单二进制内嵌预压缩 Web 应用，清晰隔离「观影面（Cinema）」与「运维面（Console）」。
+  - 支持 1–5 人家庭轻量多用户、按用户分配可见媒体库及精细化权限隔离，管理端接口（`/api/v1/*`）与播放器端接口严格 Token 隔离；单二进制内嵌预压缩 Web 应用，默认进入前台「观影面（Cinema）」（`片库 / 发现 / 收藏 / 电视直播`，支持影院深色 / 日间画廊浅色双主题与 `4K / 1080p / 720p / 480p` 画质阶梯），管理员可从右上角账户菜单一键切换至运维「控制台（Console，`/admin/*`）」。
 
 ---
 
 ## 快速部署（Docker Compose）
 
-仓库已通过 GitHub Actions 自动发布多架构镜像（支持 `linux/amd64` 与 `linux/arm64`）：
+仓库已通过 GitHub Actions 自动发布多架构镜像（支持 `linux/amd64` 与 `linux/arm64`），每次构建按 `YY.WW.N` 自动递增版本号标签并同步更新 `latest`：
 
 ```text
 ghcr.io/wenfer/yijie:latest
@@ -134,13 +134,13 @@ services:
       - "/dev/rkvdec"
 ```
 
-启动后进入 **Web 管理端 → 播放与诊断**，打开 **开启实验级硬解后端** 并选择 `rkmpp`（或 `auto`），再点击探测/硬解基准即可验证 RKMPP + RKRGA 管线。
+启动后进入 **Web 控制台 → 播放与诊断**，打开 **开启实验级硬解后端** 并选择 `rkmpp`（或 `auto`），再点击探测/硬解基准即可验证 RKMPP + RKRGA 管线。
 
 ---
 
 ## 初始化与客户端连接
 
-1. **初始化管理端**：浏览器打开 `http://<宿主机IP>:8096`，按引导完成管理员账号创建、TMDB/豆瓣刮削器配置与媒体库添加。
+1. **初始化与访问**：浏览器打开 `http://<宿主机IP>:8096`，按引导完成管理员账号创建、TMDB/豆瓣刮削器配置与媒体库添加。初始化完成后 `/` 默认直接进入前台观影面（Cinema）；管理员可通过右上角账户菜单中的「进入控制台」切换至后台运维界面（`/admin/*`）。
 2. **连接播放器客户端**：在 Infuse、VidHub、Jellyfin、Swiftfin 等客户端中将服务器地址填写为 `http://<宿主机IP>:8096`，使用已创建的账号密码（或 QuickConnect 授权码）登录即可。
 3. **局域网发现**：使用桥接网络时，如需稳定的 UDP `7359` 局域网自动发现，建议在 `docker-compose.yml` 中启用 `network_mode: host`。
 
@@ -172,13 +172,13 @@ services:
 
 ## 本地源码构建
 
-环境要求：Go `1.27+`、Node.js `24+`（服务主程序针对 Linux 构建，支持在 macOS / Linux 交叉编译）。
+环境要求：Go `1.27+`、Node.js `24+`（生产目标为 Linux，支持在 macOS / Linux 原生编译与交叉编译）。
 
 ```bash
-# 1. 构建 Web 管理端静态资源
+# 1. 构建 Web 前后台静态资源
 npm ci --prefix web && npm run build --prefix web
 
-# 2. 交叉编译 Linux 二进制与内置插件（产物位于 bin/）
+# 2. 交叉编译 Linux 主程序与参考示例插件（产物位于 bin/）
 make build
 
 # 或同时构建 linux/amd64 与 linux/arm64：
@@ -190,7 +190,7 @@ make cross-build
 ## 相关文档
 
 - [产品宪法](docs/CONSTITUTION.md)
-- [内核架构与 v2 插件蓝图](docs/KERNEL_ARCHITECTURE.md)
+- [内核架构说明](docs/KERNEL_ARCHITECTURE.md)
 - [`yijie.plugin.v2` 插件开发指南](docs/plugin-v2-sdk.md)
 - [Jellyfin 12.4.0 协议兼容基线](docs/jellyfin-protocol.md)
 - [备份、升级保护与恢复指南](docs/recovery-guide.md)

@@ -108,6 +108,7 @@ type Service struct {
 	eventBus   *kernel.EventBus
 	now        func() time.Time
 	freeFn     func(path string) (uint64, error)
+	linkFn     func(oldname, newname string) error
 	onNewItems func(ctx context.Context, itemIDs []string)
 	mu         sync.Mutex
 	seen       map[string]stabilityEntry
@@ -121,12 +122,14 @@ func NewService(db *sql.DB, cfg *config.Manager, libSvc *library.Service, events
 		events: events,
 		now:    func() time.Time { return time.Now().UTC() },
 		freeFn: diskFreeBytes,
+		linkFn: os.Link,
 		seen:   make(map[string]stabilityEntry),
 	}
 }
 
 func (s *Service) WithClock(fn func() time.Time)               { s.now = fn }
 func (s *Service) WithFreeSpaceFn(fn func(string) (uint64, error)) { s.freeFn = fn }
+func (s *Service) WithLinkFn(fn func(string, string) error)       { s.linkFn = fn }
 func (s *Service) SetOnNewItems(fn func(ctx context.Context, itemIDs []string)) {
 	s.onNewItems = fn
 }

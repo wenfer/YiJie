@@ -31,6 +31,10 @@ const (
 	TransferStateFailed    = "failed"
 	TransferStateCanceled  = "canceled"
 
+	// StorageKind values for TransferPlugin completion responses.
+	StorageKindVirtual = "virtual"
+	StorageKindLocal   = "local"
+
 	// QRAuthState values for PluginCore.QRAuthPoll.
 	QRAuthStateWaiting   = "waiting"
 	QRAuthStateScanned   = "scanned"
@@ -314,6 +318,8 @@ type BoundArtifact struct {
 	Path        string       `json:"path,omitempty"`
 	Name        string       `json:"name"`
 	SizeBytes   int64        `json:"size_bytes"`
+	StorageKind string       `json:"storage_kind,omitempty"` // "virtual" (default) | "local"
+	LocalPath   string       `json:"local_path,omitempty"`   // host filesystem path when StorageKind == "local"
 	TechProfile *TechProfile `json:"tech_profile,omitempty"`
 }
 
@@ -325,6 +331,8 @@ type GetTransferStatusResponse struct {
 	Message          string          `json:"message,omitempty"`
 	RemoteRef        string          `json:"remote_ref,omitempty"`
 	TargetProviderID string          `json:"target_provider_id,omitempty"`
+	StorageKind      string          `json:"storage_kind,omitempty"` // "virtual" (default) | "local"
+	LocalPath        string          `json:"local_path,omitempty"`   // host filesystem path when StorageKind == "local"
 	Artifacts        []BoundArtifact `json:"artifacts,omitempty"`
 	ErrorCode        string          `json:"error_code,omitempty"`
 }

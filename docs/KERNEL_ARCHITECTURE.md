@@ -1,6 +1,6 @@
-# YiJie（亦界）内核架构与 v2 插件蓝图
+# YiJie（亦界）内核架构
 
-本文档将 [CONSTITUTION.md](CONSTITUTION.md) 的产品定位与领域公理映射为清洁的内核分层、数据模型、v2 插件契约与演进路线。
+本文档说明如何将 [CONSTITUTION.md](CONSTITUTION.md) 的产品定位与领域公理落实为三层内核架构、核心数据模型、`yijie.plugin.v2` 四槽插件契约与交付体系。
 
 ---
 
@@ -48,7 +48,7 @@ flowchart TD
 
 ---
 
-## 2. Clean-Slate 核心领域模型（SQLite 概念 Schema）
+## 2. 核心领域模型（SQLite Schema）
 
 围绕「作品中心」与「声明式调谐」建立最小正交核心表，消除文件驱动模型下的状态割裂：
 
@@ -59,7 +59,12 @@ flowchart TD
 | `work_intents` | 用户的「想看 / 追更」期望状态 | `id`, `user_id`, `work_id`, `intent_type` (`want\|subscribe`), `autonomy_mode` (`auto\|manual`), `quality_profile_id`, `state` (`wanted\|resolving\|awaiting_confirm\|acquiring\|fulfilled\|failed`), `last_reason` |
 | `acquisition_tasks` | 一次具体入库执行的追踪记录 | `id`, `intent_id`, `work_id`, `resolver_plugin_id`, `transfer_plugin_id`, `candidate_json`, `target_provider_id`, `state`, `progress_pct`, `bound_source_id`, `error_detail` |
 | `user_work_state` | 跨端统一的消费与个人喜好状态 | `user_id`, `work_id`, `position_ticks`, `played`, `play_count`, `is_favorite`, `last_played_at`；完全与物理文件路径解耦 |
-| `delivery_traces` | 结构化取流路由与排障轨迹 | `id`, `work_id`, `source_id`, `client_name`, `decision` (`direct\|redirect_302\|proxy\|transcode`), `fallback_reason`, `upstream_status`, `latency_ms`, `created_at` |
+| `quality_profiles` | 画质、编码、字幕与置信度评分策略 | `id`, `name`, `rules_json`, `is_default`；内置预设并与 `work_intents` 关联校验 |
+| `virtual_mounts` | 云端虚拟目录原生挂载配置 | `id`, `provider_id`, `library_id`, `remote_dir`, `change_cursor`, `enabled`；直接同步虚拟 `media_sources` |
+| `delivery_traces` | 结构化取流路由与排障轨迹 | `id`, `work_id`, `source_id`, `client_name`, `decision` (`direct\|redirect_302\|proxy\|transcode`), `fallback_reason`, `upstream_status`, `latency_ms`, `created_at`；自动截断保留最新 5 条（`DefaultMaxDeliveryTraces = 5`） |
+| `notification_channels` | 加密的事件通知推送渠道 | `id`, `name`, `kind` (`webhook\|telegram\|feishu\|wecom\|dingtalk`), `endpoint_enc`, `secret_enc`, `events_json`, `enabled`, `last_sent_at`, `last_error` |
+| `im_bots` | 通讯机器人配置（仅私聊交互） | `id`, `name`, `platform` (`telegram\|feishu\|dingtalk\|wecom`), `transport` (`long_poll\|stream\|webhook`), `credentials_enc`, `settings_json`, `enabled`, `status`, `last_error` |
+| `im_user_bindings` | 外部 IM 账号与家庭成员绑定映射 | `id`, `bot_id`, `platform`, `external_user_id`, `external_chat_id`, `external_name`, `yijie_user_id`, `created_at` |
 
 ---
 
@@ -72,7 +77,7 @@ flowchart TD
 | **CatalogPlugin** | `SearchCatalog` / `GetWorkDetail` / `ListFeed` | 提供片单、榜单与权威元数据，输出带标准外部 ID 的 `WorkCandidate` |
 | **StoragePlugin** | `ListDir` / `WatchChanges` / `ResolveStream` | 同步云端目录增量变更直接入库；按 `remote_ref` 返回直链 URL、过期时间、请求头及推荐交付模式（`redirect` 或 `proxy`） |
 | **ResolverPlugin** | `ResolveCandidates` | 接收标准 `Work` 身份与季集范围，返回结构化候选资源列表（标题、分辨率、编码、HDR、体积、字幕标签、置信度、资源令牌） |
-| **TransferPlugin** | `SubmitTransfer` / `GetTransferStatus` / `CancelTransfer` | 接收候选令牌、目标存储与 `work_id` 执行转存或下载桥接；完成后返回目标存储 `remote_ref`，内核直接零误差绑定为 `media_sources` |
+| **TransferPlugin** | `SubmitTransfer` / `GetTransferStatus` / `CancelTransfer` | 接收候选令牌、目标存储与 `work_id` 执行转存或下载桥接；完成后返回目标存储 `remote_ref` 或本地产物路径（`storage_kind="local"` + `local_path`），经本地入库适配器整理后零误差绑定为 `media_sources` |
 
 **主仓与生态仓分工**：`pan115`、`openlist` 等官方插件独立维护于外部插件仓（`wenfer/YiJie-plugins`），严格遵循 `yijie.plugin.v2` 契约构建与沙箱打包，主仓不耦合任何具体网盘私有逻辑。
 
@@ -81,38 +86,46 @@ flowchart TD
 ## 4. 统一交付引擎与双面架构
 
 ### 4.1 Unified Delivery Engine
-将本地文件直放、虚拟网盘直链（singleflight 缓存、过期前主动刷新、403 自动降级为服务端中转）、LiveTV 无限流转流与 FFmpeg 硬件转码（VAAPI / QSV / NVENC / RKMPP）收敛于同一条交付管线：
+将本地文件直放、虚拟网盘直链（singleflight 缓存、过期前主动刷新、403 自动降级为服务端中转）、LiveTV 无限流转流与 FFmpeg 自适应硬件转码（VAAPI / QSV / NVENC / RKMPP，提供 `4K / 1080p / 720p / 480p` 画质阶梯）收敛于同一条交付管线：
 - **统一安全边界**：全系统共用唯一一套 SSRF / 私网拦截、出站代理与 URL 脱敏日志底座，禁止任何模块私自实现平行 HTTP 代理。
-- **白盒诊断能力**：每次起播决策与异常降级写入 `delivery_traces`，运维台可一键还原任意影片「选了哪条源 → 为何直链或降级中转 → 耗时与上游状态码」。
+- **白盒诊断能力**：每次起播决策与异常降级写入 `delivery_traces`（严格保留最新 5 条，防止运维库膨胀），控制台可还原最近取流「选了哪条源 → 为何直链或降级中转 → 耗时与上游状态码」。
 
 ### 4.2 Local Intake（本地整理适配器）
 本地目录监控与整理（硬链、移动、inode 级可逆回滚）作为本地存储的 Intake 适配器接入统一事件总线，整理完成后直接触发 `Work Graph` 挂载或更新 `media_sources`。
 
 ### 4.3 Web 双面分层架构
-Web 应用在路由、导航与 API 边界上拆分为两个职责纯净的表面，共享同一内核状态：
-- **观影面（Cinema Surface）**：发现片单、想看/追更按钮、海报墙、库内收藏、直播频道、内置 Web 播放器（支持多源版本切换、字幕切换、选集连播）。播放与进度统一走核心交付接口与 `user_work_state`。
-- **运维面（Console Surface）**：存储源管理、v2 插件与沙箱等级、入库任务与待人工确认队列、取流链路诊断、硬解探测、用户管理与统一备份恢复。
+Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯净的表面，共享同一内核状态：
+- **观影面（Cinema Surface，默认入口 `/libraries`）**：覆盖片库（`/libraries`、`/libraries/items/:id`）、发现（`/discover`）、收藏（`/favorites`）与电视直播（`/tv`），支持影院深色与日间画廊浅色双主题、全局快搜、多源版本切换、字幕切换及选集连播；播放、进度与收藏统一走核心交付接口与 `user_work_state`，并严格按用户可见媒体库权限过滤。
+- **运维面（Console Surface，`/admin/*`）**：聚焦仪表盘、入库任务与待人工确认队列、监控整理、媒体库管理、网盘挂载、电视直播源、刮削配置、v2 插件与沙箱等级、取流链路诊断、硬解探测、用户与媒体库授权及备份恢复，受 RBAC 权限严格隔离。
 
 ---
 
-## 5. 可复用底层资产清单
+## 5. 内核模块目录映射
 
-在 Clean-slate 内核重构中，优先提纯并复用以下经过验证的底层组件：
-- `internal/sandbox`：Linux 5 层 OS 沙箱执行器与 UDS 出站域名白名单代理。
-- `internal/jellyfin` 与 `internal/contract`：Jellyfin 12.4.0 协议适配层及自动化 P0/P1/P2 契约回归测试器。
-- `internal/transcode` 与 `internal/probe`：FFmpeg/FFprobe 探测、多硬件加速管线与中文字幕烧录。
-- `internal/mediautil` 与 `internal/scraper`：文件名清洗解析引擎、TMDB/豆瓣抗熔断元数据客户端。
-- `internal/crypto`、`internal/cfgpkg`、`internal/db`：主密钥保护、统一配置迁移包与 `VACUUM INTO` 升级前一致性备份。
+| 目录 | 职责说明 |
+|---|---|
+| `internal/kernel` | `WorkGraph`、意图调谐器（含剧集补齐）、`EventBus`、`KernelScheduler`、渐进式 `EnrichmentPipeline`、`SmartCollections` 与 `RateBudget` |
+| `internal/delivery` | 统一交付引擎、SSRF 与出站安全边界、302/中转缓存及 `delivery_traces` 轨迹存储（上限 5 条） |
+| `internal/notify` | 复用统一 SSRF 防护与主密钥加密的事件通知分发（Webhook / Telegram / 飞书 / 企微 / 钉钉） |
+| `internal/bot` | 通讯软件私聊机器人底座与四平台适配（Telegram / 飞书 / 钉钉 / 企微），复用 `discover`、`Reconciler` 与 `EventBus` |
+| `internal/pluginmgr` / `internal/sandbox` | `yijie.plugin.v2` 宿主管理、Linux 5 层 OS 沙箱执行器与 UDS 出站域名白名单代理 |
+| `internal/jellyfin` / `internal/contract` | Jellyfin 12.4.0 协议兼容层（含 `BoxSet` 智能合集与 Live TV）及 P0/P1/P2 契约回归测试 |
+| `internal/transcode` / `internal/probe` | FFmpeg/FFprobe 媒体流探测、自适应清晰度阶梯、中文字幕烧录与多硬件加速管线 |
+| `internal/mediautil` / `internal/scraper` / `internal/discover` | 文件名清洗解析、TMDB/豆瓣元数据刮削与发现页多源聚合 |
+| `internal/adminapi` / `internal/auth` | Web 前后台接口（`/api/v1/*`）、会话鉴权与家庭多用户 RBAC / 媒体库可见性隔离 |
+| `internal/db` / `internal/crypto` / `internal/cfgpkg` | SQLite 迁移与 `VACUUM INTO` 升级保护、主密钥 AES-GCM 加密及 `v2.0` 配置/统一备份包 |
+| `sdk/pluginv2` | `yijie.plugin.v2` 跨平台 Go SDK（Manifest 校验、UDS gRPC 服务端与出站代理 HTTP 客户端） |
+| `web/` | 内嵌预压缩 React 单页应用，隔离观影面（`.app-cinema`）与控制台（`/admin/*`） |
 
 ---
 
-## 6. M1 最小垂直闭环与 ADR 演进机制
+## 6. 架构决策记录（ADR）
 
-### M1 验收闭环（Vertical Slice）
-1. **底座就绪**：落地 Clean-slate 新 Schema 与核心服务（`Work Graph`、`Intent Reconciler`、`Event Bus`、`Unified Delivery`）。
-2. **虚拟源直入**：落地 `yijie.plugin.v2` 契约与沙箱宿主，接通 v2 版 `pan115` / `openlist` 插件，实现网盘片源无 `.strm` 落盘直接入库与 302/中转播放。
-3. **自动入库打通**：配合一个最小参考 `Resolver + Transfer` 插件，跑通「发现页点击想看 → 生成 Intent → Reconciler 选优或挂起确认 → 入库携带 `Work ID` 挂载 → Infuse 与 Web 影院即时可播 → 链路诊断可查」完整垂直闭环。
+所有改变核心数据模型、插件协议、安全边界或外部协议契约的决策，均须在 `docs/adr/NNN-title.md` 新增记录说明背景、方案与不变量影响：
 
-### 后续演进（M2+）与 ADR 规范
-- **M2+ 方向**：LiveTV 彻底合入统一交付引擎、Web 观影面与运维面体验精细化、剧集季集自动补齐、智能片单以 Jellyfin Collections 形态透出至第三方播放器。
-- **ADR 沉淀**：所有改变核心数据模型、插件协议、安全边界或外部协议契约的决策，均须在 `docs/adr/NNN-title.md` 记录背景、方案与不变量影响。
+- [ADR-001：核心领域模型与事件驱动调谐器](adr/001-kernel-domain-model.md)
+- [ADR-002：`yijie.plugin.v2` 四槽正交插件契约与沙箱边界](adr/002-plugin-v2-four-slot-contract.md)
+- [ADR-003：统一交付引擎（`internal/delivery`）](adr/003-unified-delivery-engine.md)
+- [ADR-004：统一调度器、剧集自动补齐与智能合集](adr/004-m2-scheduler-series-collections.md)
+- [ADR-005：渐进式富化管线、加密事件通知与发现聚合](adr/005-m3-enrichment-notifications-profiles.md)
+- [ADR-006：通讯软件通知扩展与私聊交互式机器人](adr/006-im-notifications-and-bots.md)

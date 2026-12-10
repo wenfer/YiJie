@@ -1,4 +1,4 @@
-# ADR 002: `yijie.plugin.v2` Four-Slot Orthogonal Plugin Contract & Sandbox Boundary
+# ADR-002: `yijie.plugin.v2` Four-Slot Orthogonal Plugin Contract & Sandbox Boundary
 
 - **Status**: Accepted
 - **Date**: 2026-12-08

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -117,7 +118,9 @@ type TransferSubmitRequest struct {
 
 // TransferArtifact describes one individual file/episode produced by a multi-artifact transfer.
 type TransferArtifact struct {
+	SourceKind    SourceKind
 	RemoteRef     string
+	LocalPath     string
 	Label         string
 	SeasonNumber  int
 	EpisodeNumber int
@@ -191,34 +194,62 @@ type ReconcileResult struct {
 	Candidates []ScoredCandidate `json:"candidates,omitempty"`
 }
 
+// LocalIntakeRequest describes a locally downloaded artifact ready to enter the library graph.
+type LocalIntakeRequest struct {
+	SourcePath      string
+	Work            *Work
+	TargetLibraryID string
+	SeasonNumber    int
+	EpisodeNumber   int
+	CandidateTitle  string
+}
+
+// LocalIntakeResult describes the canonical library placement after local intake processing.
+type LocalIntakeResult struct {
+	FinalPath string
+	RootPath  string
+	LibraryID string
+	ModeUsed  string
+	SizeBytes int64
+	Note      string
+}
+
+// LocalIntakeHandler validates and ingests local downloader artifacts (e.g. hardlink, copy, move, or readonly mount).
+type LocalIntakeHandler interface {
+	IntakeLocalFile(ctx context.Context, req LocalIntakeRequest) (*LocalIntakeResult, error)
+}
+
 // ReconcilerConfig supplies optional pluggable adapters to the Reconciler.
 type ReconcilerConfig struct {
-	Resolver CandidateResolver
-	Transfer TransferSubmitter
-	Budget   *RateBudget
+	Resolver    CandidateResolver
+	Transfer    TransferSubmitter
+	Budget      *RateBudget
+	LocalIntake LocalIntakeHandler
 }
 
 // Reconciler drives declarative WorkIntent transitions using pluggable resolver and transfer adapters.
 type Reconciler struct {
-	db       *sql.DB
-	graph    *WorkGraph
-	bus      *EventBus
-	resolver CandidateResolver
-	transfer TransferSubmitter
-	budget   *RateBudget
-	nowFn    func() time.Time
+	db          *sql.DB
+	graph       *WorkGraph
+	bus         *EventBus
+	resolver    CandidateResolver
+	transfer    TransferSubmitter
+	budget      *RateBudget
+	localIntake LocalIntakeHandler
+	nowFn       func() time.Time
 }
 
 // NewReconciler creates a declarative intent Reconciler.
 func NewReconciler(db *sql.DB, graph *WorkGraph, bus *EventBus, cfg ReconcilerConfig) *Reconciler {
 	return &Reconciler{
-		db:       db,
-		graph:    graph,
-		bus:      bus,
-		resolver: cfg.Resolver,
-		transfer: cfg.Transfer,
-		budget:   cfg.Budget,
-		nowFn:    func() time.Time { return time.Now().UTC() },
+		db:          db,
+		graph:       graph,
+		bus:         bus,
+		resolver:    cfg.Resolver,
+		transfer:    cfg.Transfer,
+		budget:      cfg.Budget,
+		localIntake: cfg.LocalIntake,
+		nowFn:       func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -802,6 +833,12 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 		return nil, nil, err
 	}
 	parentWork, _ := r.graph.GetWork(ctx, task.WorkID)
+	seriesWork := parentWork
+	if parentWork != nil && parentWork.Kind == WorkKindEpisode && parentWork.ParentWorkID != "" {
+		if sw, sErr := r.graph.GetWork(ctx, parentWork.ParentWorkID); sErr == nil && sw != nil && sw.Kind == WorkKindSeries {
+			seriesWork = sw
+		}
+	}
 
 	sourceKind := SourceKindVirtual
 	providerID := task.TargetProviderID
@@ -821,13 +858,29 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 
 	var mounted []*MediaSource
 	for _, art := range artifacts {
+		artLocalPath := strings.TrimSpace(art.LocalPath)
 		ref := strings.TrimSpace(art.RemoteRef)
 		if ref == "" {
+			ref = artLocalPath
+		}
+		if ref == "" && artLocalPath == "" {
 			continue
 		}
+
+		artSourceKind := art.SourceKind
+		if artSourceKind == "" {
+			if artLocalPath != "" {
+				artSourceKind = SourceKindLocal
+			} else {
+				artSourceKind = sourceKind
+			}
+		}
+
+		targetWork := parentWork
 		targetWorkID := task.WorkID
-		if parentWork != nil && parentWork.Kind == WorkKindSeries && (art.SeasonNumber > 0 || art.EpisodeNumber > 0) {
-			season := art.SeasonNumber
+		season := art.SeasonNumber
+		epNum := art.EpisodeNumber
+		if seriesWork != nil && seriesWork.Kind == WorkKindSeries && (art.SeasonNumber > 0 || art.EpisodeNumber > 0) {
 			if season <= 0 {
 				season = intent.TargetSeason
 				if season <= 0 {
@@ -836,17 +889,18 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 			}
 			epTitle := strings.TrimSpace(art.Label)
 			if epTitle == "" {
-				epTitle = fmt.Sprintf("%s S%02dE%02d", parentWork.Title, season, art.EpisodeNumber)
+				epTitle = fmt.Sprintf("%s S%02dE%02d", seriesWork.Title, season, epNum)
 			}
 			if epWork, uErr := r.graph.UpsertWork(ctx, UpsertWorkInput{
 				Kind:          WorkKindEpisode,
-				ParentWorkID:  parentWork.ID,
-				CanonicalKeys: parentWork.CanonicalKeys,
+				ParentWorkID:  seriesWork.ID,
+				CanonicalKeys: seriesWork.CanonicalKeys,
 				Title:         epTitle,
-				Year:          parentWork.Year,
+				Year:          seriesWork.Year,
 				SeasonNumber:  season,
-				EpisodeNumber: art.EpisodeNumber,
+				EpisodeNumber: epNum,
 			}); uErr == nil && epWork != nil {
+				targetWork = epWork
 				targetWorkID = epWork.ID
 			}
 		}
@@ -861,12 +915,59 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 		if tp.HDR == "" {
 			tp.HDR = task.Candidate.HDR
 		}
+
+		libID := intent.TargetLibraryID
+		filePath := ""
+		rootPath := ""
+		if artSourceKind == SourceKindLocal {
+			localPath := artLocalPath
+			if localPath == "" && base != nil {
+				localPath = strings.TrimSpace(base.FilePath)
+			}
+			if localPath == "" {
+				return nil, mounted, fmt.Errorf("local artifact %s missing local_path", ref)
+			}
+			filePath = localPath
+			if r.localIntake != nil {
+				intakeRes, iErr := r.localIntake.IntakeLocalFile(ctx, LocalIntakeRequest{
+					SourcePath:      localPath,
+					Work:            targetWork,
+					TargetLibraryID: libID,
+					SeasonNumber:    season,
+					EpisodeNumber:   epNum,
+					CandidateTitle:  task.Candidate.Title,
+				})
+				if iErr != nil {
+					return nil, mounted, fmt.Errorf("intake local artifact %s: %w", localPath, iErr)
+				}
+				if intakeRes != nil {
+					if strings.TrimSpace(intakeRes.FinalPath) != "" {
+						filePath = strings.TrimSpace(intakeRes.FinalPath)
+					}
+					if strings.TrimSpace(intakeRes.RootPath) != "" {
+						rootPath = strings.TrimSpace(intakeRes.RootPath)
+					}
+					if strings.TrimSpace(intakeRes.LibraryID) != "" {
+						libID = strings.TrimSpace(intakeRes.LibraryID)
+					}
+					if tp.SizeBytes == 0 && intakeRes.SizeBytes > 0 {
+						tp.SizeBytes = intakeRes.SizeBytes
+					}
+				}
+			}
+		} else if base != nil && len(artifacts) == 1 && strings.TrimSpace(base.FilePath) != "" {
+			filePath = strings.TrimSpace(base.FilePath)
+			rootPath = strings.TrimSpace(base.RootPath)
+		}
+
 		src, mErr := r.graph.MountSource(ctx, MountSourceInput{
 			WorkID:      targetWorkID,
-			LibraryID:   intent.TargetLibraryID,
+			LibraryID:   libID,
 			ProviderID:  providerID,
-			SourceKind:  sourceKind,
+			SourceKind:  artSourceKind,
 			RemoteRef:   ref,
+			RootPath:    rootPath,
+			FilePath:    filePath,
 			TechProfile: tp,
 			Priority:    priority,
 			HealthState: HealthHealthy,
@@ -973,14 +1074,59 @@ func (r *Reconciler) CompleteAcquisition(ctx context.Context, taskID string, ass
 		tp.SubtitleTags = append([]string(nil), task.Candidate.SubtitleTags...)
 	}
 
+	libID := intent.TargetLibraryID
+	filePath := strings.TrimSpace(asset.FilePath)
+	rootPath := strings.TrimSpace(asset.RootPath)
+	if sourceKind == SourceKindLocal {
+		if filePath == "" && filepath.IsAbs(strings.TrimSpace(asset.RemoteRef)) {
+			filePath = strings.TrimSpace(asset.RemoteRef)
+		}
+		if filePath == "" {
+			return nil, nil, fmt.Errorf("local acquisition %s missing file_path", taskID)
+		}
+		if r.localIntake != nil {
+			work, _ := r.graph.GetWork(ctx, task.WorkID)
+			season, epNum := 0, 0
+			if work != nil {
+				season = work.SeasonNumber
+				epNum = work.EpisodeNumber
+			}
+			intakeRes, iErr := r.localIntake.IntakeLocalFile(ctx, LocalIntakeRequest{
+				SourcePath:      filePath,
+				Work:            work,
+				TargetLibraryID: libID,
+				SeasonNumber:    season,
+				EpisodeNumber:   epNum,
+				CandidateTitle:  task.Candidate.Title,
+			})
+			if iErr != nil {
+				return nil, nil, fmt.Errorf("intake local asset for work %s: %w", task.WorkID, iErr)
+			}
+			if intakeRes != nil {
+				if strings.TrimSpace(intakeRes.FinalPath) != "" {
+					filePath = strings.TrimSpace(intakeRes.FinalPath)
+				}
+				if strings.TrimSpace(intakeRes.RootPath) != "" {
+					rootPath = strings.TrimSpace(intakeRes.RootPath)
+				}
+				if strings.TrimSpace(intakeRes.LibraryID) != "" {
+					libID = strings.TrimSpace(intakeRes.LibraryID)
+				}
+				if tp.SizeBytes == 0 && intakeRes.SizeBytes > 0 {
+					tp.SizeBytes = intakeRes.SizeBytes
+				}
+			}
+		}
+	}
+
 	src, err := r.graph.MountSource(ctx, MountSourceInput{
 		WorkID:      task.WorkID,
-		LibraryID:   intent.TargetLibraryID,
+		LibraryID:   libID,
 		ProviderID:  providerID,
 		SourceKind:  sourceKind,
 		RemoteRef:   asset.RemoteRef,
-		RootPath:    asset.RootPath,
-		FilePath:    asset.FilePath,
+		RootPath:    rootPath,
+		FilePath:    filePath,
 		StrmTarget:  asset.StrmTarget,
 		TechProfile: tp,
 		Priority:    asset.Priority,

@@ -29,6 +29,12 @@ type OutboundProxy struct {
 }
 
 func StartOutboundProxy(sockPath string, allowedDomains, allowedLAN []string, onBlocked func(target, reason string)) (*OutboundProxy, error) {
+	lanCopy := append([]string(nil), allowedLAN...)
+	return StartOutboundProxyDynamic(sockPath, allowedDomains, func() []string { return lanCopy }, onBlocked)
+}
+
+// StartOutboundProxyDynamic starts an outbound UDS HTTP/CONNECT proxy that dynamically resolves AllowedLANHosts.
+func StartOutboundProxyDynamic(sockPath string, allowedDomains []string, allowedLANFn func() []string, onBlocked func(target, reason string)) (*OutboundProxy, error) {
 	_ = os.Remove(sockPath)
 	lis, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -36,9 +42,8 @@ func StartOutboundProxy(sockPath string, allowedDomains, allowedLAN []string, on
 	}
 	_ = os.Chmod(sockPath, 0o600)
 
-	lanCopy := append([]string(nil), allowedLAN...)
 	guard := delivery.NewGuard(delivery.GuardOptions{
-		AllowedLANHosts: func() []string { return lanCopy },
+		AllowedLANHosts: allowedLANFn,
 	})
 
 	p := &OutboundProxy{

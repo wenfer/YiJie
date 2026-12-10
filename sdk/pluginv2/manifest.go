@@ -101,12 +101,16 @@ type Manifest struct {
 	Entrypoint      string        `json:"entrypoint"`
 	Description     string        `json:"description,omitempty"`
 	Capabilities    []string      `json:"capabilities"`
+	TransferSchemes []string      `json:"transfer_schemes,omitempty"`
 	ConfigSchema    []ConfigField `json:"config_schema,omitempty"`
 	Permissions     Permissions   `json:"permissions"`
 	Sandbox         *SandboxMeta  `json:"sandbox,omitempty"`
 }
 
-var idRe = regexp.MustCompile(`^[a-z0-9][a-z0-9\-_.]{1,62}$`)
+var (
+	idRe             = regexp.MustCompile(`^[a-z0-9][a-z0-9\-_.]{1,62}$`)
+	transferSchemeRe = regexp.MustCompile(`^[a-z][a-z0-9+.\-]{0,31}$`)
+)
 
 // ValidateManifest strictly validates a yijie.plugin.v2 manifest.
 func ValidateManifest(m Manifest) error {
@@ -149,6 +153,21 @@ func ValidateManifest(m Manifest) error {
 		return errors.New("manifest must declare at least one functional slot (catalog, storage, resolver, transfer)")
 	}
 
+	seenSchemes := make(map[string]bool, len(m.TransferSchemes))
+	for _, rawScheme := range m.TransferSchemes {
+		s := strings.ToLower(strings.TrimSpace(rawScheme))
+		if s == "" {
+			return errors.New("transfer_schemes contains empty entry")
+		}
+		if s != "*" && !transferSchemeRe.MatchString(s) {
+			return fmt.Errorf("invalid transfer_schemes entry %q", rawScheme)
+		}
+		if seenSchemes[s] {
+			return fmt.Errorf("duplicate transfer_schemes entry %q", rawScheme)
+		}
+		seenSchemes[s] = true
+	}
+
 	seenKeys := make(map[string]bool, len(m.ConfigSchema))
 	for _, f := range m.ConfigSchema {
 		k := strings.TrimSpace(f.Key)
@@ -168,6 +187,40 @@ func ValidateManifest(m Manifest) error {
 		return err
 	}
 	return nil
+}
+
+// ExtractResourceTokenScheme parses the normalized lowercase protocol prefix from a ResourceToken
+// (e.g. "magnet:?..." -> "magnet", "torrent+base64:..." -> "torrent+base64", "https://..." -> "https").
+func ExtractResourceTokenScheme(token string) string {
+	trimmed := strings.TrimSpace(token)
+	idx := strings.IndexByte(trimmed, ':')
+	if idx <= 0 {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(trimmed[:idx]))
+	if !transferSchemeRe.MatchString(scheme) {
+		return ""
+	}
+	return scheme
+}
+
+// SupportsTransferScheme checks whether a plugin declaring transferSchemes supports the given scheme.
+// Empty declared slices and empty schemes are treated as wildcard matches for backward compatibility.
+func SupportsTransferScheme(transferSchemes []string, scheme string) bool {
+	if len(transferSchemes) == 0 {
+		return true
+	}
+	s := strings.ToLower(strings.TrimSpace(scheme))
+	if s == "" {
+		return true
+	}
+	for _, raw := range transferSchemes {
+		cand := strings.ToLower(strings.TrimSpace(raw))
+		if cand == "*" || cand == s {
+			return true
+		}
+	}
+	return false
 }
 
 func validatePermissions(p Permissions) error {

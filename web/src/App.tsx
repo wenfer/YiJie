@@ -150,6 +150,7 @@ class PageErrorBoundary extends React.Component<
 
 const SetupWizard = lazyWithRetry(() => import('./pages/SetupWizard'))
 const Dashboard = lazyWithRetry(() => import('./pages/Dashboard'))
+const AdminLibrariesPage = lazyWithRetry(() => import('./pages/AdminLibrariesPage'))
 const Libraries = lazyWithRetry(() => import('./pages/Libraries'))
 const Discover = lazyWithRetry(() => import('./pages/Discover'))
 const Favorites = lazyWithRetry(() => import('./pages/Favorites'))
@@ -664,6 +665,20 @@ function Shell() {
             <PageErrorBoundary key={nav}>
               <Suspense fallback={<SkeletonCard />}>
                 {nav === 'dashboard' && <Dashboard />}
+                {nav === 'admin_libraries' && (
+                  <AdminLibrariesPage
+                    currentUser={currentUser}
+                    onNavigate={navigate}
+                    onOpenInCinema={(libId) => {
+                      librariesBrowseRef.current = {
+                        ...librariesBrowseRef.current,
+                        libFilter: libId,
+                        page: 1
+                      }
+                      navigate('libraries')
+                    }}
+                  />
+                )}
                 {nav === 'acquisitions' && (
                   <AcquisitionsPage
                     onOpenLocalItem={(id: string) => {

@@ -57,6 +57,15 @@
   }
 }
 
+@media (min-width: 1920px) {
+  .livetv-watch-grid {
+    grid-template-columns: minmax(0, 1fr) 360px;
+  }
+  .livetv-watch-grid.is-drawer-collapsed {
+    grid-template-columns: 1fr;
+  }
+}
+
 .livetv-player-col {
   display: flex;
   flex-direction: column;
@@ -68,6 +77,7 @@
   position: relative;
   width: 100%;
   aspect-ratio: 16 / 9;
+  max-height: calc(100dvh - var(--c-nav-h, 64px) - 180px);
   background: #000;
   border-radius: 12px;
   overflow: hidden;
@@ -76,6 +86,7 @@
 }
 
 .livetv-stage:fullscreen {
+  max-height: none;
   border-radius: 0;
   border: none;
   display: flex;

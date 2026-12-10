@@ -127,6 +127,41 @@ func buildOutboundPayload(kind, endpoint, secret, eventName, title, body string,
 			headers:   headers,
 		}, nil
 
+	case KindDingTalk:
+		postURL := endpoint
+		if secret != "" {
+			u, err := url.Parse(endpoint)
+			if err != nil {
+				return nil, fmt.Errorf("%w: invalid dingtalk endpoint", ErrInvalidInput)
+			}
+			ts := strconv.FormatInt(now.UTC().UnixMilli(), 10)
+			q := u.Query()
+			q.Set("timestamp", ts)
+			q.Set("sign", computeDingTalkSign(ts, secret))
+			u.RawQuery = q.Encode()
+			postURL = u.String()
+		}
+		mdTitle := strings.TrimSpace(title)
+		if mdTitle == "" {
+			mdTitle = "YiJie 通知"
+		}
+		payload := map[string]any{
+			"msgtype": "markdown",
+			"markdown": map[string]string{
+				"title": mdTitle,
+				"text":  formatMarkdownText(title, body),
+			},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return nil, err
+		}
+		return &outboundPayload{
+			targetURL: postURL,
+			body:      raw,
+			headers:   headers,
+		}, nil
+
 	default:
 		return nil, fmt.Errorf("%w: unsupported channel kind %q", ErrInvalidInput, kind)
 	}
@@ -141,6 +176,12 @@ func computeWebhookHMAC(secret string, body []byte) string {
 func computeFeishuSign(timestamp, secret string) string {
 	key := timestamp + "\n" + secret
 	mac := hmac.New(sha256.New, []byte(key))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func computeDingTalkSign(timestamp, secret string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(timestamp + "\n" + secret))
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 

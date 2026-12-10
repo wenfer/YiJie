@@ -235,6 +235,13 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 	`, endpointEnc, secretEnc, now, now); err != nil {
 		t.Fatal(err)
 	}
+	botCredEnc := "ENC_BOT_SECRET_DO_NOT_EXPORT"
+	if _, err := srcDB.ExecContext(ctx, `
+		INSERT INTO im_bots(id, name, platform, transport, credentials_enc, settings_json, enabled, status, last_error, created_at, updated_at)
+		VALUES('bot-1', '家庭追剧机器人', 'telegram', 'long_poll', ?, '{"default_autonomy_mode":"auto"}', 1, 'stopped', '', ?, ?)
+	`, botCredEnc, now, now); err != nil {
+		t.Fatal(err)
+	}
 
 	svcSrc := NewService(srcDB.DB, srcCfg, nil, nil)
 	bundle, err := svcSrc.Export(ctx)
@@ -244,17 +251,17 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 	if bundle.SchemaVersion != "2.0" {
 		t.Fatalf("expected schema_version 2.0, got %q", bundle.SchemaVersion)
 	}
-	if len(bundle.QualityProfiles) < 4 || len(bundle.VirtualMounts) != 1 || len(bundle.NotificationChannels) != 1 {
-		t.Fatalf("unexpected v2 bundle sections: profiles=%d mounts=%d channels=%d",
-			len(bundle.QualityProfiles), len(bundle.VirtualMounts), len(bundle.NotificationChannels))
+	if len(bundle.QualityProfiles) < 4 || len(bundle.VirtualMounts) != 1 || len(bundle.NotificationChannels) != 1 || len(bundle.IMBots) != 1 {
+		t.Fatalf("unexpected v2 bundle sections: profiles=%d mounts=%d channels=%d bots=%d",
+			len(bundle.QualityProfiles), len(bundle.VirtualMounts), len(bundle.NotificationChannels), len(bundle.IMBots))
 	}
-	if !bundle.NotificationChannels[0].RequiresSecretReentry {
-		t.Fatalf("expected RequiresSecretReentry=true on exported notification channel")
+	if !bundle.NotificationChannels[0].RequiresSecretReentry || !bundle.IMBots[0].RequiresSecretReentry {
+		t.Fatalf("expected RequiresSecretReentry=true on exported notification channel and im bot")
 	}
 
 	rawJSON, _ := json.Marshal(bundle)
 	rawStr := string(rawJSON)
-	for _, forbidden := range []string{secretEndpointPlain, secretSignPlain, endpointEnc, secretEnc} {
+	for _, forbidden := range []string{secretEndpointPlain, secretSignPlain, endpointEnc, secretEnc, botCredEnc} {
 		if strings.Contains(rawStr, forbidden) {
 			t.Fatalf("v2 export leaked sensitive notification material %q", forbidden)
 		}
@@ -274,8 +281,11 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 	if rep.QualityProfilesApplied < 4 || rep.VirtualMountsApplied != 1 {
 		t.Fatalf("expected quality profiles & virtual mount restored, got %+v", rep)
 	}
-	if len(rep.Preflight.Warnings) == 0 || !strings.Contains(strings.Join(rep.Preflight.Warnings, "\n"), "家庭播报群") {
-		t.Fatalf("expected warning instructing re-entry for notification channel, got %+v", rep.Preflight.Warnings)
+	if len(rep.Preflight.Warnings) == 0 || !strings.Contains(strings.Join(rep.Preflight.Warnings, "\n"), "家庭播报群") || !strings.Contains(strings.Join(rep.Preflight.Warnings, "\n"), "家庭追剧机器人") {
+		t.Fatalf("expected warnings instructing re-entry for notification channel and im bot, got %+v", rep.Preflight.Warnings)
+	}
+	if rep.Preflight.IMBotsCount != 1 {
+		t.Fatalf("expected IMBotsCount=1, got %d", rep.Preflight.IMBotsCount)
 	}
 
 	// Verify EnableQuickConnect and library scan_interval_mins survive v2.0 round-trip.
@@ -301,6 +311,11 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 	_ = dstDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM notification_channels`).Scan(&ncCount)
 	if ncCount != 0 {
 		t.Fatalf("expected 0 broken notification_channels rows inserted without credentials, got %d", ncCount)
+	}
+	var botCount int
+	_ = dstDB.QueryRowContext(ctx, `SELECT COUNT(1) FROM im_bots`).Scan(&botCount)
+	if botCount != 0 {
+		t.Fatalf("expected 0 broken im_bots rows inserted without credentials, got %d", botCount)
 	}
 
 	// Backward compatibility: importing a valid legacy schema_version "1.0" bundle MUST still succeed!

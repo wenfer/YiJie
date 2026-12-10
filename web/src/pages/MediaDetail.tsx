@@ -831,11 +831,15 @@ export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, o
   const itemActors: any[] = Array.isArray(item.actors) ? item.actors : []
   const previewThumbs = (item.thumbnails || []).filter((t: any) => t.kind === 'preview').length
   const chapterThumbs = (item.thumbnails || []).filter((t: any) => t.kind === 'chapter').length
+  const backdropBase = `/Items/${encodeURIComponent(itemId)}/Images/Backdrop`
   const pageBgUrl = item.has_backdrop
-    ? `/Items/${encodeURIComponent(itemId)}/Images/Backdrop?maxWidth=1600`
+    ? `${backdropBase}?maxWidth=1920`
     : item.has_poster
       ? `/Items/${encodeURIComponent(itemId)}/Images/Primary?maxWidth=720`
       : ''
+  const pageBgSrcSet = item.has_backdrop
+    ? `${backdropBase}?maxWidth=1280 1280w, ${backdropBase}?maxWidth=1920 1920w, ${backdropBase}?maxWidth=2560 2560w`
+    : undefined
   const isPosterFallback = !item.has_backdrop && Boolean(item.has_poster)
   const genreText = Array.isArray(item.genres) ? item.genres.slice(0, 3).join(' / ') : ''
   const ratingVal = Number(item.community_rating || 0)
@@ -856,9 +860,11 @@ export default function MediaDetail({ currentUser, itemId, onBack, onPlayItem, o
           {pageBgUrl && (
             <img
               src={pageBgUrl}
+              srcSet={pageBgSrcSet}
+              sizes={item.has_backdrop ? '100vw' : undefined}
               alt=""
-              width={1600}
-              height={900}
+              width={1920}
+              height={1080}
               decoding="async"
               fetchPriority="high"
               className={`cinema-hero-img${isPosterFallback ? ' is-poster-fallback' : ''}`}

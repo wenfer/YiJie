@@ -28,6 +28,7 @@ export type NavKey =
   | 'tv'
   | 'detail'
   | 'dashboard'
+  | 'admin_libraries'
   | 'acquisitions'
   | 'organize'
   | 'scraper'
@@ -118,6 +119,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true, requiredPerm: 'admin.access', group: 'console_ops', surface: 'console' },
   { key: 'acquisitions', label: '入库任务', shortLabel: '入库', title: '入库任务', icon: IconInbox, tab: true, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
   { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
+  { key: 'admin_libraries', label: '媒体库管理', shortLabel: '媒体库', title: '媒体库管理', icon: IconLibrary, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
   { key: 'strm', label: '网盘挂载', title: '网盘挂载', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
   { key: 'livetv', label: '电视直播源', title: '电视直播源', icon: IconTV, requiredPerm: 'admin.livetv', group: 'console_storage', surface: 'console' },
   { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
@@ -177,7 +179,12 @@ export function parseLocationPath(pathname: string): { nav: NavKey; itemId: stri
     }
   }
 
-  // Console routes (/admin/<key>) + legacy /admin/libraries|discover|favorites|tv
+  // Console Media Library management (/admin/libraries)
+  if (clean === '/admin/libraries') {
+    return { nav: 'admin_libraries', itemId: '' }
+  }
+
+  // Console routes (/admin/<key>) + legacy /admin/discover|favorites|tv
   const adminMatch = clean.match(/^\/admin\/([a-z]+)$/)
   if (adminMatch?.[1]) {
     const k = adminMatch[1] as NavKey
@@ -198,6 +205,9 @@ export function buildLocationPath(nav: NavKey, itemId = ''): string {
   }
   if (nav === 'discover' || nav === 'favorites' || nav === 'tv') {
     return `/${nav}`
+  }
+  if (nav === 'admin_libraries') {
+    return '/admin/libraries'
   }
   return `/admin/${nav}`
 }
