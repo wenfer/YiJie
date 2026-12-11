@@ -1,0 +1,703 @@
+package pluginmgr
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"yijie/internal/config"
+	"yijie/internal/delivery"
+	"yijie/sdk/pluginv2"
+)
+
+const (
+	marketplaceCacheTTL        = 5 * time.Minute
+	maxMarketplaceIndexBytes   = 4 << 20
+	maxMarketplaceArchiveBytes = 256 << 20
+)
+
+type Registry struct {
+	SchemaVersion int              `json:"schema_version"`
+	GeneratedAt   string           `json:"generated_at"`
+	Release       string           `json:"release"`
+	Plugins       []RegistryPlugin `json:"plugins"`
+}
+
+type RegistryPlugin struct {
+	ID              string                   `json:"id"`
+	Name            string                   `json:"name"`
+	Version         string                   `json:"version"`
+	ContractVersion string                   `json:"contract_version"`
+	Description     string                   `json:"description,omitempty"`
+	Category        string                   `json:"category,omitempty"`
+	Capabilities    []string                 `json:"capabilities"`
+	TransferSchemes []string                 `json:"transfer_schemes,omitempty"`
+	Homepage        string                   `json:"homepage,omitempty"`
+	Assets          map[string]RegistryAsset `json:"assets"`
+}
+
+type RegistryAsset struct {
+	URL    string `json:"url"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+type MarketplaceSource struct {
+	RegistryURL        string `json:"registry_url"`
+	CustomRegistryURL  string `json:"custom_registry_url"`
+	DefaultRegistryURL string `json:"default_registry_url"`
+	MirrorPrefix       string `json:"mirror_prefix"`
+}
+
+type MarketplaceItem struct {
+	ID               string   `json:"id"`
+	Name             string   `json:"name"`
+	Version          string   `json:"version"`
+	ContractVersion  string   `json:"contract_version"`
+	Description      string   `json:"description,omitempty"`
+	Category         string   `json:"category,omitempty"`
+	Capabilities     []string `json:"capabilities"`
+	TransferSchemes  []string `json:"transfer_schemes,omitempty"`
+	Homepage         string   `json:"homepage,omitempty"`
+	Platform         string   `json:"platform"`
+	Compatible       bool     `json:"compatible"`
+	AssetSize        int64    `json:"asset_size,omitempty"`
+	InstalledVersion string   `json:"installed_version,omitempty"`
+	State            string   `json:"state"` // not_installed | update_available | installed
+}
+
+type MarketplaceResponse struct {
+	Source      MarketplaceSource `json:"source"`
+	Platform    string            `json:"platform"`
+	Release     string            `json:"release,omitempty"`
+	GeneratedAt string            `json:"generated_at,omitempty"`
+	FetchedAt   string            `json:"fetched_at"`
+	Items       []MarketplaceItem `json:"items"`
+}
+
+type marketplaceCacheEntry struct {
+	registryURL  string
+	mirrorPrefix string
+	fetchedAt    time.Time
+	registry     Registry
+}
+
+var githubMirrorHosts = map[string]bool{
+	"github.com":                         true,
+	"raw.githubusercontent.com":          true,
+	"objects.githubusercontent.com":      true,
+	"release-assets.githubusercontent.com": true,
+	"codeload.github.com":                true,
+}
+
+func (m *Manager) currentPlatform() string {
+	if p := strings.TrimSpace(m.marketPlatform); p != "" {
+		return p
+	}
+	return runtime.GOOS + "/" + runtime.GOARCH
+}
+
+func (m *Manager) newMarketplaceGuard() *delivery.Guard {
+	return delivery.NewGuard(delivery.GuardOptions{
+		AllowedLANHosts: func() []string {
+			if m.cfg == nil {
+				return nil
+			}
+			return m.cfg.Get().AllowedLANHosts
+		},
+		ProxyURL: func() string {
+			if m.cfg == nil {
+				return ""
+			}
+			return m.cfg.Get().ScrapeProxyURL
+		},
+		MaxRedirects:          8,
+		ResponseHeaderTimeout: 30 * time.Second,
+	})
+}
+
+func (m *Manager) marketplaceHTTPClient(guard *delivery.Guard, timeout time.Duration) *http.Client {
+	if m.marketHTTPClient != nil {
+		return m.marketHTTPClient
+	}
+	return guard.HTTPClient(timeout)
+}
+
+func (m *Manager) effectiveMarketplaceConfig() (registryURL, customURL, mirrorPrefix string) {
+	if m.cfg != nil {
+		snap := m.cfg.Get()
+		customURL = strings.TrimSpace(snap.PluginRegistryURL)
+		mirrorPrefix = strings.TrimSpace(snap.PluginMirrorPrefix)
+	}
+	registryURL = customURL
+	if registryURL == "" {
+		registryURL = config.DefaultPluginRegistryURL
+	}
+	return registryURL, customURL, mirrorPrefix
+}
+
+// GetMarketplaceSource returns the effective and custom marketplace source configuration.
+func (m *Manager) GetMarketplaceSource() MarketplaceSource {
+	regURL, customURL, mirror := m.effectiveMarketplaceConfig()
+	return MarketplaceSource{
+		RegistryURL:        regURL,
+		CustomRegistryURL:  customURL,
+		DefaultRegistryURL: config.DefaultPluginRegistryURL,
+		MirrorPrefix:       mirror,
+	}
+}
+
+// InvalidateMarketplaceCache clears the in-memory marketplace registry cache.
+func (m *Manager) InvalidateMarketplaceCache() {
+	m.marketMu.Lock()
+	m.marketCache = nil
+	m.marketMu.Unlock()
+}
+
+// UpdateMarketplaceSource validates and saves the custom marketplace index URL and mirror prefix.
+func (m *Manager) UpdateMarketplaceSource(registryURL, mirrorPrefix string) error {
+	if m.cfg == nil {
+		return errors.New("配置管理器未初始化")
+	}
+	reg := strings.TrimSpace(registryURL)
+	mirror := strings.TrimSpace(mirrorPrefix)
+	guard := m.newMarketplaceGuard()
+	if reg != "" {
+		if err := guard.ValidateHTTPURL(reg); err != nil {
+			return fmt.Errorf("无效的市场索引地址: %w", err)
+		}
+	}
+	if mirror != "" {
+		if err := guard.ValidateHTTPURL(mirror); err != nil {
+			return fmt.Errorf("无效的下载加速前缀: %w", err)
+		}
+	}
+	if err := m.cfg.Update(func(c *config.Config) error {
+		c.PluginRegistryURL = reg
+		c.PluginMirrorPrefix = mirror
+		return nil
+	}); err != nil {
+		return err
+	}
+	m.InvalidateMarketplaceCache()
+	return nil
+}
+
+// ListMarketplace returns marketplace plugins merged with local installation state.
+func (m *Manager) ListMarketplace(ctx context.Context, forceRefresh bool) (*MarketplaceResponse, error) {
+	regURL, customURL, mirror := m.effectiveMarketplaceConfig()
+	guard := m.newMarketplaceGuard()
+
+	var (
+		reg       Registry
+		fetchedAt time.Time
+		hit       bool
+	)
+	if !forceRefresh {
+		m.marketMu.Lock()
+		if m.marketCache != nil &&
+			m.marketCache.registryURL == regURL &&
+			m.marketCache.mirrorPrefix == mirror &&
+			m.now().Sub(m.marketCache.fetchedAt) < marketplaceCacheTTL {
+			reg = m.marketCache.registry
+			fetchedAt = m.marketCache.fetchedAt
+			hit = true
+		}
+		m.marketMu.Unlock()
+	}
+
+	if !hit {
+		fetched, err := m.fetchRegistry(ctx, guard, regURL, mirror)
+		if err != nil {
+			return nil, err
+		}
+		reg = fetched
+		fetchedAt = m.now().UTC()
+		curURL, _, curMirror := m.effectiveMarketplaceConfig()
+		if curURL == regURL && curMirror == mirror {
+			m.marketMu.Lock()
+			m.marketCache = &marketplaceCacheEntry{
+				registryURL:  regURL,
+				mirrorPrefix: mirror,
+				fetchedAt:    fetchedAt,
+				registry:     reg,
+			}
+			m.marketMu.Unlock()
+		}
+	}
+
+	installedList, err := m.ListPlugins(ctx)
+	if err != nil {
+		return nil, err
+	}
+	installedByID := make(map[string]PluginRecord, len(installedList))
+	for _, rec := range installedList {
+		installedByID[rec.ID] = rec
+	}
+
+	platform := m.currentPlatform()
+	items := make([]MarketplaceItem, 0, len(reg.Plugins))
+	for _, p := range reg.Plugins {
+		if strings.TrimSpace(p.ContractVersion) != pluginv2.ContractVersion {
+			continue
+		}
+		if strings.TrimSpace(p.ID) == "" || strings.TrimSpace(p.Name) == "" {
+			continue
+		}
+
+		asset, compatible, _ := resolveCompatibleAsset(guard, p, regURL, mirror, platform)
+		state := "not_installed"
+		installedVer := ""
+		if rec, ok := installedByID[p.ID]; ok {
+			installedVer = rec.Version
+			if compareVersion(p.Version, rec.Version) > 0 {
+				state = "update_available"
+			} else {
+				state = "installed"
+			}
+		}
+
+		var assetSize int64
+		if compatible {
+			assetSize = asset.Size
+		}
+
+		items = append(items, MarketplaceItem{
+			ID:               p.ID,
+			Name:             p.Name,
+			Version:          p.Version,
+			ContractVersion:  p.ContractVersion,
+			Description:      p.Description,
+			Category:         resolvePluginCategory(p.Category, p.Capabilities),
+			Capabilities:     append([]string(nil), p.Capabilities...),
+			TransferSchemes:  append([]string(nil), p.TransferSchemes...),
+			Homepage:         p.Homepage,
+			Platform:         platform,
+			Compatible:       compatible,
+			AssetSize:        assetSize,
+			InstalledVersion: installedVer,
+			State:            state,
+		})
+	}
+
+	return &MarketplaceResponse{
+		Source: MarketplaceSource{
+			RegistryURL:        regURL,
+			CustomRegistryURL:  customURL,
+			DefaultRegistryURL: config.DefaultPluginRegistryURL,
+			MirrorPrefix:       mirror,
+		},
+		Platform:    platform,
+		Release:     reg.Release,
+		GeneratedAt: reg.GeneratedAt,
+		FetchedAt:   fetchedAt.UTC().Format(time.RFC3339),
+		Items:       items,
+	}, nil
+}
+
+// InstallFromMarketplace downloads, verifies SHA256, and installs or upgrades a plugin from the marketplace.
+func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (*PluginRecord, error) {
+	targetID := strings.TrimSpace(pluginID)
+	if targetID == "" {
+		return nil, errors.New("缺少插件 ID")
+	}
+
+	m.marketMu.Lock()
+	if m.marketInstalling[targetID] {
+		m.marketMu.Unlock()
+		return nil, fmt.Errorf("插件 %q 正在安装或升级中，请勿重复操作", targetID)
+	}
+	m.marketInstalling[targetID] = true
+	m.marketMu.Unlock()
+	defer func() {
+		m.marketMu.Lock()
+		delete(m.marketInstalling, targetID)
+		m.marketMu.Unlock()
+	}()
+
+	if _, err := m.ListMarketplace(ctx, false); err != nil {
+		return nil, err
+	}
+
+	regURL, _, mirror := m.effectiveMarketplaceConfig()
+	targetPlugin, found := m.findCachedPlugin(targetID, regURL, mirror)
+	if !found {
+		if _, err := m.ListMarketplace(ctx, true); err != nil {
+			return nil, err
+		}
+		regURL, _, mirror = m.effectiveMarketplaceConfig()
+		targetPlugin, found = m.findCachedPlugin(targetID, regURL, mirror)
+		if !found {
+			return nil, fmt.Errorf("插件市场中未找到插件 %q", targetID)
+		}
+	}
+
+	guard := m.newMarketplaceGuard()
+	platform := m.currentPlatform()
+	asset, compatible, downloadURL := resolveCompatibleAsset(guard, targetPlugin, regURL, mirror, platform)
+	if !compatible {
+		return nil, fmt.Errorf("插件 %q 暂不支持当前平台 %s 或安装包元数据无效", targetID, platform)
+	}
+	ext := archiveExtFromURL(downloadURL)
+	if ext == "" {
+		return nil, fmt.Errorf("不支持的插件包格式: %s", downloadURL)
+	}
+
+	tmpPath, err := m.downloadAndVerifyAsset(ctx, guard, downloadURL, ext, asset.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	defer os.Remove(tmpPath)
+
+	existing, getErr := m.GetPlugin(ctx, targetID)
+	if getErr == nil && existing != nil && existing.Status != "uninstalled" {
+		if err := m.UpgradeFromArchive(ctx, targetID, tmpPath); err != nil {
+			return nil, err
+		}
+		return m.GetPlugin(ctx, targetID)
+	}
+	return m.installFromArchiveWithExpectedID(ctx, tmpPath, targetID)
+}
+
+func (m *Manager) findCachedPlugin(pluginID, regURL, mirror string) (RegistryPlugin, bool) {
+	m.marketMu.Lock()
+	defer m.marketMu.Unlock()
+	if m.marketCache == nil || m.marketCache.registryURL != regURL || m.marketCache.mirrorPrefix != mirror {
+		return RegistryPlugin{}, false
+	}
+	for _, p := range m.marketCache.registry.Plugins {
+		if p.ID == pluginID && strings.TrimSpace(p.ContractVersion) == pluginv2.ContractVersion {
+			return p, true
+		}
+	}
+	return RegistryPlugin{}, false
+}
+
+func (m *Manager) fetchRegistry(ctx context.Context, guard *delivery.Guard, regURL, mirrorPrefix string) (Registry, error) {
+	fetchURL := applyMirrorPrefix(regURL, mirrorPrefix)
+	if err := guard.ValidateHTTPURL(fetchURL); err != nil {
+		return Registry{}, fmt.Errorf("无效的市场索引地址: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
+	if err != nil {
+		return Registry{}, fmt.Errorf("构造市场索引请求失败: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("User-Agent", "YiJie/"+config.AppVersion)
+
+	client := m.marketplaceHTTPClient(guard, 30*time.Second)
+	resp, err := client.Do(req)
+	if err != nil {
+		return Registry{}, fmt.Errorf("拉取插件市场索引失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return Registry{}, fmt.Errorf("拉取插件市场索引失败（HTTP %d）", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMarketplaceIndexBytes+1))
+	if err != nil {
+		return Registry{}, fmt.Errorf("读取插件市场索引失败: %w", err)
+	}
+	if len(raw) > maxMarketplaceIndexBytes {
+		return Registry{}, errors.New("插件市场索引超过 4 MB 大小限制")
+	}
+
+	var reg Registry
+	if err := json.Unmarshal(raw, &reg); err != nil {
+		return Registry{}, fmt.Errorf("解析插件市场索引 JSON 失败: %w", err)
+	}
+	if reg.SchemaVersion != 1 {
+		return Registry{}, fmt.Errorf("不支持的市场索引 schema_version: %d", reg.SchemaVersion)
+	}
+	return reg, nil
+}
+
+func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Guard, downloadURL, ext, expectedSHA256 string) (string, error) {
+	if err := guard.ValidateHTTPURL(downloadURL); err != nil {
+		return "", fmt.Errorf("插件下载地址不安全: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("构造插件下载请求失败: %w", err)
+	}
+	req.Header.Set("User-Agent", "YiJie/"+config.AppVersion)
+
+	client := m.marketplaceHTTPClient(guard, 5*time.Minute)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("下载插件安装包失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("下载插件安装包失败（HTTP %d）", resp.StatusCode)
+	}
+
+	tmp, err := os.CreateTemp("", "yijie-market-*"+ext)
+	if err != nil {
+		return "", fmt.Errorf("创建临时下载文件失败: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpPath) }
+
+	h := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxMarketplaceArchiveBytes+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		cleanup()
+		return "", fmt.Errorf("保存插件安装包失败: %w", copyErr)
+	}
+	if closeErr != nil {
+		cleanup()
+		return "", fmt.Errorf("关闭临时文件失败: %w", closeErr)
+	}
+	if written == 0 {
+		cleanup()
+		return "", errors.New("下载的插件安装包为空")
+	}
+	if written > maxMarketplaceArchiveBytes {
+		cleanup()
+		return "", errors.New("下载的插件安装包超过 256 MB 大小限制")
+	}
+
+	actualSHA := hex.EncodeToString(h.Sum(nil))
+	wantSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
+	if actualSHA != wantSHA {
+		cleanup()
+		return "", fmt.Errorf("插件安装包 SHA256 校验失败（期望 %s，实际 %s）", wantSHA, actualSHA)
+	}
+	return tmpPath, nil
+}
+
+func resolveCompatibleAsset(guard *delivery.Guard, p RegistryPlugin, regURL, mirrorPrefix, platform string) (RegistryAsset, bool, string) {
+	if len(p.Assets) == 0 {
+		return RegistryAsset{}, false, ""
+	}
+	asset, ok := p.Assets[platform]
+	if !ok {
+		return RegistryAsset{}, false, ""
+	}
+	if !isValidSHA256Hex(asset.SHA256) {
+		return RegistryAsset{}, false, ""
+	}
+	absURL, err := resolveAssetURL(asset.URL, regURL, mirrorPrefix)
+	if err != nil {
+		return RegistryAsset{}, false, ""
+	}
+	if archiveExtFromURL(absURL) == "" {
+		return RegistryAsset{}, false, ""
+	}
+	if err := guard.ValidateHTTPURL(absURL); err != nil {
+		return RegistryAsset{}, false, ""
+	}
+	return asset, true, absURL
+}
+
+func resolveAssetURL(assetURL, regURL, mirrorPrefix string) (string, error) {
+	trimmed := strings.TrimSpace(assetURL)
+	if trimmed == "" {
+		return "", errors.New("empty asset url")
+	}
+	lower := strings.ToLower(trimmed)
+	var absURL string
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		absURL = trimmed
+	} else {
+		base, err := url.Parse(strings.TrimSpace(regURL))
+		if err != nil {
+			return "", err
+		}
+		rel, err := url.Parse(trimmed)
+		if err != nil {
+			return "", err
+		}
+		absURL = base.ResolveReference(rel).String()
+	}
+	return applyMirrorPrefix(absURL, mirrorPrefix), nil
+}
+
+func applyMirrorPrefix(rawURL, mirrorPrefix string) string {
+	trimmedURL := strings.TrimSpace(rawURL)
+	trimmedMirror := strings.TrimSpace(mirrorPrefix)
+	if trimmedURL == "" || trimmedMirror == "" {
+		return trimmedURL
+	}
+	normMirror := strings.TrimRight(trimmedMirror, "/") + "/"
+	if strings.HasPrefix(trimmedURL, normMirror) {
+		return trimmedURL
+	}
+	u, err := url.Parse(trimmedURL)
+	if err != nil {
+		return trimmedURL
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if !githubMirrorHosts[host] {
+		return trimmedURL
+	}
+	return normMirror + trimmedURL
+}
+
+func resolvePluginCategory(explicit string, capabilities []string) string {
+	if c := strings.ToLower(strings.TrimSpace(explicit)); c != "" {
+		return c
+	}
+	if pluginv2.HasCapability(capabilities, pluginv2.CapabilityStorage) ||
+		pluginv2.HasCapability(capabilities, pluginv2.CapabilityCatalog) ||
+		pluginv2.HasCapability(capabilities, pluginv2.CapabilityResolver) {
+		return "datasource"
+	}
+	if pluginv2.HasCapability(capabilities, pluginv2.CapabilityTransfer) {
+		return "downloader"
+	}
+	return ""
+}
+
+func archiveExtFromURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	lower := strings.ToLower(strings.TrimSpace(u.Path))
+	switch {
+	case strings.HasSuffix(lower, ".tar.gz"):
+		return ".tar.gz"
+	case strings.HasSuffix(lower, ".tgz"):
+		return ".tgz"
+	case strings.HasSuffix(lower, ".zip"):
+		return ".zip"
+	default:
+		return ""
+	}
+}
+
+func isValidSHA256Hex(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(trimmed)
+	return err == nil
+}
+
+func compareVersion(a, b string) int {
+	na := normalizeVersionToken(a)
+	nb := normalizeVersionToken(b)
+	if na == nb {
+		return 0
+	}
+	if na == "" || na == "dev" {
+		if nb == "" || nb == "dev" {
+			return 0
+		}
+		return -1
+	}
+	if nb == "" || nb == "dev" {
+		return 1
+	}
+
+	coreA, preA := splitVersionParts(na)
+	coreB, preB := splitVersionParts(nb)
+
+	maxLen := len(coreA)
+	if len(coreB) > maxLen {
+		maxLen = len(coreB)
+	}
+	for i := 0; i < maxLen; i++ {
+		ta := "0"
+		if i < len(coreA) {
+			ta = coreA[i]
+		}
+		tb := "0"
+		if i < len(coreB) {
+			tb = coreB[i]
+		}
+		if cmp := compareVersionSegment(ta, tb); cmp != 0 {
+			return cmp
+		}
+	}
+
+	if preA == "" && preB == "" {
+		return 0
+	}
+	if preA == "" {
+		return 1
+	}
+	if preB == "" {
+		return -1
+	}
+
+	partsA := strings.Split(preA, ".")
+	partsB := strings.Split(preB, ".")
+	minLen := len(partsA)
+	if len(partsB) < minLen {
+		minLen = len(partsB)
+	}
+	for i := 0; i < minLen; i++ {
+		if cmp := compareVersionSegment(partsA[i], partsB[i]); cmp != 0 {
+			return cmp
+		}
+	}
+	if len(partsA) < len(partsB) {
+		return -1
+	}
+	if len(partsA) > len(partsB) {
+		return 1
+	}
+	return 0
+}
+
+func normalizeVersionToken(raw string) string {
+	v := strings.TrimSpace(raw)
+	v = strings.TrimPrefix(v, "v")
+	v = strings.TrimPrefix(v, "V")
+	return strings.TrimSpace(v)
+}
+
+func splitVersionParts(v string) ([]string, string) {
+	if idx := strings.IndexByte(v, '+'); idx >= 0 {
+		v = v[:idx]
+	}
+	pre := ""
+	if idx := strings.IndexByte(v, '-'); idx >= 0 {
+		pre = v[idx+1:]
+		v = v[:idx]
+	}
+	parts := strings.Split(v, ".")
+	return parts, pre
+}
+
+func compareVersionSegment(a, b string) int {
+	na, errA := strconv.ParseInt(a, 10, 64)
+	nb, errB := strconv.ParseInt(b, 10, 64)
+	if errA == nil && errB == nil {
+		if na < nb {
+			return -1
+		}
+		if na > nb {
+			return 1
+		}
+		return 0
+	}
+	if errA == nil {
+		return -1
+	}
+	if errB == nil {
+		return 1
+	}
+	return strings.Compare(a, b)
+}

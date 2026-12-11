@@ -53,6 +53,8 @@ type ExportSettings struct {
 	WatchMinSizeMB          int64    `json:"watch_min_size_mb"`
 	DirectLinkMaxTTLSec     int      `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec        int      `json:"plugin_timeout_sec"`
+	PluginRegistryURL       string   `json:"plugin_registry_url,omitempty"`
+	PluginMirrorPrefix      string   `json:"plugin_mirror_prefix,omitempty"`
 	LoginMaxFailures        int      `json:"login_max_failures"`
 	LoginLockMinutes        int      `json:"login_lock_minutes"`
 	AdminSessionDays        int      `json:"admin_session_days"`
@@ -276,6 +278,8 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			WatchMinSizeMB:          c.WatchMinSizeMB,
 			DirectLinkMaxTTLSec:     c.DirectLinkMaxTTLSec,
 			PluginTimeoutSec:        c.PluginTimeoutSec,
+			PluginRegistryURL:       c.PluginRegistryURL,
+			PluginMirrorPrefix:      c.PluginMirrorPrefix,
 			LoginMaxFailures:        c.LoginMaxFailures,
 			LoginLockMinutes:        c.LoginLockMinutes,
 			AdminSessionDays:        c.AdminSessionDays,
@@ -931,6 +935,12 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		}
 		if es.PluginTimeoutSec > 0 {
 			c.PluginTimeoutSec = es.PluginTimeoutSec
+		}
+		if strings.TrimSpace(es.PluginRegistryURL) != "" {
+			c.PluginRegistryURL = strings.TrimSpace(es.PluginRegistryURL)
+		}
+		if strings.TrimSpace(es.PluginMirrorPrefix) != "" {
+			c.PluginMirrorPrefix = strings.TrimSpace(es.PluginMirrorPrefix)
 		}
 		if es.LoginMaxFailures > 0 {
 			c.LoginMaxFailures = es.LoginMaxFailures

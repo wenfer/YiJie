@@ -376,6 +376,8 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"watch_min_size_mb":        c.WatchMinSizeMB,
 		"direct_link_max_ttl_sec":  c.DirectLinkMaxTTLSec,
 		"plugin_timeout_sec":       c.PluginTimeoutSec,
+		"plugin_registry_url":      c.PluginRegistryURL,
+		"plugin_mirror_prefix":     c.PluginMirrorPrefix,
 		"login_max_failures":       c.LoginMaxFailures,
 		"login_lock_minutes":       c.LoginLockMinutes,
 		"admin_session_days":       c.AdminSessionDays,
@@ -438,6 +440,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		WatchMinSizeMB          *int64   `json:"watch_min_size_mb"`
 		DirectLinkMaxTTLSec     *int     `json:"direct_link_max_ttl_sec"`
 		PluginTimeoutSec        *int     `json:"plugin_timeout_sec"`
+		PluginRegistryURL       *string  `json:"plugin_registry_url"`
+		PluginMirrorPrefix      *string  `json:"plugin_mirror_prefix"`
 		LogLevel                *string  `json:"log_level"`
 		PlayedThresholdPct      *float64 `json:"played_threshold_pct"`
 		ResumeMinPct            *float64 `json:"resume_min_pct"`
@@ -550,6 +554,12 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if req.PluginTimeoutSec != nil && *req.PluginTimeoutSec > 0 {
 			c.PluginTimeoutSec = *req.PluginTimeoutSec
 		}
+		if req.PluginRegistryURL != nil {
+			c.PluginRegistryURL = strings.TrimSpace(*req.PluginRegistryURL)
+		}
+		if req.PluginMirrorPrefix != nil {
+			c.PluginMirrorPrefix = strings.TrimSpace(*req.PluginMirrorPrefix)
+		}
 		if req.LogLevel != nil {
 			c.LogLevel = *req.LogLevel
 			if s.logger != nil {
@@ -620,6 +630,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if (req.PluginRegistryURL != nil || req.PluginMirrorPrefix != nil) && s.plugins != nil {
+		s.plugins.InvalidateMarketplaceCache()
 	}
 	if s.discover != nil {
 		s.discover.ResetOnSettingsChanged()
@@ -798,6 +811,9 @@ func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if s.plugins != nil {
+		s.plugins.InvalidateMarketplaceCache()
+	}
 	writeJSON(w, http.StatusOK, rep)
 }
 
@@ -868,6 +884,9 @@ func (s *Server) handleImportConfigBundle(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if s.plugins != nil {
+		s.plugins.InvalidateMarketplaceCache()
 	}
 	writeJSON(w, http.StatusOK, rep)
 }

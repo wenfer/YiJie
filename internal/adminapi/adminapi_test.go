@@ -480,6 +480,32 @@ func TestUploadInstallAndUpgradePluginArchive(t *testing.T) {
 	if len(list) != 1 || list[0].ID != "upload-test" || list[0].Version != "0.2.0" {
 		t.Fatalf("expected upgraded plugin upload-test v0.2.0, got %+v", list)
 	}
+
+	// Marketplace source validation & update endpoint
+	badSrcReq := httptest.NewRequest(http.MethodPut, "/api/v1/plugins/marketplace/source", bytes.NewBufferString(`{"registry_url":"http://169.254.169.254/latest"}`))
+	badSrcReq.Header.Set("Content-Type", "application/json")
+	for _, c := range cookies {
+		badSrcReq.AddCookie(c)
+	}
+	badSrcRec := httptest.NewRecorder()
+	srv.ServeHTTP(badSrcRec, badSrcReq)
+	if badSrcRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for SSRF registry_url, got %d: %s", badSrcRec.Code, badSrcRec.Body.String())
+	}
+
+	goodSrcReq := httptest.NewRequest(http.MethodPut, "/api/v1/plugins/marketplace/source", bytes.NewBufferString(`{"registry_url":"","mirror_prefix":"https://gh-proxy.com/"}`))
+	goodSrcReq.Header.Set("Content-Type", "application/json")
+	for _, c := range cookies {
+		goodSrcReq.AddCookie(c)
+	}
+	goodSrcRec := httptest.NewRecorder()
+	srv.ServeHTTP(goodSrcRec, goodSrcReq)
+	if goodSrcRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid mirror_prefix, got %d: %s", goodSrcRec.Code, goodSrcRec.Body.String())
+	}
+	if !strings.Contains(goodSrcRec.Body.String(), `"mirror_prefix":"https://gh-proxy.com/"`) {
+		t.Fatalf("expected mirror_prefix in response, got %s", goodSrcRec.Body.String())
+	}
 }
 
 func TestAdminDeleteItemAndUserDeletePermission(t *testing.T) {

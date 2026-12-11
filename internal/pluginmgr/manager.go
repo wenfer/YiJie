@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -78,6 +79,11 @@ type Manager struct {
 	now              func() time.Time
 	sandboxHost      sandbox.HostReport
 	sandboxHelperBin string
+	marketMu         sync.Mutex
+	marketCache      *marketplaceCacheEntry
+	marketInstalling map[string]bool
+	marketHTTPClient *http.Client
+	marketPlatform   string
 }
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
@@ -88,6 +94,7 @@ func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, l
 		logger:           logger,
 		procs:            make(map[string]*runningProc),
 		degradedApproved: make(map[string]bool),
+		marketInstalling: make(map[string]bool),
 		now:              func() time.Time { return time.Now().UTC() },
 		sandboxHost:      sandbox.ProbeHost(),
 	}
@@ -141,6 +148,10 @@ func (m *Manager) InstallFromBinary(ctx context.Context, manifest pluginv2.Manif
 
 // InstallFromArchive extracts a .zip or .tar.gz plugin package safely (zip-slip & size limit, FR-34/D17).
 func (m *Manager) InstallFromArchive(ctx context.Context, archivePath string) (*PluginRecord, error) {
+	return m.installFromArchiveWithExpectedID(ctx, archivePath, "")
+}
+
+func (m *Manager) installFromArchiveWithExpectedID(ctx context.Context, archivePath, expectedID string) (*PluginRecord, error) {
 	stageDir, err := os.MkdirTemp(m.cfg.PluginsDir(), ".stage_*")
 	if err != nil {
 		return nil, err
@@ -161,6 +172,9 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath string) (*
 	}
 	if err := pluginv2.ValidateManifest(manifest); err != nil {
 		return nil, err
+	}
+	if expectedID != "" && manifest.ID != expectedID {
+		return nil, fmt.Errorf("安装包插件 ID %q 与市场目标 %q 不匹配", manifest.ID, expectedID)
 	}
 
 	entrySrc := filepath.Join(stageDir, manifest.Entrypoint)

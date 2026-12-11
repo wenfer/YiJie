@@ -265,6 +265,55 @@ func (s *Server) handlePluginSandbox(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, s.plugins.SandboxReport())
 }
 
+func (s *Server) handleListPluginMarketplace(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	q := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	refresh := q == "1" || strings.EqualFold(q, "true")
+	resp, err := s.plugins.ListMarketplace(r.Context(), refresh)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleUpdatePluginMarketplaceSource(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	var req struct {
+		RegistryURL  string `json:"registry_url"`
+		MirrorPrefix string `json:"mirror_prefix"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.plugins.UpdateMarketplaceSource(req.RegistryURL, req.MirrorPrefix); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.plugins.GetMarketplaceSource())
+}
+
+func (s *Server) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	id := r.PathValue("id")
+	rec, err := s.plugins.InstallFromMarketplace(r.Context(), id)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
 func (s *Server) handleEnablePlugin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RiskConfirmed     bool `json:"risk_confirmed"`

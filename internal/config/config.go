@@ -22,6 +22,8 @@ const (
 	LocalTransferIntakeReadonlyMount = "readonly_mount"
 	LocalTransferIntakeCopy          = "copy"
 	LocalTransferIntakeMove          = "move"
+
+	DefaultPluginRegistryURL = "https://github.com/wenfer/YiJie-plugins/releases/latest/download/registry.json"
 )
 
 // NormalizeLocalTransferIntakeMode normalizes and validates local downloader intake mode.
@@ -73,6 +75,8 @@ type Config struct {
 	WatchMinSizeMB               int64    `json:"watch_min_size_mb"`
 	DirectLinkMaxTTLSec          int      `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec             int      `json:"plugin_timeout_sec"`
+	PluginRegistryURL            string   `json:"plugin_registry_url,omitempty"`
+	PluginMirrorPrefix           string   `json:"plugin_mirror_prefix,omitempty"`
 	LoginMaxFailures             int      `json:"login_max_failures"`
 	LoginLockMinutes             int      `json:"login_lock_minutes"`
 	AdminSessionDays             int      `json:"admin_session_days"`

@@ -52,6 +52,17 @@ function renderCapabilityBadge(cap: string) {
   )
 }
 
+const MARKET_CATEGORY_LABELS: Record<string, string> = {
+  datasource: '数据源',
+  downloader: '下载器'
+}
+
+const MARKET_CATEGORY_ORDER = ['datasource', 'downloader']
+
+function marketCategoryLabel(cat: string): string {
+  return MARKET_CATEGORY_LABELS[cat] || cat
+}
+
 function readPathsOf(perms: any): string[] {
   if (!perms) return []
   if (Array.isArray(perms.read_paths) && perms.read_paths.length > 0) return perms.read_paths
@@ -69,6 +80,19 @@ function writePathsOf(perms: any): string[] {
 export default function PluginsPage() {
   const [plugins, setPlugins] = useState<any[]>([])
   const [sandboxInfo, setSandboxInfo] = useState<any>(null)
+  const [activeTab, setActiveTab] = useState<'installed' | 'market'>('installed')
+
+  const [market, setMarket] = useState<any>(null)
+  const [marketCategory, setMarketCategory] = useState<string>('all')
+  const [marketLoading, setMarketLoading] = useState(false)
+  const [marketErr, setMarketErr] = useState('')
+  const [installingMarketId, setInstallingMarketId] = useState('')
+
+  const [sourceOpen, setSourceOpen] = useState(false)
+  const [sourceRegistryUrl, setSourceRegistryUrl] = useState('')
+  const [sourceMirrorPrefix, setSourceMirrorPrefix] = useState('')
+  const [savingSource, setSavingSource] = useState(false)
+  const [sourceErr, setSourceErr] = useState('')
 
   const [installOpen, setInstallOpen] = useState(false)
   const [installMode, setInstallMode] = useState<'upload' | 'path'>('upload')
@@ -118,7 +142,135 @@ export default function PluginsPage() {
     } catch (e: any) { toast.err(e.message) }
   }
 
-  useEffect(() => { load() }, [])
+  const loadMarketplace = async (forceRefresh = false, silent = false) => {
+    setMarketLoading(true)
+    setMarketErr('')
+    try {
+      const res = await api(`/api/v1/plugins/marketplace${forceRefresh ? '?refresh=1' : ''}`, { timeoutMs: 30_000 })
+      setMarket(res)
+    } catch (e: any) {
+      const msg = e?.message || '加载插件市场失败'
+      setMarketErr(msg)
+      if (!silent) toast.err(msg)
+    } finally {
+      setMarketLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    load()
+    loadMarketplace(false, true)
+  }, [])
+
+  const marketItems: any[] = Array.isArray(market?.items) ? market.items : []
+  const marketCategoryCounts = new Map<string, number>()
+  for (const item of marketItems) {
+    const cat = String(item?.category || '').trim().toLowerCase()
+    if (!cat) continue
+    marketCategoryCounts.set(cat, (marketCategoryCounts.get(cat) || 0) + 1)
+  }
+  const marketCategories = Array.from(marketCategoryCounts.entries())
+    .sort(([a], [b]) => {
+      const ia = MARKET_CATEGORY_ORDER.indexOf(a)
+      const ib = MARKET_CATEGORY_ORDER.indexOf(b)
+      if (ia !== -1 || ib !== -1) {
+        if (ia === -1) return 1
+        if (ib === -1) return -1
+        return ia - ib
+      }
+      return a.localeCompare(b)
+    })
+    .map(([key, count]) => ({ key, count, label: marketCategoryLabel(key) }))
+
+  useEffect(() => {
+    if (marketCategory !== 'all' && !marketCategoryCounts.has(marketCategory)) {
+      setMarketCategory('all')
+    }
+  }, [market, marketCategory])
+
+  const filteredMarketItems =
+    marketCategory === 'all'
+      ? marketItems
+      : marketItems.filter((item) => String(item?.category || '').trim().toLowerCase() === marketCategory)
+
+  const openSourceModal = async () => {
+    setSourceErr('')
+    if (market?.source) {
+      setSourceRegistryUrl(market.source.custom_registry_url || '')
+      setSourceMirrorPrefix(market.source.mirror_prefix || '')
+      setSourceOpen(true)
+      return
+    }
+    try {
+      const sys = await api('/api/v1/system/settings')
+      setSourceRegistryUrl(sys?.plugin_registry_url || '')
+      setSourceMirrorPrefix(sys?.plugin_mirror_prefix || '')
+    } catch {
+      setSourceRegistryUrl('')
+      setSourceMirrorPrefix('')
+    }
+    setSourceOpen(true)
+  }
+
+  const saveMarketplaceSource = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setSourceErr('')
+    setSavingSource(true)
+    try {
+      await api('/api/v1/plugins/marketplace/source', {
+        method: 'PUT',
+        body: JSON.stringify({
+          registry_url: sourceRegistryUrl.trim(),
+          mirror_prefix: sourceMirrorPrefix.trim()
+        })
+      })
+      setSourceOpen(false)
+      toast.ok('市场源设置已保存')
+      setActiveTab('market')
+      loadMarketplace(true)
+    } catch (e: any) {
+      setSourceErr(e?.message || '保存市场源设置失败')
+    } finally {
+      setSavingSource(false)
+    }
+  }
+
+  const resetMarketplaceSource = async () => {
+    setSourceErr('')
+    setSavingSource(true)
+    try {
+      await api('/api/v1/plugins/marketplace/source', {
+        method: 'PUT',
+        body: JSON.stringify({ registry_url: '', mirror_prefix: '' })
+      })
+      setSourceRegistryUrl('')
+      setSourceMirrorPrefix('')
+      setSourceOpen(false)
+      toast.ok('已恢复官方默认源')
+      setActiveTab('market')
+      loadMarketplace(true)
+    } catch (e: any) {
+      setSourceErr(e?.message || '恢复默认源失败')
+    } finally {
+      setSavingSource(false)
+    }
+  }
+
+  const installMarketPlugin = async (item: any) => {
+    setInstallingMarketId(item.id)
+    try {
+      await api(`/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install`, {
+        method: 'POST',
+        timeoutMs: 180_000
+      })
+      toast.ok(item.state === 'update_available' ? `插件 ${item.name} 升级成功` : '安装成功，配置后即可启用')
+      await Promise.all([load(), loadMarketplace(false, true)])
+    } catch (e: any) {
+      toast.err(e?.message || '操作失败')
+    } finally {
+      setInstallingMarketId('')
+    }
+  }
 
   const startQRLogin = async (fieldKey: string, appOverride?: string) => {
     if (!selected) return
@@ -234,6 +386,7 @@ export default function PluginsPage() {
       setArchivePath('')
       toast.ok('安装成功，配置后即可启用')
       load()
+      loadMarketplace(false, true)
     } catch (e: any) {
       setInstallErr(e.message)
     } finally {
@@ -312,6 +465,7 @@ export default function PluginsPage() {
       setUpgradeArchivePath('')
       toast.ok(`插件 ${selected.name} 升级成功`)
       load()
+      loadMarketplace(false, true)
     } catch (e: any) {
       setDetailErr(e.message)
       load()
@@ -348,28 +502,43 @@ export default function PluginsPage() {
           <h1 style={{ margin: 0 }}>插件管理</h1>
         </div>
         <div className="row" style={{ flexShrink: 0, gap: 8 }}>
-          <button type="button" onClick={load}>刷新</button>
-          <button type="button" className="primary" onClick={openInstallModal}>+ 安装插件</button>
+          <button type="button" onClick={openSourceModal}>市场源</button>
+          <button type="button" onClick={() => (activeTab === 'market' ? loadMarketplace(true) : load())}>刷新</button>
+          <button type="button" className="primary" onClick={openInstallModal}>+ 本地安装</button>
         </div>
       </div>
 
-      {sandboxInfo && (
-        <div className="summary-strip" aria-label="插件运行环境">
-          <span className="summary-strip-item">
-            协议 <code>yijie.plugin.v2</code>
-          </span>
-          <span className="summary-strip-item">
-            安全隔离{' '}
-            <span className={`tag ${sandboxInfo.level === 'strict' ? 'ok' : 'warn'}`}>
-              {sandboxInfo.level === 'strict' ? '严格隔离' : sandboxInfo.level || '基础隔离'}
+      <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, marginBottom: 12 }}>
+        <SegmentedControl
+          options={[
+            { value: 'installed', label: `已安装 (${plugins.length})` },
+            { value: 'market', label: `插件市场${market ? ` (${market.items?.length ?? 0})` : ''}` }
+          ]}
+          value={activeTab}
+          onChange={(tab) => {
+            setActiveTab(tab)
+            if (tab === 'market' && !market && !marketLoading) {
+              loadMarketplace(false)
+            }
+          }}
+          ariaLabel="插件管理视图"
+        />
+        {sandboxInfo && (
+          <div className="summary-strip" aria-label="插件运行环境" style={{ marginBottom: 0 }}>
+            <span className="summary-strip-item">
+              协议 <code>yijie.plugin.v2</code>
             </span>
-          </span>
-          <span className="summary-strip-item">
-            已安装 <strong>{plugins.length}</strong>
-          </span>
-        </div>
-      )}
+            <span className="summary-strip-item">
+              安全隔离{' '}
+              <span className={`tag ${sandboxInfo.level === 'strict' ? 'ok' : 'warn'}`}>
+                {sandboxInfo.level === 'strict' ? '严格隔离' : sandboxInfo.level || '基础隔离'}
+              </span>
+            </span>
+          </div>
+        )}
+      </div>
 
+      {activeTab === 'installed' ? (
       <div className="card">
         <div className="card-header">
           <h2>已安装插件</h2>
@@ -459,6 +628,7 @@ export default function PluginsPage() {
                                 if (selected?.id === p.id) setSelected(null)
                                 toast.ok(`插件 ${p.name} 已卸载`)
                                 load()
+                                loadMarketplace(false, true)
                               } catch (e: any) { toast.err(e.message) }
                             }}
                           >
@@ -473,6 +643,144 @@ export default function PluginsPage() {
           </div>
         )}
       </div>
+      ) : (
+      <div className="card">
+        <div className="card-header">
+          <div className="row" style={{ gap: 12, flexWrap: 'wrap', alignItems: 'center' }}>
+            <h2>插件市场</h2>
+            {marketCategories.length > 0 && (
+              <SegmentedControl
+                options={[
+                  { value: 'all', label: `全部 (${marketItems.length})` },
+                  ...marketCategories.map((c) => ({ value: c.key, label: `${c.label} (${c.count})` }))
+                ]}
+                value={marketCategory}
+                onChange={setMarketCategory}
+                ariaLabel="插件分类"
+              />
+            )}
+          </div>
+          {market?.platform && (
+            <span className="muted" style={{ fontSize: 12 }}>
+              当前平台 <code>{market.platform}</code>
+            </span>
+          )}
+        </div>
+        {marketErr && (
+          <div className="alert err" style={{ marginBottom: 12 }}>{marketErr}</div>
+        )}
+        {marketLoading && !market ? (
+          <div className="empty-state">加载中…</div>
+        ) : filteredMarketItems.length === 0 ? (
+          <div className="empty-state">暂无可用插件</div>
+        ) : (
+          <div className="table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th className="col-title">插件</th>
+                  <th className="col-nowrap">版本</th>
+                  <th className="col-tags">能力</th>
+                  <th className="col-actions">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredMarketItems.map((item: any) => (
+                  <tr key={item.id}>
+                    <td data-label="插件" className="col-title">
+                      <div><strong>{item.name}</strong></div>
+                      {item.description && (
+                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>{item.description}</div>
+                      )}
+                    </td>
+                    <td data-label="版本" className="col-nowrap">
+                      <div>{item.version}</div>
+                      {item.state === 'update_available' && item.installed_version && (
+                        <div className="muted" style={{ fontSize: 12 }}>已装 {item.installed_version}</div>
+                      )}
+                    </td>
+                    <td data-label="能力" className="col-tags">
+                      <div className="tag-group">
+                        {getV2Capabilities(item.capabilities).map((c) => renderCapabilityBadge(c))}
+                      </div>
+                    </td>
+                    <td data-label="操作" className="col-actions">
+                      <div className="table-actions">
+                        {!item.compatible ? (
+                          <span className="muted">不支持当前平台</span>
+                        ) : item.state === 'installed' ? (
+                          <span className="tag ok">已是最新</span>
+                        ) : item.state === 'update_available' ? (
+                          <LoadingButton
+                            type="button"
+                            className="tinted"
+                            loading={installingMarketId === item.id}
+                            loadingText="升级中…"
+                            disabled={Boolean(installingMarketId && installingMarketId !== item.id)}
+                            onClick={() => installMarketPlugin(item)}
+                          >
+                            升级
+                          </LoadingButton>
+                        ) : (
+                          <LoadingButton
+                            type="button"
+                            className="primary"
+                            loading={installingMarketId === item.id}
+                            loadingText="安装中…"
+                            disabled={Boolean(installingMarketId && installingMarketId !== item.id)}
+                            onClick={() => installMarketPlugin(item)}
+                          >
+                            安装
+                          </LoadingButton>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+      )}
+
+      <Modal
+        open={sourceOpen}
+        title="市场源设置"
+        width="min(540px, 100%)"
+        onClose={() => !savingSource && setSourceOpen(false)}
+        footer={
+          <>
+            <button type="button" disabled={savingSource} onClick={resetMarketplaceSource}>恢复默认</button>
+            <button type="button" disabled={savingSource} onClick={() => setSourceOpen(false)}>取消</button>
+            <LoadingButton type="submit" form="plugins-source-form" className="primary" loading={savingSource} loadingText="保存中…">
+              保存
+            </LoadingButton>
+          </>
+        }
+      >
+        {sourceErr && <div className="alert err" style={{ marginBottom: 0 }}>{sourceErr}</div>}
+        <form id="plugins-source-form" onSubmit={saveMarketplaceSource} className="config-fields">
+          <label>
+            索引地址（留空使用官方源）
+            <input
+              type="url"
+              value={sourceRegistryUrl}
+              onChange={(e) => setSourceRegistryUrl(e.target.value)}
+              placeholder={market?.source?.default_registry_url || 'https://github.com/wenfer/YiJie-plugins/releases/latest/download/registry.json'}
+            />
+          </label>
+          <label>
+            下载加速前缀（可选）
+            <input
+              type="url"
+              value={sourceMirrorPrefix}
+              onChange={(e) => setSourceMirrorPrefix(e.target.value)}
+              placeholder="https://gh-proxy.com/"
+            />
+          </label>
+        </form>
+      </Modal>
 
       <Modal
         open={installOpen}

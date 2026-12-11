@@ -627,6 +627,7 @@ func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
 		{http.MethodPatch, "/api/v1/items/itm-a"},
 		{http.MethodDelete, "/api/v1/items/itm-a"},
 		{http.MethodGet, "/api/v1/plugins"},
+		{http.MethodGet, "/api/v1/plugins/marketplace"},
 		{http.MethodGet, "/api/v1/users"},
 		{http.MethodGet, "/api/v1/roles"},
 		{http.MethodGet, "/api/v1/system/settings"},
