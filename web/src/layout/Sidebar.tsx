@@ -10,11 +10,13 @@ import {
   type NavKey
 } from './nav'
 import { IconChevronLeft, IconGear, IconLogout, IconSidebarToggle } from '../components/icons'
+import { formatAppVersion } from '../lib/format'
 import { userRoleLabel } from '../lib/labels'
 
 interface SidebarProps {
   nav: NavKey
   currentUser: AdminUserInfo | null
+  appVersion?: string
   onNavigate: (key: NavKey) => void
   onLogout: () => void
 }
@@ -22,7 +24,7 @@ interface SidebarProps {
 const COLLAPSE_STORAGE_KEY = 'yijie_sidebar_collapsed'
 
 /** 桌面左侧边栏：严格隔离「前台观影」与「后台控制台」两种导航模式 */
-export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: SidebarProps) {
+export default function Sidebar({ nav, currentUser, appVersion, onNavigate, onLogout }: SidebarProps) {
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem(COLLAPSE_STORAGE_KEY) === '1'
@@ -45,6 +47,7 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
 
   const inCinema = isCinemaNav(nav)
   const isAdmin = canAccessConsole(currentUser)
+  const versionLabel = formatAppVersion(appVersion)
 
   const cinemaItems = CINEMA_ITEMS.filter((it) => hasUserPerm(currentUser, it.requiredPerm))
   const consoleItems = CONSOLE_ITEMS.filter((it) => hasUserPerm(currentUser, it.requiredPerm))
@@ -152,15 +155,22 @@ export default function Sidebar({ nav, currentUser, onNavigate, onLogout }: Side
       {( !inCinema || (inCinema && isAdmin) ) && (
         <div className="sidebar-footer">
           {!inCinema ? (
-            <button
-              type="button"
-              className="sidebar-mode-btn is-back"
-              title={collapsed ? '返回前台' : undefined}
-              onClick={() => onNavigate('libraries')}
-            >
-              <IconChevronLeft size={18} />
-              <span className="nav-item-label">返回前台</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="sidebar-mode-btn is-back"
+                title={collapsed ? (versionLabel ? `返回前台 · ${versionLabel}` : '返回前台') : undefined}
+                onClick={() => onNavigate('libraries')}
+              >
+                <IconChevronLeft size={18} />
+                <span className="nav-item-label">返回前台</span>
+              </button>
+              {versionLabel && (
+                <div className="sidebar-version" title={`当前版本 ${versionLabel}`}>
+                  {versionLabel}
+                </div>
+              )}
+            </>
           ) : (
             <button
               type="button"

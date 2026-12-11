@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -28,6 +29,7 @@ import (
 	"yijie/internal/strm"
 	"yijie/internal/tasks"
 	"yijie/internal/telemetry"
+	"yijie/internal/transcode"
 )
 
 func TestWizardCompletionLocksAdminCreateAndEnforcesRBAC(t *testing.T) {
@@ -758,5 +760,78 @@ func TestAdminCRUDPaginationPasswordAndSelfDeleteGuard(t *testing.T) {
 	}
 	if _, _, err := authSvc.Authenticate(ctx, "member_pw", "newpass99", "jellyfin", auth.ClientInfo{}); err != nil {
 		t.Fatalf("login with new password failed: %v", err)
+	}
+}
+
+func TestListTranscodeSessionsCappedAtFiveAndIncludesDiagnostics(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	orgSvc := organize.NewService(d.DB, cfg, libSvc, events)
+	scrSvc := scraper.NewService(d.DB, cfg, events, nil)
+	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
+	strmSvc := strm.NewService(d.DB, cfg, pm, libSvc, events)
+	tm := tasks.NewManager()
+
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Org: orgSvc, Scr: scrSvc,
+		Plugins: pm, Strm: strmSvc, Tasks: tm, Events: events, Contract: contract.NewRunner(),
+	})
+
+	adm, err := authSvc.CreateUser(ctx, "admin_tc", "pass1234", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := authSvc.Authenticate(ctx, adm.Username, "pass1234", "admin", auth.ClientInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for i := 0; i < 7; i++ {
+		_, err := d.Exec(`
+			INSERT INTO transcode_sessions(
+				id, play_session_id, user_id, item_id, format,
+				requested_backend, actual_backend, device_path,
+				source_video_codec, target_video_codec,
+				bitrate, video_bitrate, audio_bitrate, target_width, target_height,
+				ffmpeg_command, status, exit_code, stderr_tail, stage_history_json, started_at
+			) VALUES(?, ?, ?, ?, 'ts', 'rkmpp', 'failed', '/dev/mpp_service', 'hevc', 'h264', 4000000, 3400000, 128000, 1920, 1080,
+				'ffmpeg -y -hide_banner -loglevel warning -i /movie.mkv', 'failed', 2, 'rkmpp error output',
+				'[{"stage":"rkmpp_upload","status":"failed","duration_ms":120,"exit_code":2,"error":"rkmpp failed"}]', ?)
+		`, fmt.Sprintf("sess-%d", i), fmt.Sprintf("ps-%d", i), adm.ID, fmt.Sprintf("item-%d", i), fmt.Sprintf("2026-12-10T23:00:%02dZ", i))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	req := httptest.NewRequest("GET", "/api/v1/transcode/sessions", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/transcode/sessions failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var got []transcode.SessionInfo
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != transcode.MaxRetainedSessions {
+		t.Fatalf("expected %d transcode sessions, got %d", transcode.MaxRetainedSessions, len(got))
+	}
+	if got[0].ID != "sess-6" || got[0].FFmpegCommand == "" || got[0].ExitCode == nil || *got[0].ExitCode != 2 || len(got[0].StageHistory) != 1 || got[0].StderrTail != "rkmpp error output" {
+		t.Fatalf("unexpected diagnostic session payload: %+v", got[0])
 	}
 }

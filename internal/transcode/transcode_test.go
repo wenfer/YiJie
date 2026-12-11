@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -453,5 +455,135 @@ func TestBuildFFmpegArgsAudioStreamSelection(t *testing.T) {
 	joinedExplicit := strings.Join(argsExplicit, " ")
 	if !strings.Contains(joinedExplicit, "-map 0:v:0 -map 0:2?") {
 		t.Fatalf("expected explicit audio map 0:2?, got: %s", joinedExplicit)
+	}
+}
+
+func TestStartOrReuseCancelDoesNotFallbackOrPersistFailed(t *testing.T) {
+	tmp := t.TempDir()
+	fakeFF := filepath.Join(tmp, "ffmpeg-slow")
+	script := "#!/bin/sh\nsleep 5\n"
+	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
+		c.EnableExperimentalHWBackends = true
+		c.TranscodeBackend = "vaapi"
+		c.FFmpegPath = fakeFF
+		return nil
+	})
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	mgr := NewManager(d.DB, cfg, events, nil)
+	mgr.FirstSegmentTimeout = 3 * time.Second
+	mgr.LookPathFn = func(string) (string, error) { return fakeFF, nil }
+	defer mgr.ShutdownAll()
+
+	cctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+
+	_, startErr := mgr.StartOrReuse(cctx, SessionRequest{
+		PlaySessionID:    "ps-cancel",
+		ItemID:           "item-cancel",
+		InputPath:        "/tmp/demo.mkv",
+		Format:           "ts",
+		SourceVideoCodec: "hevc",
+	})
+	if !errors.Is(startErr, context.DeadlineExceeded) && !errors.Is(startErr, context.Canceled) {
+		t.Fatalf("expected context cancellation error, got %v", startErr)
+	}
+
+	var alertCnt, sessCnt int
+	_ = d.QueryRow(`SELECT COUNT(1) FROM system_alerts WHERE code = 'TRANSCODE_HW_FALLBACK'`).Scan(&alertCnt)
+	_ = d.QueryRow(`SELECT COUNT(1) FROM transcode_sessions`).Scan(&sessCnt)
+	if alertCnt != 0 || sessCnt != 0 {
+		t.Fatalf("canceled request must not record fallback alerts (%d) or failed sessions (%d)", alertCnt, sessCnt)
+	}
+}
+
+func TestTranscodeSessionRetentionCappedAtFiveAndDiagnosticsPersisted(t *testing.T) {
+	tmp := t.TempDir()
+	fakeFF := filepath.Join(tmp, "ffmpeg-fail")
+	script := "#!/bin/sh\necho 'mock rkmpp failure line' >&2\nexit 2\n"
+	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
+		c.TranscodeBackend = "software"
+		c.FFmpegPath = fakeFF
+		return nil
+	})
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	mgr := NewManager(d.DB, cfg, nil, nil)
+	mgr.LookPathFn = func(string) (string, error) { return fakeFF, nil }
+	defer mgr.ShutdownAll()
+
+	for i := 0; i < 7; i++ {
+		_, runErr := mgr.StartOrReuse(context.Background(), SessionRequest{
+			PlaySessionID:    fmt.Sprintf("ps-%d", i),
+			ItemID:           fmt.Sprintf("item-%d", i),
+			InputPath:        "https://example.com/media/movie.mkv?token=supersecret123&sig=abc",
+			Format:           "ts",
+			MaxBitrate:       4_000_000,
+			SourceVideoCodec: "hevc",
+		})
+		if runErr == nil {
+			t.Fatalf("expected failing stub ffmpeg on iteration %d", i)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	var count int
+	if err := d.QueryRow(`SELECT COUNT(1) FROM transcode_sessions`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != MaxRetainedSessions {
+		t.Fatalf("expected transcode_sessions capped at %d, got %d", MaxRetainedSessions, count)
+	}
+
+	var cmd, stderrTail, historyJSON string
+	var exitCode int
+	if err := d.QueryRow(`
+		SELECT ffmpeg_command, COALESCE(exit_code, -999), stderr_tail, stage_history_json
+		FROM transcode_sessions ORDER BY started_at DESC LIMIT 1
+	`).Scan(&cmd, &exitCode, &stderrTail, &historyJSON); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(cmd, "supersecret123") || strings.Contains(cmd, "sig=abc") {
+		t.Fatalf("expected sanitized ffmpeg_command without token/sig, got: %s", cmd)
+	}
+	if !strings.Contains(cmd, "-loglevel warning") {
+		t.Fatalf("expected -loglevel warning in ffmpeg_command, got: %s", cmd)
+	}
+	if exitCode != 2 {
+		t.Fatalf("expected exit_code=2, got %d", exitCode)
+	}
+	if !strings.Contains(stderrTail, "mock rkmpp failure line") {
+		t.Fatalf("expected stderr_tail recorded, got %q", stderrTail)
+	}
+	var stages []StageAttempt
+	if err := json.Unmarshal([]byte(historyJSON), &stages); err != nil || len(stages) != 1 || stages[0].Status != "failed" {
+		t.Fatalf("unexpected stage_history_json: %s (err=%v)", historyJSON, err)
 	}
 }

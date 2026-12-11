@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -246,24 +248,78 @@ func (s *Server) handleListTranscodeSessions(w http.ResponseWriter, r *http.Requ
 	if s.transcode != nil {
 		out = s.transcode.ListActive()
 	}
-	// Also append recent stopped/failed DB sessions not already in memory.
+	// Append recent stopped/failed DB sessions not already in memory, capped to 5 total.
 	seen := make(map[string]bool, len(out))
 	for _, x := range out {
 		seen[x.ID] = true
 	}
 	rows, err := s.db.QueryContext(r.Context(), `
-		SELECT id, play_session_id, user_id, item_id, media_source_id, format, requested_backend, actual_backend, fallback_reason, bitrate, start_ticks, subtitle_method, status, temp_dir, started_at
-		FROM transcode_sessions ORDER BY started_at DESC LIMIT 30
-	`)
+		SELECT
+			id, play_session_id, user_id, item_id, media_source_id, format,
+			requested_backend, actual_backend, device_path,
+			source_video_codec, target_video_codec, fallback_reason,
+			bitrate, video_bitrate, audio_bitrate, target_width, target_height,
+			start_ticks, subtitle_method, ffmpeg_command, status, exit_code, exit_error,
+			stderr_tail, stage_history_json, temp_dir, started_at, COALESCE(stopped_at, '')
+		FROM transcode_sessions
+		ORDER BY started_at DESC
+		LIMIT ?
+	`, transcode.MaxRetainedSessions)
 	if err == nil {
 		defer rows.Close()
 		for rows.Next() {
 			var x transcode.SessionInfo
-			if rows.Scan(&x.ID, &x.PlaySessionID, &x.UserID, &x.ItemID, &x.MediaSourceID, &x.Format, &x.RequestedBackend, &x.ActualBackend, &x.FallbackReason, &x.Bitrate, &x.StartTicks, &x.SubtitleMethod, &x.Status, &x.TempDir, &x.StartedAt) == nil {
+			var exitCode sql.NullInt64
+			var historyJSON string
+			if rows.Scan(
+				&x.ID, &x.PlaySessionID, &x.UserID, &x.ItemID, &x.MediaSourceID, &x.Format,
+				&x.RequestedBackend, &x.ActualBackend, &x.DevicePath,
+				&x.SourceVideoCodec, &x.TargetVideoCodec, &x.FallbackReason,
+				&x.Bitrate, &x.VideoBitrate, &x.AudioBitrate, &x.TargetWidth, &x.TargetHeight,
+				&x.StartTicks, &x.SubtitleMethod, &x.FFmpegCommand, &x.Status, &exitCode, &x.ExitError,
+				&x.StderrTail, &historyJSON, &x.TempDir, &x.StartedAt, &x.StoppedAt,
+			) == nil {
+				if exitCode.Valid {
+					c := int(exitCode.Int64)
+					x.ExitCode = &c
+				}
+				if strings.TrimSpace(historyJSON) != "" {
+					var stages []transcode.StageAttempt
+					if json.Unmarshal([]byte(historyJSON), &stages) == nil {
+						x.StageHistory = stages
+					}
+				}
 				if !seen[x.ID] {
 					out = append(out, x)
+					seen[x.ID] = true
 				}
 			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].StartedAt > out[j].StartedAt
+	})
+	if len(out) > transcode.MaxRetainedSessions {
+		running := make([]transcode.SessionInfo, 0, len(out))
+		rest := make([]transcode.SessionInfo, 0, len(out))
+		for _, item := range out {
+			if item.Status == "running" {
+				running = append(running, item)
+			} else {
+				rest = append(rest, item)
+			}
+		}
+		if len(running) >= transcode.MaxRetainedSessions {
+			out = running
+		} else {
+			need := transcode.MaxRetainedSessions - len(running)
+			if need > len(rest) {
+				need = len(rest)
+			}
+			out = append(running, rest[:need]...)
+			sort.Slice(out, func(i, j int) bool {
+				return out[i].StartedAt > out[j].StartedAt
+			})
 		}
 	}
 	writeJSON(w, http.StatusOK, out)

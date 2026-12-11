@@ -1227,6 +1227,9 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		DynamicRange:          dynRange,
 	})
 	if err != nil {
+		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
 		statusCode := http.StatusInternalServerError
 		switch {
 		case errors.Is(err, transcode.ErrConcurrencyLimit):
@@ -1241,7 +1244,8 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 			if dev == "" {
 				dev = strings.TrimSpace(c.TranscodeBackend)
 			}
-			s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
+			traceCtx, cancelTrace := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			s.delivery.RecordTrace(traceCtx, delivery.DeliveryTrace{
 				WorkID:         src.workID,
 				SourceID:       src.id,
 				ClientName:     "YiJie Web",
@@ -1252,6 +1256,7 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 				UpstreamStatus: statusCode,
 				LatencyMs:      time.Since(startAt).Milliseconds(),
 			})
+			cancelTrace()
 		}
 		switch {
 		case errors.Is(err, transcode.ErrConcurrencyLimit):

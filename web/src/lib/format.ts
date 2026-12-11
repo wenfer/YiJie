@@ -25,3 +25,10 @@ export function formatShortDateTime(raw?: string): string {
     hour12: false
   })
 }
+
+export function formatAppVersion(raw?: string): string {
+  const v = (raw || '').trim()
+  if (!v) return ''
+  if (v.startsWith('v') || v.toLowerCase() === 'dev') return v
+  return `v${v}`
+}

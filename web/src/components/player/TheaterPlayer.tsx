@@ -439,9 +439,14 @@ export default function TheaterPlayer({
       .then(({ default: Hls }) => {
         if (cancelled || !videoRef.current) return
         if (Hls.isSupported()) {
+          let networkRetries = 0
           const hls = new Hls({
             enableWorker: true,
             lowLatencyMode: false,
+            manifestLoadingTimeOut: 35000,
+            manifestLoadingMaxRetry: 2,
+            levelLoadingTimeOut: 35000,
+            fragLoadingTimeOut: 35000,
             xhrSetup: (xhr: XMLHttpRequest) => {
               xhr.withCredentials = true
             }
@@ -453,19 +458,28 @@ export default function TheaterPlayer({
           })
           hls.on(Hls.Events.MANIFEST_PARSED, () => {
             if (cancelled) return
+            networkRetries = 0
             video.volume = prefs.volume
             video.muted = prefs.muted
             video.playbackRate = prefs.playbackRate
             void video.play().catch(() => {})
           })
+          hls.on(Hls.Events.FRAG_LOADED, () => {
+            networkRetries = 0
+          })
           hls.on(Hls.Events.ERROR, (_evt: any, data: any) => {
             if (data?.fatal && !cancelled) {
-              if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 3) {
+                networkRetries += 1
                 hls.startLoad()
               } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
                 hls.recoverMediaError()
               } else {
-                setErrorMsg('转码播放失败，请切换画质重试')
+                setErrorMsg(
+                  data.type === Hls.ErrorTypes.NETWORK_ERROR
+                    ? '转码启动超时或网络中断，请重试'
+                    : '转码播放失败，请切换画质重试'
+                )
                 setBuffering(false)
               }
             }

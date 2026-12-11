@@ -28,7 +28,7 @@ import {
 import { type AdminUserInfo } from '../layout/nav'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
-import { formatShortDateTime } from '../lib/format'
+import { formatAppVersion, formatShortDateTime } from '../lib/format'
 import { taskStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
@@ -884,6 +884,18 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             </LoadingButton>
           </div>
         </form>
+        {(settings.app_version || settings.git_commit || settings.build_time) && (
+          <div
+            className="inset-panel row muted"
+            style={{ marginTop: 14, fontSize: 'var(--text-xs)', flexWrap: 'wrap', gap: '6px 16px' }}
+          >
+            <span>版本：<code>{formatAppVersion(settings.app_version) || 'dev'}</code></span>
+            {settings.git_commit && <span>提交：<code>{settings.git_commit}</code></span>}
+            {settings.build_time && settings.build_time !== 'unknown' && (
+              <span>构建时间：<code>{formatShortDateTime(settings.build_time)}</code></span>
+            )}
+          </div>
+        )}
         <DirPickerModal
           open={dirPickerOpen}
           initialPath={mediaDirsText.split('\n').map(d => d.trim()).filter(Boolean).slice(-1)[0] || ''}

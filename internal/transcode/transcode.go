@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,8 @@ import (
 	"yijie/internal/mediautil"
 	"yijie/internal/telemetry"
 )
+
+const MaxRetainedSessions = 5
 
 var (
 	ErrTranscodeDisabled = errors.New("转码功能已关闭")
@@ -66,36 +69,54 @@ type SessionRequest struct {
 	ForceBackend        string // optional explicit backend override
 }
 
+// StageAttempt records execution details of a single backend stage inside a transcode session.
+type StageAttempt struct {
+	Stage      string `json:"stage"`
+	DevicePath string `json:"device_path,omitempty"`
+	Status     string `json:"status"` // "running" | "succeeded" | "failed" | "timed_out" | "canceled"
+	DurationMs int64  `json:"duration_ms"`
+	ExitCode   *int   `json:"exit_code,omitempty"`
+	Command    string `json:"command,omitempty"`
+	Error      string `json:"error,omitempty"`
+	StderrTail string `json:"stderr_tail,omitempty"`
+}
+
 // SessionInfo describes an active or historical transcode session for runtime APIs & Admin UI.
 type SessionInfo struct {
-	ID               string `json:"id"`
-	PlaySessionID    string `json:"play_session_id"`
-	UserID           string `json:"user_id"`
-	DeviceID         string `json:"device_id,omitempty"`
-	ItemID           string `json:"item_id"`
-	MediaSourceID    string `json:"media_source_id"`
-	Format           string `json:"format"`
-	RequestedBackend string `json:"requested_backend"`
-	ActualBackend    string `json:"actual_backend"`
-	DevicePath       string `json:"device_path,omitempty"`
-	SourceVideoCodec string `json:"source_video_codec,omitempty"`
-	TargetVideoCodec string `json:"target_video_codec,omitempty"`
-	FallbackReason   string `json:"fallback_reason,omitempty"`
-	Bitrate          int64  `json:"bitrate"`
-	VideoBitrate     int64  `json:"video_bitrate,omitempty"`
-	AudioBitrate     int64  `json:"audio_bitrate,omitempty"`
-	TargetWidth      int    `json:"target_width,omitempty"`
-	TargetHeight     int    `json:"target_height,omitempty"`
-	StartTicks       int64  `json:"start_ticks"`
-	SubtitleMethod   string `json:"subtitle_method,omitempty"`
-	ThrottleSecs     int    `json:"throttle_secs"`
-	Throttled        bool   `json:"throttled"`
-	ThrottleCount    int    `json:"throttle_count"`
-	BufferedAheadSec int    `json:"buffered_ahead_sec"`
-	Status           string `json:"status"`
-	TempDir          string `json:"temp_dir"`
-	StartedAt        string `json:"started_at"`
-	LastAccessAt     string `json:"last_access_at"`
+	ID               string         `json:"id"`
+	PlaySessionID    string         `json:"play_session_id"`
+	UserID           string         `json:"user_id"`
+	DeviceID         string         `json:"device_id,omitempty"`
+	ItemID           string         `json:"item_id"`
+	MediaSourceID    string         `json:"media_source_id"`
+	Format           string         `json:"format"`
+	RequestedBackend string         `json:"requested_backend"`
+	ActualBackend    string         `json:"actual_backend"`
+	DevicePath       string         `json:"device_path,omitempty"`
+	SourceVideoCodec string         `json:"source_video_codec,omitempty"`
+	TargetVideoCodec string         `json:"target_video_codec,omitempty"`
+	FallbackReason   string         `json:"fallback_reason,omitempty"`
+	FFmpegCommand    string         `json:"ffmpeg_command,omitempty"`
+	ExitError        string         `json:"exit_error,omitempty"`
+	ExitCode         *int           `json:"exit_code,omitempty"`
+	StderrTail       string         `json:"stderr_tail,omitempty"`
+	StageHistory     []StageAttempt `json:"stage_history,omitempty"`
+	Bitrate          int64          `json:"bitrate"`
+	VideoBitrate     int64          `json:"video_bitrate,omitempty"`
+	AudioBitrate     int64          `json:"audio_bitrate,omitempty"`
+	TargetWidth      int            `json:"target_width,omitempty"`
+	TargetHeight     int            `json:"target_height,omitempty"`
+	StartTicks       int64          `json:"start_ticks"`
+	SubtitleMethod   string         `json:"subtitle_method,omitempty"`
+	ThrottleSecs     int            `json:"throttle_secs"`
+	Throttled        bool           `json:"throttled"`
+	ThrottleCount    int            `json:"throttle_count"`
+	BufferedAheadSec int            `json:"buffered_ahead_sec"`
+	Status           string         `json:"status"`
+	TempDir          string         `json:"temp_dir"`
+	StartedAt        string         `json:"started_at"`
+	LastAccessAt     string         `json:"last_access_at"`
+	StoppedAt        string         `json:"stopped_at,omitempty"`
 }
 
 type activeSession struct {
@@ -107,9 +128,11 @@ type activeSession struct {
 	mu                  sync.Mutex
 	cmd                 *exec.Cmd
 	pid                 int
+	stderrBuf           *tailBuffer
 	doneCh              chan struct{}
 	stopMonCh           chan struct{}
 	waitErr             error
+	accepted            bool
 	stopped             bool
 	throttled           bool
 	throttleSecs        int
@@ -134,10 +157,20 @@ type Manager struct {
 	mu       sync.Mutex
 	sessions map[string]*activeSession // id -> session
 
+	// Optional wait timeout before treating first HLS segment creation as stalled (defaults to 30s).
+	FirstSegmentTimeout time.Duration
+
 	// Hooks for deterministic unit testing of low-disk and backend failure injection.
 	DiskFreeFn   func(string) (uint64, error)
 	LookPathFn   func(string) (string, error)
 	InjectFailHW bool
+}
+
+func (m *Manager) firstSegmentTimeout() time.Duration {
+	if m != nil && m.FirstSegmentTimeout > 0 {
+		return m.FirstSegmentTimeout
+	}
+	return 30 * time.Second
 }
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
@@ -165,20 +198,38 @@ func (m *Manager) ActiveCount() int {
 	return n
 }
 
-// ListActive returns all active and recently stopped in-memory sessions sorted newest first.
+// ListActive returns active and recent in-memory sessions sorted newest first.
 func (m *Manager) ListActive() []SessionInfo {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	out := make([]SessionInfo, 0, len(m.sessions))
+	sessions := make([]*activeSession, 0, len(m.sessions))
 	for _, s := range m.sessions {
-		s.mu.Lock()
-		cp := s.info
-		cp.LastAccessAt = s.lastAcc.UTC().Format(time.RFC3339)
-		s.mu.Unlock()
-		out = append(out, cp)
+		sessions = append(sessions, s)
+	}
+	m.mu.Unlock()
+
+	out := make([]SessionInfo, 0, len(sessions))
+	for _, s := range sessions {
+		out = append(out, snapshotSession(s))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].StartedAt > out[j].StartedAt })
 	return out
+}
+
+func snapshotSession(s *activeSession) SessionInfo {
+	s.mu.Lock()
+	cp := s.info
+	cp.LastAccessAt = s.lastAcc.UTC().Format(time.RFC3339)
+	if len(s.info.StageHistory) > 0 {
+		cp.StageHistory = append([]StageAttempt(nil), s.info.StageHistory...)
+	}
+	buf := s.stderrBuf
+	s.mu.Unlock()
+	if buf != nil {
+		if tail := clipTail(telemetry.RedactURLsInText(buf.String()), 4096); tail != "" {
+			cp.StderrTail = tail
+		}
+	}
+	return cp
 }
 
 // ActiveFFmpegPIDs returns PIDs of currently running FFmpeg transcode processes.
@@ -354,10 +405,21 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 	sessID := crypto.RandomGUID()
 	sessDir := filepath.Join(tempRoot, sessID)
 	var fallbackReasons []string
+	var stageHistory []StageAttempt
 	var running *activeSession
 	var finalErr error
+	var canceledErr error
+	var lastSanitizedCmd string
+	var lastStderrTail string
+	var lastExitCode *int
+	var lastStage string
+	var lastDevicePath string
 
 	for idx, stage := range stages {
+		if err := ctx.Err(); err != nil {
+			canceledErr = err
+			break
+		}
 		_ = os.RemoveAll(sessDir)
 		if err := os.MkdirAll(sessDir, 0o750); err != nil {
 			finalErr = err
@@ -367,13 +429,43 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		if m.InjectFailHW && stage != "software" {
 			reason := fmt.Sprintf("stage %s failed (injected hardware error)", stage)
 			fallbackReasons = append(fallbackReasons, reason)
+			dev := resolveEffectiveStageDevice(c, stage)
+			cmdStr := formatSanitizedCommand(BuildFFmpegArgs(ffPath, sessDir, req, c, stage))
+			stageHistory = append(stageHistory, StageAttempt{
+				Stage:      stage,
+				DevicePath: dev,
+				Status:     "failed",
+				Command:    cmdStr,
+				Error:      reason,
+			})
+			lastStage = stage
+			lastDevicePath = dev
+			lastSanitizedCmd = cmdStr
 			m.recordHWFallback(ctx, req, stage, reason, idx+1 < len(stages))
 			continue
 		}
 
-		s, startErr := m.spawnAndWaitFirstSegment(ctx, ffPath, sessID, sessDir, req, c, requested, stage, strings.Join(fallbackReasons, "; "))
+		s, attempt, startErr := m.spawnAndWaitFirstSegment(ctx, ffPath, sessID, sessDir, req, c, requested, stage, strings.Join(fallbackReasons, "; "), stageHistory)
+		stageHistory = append(stageHistory, attempt)
+		lastStage = stage
+		lastDevicePath = attempt.DevicePath
+		if attempt.Command != "" {
+			lastSanitizedCmd = attempt.Command
+		}
+		if attempt.StderrTail != "" {
+			lastStderrTail = attempt.StderrTail
+		}
+		lastExitCode = attempt.ExitCode
 		if startErr == nil {
 			running = s
+			break
+		}
+		if ctx.Err() != nil || errors.Is(startErr, context.Canceled) {
+			if ctx.Err() != nil {
+				canceledErr = ctx.Err()
+			} else {
+				canceledErr = startErr
+			}
 			break
 		}
 		reason := fmt.Sprintf("%s: %s", stage, startErr.Error())
@@ -384,9 +476,17 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		}
 	}
 
+	if canceledErr != nil {
+		_ = os.RemoveAll(sessDir)
+		return SessionInfo{}, canceledErr
+	}
+
 	if running == nil {
 		_ = os.RemoveAll(sessDir)
-		m.persistSessionRow(SessionInfo{
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		targetCodec := resolveTargetVideoCodec(req, c, lastStage)
+		exitErrMsg := telemetry.RedactURLsInText(fmt.Sprintf("%v", finalErr))
+		failedInfo := SessionInfo{
 			ID:               sessID,
 			PlaySessionID:    req.PlaySessionID,
 			UserID:           req.UserID,
@@ -396,49 +496,95 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 			Format:           req.Format,
 			RequestedBackend: requested,
 			ActualBackend:    "failed",
+			DevicePath:       lastDevicePath,
+			SourceVideoCodec: req.SourceVideoCodec,
+			TargetVideoCodec: targetCodec,
 			FallbackReason:   strings.Join(fallbackReasons, "; "),
+			FFmpegCommand:    lastSanitizedCmd,
+			ExitError:        clipMsg(exitErrMsg),
+			ExitCode:         lastExitCode,
+			StderrTail:       lastStderrTail,
+			StageHistory:     stageHistory,
 			Bitrate:          req.MaxBitrate,
+			VideoBitrate:     req.VideoBitrate,
+			AudioBitrate:     req.AudioBitrate,
+			TargetWidth:      req.TargetWidth,
+			TargetHeight:     req.TargetHeight,
 			StartTicks:       req.StartTicks,
 			SubtitleMethod:   req.SubtitleMethod,
+			ThrottleSecs:     c.TranscodeThrottleSecs,
 			Status:           "failed",
 			TempDir:          sessDir,
-			StartedAt:        time.Now().UTC().Format(time.RFC3339Nano),
-		}, req.SubtitleStreamIndex, fmt.Sprintf("%v", finalErr))
+			StartedAt:        now,
+			StoppedAt:        now,
+		}
+		m.persistSessionRow(failedInfo, req.SubtitleStreamIndex, exitErrMsg)
 		return SessionInfo{}, fmt.Errorf("transcode failed: %w", finalErr)
+	}
+
+	running.mu.Lock()
+	running.accepted = true
+	if len(stageHistory) > 0 {
+		running.info.StageHistory = append([]StageAttempt(nil), stageHistory...)
+	}
+	cp := running.info
+	subIdx := running.subtitleStreamIndex
+	running.mu.Unlock()
+	if tail := clipTail(telemetry.RedactURLsInText(running.stderrBuf.String()), 4096); tail != "" {
+		cp.StderrTail = tail
 	}
 
 	m.mu.Lock()
 	m.sessions[sessID] = running
+	m.pruneInMemorySessionsLocked()
 	m.mu.Unlock()
-	m.persistSessionRow(running.info, req.SubtitleStreamIndex, "")
-	return running.info, nil
+	m.persistSessionRow(cp, subIdx, cp.ExitError)
+	return cp, nil
 }
 
 func (m *Manager) recordHWFallback(ctx context.Context, req SessionRequest, failedStage, reason string, willRetrySW bool) {
+	cleanReason := clipMsg(telemetry.RedactURLsInText(reason))
 	if m.logger != nil {
-		m.logger.Warn("hardware transcode stage failed; falling back", "item_id", req.ItemID, "stage", failedStage, "will_retry", willRetrySW, "reason", reason)
+		m.logger.Warn("hardware transcode stage failed; falling back", "item_id", req.ItemID, "stage", failedStage, "will_retry", willRetrySW, "reason", cleanReason)
 	}
 	if m.events != nil {
-		m.events.RecordAlert(ctx, "warning", "transcode", "TRANSCODE_HW_FALLBACK",
-			fmt.Sprintf("硬件转码阶段 %s 失败（%s），已自动降级回退继续播放", failedStage, clipMsg(reason)))
-		m.events.RecordEvent(ctx, "transcode_fallback", map[string]any{
+		dbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		m.events.RecordAlert(dbCtx, "warning", "transcode", "TRANSCODE_HW_FALLBACK",
+			fmt.Sprintf("硬件转码阶段 %s 失败（%s），已自动降级回退继续播放", failedStage, cleanReason))
+		m.events.RecordEvent(dbCtx, "transcode_fallback", map[string]any{
 			"item_id":      req.ItemID,
 			"failed_stage": failedStage,
-			"reason":       clipMsg(reason),
+			"reason":       cleanReason,
 		})
 	}
 }
 
-func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, sessDir string, req SessionRequest, c config.Config, requested, stage, fallbackReason string) (*activeSession, error) {
+func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, sessDir string, req SessionRequest, c config.Config, requested, stage, fallbackReason string, priorStages []StageAttempt) (*activeSession, StageAttempt, error) {
+	stageStart := time.Now()
 	args := BuildFFmpegArgs(ffPath, sessDir, req, c, stage)
+	sanitizedCmd := formatSanitizedCommand(args)
+	targetCodec := resolveTargetVideoCodec(req, c, stage)
+	devicePath := resolveEffectiveStageDevice(c, stage)
+
+	attempt := StageAttempt{
+		Stage:      stage,
+		DevicePath: devicePath,
+		Status:     "running",
+		Command:    sanitizedCmd,
+	}
+
 	cmd := exec.Command(ffPath, args[1:]...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &limitedWriter{buf: &stderrBuf, maxBytes: 16 * 1024}
+	stderrBuf := &tailBuffer{maxBytes: 16 * 1024}
+	cmd.Stderr = stderrBuf
 	cmd.Stdout = nil
 
 	if err := cmd.Start(); err != nil {
-		return nil, err
+		attempt.Status = "failed"
+		attempt.DurationMs = time.Since(stageStart).Milliseconds()
+		attempt.Error = clipMsg(telemetry.RedactURLsInText(err.Error()))
+		return nil, attempt, err
 	}
 
 	audioIdx := -1
@@ -446,14 +592,16 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		audioIdx = *req.AudioStreamIndex
 	}
 
-	targetCodec := resolveTargetVideoCodec(req, c, stage)
-	devicePath := resolveEffectiveStageDevice(c, stage)
+	initialHistory := make([]StageAttempt, 0, len(priorStages)+1)
+	initialHistory = append(initialHistory, priorStages...)
+	initialHistory = append(initialHistory, attempt)
 
 	as := &activeSession{
 		audioStreamIndex:    audioIdx,
 		subtitleFile:        req.SubtitleFile,
 		subtitleStreamIndex: req.SubtitleStreamIndex,
 		subtitleCodec:       req.SubtitleCodec,
+		stderrBuf:           stderrBuf,
 		info: SessionInfo{
 			ID:               sessID,
 			PlaySessionID:    req.PlaySessionID,
@@ -468,6 +616,8 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 			SourceVideoCodec: req.SourceVideoCodec,
 			TargetVideoCodec: targetCodec,
 			FallbackReason:   fallbackReason,
+			FFmpegCommand:    sanitizedCmd,
+			StageHistory:     initialHistory,
 			Bitrate:          req.MaxBitrate,
 			VideoBitrate:     req.VideoBitrate,
 			AudioBitrate:     req.AudioBitrate,
@@ -491,16 +641,59 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 
 	go func() {
 		as.waitErr = cmd.Wait()
+		code := extractExitCode(as.waitErr)
+		tail := clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
+		nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+
 		as.mu.Lock()
+		as.info.ExitCode = code
+		if tail != "" {
+			as.info.StderrTail = tail
+		}
+		var shouldPersist bool
+		var cp SessionInfo
+		var subIdx int
 		if !as.stopped && as.info.Status == "running" {
 			if as.waitErr != nil {
 				as.info.Status = "failed"
+				msg := tail
+				if msg == "" {
+					msg = telemetry.RedactURLsInText(as.waitErr.Error())
+				}
+				as.info.ExitError = clipMsg(msg)
 			} else {
 				as.info.Status = "completed"
+			}
+			as.info.StoppedAt = nowStr
+			if n := len(as.info.StageHistory); n > 0 {
+				last := &as.info.StageHistory[n-1]
+				if last.Stage == stage {
+					if as.waitErr != nil {
+						last.Status = "failed"
+						last.Error = as.info.ExitError
+					} else {
+						last.Status = "succeeded"
+					}
+					last.ExitCode = code
+					if tail != "" {
+						last.StderrTail = tail
+					}
+				}
+			}
+			if as.accepted {
+				shouldPersist = true
+				cp = as.info
+				if len(as.info.StageHistory) > 0 {
+					cp.StageHistory = append([]StageAttempt(nil), as.info.StageHistory...)
+				}
+				subIdx = as.subtitleStreamIndex
 			}
 		}
 		as.mu.Unlock()
 		close(as.doneCh)
+		if shouldPersist {
+			m.persistSessionRow(cp, subIdx, cp.ExitError)
+		}
 	}()
 
 	// Wait until playlist + first media segment appear (or ffmpeg fails early / context cancels).
@@ -510,39 +703,69 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		firstSeg = filepath.Join(sessDir, "seg_00000.m4s")
 	}
 
-	deadline := time.NewTimer(15 * time.Second)
+	deadline := time.NewTimer(m.firstSegmentTimeout())
 	defer deadline.Stop()
 	ticker := time.NewTicker(40 * time.Millisecond)
 	defer ticker.Stop()
 
 	for {
 		if playlistReady(playlistPath, firstSeg, req.Format == "fmp4", sessDir) {
+			attempt.Status = "succeeded"
+			attempt.DurationMs = time.Since(stageStart).Milliseconds()
 			if as.throttleSecs > 0 {
 				go m.runThrottleLoop(as)
 			}
-			return as, nil
+			return as, attempt, nil
 		}
 		select {
 		case <-ctx.Done():
-			m.terminateSession(as)
-			return nil, ctx.Err()
+			m.abortStageProcess(as)
+			attempt.Status = "canceled"
+			attempt.DurationMs = time.Since(stageStart).Milliseconds()
+			attempt.Error = ctx.Err().Error()
+			attempt.StderrTail = clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
+			as.mu.Lock()
+			attempt.ExitCode = as.info.ExitCode
+			as.mu.Unlock()
+			return nil, attempt, ctx.Err()
 		case <-as.doneCh:
 			// Short inputs might finish transcoding completely before 40ms poll ticks; double check if output IS ready!
 			if playlistReady(playlistPath, firstSeg, req.Format == "fmp4", sessDir) && as.waitErr == nil {
-				return as, nil
+				zero := 0
+				attempt.Status = "succeeded"
+				attempt.DurationMs = time.Since(stageStart).Milliseconds()
+				attempt.ExitCode = &zero
+				attempt.StderrTail = clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
+				return as, attempt, nil
 			}
-			msg := strings.TrimSpace(stderrBuf.String())
+			tail := clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
+			msg := tail
 			if msg == "" && as.waitErr != nil {
-				msg = as.waitErr.Error()
+				msg = telemetry.RedactURLsInText(as.waitErr.Error())
 			}
-			return nil, errors.New(clipMsg(msg))
+			attempt.Status = "failed"
+			attempt.DurationMs = time.Since(stageStart).Milliseconds()
+			attempt.StderrTail = tail
+			attempt.Error = clipMsg(msg)
+			as.mu.Lock()
+			attempt.ExitCode = as.info.ExitCode
+			as.mu.Unlock()
+			return nil, attempt, errors.New(clipMsg(msg))
 		case <-deadline.C:
-			m.terminateSession(as)
-			msg := strings.TrimSpace(stderrBuf.String())
+			m.abortStageProcess(as)
+			tail := clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
+			msg := tail
 			if msg == "" {
 				msg = "ffmpeg first HLS segment timed out"
 			}
-			return nil, errors.New(clipMsg(msg))
+			attempt.Status = "timed_out"
+			attempt.DurationMs = time.Since(stageStart).Milliseconds()
+			attempt.StderrTail = tail
+			attempt.Error = clipMsg(msg)
+			as.mu.Lock()
+			attempt.ExitCode = as.info.ExitCode
+			as.mu.Unlock()
+			return nil, attempt, errors.New(clipMsg(msg))
 		case <-ticker.C:
 		}
 	}
@@ -820,6 +1043,39 @@ func (m *Manager) PruneIdle(maxIdle time.Duration) int {
 	return len(expired)
 }
 
+func (m *Manager) abortStageProcess(s *activeSession) {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.stopped = true
+	wasThrottled := s.throttled
+	s.throttled = false
+	pid := s.pid
+	stopMonCh := s.stopMonCh
+	s.mu.Unlock()
+
+	if stopMonCh != nil {
+		close(stopMonCh)
+	}
+	if pid > 0 {
+		if wasThrottled {
+			_ = syscall.Kill(-pid, syscall.SIGCONT)
+		}
+		_ = syscall.Kill(-pid, syscall.SIGTERM)
+		select {
+		case <-s.doneCh:
+		case <-time.After(1500 * time.Millisecond):
+			_ = syscall.Kill(-pid, syscall.SIGKILL)
+			select {
+			case <-s.doneCh:
+			case <-time.After(1500 * time.Millisecond):
+			}
+		}
+	}
+}
+
 func (m *Manager) terminateSession(s *activeSession) {
 	s.mu.Lock()
 	if s.stopped {
@@ -834,6 +1090,7 @@ func (m *Manager) terminateSession(s *activeSession) {
 	pid := s.pid
 	tempDir := s.info.TempDir
 	stopMonCh := s.stopMonCh
+	accepted := s.accepted
 	s.mu.Unlock()
 
 	if stopMonCh != nil {
@@ -858,10 +1115,37 @@ func (m *Manager) terminateSession(s *activeSession) {
 		_ = os.RemoveAll(tempDir)
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if m.db != nil {
-		_, _ = m.db.Exec(`UPDATE transcode_sessions SET status = 'stopped', stopped_at = ? WHERE id = ?`, now, s.info.ID)
+	var tail string
+	var exitCode *int
+	var historyJSON string
+	s.mu.Lock()
+	s.info.StoppedAt = now
+	if s.stderrBuf != nil {
+		tail = clipTail(telemetry.RedactURLsInText(s.stderrBuf.String()), 4096)
+		if tail != "" {
+			s.info.StderrTail = tail
+		}
 	}
-	if m.events != nil {
+	exitCode = s.info.ExitCode
+	if b, err := json.Marshal(s.info.StageHistory); err == nil {
+		historyJSON = string(b)
+	} else {
+		historyJSON = "[]"
+	}
+	s.mu.Unlock()
+
+	if m.db != nil && accepted {
+		var codeVal any
+		if exitCode != nil {
+			codeVal = *exitCode
+		}
+		_, _ = m.db.Exec(
+			`UPDATE transcode_sessions SET status = 'stopped', exit_code = ?, stderr_tail = ?, stage_history_json = ?, stopped_at = ? WHERE id = ?`,
+			codeVal, tail, historyJSON, now, s.info.ID,
+		)
+		m.pruneDBSessions()
+	}
+	if m.events != nil && accepted {
 		m.events.RecordEvent(context.Background(), "transcode_session_closed", map[string]any{
 			"session_id":      s.info.ID,
 			"item_id":         s.info.ItemID,
@@ -871,19 +1155,90 @@ func (m *Manager) terminateSession(s *activeSession) {
 	}
 }
 
-func (m *Manager) persistSessionRow(info SessionInfo, subIdx int, exitErr string) {
+func (m *Manager) pruneInMemorySessionsLocked() {
+	var nonRunning []*activeSession
+	for _, s := range m.sessions {
+		if s.getStatus() != "running" {
+			nonRunning = append(nonRunning, s)
+		}
+	}
+	if len(nonRunning) <= MaxRetainedSessions {
+		return
+	}
+	sort.Slice(nonRunning, func(i, j int) bool {
+		return nonRunning[i].info.StartedAt > nonRunning[j].info.StartedAt
+	})
+	for _, s := range nonRunning[MaxRetainedSessions:] {
+		delete(m.sessions, s.info.ID)
+	}
+}
+
+func (m *Manager) pruneDBSessions() {
 	if m.db == nil {
 		return
 	}
 	_, _ = m.db.Exec(`
-		INSERT INTO transcode_sessions(id, play_session_id, user_id, item_id, media_source_id, format, requested_backend, actual_backend, fallback_reason, bitrate, start_ticks, subtitle_index, subtitle_method, status, exit_error, temp_dir, started_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		DELETE FROM transcode_sessions
+		WHERE status != 'running'
+		  AND id NOT IN (SELECT id FROM transcode_sessions ORDER BY started_at DESC LIMIT ?)
+	`, MaxRetainedSessions)
+}
+
+func (m *Manager) persistSessionRow(info SessionInfo, subIdx int, exitErr string) {
+	if m.db == nil {
+		return
+	}
+	dbStatus := info.Status
+	if dbStatus == "completed" {
+		dbStatus = "stopped"
+	}
+	historyJSON := "[]"
+	if len(info.StageHistory) > 0 {
+		if b, err := json.Marshal(info.StageHistory); err == nil {
+			historyJSON = string(b)
+		}
+	}
+	var codeVal any
+	if info.ExitCode != nil {
+		codeVal = *info.ExitCode
+	}
+	var stoppedVal any
+	if info.StoppedAt != "" {
+		stoppedVal = info.StoppedAt
+	}
+	_, _ = m.db.Exec(`
+		INSERT INTO transcode_sessions(
+			id, play_session_id, user_id, item_id, media_source_id, format,
+			requested_backend, actual_backend, device_path,
+			source_video_codec, target_video_codec, fallback_reason,
+			bitrate, video_bitrate, audio_bitrate, target_width, target_height,
+			start_ticks, subtitle_index, subtitle_method,
+			ffmpeg_command, status, exit_code, exit_error, stderr_tail, stage_history_json,
+			temp_dir, started_at, stopped_at
+		)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			actual_backend = excluded.actual_backend,
+			device_path = excluded.device_path,
+			target_video_codec = excluded.target_video_codec,
 			fallback_reason = excluded.fallback_reason,
+			ffmpeg_command = excluded.ffmpeg_command,
 			status = excluded.status,
-			exit_error = excluded.exit_error
-	`, info.ID, info.PlaySessionID, info.UserID, info.ItemID, info.MediaSourceID, info.Format, info.RequestedBackend, info.ActualBackend, info.FallbackReason, info.Bitrate, info.StartTicks, subIdx, info.SubtitleMethod, info.Status, exitErr, info.TempDir, info.StartedAt)
+			exit_code = excluded.exit_code,
+			exit_error = excluded.exit_error,
+			stderr_tail = excluded.stderr_tail,
+			stage_history_json = excluded.stage_history_json,
+			stopped_at = COALESCE(excluded.stopped_at, transcode_sessions.stopped_at)
+	`,
+		info.ID, info.PlaySessionID, info.UserID, info.ItemID, info.MediaSourceID, info.Format,
+		info.RequestedBackend, info.ActualBackend, info.DevicePath,
+		info.SourceVideoCodec, info.TargetVideoCodec, telemetry.RedactURLsInText(info.FallbackReason),
+		info.Bitrate, info.VideoBitrate, info.AudioBitrate, info.TargetWidth, info.TargetHeight,
+		info.StartTicks, subIdx, info.SubtitleMethod,
+		info.FFmpegCommand, dbStatus, codeVal, telemetry.RedactURLsInText(exitErr), info.StderrTail, historyJSON,
+		info.TempDir, info.StartedAt, stoppedVal,
+	)
+	m.pruneDBSessions()
 }
 
 func normalizeFormat(reqFmt, defFmt string) string {
@@ -1066,7 +1421,7 @@ func isAMDVAAPIDeviceFrom(sysfsDRMRoot, device string) bool {
 }
 
 func buildFFmpegArgsWithSysfs(ffPath, outDir string, req SessionRequest, c config.Config, stage, sysfsDRMRoot string) []string {
-	args := []string{ffPath, "-y", "-hide_banner", "-loglevel", "error"}
+	args := []string{ffPath, "-y", "-hide_banner", "-loglevel", "warning"}
 
 	device := strings.TrimSpace(c.TranscodeDevice)
 	if device == "" || config.ValidateTranscodeDevice(device) != nil {
@@ -1585,6 +1940,69 @@ func clipMsg(s string) string {
 		return s[:280] + "..."
 	}
 	return s
+}
+
+func clipTail(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	return strings.TrimSpace("..." + s[len(s)-maxBytes:])
+}
+
+func extractExitCode(err error) *int {
+	if err == nil {
+		zero := 0
+		return &zero
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		code := ee.ExitCode()
+		return &code
+	}
+	return nil
+}
+
+func formatSanitizedCommand(args []string) string {
+	if len(args) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(args))
+	for _, a := range args {
+		redacted := telemetry.RedactURLsInText(a)
+		if redacted == "" || strings.ContainsAny(redacted, " \t\n'\"\\$`!;|&()[]{}*?") {
+			parts = append(parts, "'"+strings.ReplaceAll(redacted, "'", "'\"'\"'")+"'")
+		} else {
+			parts = append(parts, redacted)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+type tailBuffer struct {
+	mu       sync.Mutex
+	data     []byte
+	maxBytes int
+}
+
+func (b *tailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	limit := b.maxBytes
+	if limit <= 0 {
+		limit = 16 * 1024
+	}
+	b.data = append(b.data, p...)
+	if len(b.data) > limit {
+		b.data = append([]byte(nil), b.data[len(b.data)-limit:]...)
+	}
+	return len(p), nil
+}
+
+func (b *tailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.data)
 }
 
 type limitedWriter struct {

@@ -227,6 +227,21 @@
   border-top: 1px solid var(--glass-hairline);
 }
 
+.sidebar-version {
+  margin-top: 8px;
+  padding: 0 4px;
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.sidebar.collapsed .sidebar-version {
+  display: none;
+}
+
 .sidebar-mode-btn {
   display: flex;
   align-items: center;

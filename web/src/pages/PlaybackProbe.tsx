@@ -11,6 +11,7 @@ import { formatShortDateTime } from '../lib/format'
 import { deliveryDecisionLabel, deliveryDecisionTagClass, transcodeSessionStatusLabel } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
+import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
 import { SkeletonCard } from '../components/Skeleton'
 
@@ -42,6 +43,59 @@ function formatVRAM(mb: number): string {
     return `${(mb / 1024).toFixed(1)} GB`
   }
   return `${Math.round(mb)} MB`
+}
+
+function formatTicksHMS(ticks?: number): string {
+  const sec = Math.max(0, Math.floor(Number(ticks || 0) / 10_000_000))
+  const h = Math.floor(sec / 3600)
+  const m = Math.floor((sec % 3600) / 60)
+  const s = sec % 60
+  return [h, m, s].map((v) => String(v).padStart(2, '0')).join(':')
+}
+
+function formatKbpsOrMbps(bps?: number): string {
+  const val = Number(bps || 0)
+  if (val <= 0) return '-'
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)} Mbps`
+  return `${Math.round(val / 1000)} kbps`
+}
+
+function subtitleMethodLabel(method?: string): string {
+  if (!method) return '无 / 外挂'
+  if (method.toLowerCase() === 'encode') return '烧录 (Encode)'
+  return method
+}
+
+function stageAttemptLabel(status?: string): string {
+  switch (status) {
+    case 'succeeded':
+      return '成功'
+    case 'running':
+      return '运行中'
+    case 'timed_out':
+      return '超时'
+    case 'canceled':
+      return '已取消'
+    case 'failed':
+      return '失败'
+    default:
+      return status || '-'
+  }
+}
+
+function stageAttemptTagClass(status?: string): string {
+  switch (status) {
+    case 'succeeded':
+    case 'running':
+      return 'tag ok'
+    case 'canceled':
+      return 'tag warn'
+    case 'failed':
+    case 'timed_out':
+      return 'tag err'
+    default:
+      return 'tag'
+  }
 }
 
 function utilBarClass(pct: number): string {
@@ -86,6 +140,7 @@ export default function PlaybackProbe() {
   const [probe, setProbe] = useState<any>(null)
   const [settings, setSettings] = useState<any>(null)
   const [sessions, setSessions] = useState<any[]>([])
+  const [selectedSession, setSelectedSession] = useState<any | null>(null)
   const [traces, setTraces] = useState<DeliveryTrace[]>([])
   const [traceWorkFilter, setTraceWorkFilter] = useState('')
   const [tracesLoading, setTracesLoading] = useState(false)
@@ -188,7 +243,9 @@ export default function PlaybackProbe() {
       ])
       setProbe(p)
       setSettings(s)
-      setSessions(Array.isArray(sess) ? sess : [])
+      const nextSess = Array.isArray(sess) ? sess : []
+      setSessions(nextSess)
+      setSelectedSession((prev: any) => (prev ? nextSess.find((x: any) => x.id === prev.id) || prev : null))
       setTraces(tr)
       if (g) setGpu(g)
       if (s) {
@@ -233,7 +290,9 @@ export default function PlaybackProbe() {
   const loadSessions = async () => {
     try {
       const sess = await api('/api/v1/transcode/sessions')
-      setSessions(Array.isArray(sess) ? sess : [])
+      const nextSess = Array.isArray(sess) ? sess : []
+      setSessions(nextSess)
+      setSelectedSession((prev: any) => (prev ? nextSess.find((x: any) => x.id === prev.id) || prev : null))
     } catch (e: any) { toast.err(e.message) }
   }
 
@@ -770,7 +829,10 @@ export default function PlaybackProbe() {
 
           <div className="card">
             <div className="card-header">
-              <h2>转码会话</h2>
+              <div>
+                <h2>转码会话</h2>
+                <div className="muted" style={{ fontSize: 'var(--text-xs)' }}>仅保留最近 5 条</div>
+              </div>
               <button type="button" onClick={loadSessions}>刷新</button>
             </div>
             {sessions.length === 0 ? <div className="empty-state">暂无转码记录</div> : (
@@ -799,7 +861,10 @@ export default function PlaybackProbe() {
                           <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : transcodeSessionStatusLabel(s.status)}</span></td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
-                              {s.status === 'running' ? <button type="button" className="danger" onClick={() => stopSession(s.id)}>停止</button> : '-'}
+                              <button type="button" onClick={() => setSelectedSession(s)}>详情</button>
+                              {s.status === 'running' && (
+                                <button type="button" className="danger" onClick={() => stopSession(s.id)}>停止</button>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -979,6 +1044,124 @@ export default function PlaybackProbe() {
         </div>
         )
       )}
+
+      <Modal
+        open={Boolean(selectedSession)}
+        title="转码会话详情"
+        subtitle={selectedSession ? `会话 ID: ${String(selectedSession.id || '').slice(0, 12)} · ${formatShortDateTime(selectedSession.started_at)}` : undefined}
+        width="min(760px, 100%)"
+        onClose={() => setSelectedSession(null)}
+        footer={
+          <button type="button" onClick={() => setSelectedSession(null)}>关闭</button>
+        }
+      >
+        {selectedSession && (
+          <div className="config-fields" style={{ gap: 14 }}>
+            <div className="inset-panel" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="row" style={{ flexWrap: 'wrap', gap: 10 }}>
+                <span className={`tag ${selectedSession.status === 'running' ? (selectedSession.throttled ? 'warn' : 'ok') : selectedSession.status === 'failed' ? 'err' : 'warn'}`}>
+                  {selectedSession.throttled ? '节流中' : transcodeSessionStatusLabel(selectedSession.status)}
+                </span>
+                <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                  退出码：<code>{typeof selectedSession.exit_code === 'number' ? selectedSession.exit_code : '-'}</code>
+                </span>
+                <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                  后端：{selectedSession.requested_backend || '-'} → <strong>{selectedSession.actual_backend || '-'}</strong>
+                </span>
+                {selectedSession.device_path && (
+                  <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
+                    设备：<code>{selectedSession.device_path}</code>
+                  </span>
+                )}
+              </div>
+              {(selectedSession.exit_error || selectedSession.fallback_reason) && (
+                <div style={{ fontSize: 'var(--text-xs)', color: selectedSession.status === 'failed' ? 'var(--danger-text)' : 'var(--warn-text)', overflowWrap: 'anywhere' }}>
+                  {selectedSession.exit_error || selectedSession.fallback_reason}
+                </div>
+              )}
+            </div>
+
+            <div>
+              <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, marginBottom: 8 }}>转码参数</div>
+              <div className="settings-fields-2col" style={{ gap: 8, fontSize: 'var(--text-xs)' }}>
+                <div className="inset-panel">输出格式：<strong>{selectedSession.format || '-'}</strong></div>
+                <div className="inset-panel">
+                  分辨率：<strong>{selectedSession.target_width && selectedSession.target_height ? `${selectedSession.target_width}×${selectedSession.target_height}` : '原画'}</strong>
+                </div>
+                <div className="inset-panel">
+                  视频编码：<strong>{selectedSession.source_video_codec ? `${selectedSession.source_video_codec} → ${selectedSession.target_video_codec || 'h264'}` : (selectedSession.target_video_codec || '-')}</strong>
+                </div>
+                <div className="inset-panel">
+                  视频码率：<strong>{formatKbpsOrMbps(selectedSession.video_bitrate || selectedSession.bitrate)}</strong>
+                </div>
+                <div className="inset-panel">
+                  音频码率：<strong>{formatKbpsOrMbps(selectedSession.audio_bitrate)}</strong>
+                </div>
+                <div className="inset-panel">
+                  字幕处理：<strong>{subtitleMethodLabel(selectedSession.subtitle_method)}</strong>
+                </div>
+                <div className="inset-panel">
+                  起始位置：<strong><code>{formatTicksHMS(selectedSession.start_ticks)}</code></strong>
+                </div>
+                <div className="inset-panel">
+                  节流缓冲：<strong>{selectedSession.throttle_secs ? `${selectedSession.throttle_secs} 秒` : '关闭'}</strong>
+                </div>
+              </div>
+            </div>
+
+            {Array.isArray(selectedSession.stage_history) && selectedSession.stage_history.length > 0 && (
+              <div>
+                <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, marginBottom: 8 }}>阶段执行记录</div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  {selectedSession.stage_history.map((st: any, idx: number) => (
+                    <div key={`${st.stage}-${idx}`} className="inset-panel" style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 'var(--text-xs)' }}>
+                      <div className="row" style={{ flexWrap: 'wrap', gap: 8 }}>
+                        <strong>{idx + 1}. {st.stage}</strong>
+                        <span className={stageAttemptTagClass(st.status)}>{stageAttemptLabel(st.status)}</span>
+                        {st.device_path && <code>{st.device_path}</code>}
+                        <span className="muted">{st.duration_ms ?? 0} ms</span>
+                        {typeof st.exit_code === 'number' && <span className="muted">退出码 {st.exit_code}</span>}
+                      </div>
+                      {st.error && (
+                        <div style={{ color: 'var(--danger-text)', overflowWrap: 'anywhere' }}>{st.error}</div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div>
+              <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                <span style={{ fontSize: 'var(--text-sm)', fontWeight: 600 }}>FFmpeg 命令</span>
+                {selectedSession.ffmpeg_command && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(selectedSession.ffmpeg_command).then(
+                        () => toast.ok('已复制 FFmpeg 命令'),
+                        () => toast.err('复制失败')
+                      )
+                    }}
+                  >
+                    复制命令
+                  </button>
+                )}
+              </div>
+              <pre className="log-box" style={{ minHeight: 64, maxHeight: 160, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                {selectedSession.ffmpeg_command || '暂无记录'}
+              </pre>
+            </div>
+
+            <div>
+              <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, marginBottom: 6 }}>命令输出（stderr）</div>
+              <pre className="log-box" style={{ minHeight: 80, maxHeight: 220, whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>
+                {selectedSession.stderr_tail || '暂无输出'}
+              </pre>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

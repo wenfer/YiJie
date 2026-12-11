@@ -952,6 +952,9 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		SubtitleMethod:        subMethod,
 	})
 	if err != nil {
+		if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+			return
+		}
 		clientName := ""
 		if sess != nil {
 			clientName = sess.Client.ClientName
@@ -960,7 +963,8 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 		if dev == "" {
 			dev = strings.TrimSpace(c.TranscodeBackend)
 		}
-		_ = s.deliveryEngine().RecordTrace(r.Context(), delivery.DeliveryTrace{
+		traceCtx, cancelTrace := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		_ = s.deliveryEngine().RecordTrace(traceCtx, delivery.DeliveryTrace{
 			WorkID:         src.effectiveWorkID(),
 			SourceID:       src.id,
 			ClientName:     clientName,
@@ -971,6 +975,7 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 			UpstreamStatus: http.StatusInternalServerError,
 			LatencyMs:      time.Since(startAt).Milliseconds(),
 		})
+		cancelTrace()
 		switch {
 		case errors.Is(err, transcode.ErrConcurrencyLimit):
 			http.Error(w, "maximum transcoding sessions reached", http.StatusTooManyRequests)

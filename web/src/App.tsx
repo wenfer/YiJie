@@ -236,6 +236,7 @@ function Shell() {
   const [setupDone, setSetupDone] = useState(false)
   const [authed, setAuthed] = useState(false)
   const [currentUser, setCurrentUser] = useState<AdminUserInfo | null>(null)
+  const [appVersion, setAppVersion] = useState('')
   const [nav, setNav] = useState<NavKey>(initialRoute.nav)
   const [detailItemId, setDetailItemId] = useState(initialRoute.itemId)
   const librariesBrowseRef = useRef<LibrariesBrowseState>(DEFAULT_LIBRARIES_BROWSE_STATE)
@@ -287,6 +288,7 @@ function Shell() {
     try {
       const status = await api('/api/v1/setup/status')
       setSetupDone(Boolean(status.setup_completed))
+      setAppVersion(String(status?.app_version || '').trim())
       if (status.setup_completed) {
         try {
           const me = await api<AdminUserInfo>('/api/v1/auth/me')
@@ -645,7 +647,7 @@ function Shell() {
 
   return (
     <div className="layout">
-      <Sidebar nav={nav} currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />
+      <Sidebar nav={nav} currentUser={currentUser} appVersion={appVersion} onNavigate={navigate} onLogout={doLogout} />
       <div style={{ flex: 1, minWidth: 0 }}>
         {/* 移动端顶部栏（<900px）：控制台模式标题、返回前台与退出登录 */}
         <header className={`mobile-topbar${scrolled ? ' scrolled' : ''}`}>
@@ -712,7 +714,7 @@ function Shell() {
                 {nav === 'playback' && <PlaybackProbe />}
                 {nav === 'users' && <UsersDevices currentUserId={currentUser?.id} />}
                 {nav === 'settings' && <SettingsPage currentUser={currentUser} />}
-                {nav === 'more' && <MorePage currentUser={currentUser} onNavigate={navigate} onLogout={doLogout} />}
+                {nav === 'more' && <MorePage currentUser={currentUser} appVersion={appVersion} onNavigate={navigate} onLogout={doLogout} />}
               </Suspense>
             </PageErrorBoundary>
           </div>
