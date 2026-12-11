@@ -1,14 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
-  listDeliveryTraces,
   probeHardwareTarget,
-  type DeliveryTrace,
   type HardwareCandidate,
   type HardwareProbeResult
 } from '../lib/api'
 import { formatShortDateTime } from '../lib/format'
-import { deliveryDecisionLabel, deliveryDecisionTagClass, transcodeSessionStatusLabel } from '../lib/labels'
+import { transcodeSessionStatusLabel } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
 import Modal from '../components/Modal'
@@ -123,13 +121,6 @@ function shortToolVersion(raw?: string): string {
   return raw.replace(/\s*Copyright[\s\S]*$/i, '').trim() || raw
 }
 
-function upstreamStatusClass(status: number): string {
-  if (!status) return 'tag'
-  if (status >= 200 && status < 400) return 'tag ok'
-  if (status >= 400) return 'tag err'
-  return 'tag warn'
-}
-
 function isHardwareBackend(raw?: string): boolean {
   const b = (raw || '').trim().toLowerCase()
   return b === 'vaapi' || b === 'qsv' || b === 'nvenc' || b === 'rkmpp' || b === 'v4l2' || b === 'omx'
@@ -141,9 +132,6 @@ export default function PlaybackProbe() {
   const [settings, setSettings] = useState<any>(null)
   const [sessions, setSessions] = useState<any[]>([])
   const [selectedSession, setSelectedSession] = useState<any | null>(null)
-  const [traces, setTraces] = useState<DeliveryTrace[]>([])
-  const [traceWorkFilter, setTraceWorkFilter] = useState('')
-  const [tracesLoading, setTracesLoading] = useState(false)
   const [bench, setBench] = useState<any>(null)
   const [gpu, setGpu] = useState<GPUSnapshot | null>(null)
   const [benchLoading, setBenchLoading] = useState(false)
@@ -176,19 +164,6 @@ export default function PlaybackProbe() {
       setGpu(snap)
     } catch {
       // ignore transient GPU polling errors
-    }
-  }
-
-  const loadTraces = async (workIdOverride?: string) => {
-    setTracesLoading(true)
-    try {
-      const workId = (workIdOverride ?? traceWorkFilter).trim()
-      const list = await listDeliveryTraces({ work_id: workId || undefined, limit: 5 })
-      setTraces(list)
-    } catch (e: any) {
-      toast.err(e.message)
-    } finally {
-      setTracesLoading(false)
     }
   }
 
@@ -234,19 +209,17 @@ export default function PlaybackProbe() {
   const loadAll = async () => {
     setLoading(true)
     try {
-      const [p, s, sess, g, tr] = await Promise.all([
+      const [p, s, sess, g] = await Promise.all([
         api('/api/v1/system/probe'),
         api('/api/v1/system/settings'),
         api('/api/v1/transcode/sessions'),
         api<GPUSnapshot>('/api/v1/system/gpu').catch(() => null),
-        listDeliveryTraces({ work_id: traceWorkFilter.trim() || undefined, limit: 5 }).catch(() => [] as DeliveryTrace[]),
       ])
       setProbe(p)
       setSettings(s)
       const nextSess = Array.isArray(sess) ? sess : []
       setSessions(nextSess)
       setSelectedSession((prev: any) => (prev ? nextSess.find((x: any) => x.id === prev.id) || prev : null))
-      setTraces(tr)
       if (g) setGpu(g)
       if (s) {
         setEnableTranscoding(Boolean(s.enable_transcoding))
@@ -870,100 +843,6 @@ export default function PlaybackProbe() {
                         </tr>
                       )
                     })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-
-          <div className="card">
-            <div className="card-header">
-              <div>
-                <h2>播放链路</h2>
-                <div className="muted" style={{ fontSize: 'var(--text-xs)' }}>仅显示最近 5 条</div>
-              </div>
-              <form
-                className="row"
-                style={{ gap: 8 }}
-                onSubmit={(e) => {
-                  e.preventDefault()
-                  loadTraces()
-                }}
-              >
-                <input
-                  value={traceWorkFilter}
-                  onChange={(e) => setTraceWorkFilter(e.target.value)}
-                  placeholder="按作品 ID 筛选"
-                  aria-label="按作品 ID 筛选"
-                  style={{ width: 180 }}
-                />
-                <button type="submit" disabled={tracesLoading}>
-                  {tracesLoading ? '查询中…' : '刷新'}
-                </button>
-              </form>
-            </div>
-            {traces.length === 0 ? (
-              <div className="empty-state">暂无记录</div>
-            ) : (
-              <div className="table-scroll" tabIndex={0} role="region" aria-label="播放链路记录">
-                <table>
-                  <thead>
-                    <tr>
-                      <th className="col-nowrap">时间</th>
-                      <th className="col-text">客户端 / 设备</th>
-                      <th className="col-nowrap">方式 / 编码</th>
-                      <th className="col-nowrap">状态 / 耗时</th>
-                      <th className="col-text">回退原因</th>
-                      <th className="col-nowrap">影片</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {traces.map((tr) => (
-                      <tr key={tr.id}>
-                        <td data-label="时间" className="col-nowrap">{formatShortDateTime(tr.created_at)}</td>
-                        <td data-label="客户端 / 设备" className="col-text">
-                          <div>{tr.client_name || '-'}</div>
-                          {tr.device && (
-                            <div className="muted" style={{ fontSize: 'var(--text-xs)' }}>
-                              {tr.device}
-                            </div>
-                          )}
-                        </td>
-                        <td data-label="方式 / 编码" className="col-nowrap">
-                          <div className="tag-group">
-                            <span className={deliveryDecisionTagClass(tr.decision)}>
-                              {deliveryDecisionLabel(tr.decision)}
-                            </span>
-                            {tr.codec && <code>{tr.codec}</code>}
-                          </div>
-                        </td>
-                        <td data-label="状态 / 耗时" className="col-nowrap">
-                          <div className="tag-group">
-                            {tr.upstream_status > 0 && (
-                              <span className={upstreamStatusClass(tr.upstream_status)}>
-                                {tr.upstream_status}
-                              </span>
-                            )}
-                            <span className="muted">{tr.latency_ms} ms</span>
-                          </div>
-                        </td>
-                        <td
-                          data-label="回退原因"
-                          className="col-text"
-                          style={{ maxWidth: 220, overflowWrap: 'anywhere' }}
-                        >
-                          {tr.fallback_reason || '-'}
-                        </td>
-                        <td data-label="影片" className="col-nowrap">
-                          <div style={{ fontSize: 'var(--text-xs)' }}>
-                            {tr.work_id ? <code>{tr.work_id.slice(0, 12)}</code> : '-'}
-                            {tr.source_id ? (
-                              <span className="muted"> / <code>{tr.source_id.slice(0, 12)}</code></span>
-                            ) : null}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
                   </tbody>
                 </table>
               </div>

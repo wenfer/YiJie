@@ -36,8 +36,23 @@ export default function Dashboard() {
 
   useEffect(() => {
     load()
-    const timer = setInterval(load, 5000)
-    return () => clearInterval(timer)
+    let timer: number | undefined
+    const schedule = () => {
+      if (timer) window.clearInterval(timer)
+      if (!document.hidden) {
+        timer = window.setInterval(load, 5000)
+      }
+    }
+    const onVisibility = () => {
+      if (!document.hidden) load()
+      schedule()
+    }
+    schedule()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      if (timer) window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [])
 
   const ackAlert = async (id: string) => {

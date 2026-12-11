@@ -232,3 +232,60 @@ func TestCollectAndRenderKernelMetricsPrometheus(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordAlertDeduplicatesAndRespectsFallbackCooldown(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	es := NewEventStore(d.DB, nil)
+	for i := 1; i <= 5; i++ {
+		es.RecordAlert(ctx, "warning", "transcode", "TRANSCODE_HW_FALLBACK",
+			"fallback attempt "+string(rune('0'+i)))
+	}
+
+	var cnt int
+	var latestMsg string
+	if err := d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_alerts WHERE module = 'transcode' AND code = 'TRANSCODE_HW_FALLBACK'`).Scan(&cnt); err != nil {
+		t.Fatal(err)
+	}
+	if cnt != 1 {
+		t.Fatalf("expected 1 deduplicated TRANSCODE_HW_FALLBACK row, got %d", cnt)
+	}
+	_ = d.DB.QueryRowContext(ctx, `SELECT message FROM system_alerts WHERE module = 'transcode' AND code = 'TRANSCODE_HW_FALLBACK'`).Scan(&latestMsg)
+	if latestMsg != "fallback attempt 5" {
+		t.Fatalf("expected updated latest alert message, got %q", latestMsg)
+	}
+
+	if _, err := d.DB.ExecContext(ctx, `UPDATE system_alerts SET acknowledged = 1 WHERE code = 'TRANSCODE_HW_FALLBACK'`); err != nil {
+		t.Fatal(err)
+	}
+	es.RecordAlert(ctx, "warning", "transcode", "TRANSCODE_HW_FALLBACK", "fallback attempt 6")
+	var unackCnt int
+	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_alerts WHERE acknowledged = 0 AND code = 'TRANSCODE_HW_FALLBACK'`).Scan(&unackCnt)
+	if unackCnt != 0 {
+		t.Fatalf("expected 0 unacknowledged TRANSCODE_HW_FALLBACK alerts during 30m cooldown, got %d", unackCnt)
+	}
+
+	// Other alert codes deduplicate while unacknowledged, then re-open cleanly after acknowledgment.
+	es.RecordAlert(ctx, "error", "library", "MOUNT_UNAVAILABLE", "first err")
+	es.RecordAlert(ctx, "error", "library", "MOUNT_UNAVAILABLE", "second err")
+	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_alerts WHERE acknowledged = 0 AND code = 'MOUNT_UNAVAILABLE'`).Scan(&unackCnt)
+	if unackCnt != 1 {
+		t.Fatalf("expected 1 unacknowledged MOUNT_UNAVAILABLE alert, got %d", unackCnt)
+	}
+	_, _ = d.DB.ExecContext(ctx, `UPDATE system_alerts SET acknowledged = 1 WHERE code = 'MOUNT_UNAVAILABLE'`)
+	es.RecordAlert(ctx, "error", "library", "MOUNT_UNAVAILABLE", "third err")
+	_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM system_alerts WHERE acknowledged = 0 AND code = 'MOUNT_UNAVAILABLE'`).Scan(&unackCnt)
+	if unackCnt != 1 {
+		t.Fatalf("expected fresh unacknowledged MOUNT_UNAVAILABLE alert after ack, got %d", unackCnt)
+	}
+}

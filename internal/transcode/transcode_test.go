@@ -587,3 +587,50 @@ func TestTranscodeSessionRetentionCappedAtFiveAndDiagnosticsPersisted(t *testing
 		t.Fatalf("unexpected stage_history_json: %s (err=%v)", historyJSON, err)
 	}
 }
+
+func TestAllStagesFailedDoesNotRecordHWFallbackAlert(t *testing.T) {
+	tmp := t.TempDir()
+	fakeFF := filepath.Join(tmp, "ffmpeg-fail-all")
+	script := "#!/bin/sh\necho 'all stages failed' >&2\nexit 1\n"
+	if err := os.WriteFile(fakeFF, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
+		c.EnableExperimentalHWBackends = true
+		c.TranscodeBackend = "vaapi"
+		c.FFmpegPath = fakeFF
+		return nil
+	})
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	mgr := NewManager(d.DB, cfg, events, nil)
+	mgr.LookPathFn = func(string) (string, error) { return fakeFF, nil }
+	defer mgr.ShutdownAll()
+
+	if _, runErr := mgr.StartOrReuse(context.Background(), SessionRequest{
+		PlaySessionID:    "ps-all-fail",
+		ItemID:           "item-all-fail",
+		InputPath:        "/tmp/allfail.mkv",
+		Format:           "ts",
+		SourceVideoCodec: "hevc",
+	}); runErr == nil {
+		t.Fatalf("expected error when all stages fail")
+	}
+
+	var alertCnt int
+	_ = d.QueryRow(`SELECT COUNT(1) FROM system_alerts WHERE code = 'TRANSCODE_HW_FALLBACK'`).Scan(&alertCnt)
+	if alertCnt != 0 {
+		t.Fatalf("expected 0 TRANSCODE_HW_FALLBACK alerts when all stages fail, got %d", alertCnt)
+	}
+}

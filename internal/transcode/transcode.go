@@ -405,6 +405,7 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 	sessID := crypto.RandomGUID()
 	sessDir := filepath.Join(tempRoot, sessID)
 	var fallbackReasons []string
+	var failedStages []struct{ stage, reason string }
 	var stageHistory []StageAttempt
 	var running *activeSession
 	var finalErr error
@@ -441,7 +442,12 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 			lastStage = stage
 			lastDevicePath = dev
 			lastSanitizedCmd = cmdStr
-			m.recordHWFallback(ctx, req, stage, reason, idx+1 < len(stages))
+			if idx+1 < len(stages) {
+				failedStages = append(failedStages, struct{ stage, reason string }{stage: stage, reason: reason})
+				if m.logger != nil {
+					m.logger.Warn("hardware transcode stage failed; trying next stage", "item_id", req.ItemID, "stage", stage, "reason", reason)
+				}
+			}
 			continue
 		}
 
@@ -472,7 +478,10 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		fallbackReasons = append(fallbackReasons, reason)
 		finalErr = startErr
 		if stage != "software" && idx+1 < len(stages) {
-			m.recordHWFallback(ctx, req, stage, reason, true)
+			failedStages = append(failedStages, struct{ stage, reason string }{stage: stage, reason: reason})
+			if m.logger != nil {
+				m.logger.Warn("hardware transcode stage failed; trying next stage", "item_id", req.ItemID, "stage", stage, "reason", clipMsg(telemetry.RedactURLsInText(reason)))
+			}
 		}
 	}
 
@@ -520,6 +529,11 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		}
 		m.persistSessionRow(failedInfo, req.SubtitleStreamIndex, exitErrMsg)
 		return SessionInfo{}, fmt.Errorf("transcode failed: %w", finalErr)
+	}
+
+	if len(failedStages) > 0 {
+		lastFailed := failedStages[len(failedStages)-1]
+		m.recordHWFallback(ctx, req, lastFailed.stage, lastFailed.reason, true)
 	}
 
 	running.mu.Lock()

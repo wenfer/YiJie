@@ -110,8 +110,6 @@ export type AcquisitionState =
   | 'failed'
   | 'cancelled'
 
-export type DeliveryDecision = 'direct' | 'redirect_302' | 'proxy' | 'transcode'
-
 export interface AcquisitionCandidate {
   candidate_id?: string
   resolver_plugin_id?: string
@@ -294,20 +292,6 @@ export interface SyncVirtualMountResponse {
   removed: number
 }
 
-export interface DeliveryTrace {
-  id: string
-  work_id: string
-  source_id: string
-  client_name: string
-  decision: DeliveryDecision
-  device?: string
-  codec?: string
-  fallback_reason?: string
-  upstream_status: number
-  latency_ms: number
-  created_at: string
-}
-
 export interface CodecCapability {
   codec: string
   decode: boolean
@@ -462,19 +446,6 @@ export function syncVirtualMount(id: string): Promise<SyncVirtualMountResponse> 
     method: 'POST',
     timeoutMs: 120_000
   })
-}
-
-export async function listDeliveryTraces(
-  params?: { work_id?: string; limit?: number },
-  signal?: AbortSignal
-): Promise<DeliveryTrace[]> {
-  const qs = new URLSearchParams()
-  if (params?.work_id) qs.set('work_id', params.work_id)
-  qs.set('limit', String(params?.limit ?? 5))
-  const res = await api<{ items: DeliveryTrace[] }>(`/api/v1/delivery/traces?${qs.toString()}`, {
-    signal
-  })
-  return unwrapItems(res)
 }
 
 /* ============================================================

@@ -212,21 +212,6 @@ export function acquisitionStateLabel(s?: string): string {
   }
 }
 
-export function deliveryDecisionLabel(d?: string): string {
-  switch (d) {
-    case 'direct':
-      return '本地直放'
-    case 'redirect_302':
-      return '直连播放'
-    case 'proxy':
-      return '服务器转发'
-    case 'transcode':
-      return '转码播放'
-    default:
-      return d || '-'
-  }
-}
-
 export function playMethodLabel(m?: string): string {
   switch (m) {
     case 'DirectPlay':
@@ -284,19 +269,5 @@ export function transcodeSessionStatusLabel(s?: string): string {
       return '失败'
     default:
       return s || '未知'
-  }
-}
-
-export function deliveryDecisionTagClass(d?: string): string {
-  switch (d) {
-    case 'direct':
-    case 'redirect_302':
-      return 'tag ok'
-    case 'proxy':
-      return 'tag warn'
-    case 'transcode':
-      return 'tag'
-    default:
-      return 'tag'
   }
 }

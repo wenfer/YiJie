@@ -161,12 +161,39 @@ func (s *EventStore) RecordEvent(ctx context.Context, name string, fields map[st
 	}
 }
 
-// RecordAlert inserts a system alert visible on the admin dashboard.
+// RecordAlert inserts or refreshes an unacknowledged system alert deduplicated by (module, code).
 func (s *EventStore) RecordAlert(ctx context.Context, level, module, code, message string) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	cleanMsg := RedactURLsInText(message)
+
+	var existingID string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT id FROM system_alerts WHERE acknowledged = 0 AND module = ? AND code = ? ORDER BY created_at DESC LIMIT 1`,
+		module, code,
+	).Scan(&existingID); err == nil && existingID != "" {
+		if _, uErr := s.db.ExecContext(ctx,
+			`UPDATE system_alerts SET level = ?, message = ?, created_at = ? WHERE id = ?`,
+			level, cleanMsg, now, existingID,
+		); uErr != nil && s.logger != nil {
+			s.logger.Warn("update system alert failed", "code", code, "err", uErr.Error())
+		}
+		return
+	}
+
+	if code == "TRANSCODE_HW_FALLBACK" {
+		cutoff := time.Now().UTC().Add(-30 * time.Minute).Format(time.RFC3339Nano)
+		var recentAck int
+		if qErr := s.db.QueryRowContext(ctx,
+			`SELECT COUNT(1) FROM system_alerts WHERE acknowledged = 1 AND module = ? AND code = ? AND created_at >= ?`,
+			module, code, cutoff,
+		).Scan(&recentAck); qErr == nil && recentAck > 0 {
+			return
+		}
+	}
+
 	id := crypto.RandomGUID()
 	_, err := s.db.ExecContext(ctx, `INSERT INTO system_alerts(id, level, module, code, message, acknowledged, created_at) VALUES(?, ?, ?, ?, ?, 0, ?)`,
-		id, level, module, code, RedactURLsInText(message), now)
+		id, level, module, code, cleanMsg, now)
 	if err != nil && s.logger != nil {
 		s.logger.Warn("record system alert failed", "code", code, "err", err.Error())
 	}
