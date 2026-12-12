@@ -1,15 +1,22 @@
 package livetv
 
 import (
+	"bytes"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +27,14 @@ import (
 	"yijie/internal/telemetry"
 )
 
-const maxPlaylistBytes = 16 * 1024 * 1024
+const (
+	maxPlaylistBytes         = 16 * 1024 * 1024
+	defaultSegmentTokenTTL   = 4 * time.Hour
+	defaultChannelCheckTO    = 4500 * time.Millisecond
+	defaultChannelCheckConns = 10
+)
+
+var ErrInvalidSegmentToken = errors.New("无效或已过期的直播分片令牌")
 
 type LiveSource struct {
 	ID                  string `json:"id"`
@@ -42,21 +56,26 @@ type LiveSource struct {
 }
 
 type LiveChannel struct {
-	ID            string            `json:"id"`
-	SourceID      string            `json:"source_id"`
-	SourceName    string            `json:"source_name,omitempty"`
-	Name          string            `json:"name"`
-	GroupTitle    string            `json:"group_title"`
-	ChannelNumber string            `json:"channel_number,omitempty"`
-	TVGID         string            `json:"tvg_id,omitempty"`
-	TVGName       string            `json:"tvg_name,omitempty"`
-	LogoURL       string            `json:"logo_url,omitempty"`
-	StreamURL     string            `json:"stream_url"`
-	Headers       map[string]string `json:"headers,omitempty"`
-	SortOrder     int               `json:"sort_order"`
-	Enabled       bool              `json:"enabled"`
-	CreatedAt     string            `json:"created_at"`
-	UpdatedAt     string            `json:"updated_at"`
+	ID             string            `json:"id"`
+	SourceID       string            `json:"source_id"`
+	SourceName     string            `json:"source_name,omitempty"`
+	Name           string            `json:"name"`
+	GroupTitle     string            `json:"group_title"`
+	ChannelNumber  string            `json:"channel_number,omitempty"`
+	TVGID          string            `json:"tvg_id,omitempty"`
+	TVGName        string            `json:"tvg_name,omitempty"`
+	LogoURL        string            `json:"logo_url,omitempty"`
+	StreamURL      string            `json:"stream_url"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	SortOrder      int               `json:"sort_order"`
+	Enabled        bool              `json:"enabled"`
+	CheckStatus    string            `json:"check_status"`
+	CheckLatencyMs int64             `json:"check_latency_ms"`
+	CheckError     string            `json:"check_error,omitempty"`
+	CheckedAt      string            `json:"checked_at,omitempty"`
+	StreamFormat   string            `json:"stream_format,omitempty"`
+	CreatedAt      string            `json:"created_at"`
+	UpdatedAt      string            `json:"updated_at"`
 }
 
 type SourceInput struct {
@@ -82,12 +101,37 @@ type SyncResult struct {
 }
 
 type ChannelFilter struct {
-	SourceID    string
-	GroupTitle  string
-	Query       string
-	OnlyEnabled bool
-	Limit       int
-	Offset      int
+	SourceID        string
+	GroupTitle      string
+	Query           string
+	CheckStatus     string
+	OnlyEnabled     bool
+	OnlyWebPlayable bool
+	Limit           int
+	Offset          int
+}
+
+type ChannelCheckRequest struct {
+	SourceID    string   `json:"source_id"`
+	GroupTitle  string   `json:"group_title"`
+	Query       string   `json:"query"`
+	ChannelIDs  []string `json:"channel_ids"`
+	DisableDead *bool    `json:"disable_dead"`
+	TimeoutMs   int      `json:"timeout_ms"`
+	Concurrency int      `json:"concurrency"`
+	Sync        bool     `json:"sync"`
+}
+
+type ChannelCheckStatus struct {
+	Running    bool   `json:"running"`
+	SourceID   string `json:"source_id,omitempty"`
+	Total      int    `json:"total"`
+	Checked    int    `json:"checked"`
+	OK         int    `json:"ok"`
+	Dead       int    `json:"dead"`
+	StartedAt  string `json:"started_at,omitempty"`
+	FinishedAt string `json:"finished_at,omitempty"`
+	LastError  string `json:"last_error,omitempty"`
 }
 
 type ChannelPatch struct {
@@ -111,6 +155,13 @@ type Service struct {
 
 	syncMu  sync.Mutex
 	syncing map[string]bool
+
+	segKeyMu sync.Mutex
+	segKey   []byte
+
+	checkMu     sync.Mutex
+	checkStatus ChannelCheckStatus
+	checkCancel context.CancelFunc
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *Service {
@@ -134,6 +185,8 @@ func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *
 		DB:    db,
 		Guard: guard,
 	})
+	key := make([]byte, 32)
+	_, _ = rand.Read(key)
 	return &Service{
 		db:       db,
 		cfg:      cfg,
@@ -142,6 +195,7 @@ func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *
 		guard:    guard,
 		fetchCli: guard.HTTPClient(30 * time.Second),
 		syncing:  make(map[string]bool),
+		segKey:   key,
 	}
 }
 
@@ -449,13 +503,21 @@ func (s *Service) SyncSource(ctx context.Context, id string) (*SyncResult, error
 		}
 	}()
 
-	existingEnabled := make(map[string]int)
-	if eRows, qErr := tx.QueryContext(ctx, `SELECT id, enabled FROM live_channels WHERE source_id = ?`, id); qErr == nil {
+	type prevChannelMeta struct {
+		Enabled        int
+		CheckStatus    string
+		CheckLatencyMs int64
+		CheckError     string
+		CheckedAt      string
+		StreamFormat   string
+	}
+	existingMeta := make(map[string]prevChannelMeta)
+	if eRows, qErr := tx.QueryContext(ctx, `SELECT id, enabled, check_status, check_latency_ms, check_error, checked_at, stream_format FROM live_channels WHERE source_id = ?`, id); qErr == nil {
 		for eRows.Next() {
 			var cid string
-			var cen int
-			if eRows.Scan(&cid, &cen) == nil {
-				existingEnabled[cid] = cen
+			var pm prevChannelMeta
+			if eRows.Scan(&cid, &pm.Enabled, &pm.CheckStatus, &pm.CheckLatencyMs, &pm.CheckError, &pm.CheckedAt, &pm.StreamFormat) == nil {
+				existingMeta[cid] = pm
 			}
 		}
 		_ = eRows.Close()
@@ -474,8 +536,22 @@ func (s *Service) SyncSource(ctx context.Context, id string) (*SyncResult, error
 		}
 		newIDs[cid] = true
 		enVal := 1
-		if prevEn, existed := existingEnabled[cid]; existed {
-			enVal = prevEn
+		checkStatus := "unknown"
+		var checkLatencyMs int64
+		checkError := ""
+		checkedAt := ""
+		streamFormat := delivery.DetectStreamFormatFromURL(ch.StreamURL)
+		if prev, existed := existingMeta[cid]; existed {
+			enVal = prev.Enabled
+			if prev.CheckStatus != "" {
+				checkStatus = prev.CheckStatus
+			}
+			checkLatencyMs = prev.CheckLatencyMs
+			checkError = prev.CheckError
+			checkedAt = prev.CheckedAt
+			if prev.StreamFormat != "" {
+				streamFormat = prev.StreamFormat
+			}
 			updated++
 		} else {
 			added++
@@ -487,15 +563,15 @@ func (s *Service) SyncSource(ctx context.Context, id string) (*SyncResult, error
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO live_channels(id, source_id, name, group_title, channel_number, tvg_id, tvg_name, logo_url, stream_url, headers_json, sort_order, enabled, created_at, updated_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, cid, id, ch.Name, ch.GroupTitle, ch.ChannelNumber, ch.TVGID, ch.TVGName, ch.LogoURL, ch.StreamURL, hdrJSON, i+1, enVal, now, now); err != nil {
+			INSERT INTO live_channels(id, source_id, name, group_title, channel_number, tvg_id, tvg_name, logo_url, stream_url, headers_json, sort_order, enabled, check_status, check_latency_ms, check_error, checked_at, stream_format, created_at, updated_at)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, cid, id, ch.Name, ch.GroupTitle, ch.ChannelNumber, ch.TVGID, ch.TVGName, ch.LogoURL, ch.StreamURL, hdrJSON, i+1, enVal, checkStatus, checkLatencyMs, checkError, checkedAt, streamFormat, now, now); err != nil {
 			return recordFail(err)
 		}
 	}
 
 	removed := 0
-	for oldID := range existingEnabled {
+	for oldID := range existingMeta {
 		if !newIDs[oldID] {
 			removed++
 		}
@@ -630,6 +706,13 @@ func (s *Service) ListChannels(ctx context.Context, f ChannelFilter) ([]LiveChan
 	if f.OnlyEnabled {
 		where = append(where, "c.enabled = 1 AND s.enabled = 1")
 	}
+	if cs := strings.TrimSpace(f.CheckStatus); cs != "" {
+		where = append(where, "c.check_status = ?")
+		args = append(args, cs)
+	}
+	if f.OnlyWebPlayable {
+		where = append(where, "(LOWER(c.stream_url) LIKE 'http://%' OR LOWER(c.stream_url) LIKE 'https://%')")
+	}
 	whereSQL := strings.Join(where, " AND ")
 
 	var total int
@@ -650,7 +733,7 @@ func (s *Service) ListChannels(ctx context.Context, f ChannelFilter) ([]LiveChan
 	}
 	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT c.id, c.source_id, s.name, c.name, c.group_title, c.channel_number, c.tvg_id, c.tvg_name, c.logo_url, c.stream_url, c.headers_json, c.sort_order, c.enabled, c.created_at, c.updated_at
+		SELECT c.id, c.source_id, s.name, c.name, c.group_title, c.channel_number, c.tvg_id, c.tvg_name, c.logo_url, c.stream_url, c.headers_json, c.sort_order, c.enabled, c.check_status, c.check_latency_ms, c.check_error, c.checked_at, c.stream_format, c.created_at, c.updated_at
 		FROM live_channels c
 		JOIN live_sources s ON s.id = c.source_id
 		WHERE `+whereSQL+`
@@ -667,7 +750,7 @@ func (s *Service) ListChannels(ctx context.Context, f ChannelFilter) ([]LiveChan
 		var ch LiveChannel
 		var hdrRaw string
 		var en int
-		if err := rows.Scan(&ch.ID, &ch.SourceID, &ch.SourceName, &ch.Name, &ch.GroupTitle, &ch.ChannelNumber, &ch.TVGID, &ch.TVGName, &ch.LogoURL, &ch.StreamURL, &hdrRaw, &ch.SortOrder, &en, &ch.CreatedAt, &ch.UpdatedAt); err == nil {
+		if err := rows.Scan(&ch.ID, &ch.SourceID, &ch.SourceName, &ch.Name, &ch.GroupTitle, &ch.ChannelNumber, &ch.TVGID, &ch.TVGName, &ch.LogoURL, &ch.StreamURL, &hdrRaw, &ch.SortOrder, &en, &ch.CheckStatus, &ch.CheckLatencyMs, &ch.CheckError, &ch.CheckedAt, &ch.StreamFormat, &ch.CreatedAt, &ch.UpdatedAt); err == nil {
 			ch.Enabled = en != 0
 			_ = json.Unmarshal([]byte(hdrRaw), &ch.Headers)
 			out = append(out, ch)
@@ -713,11 +796,11 @@ func (s *Service) GetChannel(ctx context.Context, id string) (*LiveChannel, erro
 	var hdrRaw string
 	var en int
 	err := s.db.QueryRowContext(ctx, `
-		SELECT c.id, c.source_id, s.name, c.name, c.group_title, c.channel_number, c.tvg_id, c.tvg_name, c.logo_url, c.stream_url, c.headers_json, c.sort_order, c.enabled, c.created_at, c.updated_at
+		SELECT c.id, c.source_id, s.name, c.name, c.group_title, c.channel_number, c.tvg_id, c.tvg_name, c.logo_url, c.stream_url, c.headers_json, c.sort_order, c.enabled, c.check_status, c.check_latency_ms, c.check_error, c.checked_at, c.stream_format, c.created_at, c.updated_at
 		FROM live_channels c
 		JOIN live_sources s ON s.id = c.source_id
 		WHERE c.id = ?
-	`, id).Scan(&ch.ID, &ch.SourceID, &ch.SourceName, &ch.Name, &ch.GroupTitle, &ch.ChannelNumber, &ch.TVGID, &ch.TVGName, &ch.LogoURL, &ch.StreamURL, &hdrRaw, &ch.SortOrder, &en, &ch.CreatedAt, &ch.UpdatedAt)
+	`, id).Scan(&ch.ID, &ch.SourceID, &ch.SourceName, &ch.Name, &ch.GroupTitle, &ch.ChannelNumber, &ch.TVGID, &ch.TVGName, &ch.LogoURL, &ch.StreamURL, &hdrRaw, &ch.SortOrder, &en, &ch.CheckStatus, &ch.CheckLatencyMs, &ch.CheckError, &ch.CheckedAt, &ch.StreamFormat, &ch.CreatedAt, &ch.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -830,16 +913,22 @@ func (s *Service) ExportM3U(ctx context.Context, sourceID, group string, onlyEna
 
 // StreamChannel delivers a live TV channel stream via the Unified Delivery Engine (302 redirect or HTTP proxy).
 func (s *Service) StreamChannel(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID string) error {
-	return s.streamChannel(ctx, w, r, channelID, "", false)
+	return s.streamChannel(ctx, w, r, channelID, "", "", false)
 }
 
 // StreamChannelProxy delivers a live TV channel stream forced through the Delivery Engine HTTP proxy,
 // avoiding browser CORS blocks, rewriting relative HLS playlists, enforcing SSRF guard, and recording traces.
 func (s *Service) StreamChannelProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID, clientName string) error {
-	return s.streamChannel(ctx, w, r, channelID, clientName, true)
+	return s.StreamChannelProxySegment(ctx, w, r, channelID, clientName, "")
 }
 
-func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID, clientName string, forceProxy bool) error {
+// StreamChannelProxySegment delivers a live TV channel stream or an encrypted sub-segment URL via the Delivery Engine proxy,
+// rewriting all nested playlist/segment/key URIs to same-origin signed paths to eliminate HTTPS Mixed Content and CORS.
+func (s *Service) StreamChannelProxySegment(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID, clientName, segToken string) error {
+	return s.streamChannel(ctx, w, r, channelID, clientName, segToken, true)
+}
+
+func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *http.Request, channelID, clientName, segToken string, forceProxy bool) error {
 	var sourceID, streamURL, hdrRaw, proxyMode, srcUA string
 	var chEn, srcEn int
 	err := s.db.QueryRowContext(ctx, `
@@ -860,24 +949,7 @@ func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *h
 		effectiveMode = delivery.ModeProxy
 	}
 
-	var headers map[string]string
-	if forceProxy || strings.EqualFold(strings.TrimSpace(effectiveMode), delivery.ModeProxy) {
-		headers = make(map[string]string)
-		if strings.TrimSpace(srcUA) != "" {
-			headers["User-Agent"] = strings.TrimSpace(srcUA)
-		}
-		var chHdrs map[string]string
-		_ = json.Unmarshal([]byte(hdrRaw), &chHdrs)
-		for k, v := range chHdrs {
-			lk := strings.ToLower(strings.TrimSpace(k))
-			if lk == "user-agent" || lk == "referer" || lk == "cookie" || lk == "authorization" {
-				headers[k] = v
-			}
-		}
-		if len(headers) == 0 {
-			headers = nil
-		}
-	}
+	headers := buildUpstreamLiveHeaders(srcUA, hdrRaw, forceProxy || strings.EqualFold(strings.TrimSpace(effectiveMode), delivery.ModeProxy))
 
 	resolvedClient := strings.TrimSpace(clientName)
 	if resolvedClient == "" {
@@ -887,14 +959,493 @@ func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *h
 		resolvedClient = "LiveTV"
 	}
 
+	var rewriter func(string) string
+	if forceProxy {
+		rewriter = func(absURL string) string {
+			tok, sErr := s.sealSegmentToken(channelID, absURL, defaultSegmentTokenTTL)
+			if sErr != nil {
+				return absURL
+			}
+			return fmt.Sprintf("/api/v1/cinema/livetv/channels/%s/stream?seg=%s", url.PathEscape(channelID), url.QueryEscape(tok))
+		}
+	}
+
+	targetURL := streamURL
+	skipSuccessTrace := false
+	if strings.TrimSpace(segToken) != "" {
+		decrypted, decErr := s.openSegmentToken(channelID, segToken)
+		if decErr != nil {
+			return ErrInvalidSegmentToken
+		}
+		targetURL = decrypted
+		skipSuccessTrace = true
+	}
+
 	eng, _, _ := s.deliveryComponents()
 	return eng.DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
-		WorkID:     channelID,
-		SourceID:   sourceID,
-		ClientName: resolvedClient,
-		ForceProxy: forceProxy,
-		IsLive:     true,
-	}, streamURL, headers, effectiveMode)
+		WorkID:           channelID,
+		SourceID:         sourceID,
+		ClientName:       resolvedClient,
+		ForceProxy:       forceProxy,
+		IsLive:           true,
+		M3U8URLRewriter:  rewriter,
+		SkipSuccessTrace: skipSuccessTrace,
+	}, targetURL, headers, effectiveMode)
+}
+
+func buildUpstreamLiveHeaders(srcUA, hdrRaw string, include bool) map[string]string {
+	if !include {
+		return nil
+	}
+	headers := make(map[string]string)
+	if strings.TrimSpace(srcUA) != "" {
+		headers["User-Agent"] = strings.TrimSpace(srcUA)
+	}
+	var chHdrs map[string]string
+	_ = json.Unmarshal([]byte(hdrRaw), &chHdrs)
+	for k, v := range chHdrs {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "user-agent" || lk == "referer" || lk == "cookie" || lk == "authorization" {
+			headers[k] = v
+		}
+	}
+	if len(headers) == 0 {
+		return nil
+	}
+	return headers
+}
+
+func (s *Service) getSegmentKey() []byte {
+	s.segKeyMu.Lock()
+	defer s.segKeyMu.Unlock()
+	if len(s.segKey) != 32 {
+		s.segKey = make([]byte, 32)
+		_, _ = rand.Read(s.segKey)
+	}
+	return s.segKey
+}
+
+func (s *Service) sealSegmentToken(channelID, targetURL string, ttl time.Duration) (string, error) {
+	key := s.getSegmentKey()
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return "", err
+	}
+	exp := time.Now().UTC().Add(ttl).Unix()
+	plain := []byte(strconv.FormatInt(exp, 10) + "|" + targetURL)
+	sealed := gcm.Seal(nonce, nonce, plain, []byte(channelID))
+	return base64.RawURLEncoding.EncodeToString(sealed), nil
+}
+
+func (s *Service) openSegmentToken(channelID, token string) (string, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(token))
+	if err != nil {
+		return "", ErrInvalidSegmentToken
+	}
+	key := s.getSegmentKey()
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return "", ErrInvalidSegmentToken
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return "", ErrInvalidSegmentToken
+	}
+	if len(raw) < gcm.NonceSize() {
+		return "", ErrInvalidSegmentToken
+	}
+	nonce := raw[:gcm.NonceSize()]
+	ciphertext := raw[gcm.NonceSize():]
+	plain, err := gcm.Open(nil, nonce, ciphertext, []byte(channelID))
+	if err != nil {
+		return "", ErrInvalidSegmentToken
+	}
+	sep := bytes.IndexByte(plain, '|')
+	if sep <= 0 || sep >= len(plain)-1 {
+		return "", ErrInvalidSegmentToken
+	}
+	expUnix, err := strconv.ParseInt(string(plain[:sep]), 10, 64)
+	if err != nil || time.Now().UTC().Unix() > expUnix {
+		return "", ErrInvalidSegmentToken
+	}
+	return string(plain[sep+1:]), nil
+}
+
+// StartChannelCheck initiates a concurrent availability check across matching channels.
+func (s *Service) StartChannelCheck(ctx context.Context, req ChannelCheckRequest) (ChannelCheckStatus, error) {
+	s.checkMu.Lock()
+	if s.checkStatus.Running {
+		st := s.checkStatus
+		s.checkMu.Unlock()
+		return st, errors.New("已有正在进行的频道可用性检测任务")
+	}
+
+	candidates, err := s.queryCheckCandidates(ctx, req)
+	if err != nil {
+		s.checkMu.Unlock()
+		return ChannelCheckStatus{}, err
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	status := ChannelCheckStatus{
+		Running:   len(candidates) > 0,
+		SourceID:  strings.TrimSpace(req.SourceID),
+		Total:     len(candidates),
+		StartedAt: now,
+	}
+	if len(candidates) == 0 {
+		status.FinishedAt = now
+		s.checkStatus = status
+		s.checkCancel = nil
+		s.checkMu.Unlock()
+		return status, nil
+	}
+
+	disableDead := true
+	if req.DisableDead != nil {
+		disableDead = *req.DisableDead
+	}
+	timeout := defaultChannelCheckTO
+	if req.TimeoutMs > 0 {
+		timeout = time.Duration(req.TimeoutMs) * time.Millisecond
+		if timeout < 1500*time.Millisecond {
+			timeout = 1500 * time.Millisecond
+		}
+		if timeout > 10*time.Second {
+			timeout = 10 * time.Second
+		}
+	}
+	concurrency := req.Concurrency
+	if concurrency <= 0 {
+		concurrency = defaultChannelCheckConns
+	}
+	if concurrency > 16 {
+		concurrency = 16
+	}
+
+	var runCtx context.Context
+	var cancel context.CancelFunc
+	if req.Sync {
+		runCtx, cancel = context.WithCancel(ctx)
+	} else {
+		runCtx, cancel = context.WithCancel(context.Background())
+	}
+	s.checkStatus = status
+	s.checkCancel = cancel
+	s.checkMu.Unlock()
+
+	if req.Sync {
+		s.runChannelCheck(runCtx, candidates, disableDead, timeout, concurrency)
+		cancel()
+		return s.GetChannelCheckStatus(), nil
+	}
+
+	go func() {
+		defer cancel()
+		s.runChannelCheck(runCtx, candidates, disableDead, timeout, concurrency)
+	}()
+	return status, nil
+}
+
+// GetChannelCheckStatus returns a snapshot of the current or most recent channel availability check.
+func (s *Service) GetChannelCheckStatus() ChannelCheckStatus {
+	s.checkMu.Lock()
+	defer s.checkMu.Unlock()
+	return s.checkStatus
+}
+
+// CancelChannelCheck aborts an active channel availability check job if running.
+func (s *Service) CancelChannelCheck() ChannelCheckStatus {
+	s.checkMu.Lock()
+	cancel := s.checkCancel
+	st := s.checkStatus
+	s.checkMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	return st
+}
+
+type checkCandidate struct {
+	ID          string
+	StreamURL   string
+	HeadersRaw  string
+	SourceUA    string
+	Enabled     bool
+	CheckStatus string
+}
+
+func (s *Service) queryCheckCandidates(ctx context.Context, req ChannelCheckRequest) ([]checkCandidate, error) {
+	where := []string{"1=1"}
+	args := make([]any, 0, 8)
+	if sid := strings.TrimSpace(req.SourceID); sid != "" {
+		where = append(where, "c.source_id = ?")
+		args = append(args, sid)
+	}
+	if grp := strings.TrimSpace(req.GroupTitle); grp != "" {
+		where = append(where, "c.group_title = ?")
+		args = append(args, grp)
+	}
+	if q := strings.TrimSpace(req.Query); q != "" {
+		where = append(where, "(c.name LIKE ? OR c.channel_number LIKE ? OR c.group_title LIKE ?)")
+		like := "%" + q + "%"
+		args = append(args, like, like, like)
+	}
+	var cleanIDs []string
+	for _, id := range req.ChannelIDs {
+		if t := strings.TrimSpace(id); t != "" {
+			cleanIDs = append(cleanIDs, t)
+		}
+	}
+	if len(cleanIDs) > 0 {
+		ph := make([]string, len(cleanIDs))
+		for i, id := range cleanIDs {
+			ph[i] = "?"
+			args = append(args, id)
+		}
+		where = append(where, "c.id IN ("+strings.Join(ph, ",")+")")
+	}
+
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT c.id, c.stream_url, c.headers_json, s.user_agent, c.enabled, c.check_status
+		FROM live_channels c
+		JOIN live_sources s ON s.id = c.source_id
+		WHERE `+strings.Join(where, " AND ")+`
+		ORDER BY s.created_at ASC, c.sort_order ASC, c.name ASC
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []checkCandidate
+	for rows.Next() {
+		var item checkCandidate
+		var en int
+		if rows.Scan(&item.ID, &item.StreamURL, &item.HeadersRaw, &item.SourceUA, &en, &item.CheckStatus) == nil {
+			item.Enabled = en != 0
+			out = append(out, item)
+		}
+	}
+	return out, rows.Err()
+}
+
+type probeOutcome struct {
+	checkStatus  string
+	latencyMs    int64
+	checkError   string
+	streamFormat string
+}
+
+func (s *Service) runChannelCheck(ctx context.Context, candidates []checkCandidate, disableDead bool, timeout time.Duration, concurrency int) {
+	_, guard, _ := s.deliveryComponents()
+	dialTO := timeout
+	if dialTO > 3*time.Second {
+		dialTO = 3 * time.Second
+	}
+	probeCli := guard.HTTPClientWithTimeouts(timeout, dialTO, dialTO, timeout)
+
+	jobs := make(chan checkCandidate)
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for cand := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				outcome := probeChannelStream(ctx, guard, probeCli, cand, timeout)
+				if ctx.Err() != nil {
+					return
+				}
+
+				nextEnabled := cand.Enabled
+				if disableDead {
+					switch outcome.checkStatus {
+					case "dead":
+						nextEnabled = false
+					case "ok":
+						if cand.CheckStatus == "dead" && !cand.Enabled {
+							nextEnabled = true
+						}
+					}
+				}
+
+				checkedAt := time.Now().UTC().Format(time.RFC3339Nano)
+				_, dbErr := s.db.ExecContext(ctx, `
+					UPDATE live_channels
+					SET check_status = ?, check_latency_ms = ?, check_error = ?, checked_at = ?, stream_format = ?, enabled = ?, updated_at = ?
+					WHERE id = ?
+				`, outcome.checkStatus, outcome.latencyMs, outcome.checkError, checkedAt, outcome.streamFormat, boolToInt(nextEnabled), checkedAt, cand.ID)
+
+				s.checkMu.Lock()
+				s.checkStatus.Checked++
+				switch outcome.checkStatus {
+				case "ok":
+					s.checkStatus.OK++
+				case "dead":
+					s.checkStatus.Dead++
+				}
+				if dbErr != nil {
+					s.checkStatus.LastError = telemetry.RedactURLsInText(dbErr.Error())
+				}
+				s.checkMu.Unlock()
+			}
+		}()
+	}
+
+	canceled := false
+feedLoop:
+	for _, cand := range candidates {
+		select {
+		case <-ctx.Done():
+			canceled = true
+			break feedLoop
+		case jobs <- cand:
+		}
+	}
+	close(jobs)
+	wg.Wait()
+
+	s.checkMu.Lock()
+	s.checkStatus.Running = false
+	s.checkStatus.FinishedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	if canceled && s.checkStatus.LastError == "" {
+		s.checkStatus.LastError = "检测已停止"
+	}
+	s.checkCancel = nil
+	s.checkMu.Unlock()
+}
+
+func probeChannelStream(ctx context.Context, guard *delivery.Guard, cli *http.Client, cand checkCandidate, timeout time.Duration) probeOutcome {
+	trimmed := strings.TrimSpace(cand.StreamURL)
+	if err := guard.ValidateStreamURL(trimmed); err != nil {
+		return probeOutcome{
+			checkStatus:  "dead",
+			checkError:   telemetry.RedactURLsInText(err.Error()),
+			streamFormat: delivery.DetectStreamFormatFromURL(trimmed),
+		}
+	}
+	lower := strings.ToLower(trimmed)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return probeOutcome{
+			checkStatus:  "unknown",
+			checkError:   "非 HTTP 协议",
+			streamFormat: "external",
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	started := time.Now()
+
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, trimmed, nil)
+	if err != nil {
+		return probeOutcome{
+			checkStatus:  "dead",
+			checkError:   telemetry.RedactURLsInText(err.Error()),
+			streamFormat: delivery.DetectStreamFormatFromURL(trimmed),
+		}
+	}
+	req.Header.Set("Accept", "*/*")
+	for k, v := range buildUpstreamLiveHeaders(cand.SourceUA, cand.HeadersRaw, true) {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := cli.Do(req)
+	latency := time.Since(started).Milliseconds()
+	if err != nil {
+		return probeOutcome{
+			checkStatus:  "dead",
+			latencyMs:    latency,
+			checkError:   telemetry.RedactURLsInText(err.Error()),
+			streamFormat: delivery.DetectStreamFormatFromURL(trimmed),
+		}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return probeOutcome{
+			checkStatus:  "dead",
+			latencyMs:    latency,
+			checkError:   fmt.Sprintf("HTTP %d", resp.StatusCode),
+			streamFormat: delivery.DetectStreamFormatFromURL(trimmed),
+		}
+	}
+
+	buf := make([]byte, 4096)
+	n, rErr := resp.Body.Read(buf)
+	latency = time.Since(started).Milliseconds()
+	if n == 0 {
+		errMsg := "响应内容为空"
+		if rErr != nil && !errors.Is(rErr, io.EOF) {
+			errMsg = telemetry.RedactURLsInText(rErr.Error())
+		}
+		return probeOutcome{
+			checkStatus:  "dead",
+			latencyMs:    latency,
+			checkError:   errMsg,
+			streamFormat: delivery.DetectStreamFormatFromURL(trimmed),
+		}
+	}
+
+	peek := buf[:n]
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	trimmedText := strings.ToLower(strings.TrimSpace(string(bytes.TrimPrefix(peek, []byte("\xEF\xBB\xBF")))))
+	if strings.Contains(ct, "text/html") ||
+		strings.HasPrefix(trimmedText, "<!doctype html") ||
+		strings.HasPrefix(trimmedText, "<html") ||
+		strings.HasPrefix(trimmedText, "<head") ||
+		strings.HasPrefix(trimmedText, "<body") {
+		return probeOutcome{
+			checkStatus:  "dead",
+			latencyMs:    latency,
+			checkError:   "返回 HTML 页面而非流媒体",
+			streamFormat: delivery.DetectStreamFormatFromURL(trimmed),
+		}
+	}
+
+	urlFmt := delivery.DetectStreamFormatFromURL(trimmed)
+	trimRaw := bytes.TrimSpace(bytes.TrimPrefix(peek, []byte("\xEF\xBB\xBF")))
+	isHLS := strings.Contains(ct, "mpegurl") || urlFmt == "hls" || bytes.HasPrefix(trimRaw, []byte("#EXTM3U"))
+	if isHLS {
+		if !bytes.Contains(trimRaw, []byte("#EXTM3U")) {
+			return probeOutcome{
+				checkStatus:  "dead",
+				latencyMs:    latency,
+				checkError:   "无效的 M3U8 播放列表",
+				streamFormat: "hls",
+			}
+		}
+		return probeOutcome{
+			checkStatus:  "ok",
+			latencyMs:    latency,
+			streamFormat: "hls",
+		}
+	}
+
+	detected := "raw"
+	if (len(peek) > 0 && peek[0] == 0x47 && (len(peek) < 189 || peek[188] == 0x47 || strings.Contains(ct, "mp2t") || urlFmt == "mpegts")) ||
+		strings.Contains(ct, "video/mp2t") || urlFmt == "mpegts" {
+		detected = "mpegts"
+	} else if bytes.HasPrefix(peek, []byte("FLV\x01")) || strings.Contains(ct, "x-flv") || urlFmt == "flv" {
+		detected = "flv"
+	}
+
+	return probeOutcome{
+		checkStatus:  "ok",
+		latencyMs:    latency,
+		streamFormat: detected,
+	}
 }
 
 func escAttr(s string) string {

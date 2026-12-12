@@ -1,6 +1,7 @@
 package adminapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"yijie/internal/delivery"
 	"yijie/internal/livetv"
 	"yijie/internal/telemetry"
 )
@@ -113,6 +115,7 @@ func (s *Server) handleListLiveChannels(w http.ResponseWriter, r *http.Request) 
 		SourceID:    q.Get("source_id"),
 		GroupTitle:  q.Get("group"),
 		Query:       q.Get("q"),
+		CheckStatus: strings.TrimSpace(q.Get("status")),
 		OnlyEnabled: q.Get("enabled") == "1" || q.Get("enabled") == "true",
 		Limit:       limit,
 		Offset:      offset,
@@ -183,6 +186,39 @@ func (s *Server) handleBatchEnableLiveChannels(w http.ResponseWriter, r *http.Re
 	writeJSON(w, http.StatusOK, map[string]int64{"updated": n})
 }
 
+func (s *Server) handleCheckLiveChannels(w http.ResponseWriter, r *http.Request) {
+	if s.livetv == nil {
+		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		return
+	}
+	var req livetv.ChannelCheckRequest
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&req)
+	}
+	st, err := s.livetv.StartChannelCheck(r.Context(), req)
+	if err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleLiveChannelCheckStatus(w http.ResponseWriter, _ *http.Request) {
+	if s.livetv == nil {
+		writeJSON(w, http.StatusOK, livetv.ChannelCheckStatus{})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.livetv.GetChannelCheckStatus())
+}
+
+func (s *Server) handleCancelLiveChannelCheck(w http.ResponseWriter, _ *http.Request) {
+	if s.livetv == nil {
+		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.livetv.CancelChannelCheck())
+}
+
 func (s *Server) handleExportLiveM3U(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
 		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
@@ -218,11 +254,12 @@ func (s *Server) handleCinemaListLiveChannels(w http.ResponseWriter, r *http.Req
 		offset = 0
 	}
 	items, total, err := s.livetv.ListChannels(r.Context(), livetv.ChannelFilter{
-		GroupTitle:  q.Get("group"),
-		Query:       q.Get("q"),
-		OnlyEnabled: true,
-		Limit:       limit,
-		Offset:      offset,
+		GroupTitle:      q.Get("group"),
+		Query:           q.Get("q"),
+		OnlyEnabled:     true,
+		OnlyWebPlayable: true,
+		Limit:           limit,
+		Offset:          offset,
 	})
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -231,12 +268,19 @@ func (s *Server) handleCinemaListLiveChannels(w http.ResponseWriter, r *http.Req
 
 	out := make([]map[string]any, 0, len(items))
 	for _, ch := range items {
+		streamFmt := strings.ToLower(strings.TrimSpace(ch.StreamFormat))
+		switch streamFmt {
+		case "hls", "mpegts", "flv":
+		default:
+			streamFmt = delivery.DetectStreamFormatFromURL(ch.StreamURL)
+		}
 		out = append(out, map[string]any{
 			"id":             ch.ID,
 			"name":           ch.Name,
 			"group_title":    ch.GroupTitle,
 			"channel_number": ch.ChannelNumber,
 			"logo_url":       ch.LogoURL,
+			"stream_format":  streamFmt,
 			"stream_url":     fmt.Sprintf("/api/v1/cinema/livetv/channels/%s/stream", url.PathEscape(ch.ID)),
 		})
 	}
@@ -248,6 +292,7 @@ func (s *Server) handleCinemaListLiveChannels(w http.ResponseWriter, r *http.Req
 			FROM live_channels c
 			JOIN live_sources s ON s.id = c.source_id
 			WHERE c.enabled = 1 AND s.enabled = 1 AND c.group_title != ''
+			  AND (LOWER(c.stream_url) LIKE 'http://%' OR LOWER(c.stream_url) LIKE 'https://%')
 			ORDER BY c.group_title ASC
 		`)
 		if gErr == nil {
@@ -279,12 +324,18 @@ func (s *Server) handleCinemaStreamLiveChannel(w http.ResponseWriter, r *http.Re
 		return
 	}
 	hw := &headerTrackWriter{ResponseWriter: w}
-	if err := s.livetv.StreamChannelProxy(r.Context(), hw, r, id, "YiJie Web"); err != nil && !hw.wroteHeader {
+	segToken := r.URL.Query().Get("seg")
+	if err := s.livetv.StreamChannelProxySegment(r.Context(), hw, r, id, "YiJie Web", segToken); err != nil && !hw.wroteHeader {
+		msgLower := strings.ToLower(err.Error())
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
 			http.NotFound(w, r)
+		case errors.Is(err, livetv.ErrInvalidSegmentToken):
+			http.Error(w, "invalid segment token", http.StatusForbidden)
 		case strings.Contains(err.Error(), "已停用"):
 			http.Error(w, "channel disabled", http.StatusForbidden)
+		case errors.Is(err, context.DeadlineExceeded) || strings.Contains(msgLower, "timed out") || strings.Contains(msgLower, "timeout") || strings.Contains(msgLower, "status=504"):
+			http.Error(w, telemetry.RedactURLsInText(err.Error()), http.StatusGatewayTimeout)
 		default:
 			http.Error(w, telemetry.RedactURLsInText(err.Error()), http.StatusBadGateway)
 		}

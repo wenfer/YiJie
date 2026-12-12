@@ -365,3 +365,109 @@ func TestMarketplaceEndToEndInstallUpgradeAndGuards(t *testing.T) {
 		t.Fatalf("expected state=installed after upgrade, got resp=%+v err=%v", resp4, err)
 	}
 }
+
+func TestMarketplaceMirrorRedirectReadStallAndAsyncInstall(t *testing.T) {
+	pm, _ := setupMarketplaceTestManager(t)
+	pm.marketReadStallTimeout = 120 * time.Millisecond
+
+	m := pluginv2.Manifest{
+		ID:              "arm-plugin",
+		Name:            "ARM Plugin",
+		Version:         "26.50.5",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "arm-plugin",
+		Capabilities:    []string{pluginv2.CapabilityTransfer},
+	}
+	arc, sha := buildMarketplaceTestTarGz(t, m)
+
+	var mirrorHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			reg := Registry{
+				SchemaVersion: 1,
+				GeneratedAt:   time.Now().UTC().Format(time.RFC3339),
+				Release:       "26.50.5",
+				Plugins: []RegistryPlugin{
+					{
+						ID:              "arm-plugin",
+						Name:            "ARM Plugin",
+						Version:         "26.50.5",
+						ContractVersion: pluginv2.ContractVersion,
+						Capabilities:    []string{pluginv2.CapabilityTransfer},
+						Assets: map[string]RegistryAsset{
+							"linux/amd64": {URL: "/asset.tar.gz", SHA256: sha, Size: int64(len(arc))},
+							"linux/arm64": {URL: "/asset.tar.gz", SHA256: sha, Size: int64(len(arc))},
+						},
+					},
+				},
+			}
+			_ = json.NewEncoder(w).Encode(reg)
+		case "/asset.tar.gz":
+			_, _ = w.Write(arc)
+		case "/stall.tar.gz":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte{0x1f, 0x8b})
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-r.Context().Done():
+			case <-time.After(2 * time.Second):
+			}
+		case "/mirror/https://release-assets.githubusercontent.com/sub.tar.gz":
+			mirrorHits.Add(1)
+			_, _ = w.Write(arc)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// 1. Verify CheckRedirect preserves mirror prefix onto GitHub CDN hosts.
+	guard := pm.newMarketplaceGuard()
+	dlCli := pm.marketplaceDownloadClient(guard, srv.URL+"/mirror/", 5*time.Second)
+	req := httptest.NewRequest(http.MethodGet, srv.URL+"/asset.tar.gz", nil)
+	via := []*http.Request{httptest.NewRequest(http.MethodGet, srv.URL+"/mirror/https://github.com/wenfer/YiJie-plugins/releases/download/x/a.tar.gz", nil)}
+	redirReq, err := http.NewRequest(http.MethodGet, "https://release-assets.githubusercontent.com/sub.tar.gz", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dlCli.CheckRedirect(redirReq, via); err != nil {
+		t.Fatalf("CheckRedirect failed: %v", err)
+	}
+	wantRedir := srv.URL + "/mirror/https://release-assets.githubusercontent.com/sub.tar.gz"
+	if redirReq.URL.String() != wantRedir {
+		t.Fatalf("expected mirror-preserved redirect %q, got %q (orig %q)", wantRedir, redirReq.URL.String(), req.URL.String())
+	}
+
+	// 2. Read-stall watchdog aborts hung downloads promptly without waiting 5 minutes.
+	start := time.Now()
+	if _, err := pm.downloadAndVerifyAsset(context.Background(), guard, srv.URL+"/stall.tar.gz", "", ".tar.gz", sha); err == nil || !strings.Contains(err.Error(), "卡住") {
+		t.Fatalf("expected read-stall error, got %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("expected stalled download to fail fast, took %v", elapsed)
+	}
+
+	// 3. Async install lifecycle completes and reports succeeded.
+	if err := pm.UpdateMarketplaceSource(srv.URL+"/registry.json", ""); err != nil {
+		t.Fatal(err)
+	}
+	st, err := pm.StartInstallFromMarketplaceAsync("arm-plugin")
+	if err != nil || st.Status != "running" {
+		t.Fatalf("StartInstallFromMarketplaceAsync unexpected: st=%+v err=%v", st, err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		cur, ok := pm.GetMarketplaceInstallState("arm-plugin")
+		if ok && cur.Status == "succeeded" {
+			return
+		}
+		if ok && cur.Status == "failed" {
+			t.Fatalf("async install failed: %s", cur.Error)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("async install did not finish before deadline")
+}

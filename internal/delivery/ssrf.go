@@ -181,13 +181,67 @@ func (g *Guard) safeDialWithDialer(ctx context.Context, dialer *net.Dialer, netw
 			return nil, err
 		}
 	}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(ips[0].IP.String(), port))
+	ordered := orderIPsV4First(ips)
+	if len(ordered) > 6 {
+		ordered = ordered[:6]
+	}
+	if len(ordered) == 1 {
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ordered[0].IP.String(), port))
+	}
+	perAttempt := dialer.Timeout
+	if perAttempt <= 0 || perAttempt > 4*time.Second {
+		perAttempt = 4 * time.Second
+	}
+	var lastErr error
+	for _, ipa := range ordered {
+		attemptCtx, cancel := context.WithTimeout(ctx, perAttempt)
+		conn, dErr := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ipa.IP.String(), port))
+		cancel()
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+		if ctx.Err() != nil {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func orderIPsV4First(ips []net.IPAddr) []net.IPAddr {
+	v4 := make([]net.IPAddr, 0, len(ips))
+	v6 := make([]net.IPAddr, 0, len(ips))
+	for _, ipa := range ips {
+		if ipa.IP.To4() != nil {
+			v4 = append(v4, ipa)
+		} else {
+			v6 = append(v6, ipa)
+		}
+	}
+	return append(v4, v6...)
 }
 
 // HTTPClient constructs a safe *http.Client protected by SafeDialContext, redirect re-validation,
 // and cross-host sensitive header stripping. Pass timeout == 0 for long-lived or infinite streams.
 func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{Timeout: g.dialTimeout, KeepAlive: 30 * time.Second}
+	return g.HTTPClientWithTimeouts(timeout, 0, 0, 0)
+}
+
+// HTTPClientWithTimeouts constructs a safe *http.Client with positive dial/TLS/response-header overrides.
+func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHeaderTimeout time.Duration) *http.Client {
+	dialTO := g.dialTimeout
+	if dialTimeout > 0 {
+		dialTO = dialTimeout
+	}
+	tlsTO := g.tlsHandshakeTimeout
+	if tlsTimeout > 0 {
+		tlsTO = tlsTimeout
+	}
+	hdrTO := g.responseHeaderTimeout
+	if respHeaderTimeout > 0 {
+		hdrTO = respHeaderTimeout
+	}
+	dialer := &net.Dialer{Timeout: dialTO, KeepAlive: 30 * time.Second}
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if g.proxyURLFn != nil {
@@ -272,8 +326,8 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 			}
 			return proxyURL, nil
 		},
-		TLSHandshakeTimeout:   g.tlsHandshakeTimeout,
-		ResponseHeaderTimeout: g.responseHeaderTimeout,
+		TLSHandshakeTimeout:   tlsTO,
+		ResponseHeaderTimeout: hdrTO,
 		IdleConnTimeout:       60 * time.Second,
 	}
 

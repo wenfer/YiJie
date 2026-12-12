@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -24,6 +25,10 @@ const (
 	defaultMaxLinkTTL             = 1 * time.Hour
 	defaultPreExpiryRefreshWindow = 60 * time.Second
 	defaultMaxVirtualAttempts     = 3
+	defaultLiveDialTimeout        = 5 * time.Second
+	defaultLiveRespHeaderTimeout  = 6 * time.Second
+	defaultLiveFirstByteTimeout   = 6 * time.Second
+	defaultLiveReadIdleTimeout    = 20 * time.Second
 	maxM3U8Bytes                  = 4 * 1024 * 1024
 )
 
@@ -48,6 +53,14 @@ type Options struct {
 	PreExpiryRefreshWindow time.Duration
 	// MaxAttempts bounds virtual delivery attempts on upstream 403 (default 3: initial + 2 refreshes).
 	MaxAttempts int
+	// LiveDialTimeout bounds TCP/TLS handshakes for LiveTV streams (default 5s).
+	LiveDialTimeout time.Duration
+	// LiveResponseHeaderTimeout bounds waiting for LiveTV response headers (default 6s).
+	LiveResponseHeaderTimeout time.Duration
+	// LiveFirstByteTimeout bounds waiting for the first media byte from a LiveTV stream (default 6s).
+	LiveFirstByteTimeout time.Duration
+	// LiveReadIdleTimeout bounds idle gaps while streaming LiveTV bytes (default 20s).
+	LiveReadIdleTimeout time.Duration
 	// Now overrides the UTC clock for deterministic tests.
 	Now func() time.Time
 	// OnTrace is optionally invoked after every recorded DeliveryTrace (e.g. kernel EventBus publish).
@@ -83,17 +96,20 @@ type resolveMeta struct {
 // Engine is the single Unified Delivery Engine for local direct play, virtual cloud 302/proxy,
 // remote HTTP media, LiveTV infinite streams, SSRF protection, and delivery_traces diagnostics.
 type Engine struct {
-	guard    *Guard
-	httpCli  *http.Client
-	traces   TraceStore
-	resolver StreamResolver
+	guard       *Guard
+	httpCli     *http.Client
+	liveHTTPCli *http.Client
+	traces      TraceStore
+	resolver    StreamResolver
 
-	resolveTimeoutFn func() time.Duration
-	maxLinkTTLFn     func() time.Duration
-	preExpiryWindow  time.Duration
-	maxAttempts      int
-	nowFn            func() time.Time
-	onTrace          func(context.Context, DeliveryTrace)
+	resolveTimeoutFn     func() time.Duration
+	maxLinkTTLFn         func() time.Duration
+	preExpiryWindow      time.Duration
+	maxAttempts          int
+	liveFirstByteTimeout time.Duration
+	liveReadIdleTimeout  time.Duration
+	nowFn                func() time.Time
+	onTrace              func(context.Context, DeliveryTrace)
 
 	mu       sync.RWMutex
 	cache    map[string]*cachedEntry
@@ -129,19 +145,38 @@ func NewEngine(opts Options) *Engine {
 	if nowFn == nil {
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
+	liveDial := opts.LiveDialTimeout
+	if liveDial <= 0 {
+		liveDial = defaultLiveDialTimeout
+	}
+	liveRespHdr := opts.LiveResponseHeaderTimeout
+	if liveRespHdr <= 0 {
+		liveRespHdr = defaultLiveRespHeaderTimeout
+	}
+	liveFirstByte := opts.LiveFirstByteTimeout
+	if liveFirstByte <= 0 {
+		liveFirstByte = defaultLiveFirstByteTimeout
+	}
+	liveReadIdle := opts.LiveReadIdleTimeout
+	if liveReadIdle <= 0 {
+		liveReadIdle = defaultLiveReadIdleTimeout
+	}
 	return &Engine{
-		guard:            guard,
-		httpCli:          guard.HTTPClient(0), // No total Client.Timeout so long movies & infinite live streams never cut off.
-		traces:           traces,
-		resolver:         opts.Resolver,
-		resolveTimeoutFn: opts.ResolveTimeout,
-		maxLinkTTLFn:     opts.MaxLinkTTL,
-		preExpiryWindow:  preExpiry,
-		maxAttempts:      maxAttempts,
-		nowFn:            nowFn,
-		onTrace:          opts.OnTrace,
-		cache:            make(map[string]*cachedEntry),
-		flights:          make(map[string]*resolveFlight),
+		guard:                guard,
+		httpCli:              guard.HTTPClient(0), // No total Client.Timeout so long movies & infinite live streams never cut off.
+		liveHTTPCli:          guard.HTTPClientWithTimeouts(0, liveDial, liveDial, liveRespHdr),
+		traces:               traces,
+		resolver:             opts.Resolver,
+		resolveTimeoutFn:     opts.ResolveTimeout,
+		maxLinkTTLFn:         opts.MaxLinkTTL,
+		preExpiryWindow:      preExpiry,
+		maxAttempts:          maxAttempts,
+		liveFirstByteTimeout: liveFirstByte,
+		liveReadIdleTimeout:  liveReadIdle,
+		nowFn:                nowFn,
+		onTrace:              opts.OnTrace,
+		cache:                make(map[string]*cachedEntry),
+		flights:              make(map[string]*resolveFlight),
 	}
 }
 
@@ -410,7 +445,7 @@ func (e *Engine) DeliverVirtual(ctx context.Context, w http.ResponseWriter, r *h
 			return nil
 		}
 
-		upstreamStatus, wroteHeader, proxyErr := e.proxyHTTPStream(ctx, w, r, entry.URL, mergedHeaders, req.IsLive)
+		upstreamStatus, wroteHeader, proxyErr := e.proxyHTTPStream(ctx, w, r, entry.URL, mergedHeaders, req.IsLive, nil)
 		if proxyErr == nil {
 			if recovered403Count > 0 {
 				reasons = append(reasons, fmt.Sprintf("recovered_after_403_refresh_x%d", recovered403Count))
@@ -488,14 +523,16 @@ func (e *Engine) DeliverRemoteStream(ctx context.Context, w http.ResponseWriter,
 		reasons = append(reasons, "forced_proxy_headers")
 	}
 
-	upstreamStatus, _, proxyErr := e.proxyHTTPStream(ctx, w, r, trimmedURL, mergedHeaders, req.IsLive)
+	upstreamStatus, _, proxyErr := e.proxyHTTPStream(ctx, w, r, trimmedURL, mergedHeaders, req.IsLive, req.M3U8URLRewriter)
 	if proxyErr != nil {
 		redacted := RedactText(proxyErr.Error())
 		e.recordTraceBestEffort(ctx, req, DecisionProxy, redacted, upstreamStatus, started)
 		return fmt.Errorf("remote stream proxy failed (status=%d): %s", upstreamStatus, redacted)
 	}
 
-	e.recordTraceBestEffort(ctx, req, DecisionProxy, strings.Join(reasons, ";"), upstreamStatus, started)
+	if !req.SkipSuccessTrace {
+		e.recordTraceBestEffort(ctx, req, DecisionProxy, strings.Join(reasons, ";"), upstreamStatus, started)
+	}
 	return nil
 }
 
@@ -697,12 +734,15 @@ func (e *Engine) setCachedEntry(cacheKey string, entry *cachedEntry) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *http.Request, targetURL string, headers map[string]string, isLive bool) (int, bool, error) {
+func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *http.Request, targetURL string, headers map[string]string, isLive bool, m3u8Rewriter func(string) string) (int, bool, error) {
 	method := r.Method
 	if method == "" {
 		method = http.MethodGet
 	}
-	upReq, err := http.NewRequestWithContext(ctx, method, targetURL, nil)
+	upCtx, cancelUp := context.WithCancel(ctx)
+	defer cancelUp()
+
+	upReq, err := http.NewRequestWithContext(upCtx, method, targetURL, nil)
 	if err != nil {
 		return 0, false, err
 	}
@@ -717,7 +757,11 @@ func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *
 		}
 	}
 
-	resp, err := e.httpCli.Do(upReq)
+	client := e.httpCli
+	if isLive && e.liveHTTPCli != nil {
+		client = e.liveHTTPCli
+	}
+	resp, err := client.Do(upReq)
 	if err != nil {
 		return http.StatusBadGateway, false, err
 	}
@@ -731,28 +775,139 @@ func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *
 	}
 
 	ct := resp.Header.Get("Content-Type")
-	isM3U8 := isLive && (strings.Contains(strings.ToLower(ct), "mpegurl") || strings.Contains(strings.ToLower(targetURL), ".m3u8"))
-	if isM3U8 && method != http.MethodHead {
-		body, rErr := io.ReadAll(io.LimitReader(resp.Body, maxM3U8Bytes))
-		if rErr != nil {
-			return resp.StatusCode, false, rErr
+	if isLive && method != http.MethodHead {
+		firstBuf := make([]byte, 4096)
+		var firstTimedOut atomic.Bool
+		firstTimer := time.AfterFunc(e.liveFirstByteTimeout, func() {
+			firstTimedOut.Store(true)
+			cancelUp()
+		})
+		n, rErr := resp.Body.Read(firstBuf)
+		firstTimer.Stop()
+
+		if firstTimedOut.Load() && n == 0 {
+			return http.StatusGatewayTimeout, false, errors.New("live stream timed out waiting for first byte")
 		}
-		baseURL := resp.Request.URL
-		rewritten := rewriteM3U8RelativeURLs(body, baseURL)
-		if ct != "" {
-			w.Header().Set("Content-Type", ct)
-		} else {
-			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		if n == 0 {
+			if rErr != nil && !errors.Is(rErr, io.EOF) {
+				return http.StatusBadGateway, false, rErr
+			}
+			return http.StatusBadGateway, false, errors.New("live stream returned empty body")
 		}
+		peek := firstBuf[:n]
+		if looksLikeHTML(ct, peek) {
+			return http.StatusBadGateway, false, errors.New("live stream returned HTML page instead of media")
+		}
+
+		if isM3U8Content(ct, targetURL, peek) {
+			body := append([]byte(nil), peek...)
+			if rErr == nil {
+				var restTimedOut atomic.Bool
+				restTimer := time.AfterFunc(e.liveFirstByteTimeout, func() {
+					restTimedOut.Store(true)
+					cancelUp()
+				})
+				rest, restErr := io.ReadAll(io.LimitReader(resp.Body, int64(maxM3U8Bytes-len(body))))
+				restTimer.Stop()
+				if restTimedOut.Load() {
+					return http.StatusGatewayTimeout, false, errors.New("live M3U8 playlist timed out")
+				}
+				if restErr != nil {
+					return resp.StatusCode, false, restErr
+				}
+				body = append(body, rest...)
+			} else if !errors.Is(rErr, io.EOF) {
+				return resp.StatusCode, false, rErr
+			}
+
+			trimmedBody := bytes.TrimSpace(bytes.TrimPrefix(body, []byte("\xEF\xBB\xBF")))
+			if !bytes.HasPrefix(trimmedBody, []byte("#EXTM3U")) && !bytes.Contains(trimmedBody, []byte("#EXTM3U")) {
+				return http.StatusBadGateway, false, errors.New("invalid M3U8 playlist")
+			}
+
+			baseURL := resp.Request.URL
+			rewritten := rewriteM3U8Playlist(body, baseURL, m3u8Rewriter)
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			} else {
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			}
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-YiJie-Stream-Format", "hls")
+			w.WriteHeader(resp.StatusCode)
+			_, wErr := w.Write(rewritten)
+			return resp.StatusCode, true, wErr
+		}
+
+		streamFmt := sniffLiveStreamFormat(ct, targetURL, peek)
+		copySafeStreamHeaders(w, resp)
+		curCT := strings.ToLower(strings.TrimSpace(w.Header().Get("Content-Type")))
+		if curCT == "" || curCT == "application/octet-stream" {
+			switch streamFmt {
+			case "mpegts":
+				w.Header().Set("Content-Type", "video/mp2t")
+			case "flv":
+				w.Header().Set("Content-Type", "video/x-flv")
+			}
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-YiJie-Stream-Format", streamFmt)
 		w.WriteHeader(resp.StatusCode)
-		_, wErr := w.Write(rewritten)
-		return resp.StatusCode, true, wErr
+
+		flusher, canFlush := w.(http.Flusher)
+		if _, wErr := w.Write(peek); wErr != nil {
+			return resp.StatusCode, true, wErr
+		}
+		if canFlush {
+			flusher.Flush()
+		}
+		if errors.Is(rErr, io.EOF) {
+			return resp.StatusCode, true, nil
+		}
+		if rErr != nil {
+			return resp.StatusCode, true, rErr
+		}
+
+		buf := make([]byte, 32*1024)
+		for {
+			var idleTimedOut atomic.Bool
+			idleTimer := time.AfterFunc(e.liveReadIdleTimeout, func() {
+				idleTimedOut.Store(true)
+				cancelUp()
+			})
+			rn, readErr := resp.Body.Read(buf)
+			idleTimer.Stop()
+			if rn > 0 {
+				if _, wErr := w.Write(buf[:rn]); wErr != nil {
+					return resp.StatusCode, true, wErr
+				}
+				if canFlush {
+					flusher.Flush()
+				}
+			}
+			if readErr != nil {
+				if errors.Is(readErr, io.EOF) {
+					return resp.StatusCode, true, nil
+				}
+				if idleTimedOut.Load() {
+					return resp.StatusCode, true, errors.New("live stream read idle timeout")
+				}
+				return resp.StatusCode, true, readErr
+			}
+		}
 	}
 
-	// Copy ONLY safe content headers to client; NEVER leak Set-Cookie, Location, or upstream tokens.
-	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
-		if v := resp.Header.Get(h); v != "" {
-			w.Header().Set(h, v)
+	copySafeStreamHeaders(w, resp)
+	if isLive {
+		w.Header().Set("Cache-Control", "no-store")
+		if fmtHint := DetectStreamFormatFromURL(targetURL); fmtHint != "auto" {
+			w.Header().Set("X-YiJie-Stream-Format", fmtHint)
+		} else if strings.Contains(strings.ToLower(ct), "mpegurl") {
+			w.Header().Set("X-YiJie-Stream-Format", "hls")
+		} else if strings.Contains(strings.ToLower(ct), "mp2t") {
+			w.Header().Set("X-YiJie-Stream-Format", "mpegts")
+		} else if strings.Contains(strings.ToLower(ct), "x-flv") {
+			w.Header().Set("X-YiJie-Stream-Format", "flv")
 		}
 	}
 	w.WriteHeader(resp.StatusCode)
@@ -760,50 +915,146 @@ func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *
 		return resp.StatusCode, true, nil
 	}
 
-	if isLive {
-		flusher, canFlush := w.(http.Flusher)
-		buf := make([]byte, 32*1024)
-		for {
-			n, rErr := resp.Body.Read(buf)
-			if n > 0 {
-				if _, wErr := w.Write(buf[:n]); wErr != nil {
-					return resp.StatusCode, true, wErr
-				}
-				if canFlush {
-					flusher.Flush()
-				}
-			}
-			if rErr != nil {
-				if errors.Is(rErr, io.EOF) {
-					return resp.StatusCode, true, nil
-				}
-				return resp.StatusCode, true, rErr
-			}
-		}
-	}
-
 	_, copyErr := io.Copy(w, resp.Body)
 	return resp.StatusCode, true, copyErr
 }
 
-func rewriteM3U8RelativeURLs(raw []byte, base *url.URL) []byte {
-	if base == nil {
-		return raw
+func copySafeStreamHeaders(w http.ResponseWriter, resp *http.Response) {
+	// Copy ONLY safe content headers to client; NEVER leak Set-Cookie, Location, or upstream tokens.
+	for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges"} {
+		if v := resp.Header.Get(h); v != "" {
+			w.Header().Set(h, v)
+		}
 	}
+}
+
+// DetectStreamFormatFromURL infers a stream container hint from URL path extension.
+func DetectStreamFormatFromURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "auto"
+	}
+	p := trimmed
+	if u, err := url.Parse(trimmed); err == nil && u.Path != "" {
+		p = u.Path
+	} else {
+		if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+			p = p[:idx]
+		}
+	}
+	lower := strings.ToLower(strings.TrimSpace(p))
+	switch {
+	case strings.HasSuffix(lower, ".m3u8"), strings.HasSuffix(lower, ".m3u"):
+		return "hls"
+	case strings.HasSuffix(lower, ".ts"), strings.HasSuffix(lower, ".m2ts"):
+		return "mpegts"
+	case strings.HasSuffix(lower, ".flv"):
+		return "flv"
+	default:
+		return "auto"
+	}
+}
+
+func looksLikeHTML(ct string, peek []byte) bool {
+	if strings.Contains(strings.ToLower(ct), "text/html") {
+		return true
+	}
+	trimmed := strings.ToLower(strings.TrimSpace(string(bytes.TrimPrefix(peek, []byte("\xEF\xBB\xBF")))))
+	return strings.HasPrefix(trimmed, "<!doctype html") ||
+		strings.HasPrefix(trimmed, "<html") ||
+		strings.HasPrefix(trimmed, "<head") ||
+		strings.HasPrefix(trimmed, "<body")
+}
+
+func isM3U8Content(ct, targetURL string, peek []byte) bool {
+	if strings.Contains(strings.ToLower(ct), "mpegurl") || DetectStreamFormatFromURL(targetURL) == "hls" {
+		return true
+	}
+	trimmed := bytes.TrimSpace(bytes.TrimPrefix(peek, []byte("\xEF\xBB\xBF")))
+	return bytes.HasPrefix(trimmed, []byte("#EXTM3U"))
+}
+
+func sniffLiveStreamFormat(ct, targetURL string, peek []byte) string {
+	lowerCT := strings.ToLower(ct)
+	urlFmt := DetectStreamFormatFromURL(targetURL)
+	if len(peek) > 0 && peek[0] == 0x47 {
+		if len(peek) < 189 || peek[188] == 0x47 || strings.Contains(lowerCT, "mp2t") || urlFmt == "mpegts" {
+			return "mpegts"
+		}
+	}
+	if strings.Contains(lowerCT, "video/mp2t") || urlFmt == "mpegts" {
+		return "mpegts"
+	}
+	if bytes.HasPrefix(peek, []byte("FLV\x01")) || strings.Contains(lowerCT, "x-flv") || urlFmt == "flv" {
+		return "flv"
+	}
+	return "raw"
+}
+
+func rewriteM3U8Playlist(raw []byte, base *url.URL, rewriter func(string) string) []byte {
 	var out bytes.Buffer
 	sc := bufio.NewScanner(bytes.NewReader(raw))
+	sc.Buffer(make([]byte, 64*1024), maxM3U8Bytes)
 	for sc.Scan() {
 		line := sc.Text()
 		trimmed := strings.TrimSpace(line)
-		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
-			if u, err := url.Parse(trimmed); err == nil && !u.IsAbs() {
-				line = base.ResolveReference(u).String()
+		if trimmed != "" {
+			if strings.HasPrefix(trimmed, "#") {
+				line = rewriteM3U8TagURI(line, base, rewriter)
+			} else {
+				abs := resolvePlaylistURL(trimmed, base)
+				if rewriter != nil {
+					line = rewriter(abs)
+				} else if u, err := url.Parse(trimmed); err == nil && !u.IsAbs() {
+					line = abs
+				}
 			}
 		}
 		out.WriteString(line)
 		out.WriteByte('\n')
 	}
 	return out.Bytes()
+}
+
+func rewriteM3U8TagURI(line string, base *url.URL, rewriter func(string) string) string {
+	idx := strings.Index(line, `URI="`)
+	if idx < 0 {
+		return line
+	}
+	start := idx + len(`URI="`)
+	endRel := strings.IndexByte(line[start:], '"')
+	if endRel <= 0 {
+		return line
+	}
+	rawURI := strings.TrimSpace(line[start : start+endRel])
+	if rawURI == "" {
+		return line
+	}
+	abs := resolvePlaylistURL(rawURI, base)
+	replacement := rawURI
+	if rewriter != nil {
+		replacement = rewriter(abs)
+	} else if u, err := url.Parse(rawURI); err == nil && !u.IsAbs() {
+		replacement = abs
+	}
+	if replacement == rawURI {
+		return line
+	}
+	return line[:start] + replacement + line[start+endRel:]
+}
+
+func resolvePlaylistURL(rawRef string, base *url.URL) string {
+	if base == nil {
+		return rawRef
+	}
+	u, err := url.Parse(rawRef)
+	if err != nil {
+		return rawRef
+	}
+	if u.IsAbs() {
+		return rawRef
+	}
+	return base.ResolveReference(u).String()
 }
 
 // ContentTypeForContainer returns a standard MIME type for common media containers.

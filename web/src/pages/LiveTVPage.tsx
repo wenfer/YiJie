@@ -39,6 +39,20 @@ interface LiveChannel {
   stream_url: string
   sort_order: number
   enabled: boolean
+  check_status?: string
+  check_latency_ms?: number
+  check_error?: string
+  checked_at?: string
+}
+
+interface ChannelCheckStatus {
+  running: boolean
+  source_id?: string
+  total: number
+  checked: number
+  ok: number
+  dead: number
+  last_error?: string
 }
 
 interface ChannelListResponse {
@@ -95,11 +109,14 @@ export default function LiveTVPage() {
   // Channel filters & pagination
   const [sourceFilter, setSourceFilter] = useState('')
   const [groupFilter, setGroupFilter] = useState('')
+  const [statusFilter, setStatusFilter] = useState<'' | 'ok' | 'dead'>('')
   const [searchInput, setSearchInput] = useState('')
   const [searchQuery, setSearchQuery] = useState('')
   const [onlyEnabled, setOnlyEnabled] = useState(false)
   const [page, setPage] = useState(0)
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
+  const [checkStatus, setCheckStatus] = useState<ChannelCheckStatus | null>(null)
+  const lastCheckedRef = useRef<number>(-1)
 
   // Source modal state
   const [sourceModalOpen, setSourceModalOpen] = useState(false)
@@ -146,6 +163,7 @@ export default function LiveTVPage() {
       const params = new URLSearchParams()
       if (sourceFilter) params.set('source_id', sourceFilter)
       if (groupFilter) params.set('group', groupFilter)
+      if (statusFilter) params.set('status', statusFilter)
       if (searchQuery) params.set('q', searchQuery)
       if (onlyEnabled) params.set('enabled', '1')
       params.set('limit', String(PAGE_SIZE))
@@ -179,7 +197,42 @@ export default function LiveTVPage() {
 
   useEffect(() => {
     loadSources()
+    api<ChannelCheckStatus>('/api/v1/livetv/channels/check/status')
+      .then((st) => {
+        if (st?.running) {
+          lastCheckedRef.current = st.checked
+          setCheckStatus(st)
+        }
+      })
+      .catch(() => {})
   }, [])
+
+  useEffect(() => {
+    if (!checkStatus?.running) return
+    let stopped = false
+    const timer = window.setInterval(async () => {
+      if (stopped) return
+      try {
+        const st = await api<ChannelCheckStatus>('/api/v1/livetv/channels/check/status')
+        if (stopped || !st) return
+        setCheckStatus(st)
+        if (st.checked !== lastCheckedRef.current || !st.running) {
+          lastCheckedRef.current = st.checked
+          void loadChannels(page)
+        }
+        if (!st.running) {
+          window.clearInterval(timer)
+          toast.ok(`检测完成：可用 ${st.ok} 个，失效 ${st.dead} 个`)
+        }
+      } catch {
+        // ignore transient poll error
+      }
+    }, 1500)
+    return () => {
+      stopped = true
+      window.clearInterval(timer)
+    }
+  }, [checkStatus?.running, page])
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -191,7 +244,7 @@ export default function LiveTVPage() {
 
   useEffect(() => {
     loadChannels(page)
-  }, [sourceFilter, groupFilter, searchQuery, onlyEnabled, page])
+  }, [sourceFilter, groupFilter, statusFilter, searchQuery, onlyEnabled, page])
 
   const openCreateSource = () => {
     setEditingSource(null)
@@ -448,6 +501,35 @@ export default function LiveTVPage() {
     }
   }
 
+  const startCheck = async (opts?: { source_id?: string; group_title?: string; query?: string }) => {
+    try {
+      const st = await api<ChannelCheckStatus>('/api/v1/livetv/channels/check', {
+        method: 'POST',
+        body: JSON.stringify({
+          source_id: opts?.source_id || '',
+          group_title: opts?.group_title || '',
+          query: opts?.query || ''
+        })
+      })
+      lastCheckedRef.current = st?.checked ?? 0
+      setCheckStatus(st)
+      if (!st?.running) {
+        toast.ok('没有需要检测的频道')
+      }
+    } catch (err: any) {
+      toast.err(err?.message || '启动频道检测失败')
+    }
+  }
+
+  const cancelCheck = async () => {
+    try {
+      const st = await api<ChannelCheckStatus>('/api/v1/livetv/channels/check/cancel', { method: 'POST' })
+      if (st) setCheckStatus(st)
+    } catch (err: any) {
+      toast.err(err?.message || '停止检测失败')
+    }
+  }
+
   const allSelectedOnPage = useMemo(
     () => channels.length > 0 && channels.every((c) => selectedIds.has(c.id)),
     [channels, selectedIds]
@@ -546,6 +628,19 @@ export default function LiveTVPage() {
                         >
                           {syncingId === src.id ? '拉取中…' : '拉取频道'}
                         </button>
+                        {checkStatus?.running && checkStatus.source_id === src.id ? (
+                          <button type="button" className="danger" onClick={cancelCheck}>
+                            停止检测
+                          </button>
+                        ) : (
+                          <button
+                            type="button"
+                            disabled={Boolean(checkStatus?.running)}
+                            onClick={() => startCheck({ source_id: src.id })}
+                          >
+                            检测可用性
+                          </button>
+                        )}
                         <button type="button" onClick={() => openEditSource(src)}>编辑</button>
                         <button type="button" className="danger" onClick={() => deleteSource(src)}>删除</button>
                       </div>
@@ -569,6 +664,26 @@ export default function LiveTVPage() {
                 <button type="button" onClick={() => batchEnable(true)}>批量启用 ({selectedIds.size})</button>
                 <button type="button" onClick={() => batchEnable(false)}>批量停用 ({selectedIds.size})</button>
               </>
+            )}
+            {checkStatus?.running ? (
+              <button type="button" className="tinted" onClick={cancelCheck}>
+                {`检测中 ${checkStatus.checked}/${checkStatus.total} · 停止`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="tinted"
+                disabled={totalChannels === 0}
+                onClick={() =>
+                  startCheck({
+                    source_id: sourceFilter,
+                    group_title: groupFilter,
+                    query: searchQuery
+                  })
+                }
+              >
+                检测当前列表
+              </button>
             )}
             <select
               value={sourceFilter}
@@ -598,6 +713,19 @@ export default function LiveTVPage() {
               {groups.map((g) => (
                 <option key={g} value={g}>{g}</option>
               ))}
+            </select>
+            <select
+              value={statusFilter}
+              onChange={(e) => {
+                setStatusFilter(e.target.value as '' | 'ok' | 'dead')
+                setPage(0)
+              }}
+              aria-label="按检测状态筛选"
+              style={{ width: 120 }}
+            >
+              <option value="">全部状态</option>
+              <option value="ok">仅看可用</option>
+              <option value="dead">仅看失效</option>
             </select>
             <input
               type="search"
@@ -648,6 +776,7 @@ export default function LiveTVPage() {
                     <th className="col-nowrap">分组</th>
                     <th className="col-nowrap">所属源</th>
                     <th className="col-url">播放地址</th>
+                    <th className="col-nowrap">状态</th>
                     <th className="col-nowrap">启用</th>
                     <th className="col-actions">操作</th>
                   </tr>
@@ -683,6 +812,19 @@ export default function LiveTVPage() {
                       <td data-label="所属源" className="col-nowrap">{ch.source_name || '-'}</td>
                       <td data-label="播放地址" className="col-url">
                         <code className="cell-ellipsis" title={ch.stream_url}>{ch.stream_url}</code>
+                      </td>
+                      <td data-label="状态" className="col-nowrap">
+                        {ch.check_status === 'ok' ? (
+                          <span className="tag ok">
+                            {ch.check_latency_ms ? `可用 ${ch.check_latency_ms}ms` : '可用'}
+                          </span>
+                        ) : ch.check_status === 'dead' ? (
+                          <span className="tag err" title={ch.check_error || '不可用'}>
+                            失效
+                          </span>
+                        ) : (
+                          <span style={{ color: 'var(--text-secondary)', fontSize: 12 }}>-</span>
+                        )}
                       </td>
                       <td data-label="启用" className="col-nowrap">
                         <input

@@ -478,6 +478,11 @@ func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
 
 	// Upstream HLS live TV server with secret token in query string.
 	hlsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/live/seg001.ts" {
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write([]byte{0x47, 0x40, 0x00, 0x10})
+			return
+		}
 		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg001.ts\n"))
 	}))
@@ -606,8 +611,27 @@ func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
 	if streamRec.Code != http.StatusOK {
 		t.Fatalf("cinema livetv stream expected 200, got %d %s", streamRec.Code, streamRec.Body.String())
 	}
-	if !strings.Contains(streamRec.Body.String(), hlsSrv.URL+"/live/seg001.ts") {
-		t.Fatalf("expected Delivery Engine to rewrite relative HLS segment URL, got:\n%s", streamRec.Body.String())
+	playlistBody := streamRec.Body.String()
+	if strings.Contains(playlistBody, hlsSrv.URL) || strings.Contains(playlistBody, "SUPER_SECRET_UPSTREAM_TOK") {
+		t.Fatalf("rewritten HLS playlist leaked raw upstream URL or token:\n%s", playlistBody)
+	}
+	var rewrittenSegURL string
+	for _, line := range strings.Split(playlistBody, "\n") {
+		tr := strings.TrimSpace(line)
+		if strings.HasPrefix(tr, "/api/v1/cinema/livetv/channels/"+cctvID+"/stream?seg=") {
+			rewrittenSegURL = tr
+			break
+		}
+	}
+	if rewrittenSegURL == "" {
+		t.Fatalf("expected same-origin ?seg= URL in rewritten HLS playlist, got:\n%s", playlistBody)
+	}
+	segRec := doReq(viewerTok, http.MethodGet, rewrittenSegURL, nil)
+	if segRec.Code != http.StatusOK || len(segRec.Body.Bytes()) != 4 || segRec.Body.Bytes()[0] != 0x47 {
+		t.Fatalf("same-origin ?seg= fetch failed: code=%d body=%x", segRec.Code, segRec.Body.Bytes())
+	}
+	if badSeg := doReq(viewerTok, http.MethodGet, rewrittenSegURL+"tamper", nil); badSeg.Code != http.StatusForbidden {
+		t.Fatalf("tampered ?seg= token expected 403, got %d", badSeg.Code)
 	}
 	// Disabled channel must be rejected with 403.
 	if rr := doReq(viewerTok, http.MethodGet, "/api/v1/cinema/livetv/channels/"+offID+"/stream", nil); rr.Code != http.StatusForbidden {

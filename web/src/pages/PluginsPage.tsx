@@ -259,12 +259,28 @@ export default function PluginsPage() {
   const installMarketPlugin = async (item: any) => {
     setInstallingMarketId(item.id)
     try {
-      await api(`/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install`, {
+      await api(`/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install?async=1`, {
         method: 'POST',
-        timeoutMs: 180_000
+        timeoutMs: 30_000
       })
-      toast.ok(item.state === 'update_available' ? `插件 ${item.name} 升级成功` : '安装成功，配置后即可启用')
-      await Promise.all([load(), loadMarketplace(false, true)])
+
+      const deadline = Date.now() + 210_000
+      while (Date.now() < deadline) {
+        await new Promise((r) => window.setTimeout(r, 1200))
+        const st = await api<{ status: string; error?: string }>(
+          `/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install-status`,
+          { timeoutMs: 15_000 }
+        )
+        if (st?.status === 'succeeded') {
+          toast.ok(item.state === 'update_available' ? `插件 ${item.name} 升级成功` : '安装成功，配置后即可启用')
+          await Promise.all([load(), loadMarketplace(false, true)])
+          return
+        }
+        if (st?.status === 'failed') {
+          throw new Error(st.error || '安装失败')
+        }
+      }
+      throw new Error('安装超时，请稍后刷新查看或配置加速镜像/网络代理')
     } catch (e: any) {
       toast.err(e?.message || '操作失败')
     } finally {

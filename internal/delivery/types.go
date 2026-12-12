@@ -73,17 +73,19 @@ type StreamResolver interface {
 
 // DeliveryRequest carries work/source context and delivery hints for tracing and routing.
 type DeliveryRequest struct {
-	WorkID     string            `json:"work_id"`
-	SourceID   string            `json:"source_id"`
-	ProviderID string            `json:"provider_id,omitempty"`
-	RemoteRef  string            `json:"remote_ref,omitempty"`
-	ClientName string            `json:"client_name,omitempty"`
-	ClientIP   string            `json:"client_ip,omitempty"`
-	UserAgent  string            `json:"user_agent,omitempty"`
-	Container  string            `json:"container,omitempty"`
-	ForceProxy bool              `json:"force_proxy,omitempty"`
-	IsLive     bool              `json:"is_live,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
+	WorkID           string               `json:"work_id"`
+	SourceID         string               `json:"source_id"`
+	ProviderID       string               `json:"provider_id,omitempty"`
+	RemoteRef        string               `json:"remote_ref,omitempty"`
+	ClientName       string               `json:"client_name,omitempty"`
+	ClientIP         string               `json:"client_ip,omitempty"`
+	UserAgent        string               `json:"user_agent,omitempty"`
+	Container        string               `json:"container,omitempty"`
+	ForceProxy       bool                 `json:"force_proxy,omitempty"`
+	IsLive           bool                 `json:"is_live,omitempty"`
+	Headers          map[string]string    `json:"headers,omitempty"`
+	M3U8URLRewriter  func(string) string  `json:"-"`
+	SkipSuccessTrace bool                 `json:"-"`
 }
 
 // DeliveryTrace is a structured routing and failure diagnostic record stored in delivery_traces.

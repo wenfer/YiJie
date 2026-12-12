@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "hls.js": "^1.7.4",
+    "mpegts.js": "^1.8.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

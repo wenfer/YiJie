@@ -48,9 +48,10 @@ export default function LiveTVWatchPage() {
   const stageRef = useRef<HTMLDivElement | null>(null)
   const videoRef = useRef<HTMLVideoElement | null>(null)
   const hlsRef = useRef<any>(null)
+  const mpegtsRef = useRef<any>(null)
   const volumeRef = useRef<HTMLInputElement | null>(null)
 
-  const destroyHls = useCallback(() => {
+  const destroyPlayers = useCallback(() => {
     const inst = hlsRef.current
     if (inst) {
       try {
@@ -59,6 +60,18 @@ export default function LiveTVWatchPage() {
         // ignore hls destroy error
       }
       hlsRef.current = null
+    }
+    const tsInst = mpegtsRef.current
+    if (tsInst) {
+      try {
+        tsInst.pause()
+        tsInst.unload()
+        tsInst.detachMediaElement()
+        tsInst.destroy()
+      } catch {
+        // ignore mpegts destroy error
+      }
+      mpegtsRef.current = null
     }
   }, [])
 
@@ -136,11 +149,11 @@ export default function LiveTVWatchPage() {
     return () => document.removeEventListener('fullscreenchange', onFsChange)
   }, [])
 
-  // Attach live stream with hls.js + automatic native <video> fallback
+  // Attach live stream using stream_format routing (hls.js / mpegts.js / native <video>)
   useEffect(() => {
     const video = videoRef.current
     if (!video || !activeChannel) {
-      destroyHls()
+      destroyPlayers()
       return
     }
 
@@ -148,6 +161,20 @@ export default function LiveTVWatchPage() {
     let netRetries = 0
     let mediaRetries = 0
     let fellBackToNative = false
+    let probeController: AbortController | null = null
+    let probeTimer: number | null = null
+    let mpegtsStartupTimer: number | null = null
+
+    const clearWatchdogs = () => {
+      if (probeTimer !== null) {
+        window.clearTimeout(probeTimer)
+        probeTimer = null
+      }
+      if (mpegtsStartupTimer !== null) {
+        window.clearTimeout(mpegtsStartupTimer)
+        mpegtsStartupTimer = null
+      }
+    }
 
     const stopVideo = () => {
       try {
@@ -159,7 +186,7 @@ export default function LiveTVWatchPage() {
       }
     }
 
-    destroyHls()
+    destroyPlayers()
     stopVideo()
     setStreamErr('')
     setBuffering(true)
@@ -169,7 +196,7 @@ export default function LiveTVWatchPage() {
     const attachNative = () => {
       if (cancelled) return
       fellBackToNative = true
-      destroyHls()
+      destroyPlayers()
       video.src = streamUrl
       video.load()
       void video.play().catch(() => {
@@ -177,8 +204,168 @@ export default function LiveTVWatchPage() {
       })
     }
 
+    const attachHls = () => {
+      import('hls.js')
+        .then(({ default: Hls }) => {
+          if (cancelled || !videoRef.current) return
+          if (Hls.isSupported()) {
+            const hls = new Hls({
+              enableWorker: true,
+              lowLatencyMode: true,
+              backBufferLength: 30,
+              manifestLoadingTimeOut: 8000,
+              manifestLoadingMaxRetry: 0,
+              levelLoadingTimeOut: 8000,
+              levelLoadingMaxRetry: 1,
+              fragLoadingTimeOut: 10000,
+              fragLoadingMaxRetry: 1,
+              xhrSetup: (xhr: XMLHttpRequest) => {
+                xhr.withCredentials = true
+              }
+            })
+            hlsRef.current = hls
+
+            hls.on(Hls.Events.MANIFEST_PARSED, () => {
+              if (cancelled) return
+              video.volume = volume
+              video.muted = muted
+              void video.play().catch(() => {
+                if (!cancelled) setBuffering(false)
+              })
+            })
+
+            hls.on(Hls.Events.ERROR, (_evt: any, data: any) => {
+              if (cancelled || !data?.fatal) return
+              const httpCode = Number(data?.response?.code || 0)
+              if (
+                !fellBackToNative &&
+                httpCode === 0 &&
+                (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
+                  data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR)
+              ) {
+                attachNative()
+                return
+              }
+              const isTimeout =
+                httpCode === 504 ||
+                data.details === Hls.ErrorDetails.MANIFEST_LOAD_TIMEOUT ||
+                data.details === Hls.ErrorDetails.LEVEL_LOAD_TIMEOUT ||
+                data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT
+              const isTerminalHTTP = httpCode === 403 || httpCode === 404 || httpCode === 502 || httpCode === 504
+
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !isTerminalHTTP && netRetries < 1) {
+                netRetries++
+                hls.startLoad()
+                return
+              }
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
+                mediaRetries++
+                hls.recoverMediaError()
+                return
+              }
+              destroyPlayers()
+              setBuffering(false)
+              if (isTimeout) {
+                setStreamErr('频道源无响应或连接超时，请重试或切换频道')
+              } else if (httpCode === 403) {
+                setStreamErr('当前频道已停用或无权访问')
+              } else if (
+                data.type === Hls.ErrorTypes.MEDIA_ERROR ||
+                data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR
+              ) {
+                setStreamErr('当前浏览器不支持该频道的音视频编码，建议使用外部播放器或更换频道')
+              } else if (httpCode >= 400) {
+                setStreamErr('频道源无法访问，请重试或切换频道')
+              } else {
+                setStreamErr('播放中断或格式不支持，请重试')
+              }
+            })
+
+            hls.loadSource(streamUrl)
+            hls.attachMedia(video)
+          } else {
+            attachNative()
+          }
+        })
+        .catch(() => {
+          attachNative()
+        })
+    }
+
+    const attachMpegts = (fmt: 'mpegts' | 'flv') => {
+      import('mpegts.js')
+        .then((mod) => {
+          if (cancelled || !videoRef.current) return
+          const mpegts = (mod as any).default || mod
+          if (!mpegts || !mpegts.isSupported()) {
+            attachNative()
+            return
+          }
+          clearWatchdogs()
+          mpegtsStartupTimer = window.setTimeout(() => {
+            if (cancelled) return
+            destroyPlayers()
+            setBuffering(false)
+            setStreamErr('频道连接超时，请重试或切换频道')
+          }, 12000)
+
+          const player = mpegts.createPlayer(
+            {
+              type: fmt,
+              isLive: true,
+              url: streamUrl,
+              withCredentials: true
+            },
+            {
+              enableWorker: true,
+              enableStashBuffer: false,
+              stashInitialSize: 128,
+              liveBufferLatencyChasing: true,
+              autoCleanupSourceBuffer: true
+            }
+          )
+          mpegtsRef.current = player
+
+          player.on(mpegts.Events.ERROR, (errorType: any, errorDetail: any, errorInfo: any) => {
+            if (cancelled) return
+            clearWatchdogs()
+            destroyPlayers()
+            setBuffering(false)
+            const code = Number(errorInfo?.code || 0)
+            const typeStr = String(errorType || '').toLowerCase()
+            const detailStr = String(errorDetail || '').toLowerCase()
+            if (code === 504 || detailStr.includes('timeout')) {
+              setStreamErr('频道源无响应或连接超时，请重试或切换频道')
+            } else if (code === 403) {
+              setStreamErr('当前频道已停用或无权访问')
+            } else if (
+              typeStr.includes('media') ||
+              detailStr.includes('codec') ||
+              detailStr.includes('format') ||
+              detailStr.includes('unsupported')
+            ) {
+              setStreamErr('当前浏览器不支持该频道的音视频编码，建议使用外部播放器或更换频道')
+            } else {
+              setStreamErr('频道源无法播放或连接中断，请重试')
+            }
+          })
+
+          player.attachMediaElement(video)
+          video.volume = volume
+          video.muted = muted
+          player.load()
+          void Promise.resolve(player.play()).catch(() => {
+            if (!cancelled) setBuffering(false)
+          })
+        })
+        .catch(() => {
+          attachNative()
+        })
+    }
+
     const onPlaying = () => {
       if (cancelled) return
+      clearWatchdogs()
       setBuffering(false)
       setStreamErr('')
       setPaused(false)
@@ -190,12 +377,14 @@ export default function LiveTVWatchPage() {
       if (!cancelled) setBuffering(true)
     }
     const onCanPlay = () => {
-      if (!cancelled) setBuffering(false)
+      if (cancelled) return
+      clearWatchdogs()
+      setBuffering(false)
     }
     const onNativeError = () => {
       if (cancelled) return
-      // Only report native error when not actively managed by Hls.js
-      if (!hlsRef.current) {
+      clearWatchdogs()
+      if (!hlsRef.current && !mpegtsRef.current) {
         setBuffering(false)
         setStreamErr('当前频道无法播放，请重试或切换频道')
       }
@@ -207,78 +396,86 @@ export default function LiveTVWatchPage() {
     video.addEventListener('canplay', onCanPlay)
     video.addEventListener('error', onNativeError)
 
-    import('hls.js')
-      .then(({ default: Hls }) => {
-        if (cancelled || !videoRef.current) return
-        if (Hls.isSupported()) {
-          const hls = new Hls({
-            enableWorker: true,
-            lowLatencyMode: true,
-            backBufferLength: 30,
-            xhrSetup: (xhr: XMLHttpRequest) => {
-              xhr.withCredentials = true
-            }
-          })
-          hlsRef.current = hls
+    const fmt = activeChannel.stream_format || 'auto'
+    if (fmt === 'hls') {
+      attachHls()
+    } else if (fmt === 'mpegts' || fmt === 'flv') {
+      attachMpegts(fmt)
+    } else {
+      probeController = new AbortController()
+      const ctrl = probeController
+      probeTimer = window.setTimeout(() => ctrl.abort('timeout'), 10000)
 
-          hls.on(Hls.Events.MANIFEST_PARSED, () => {
-            if (cancelled) return
-            video.volume = volume
-            video.muted = muted
-            void video.play().catch(() => {
-              if (!cancelled) setBuffering(false)
-            })
-          })
-
-          hls.on(Hls.Events.ERROR, (_evt: any, data: any) => {
-            if (cancelled || !data?.fatal) return
-            // Non-HLS direct stream (e.g., MP4/WebM/TS) causes manifest parse error -> fall back to native <video>
-            if (
-              !fellBackToNative &&
-              (data.details === Hls.ErrorDetails.MANIFEST_PARSING_ERROR ||
-                data.details === Hls.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR)
-            ) {
-              attachNative()
-              return
-            }
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && netRetries < 1) {
-              netRetries++
-              hls.startLoad()
-              return
-            }
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRetries < 1) {
-              mediaRetries++
-              hls.recoverMediaError()
-              return
-            }
-            destroyHls()
+      fetch(streamUrl, { credentials: 'include', signal: ctrl.signal })
+        .then((resp) => {
+          if (probeTimer !== null) {
+            window.clearTimeout(probeTimer)
+            probeTimer = null
+          }
+          if (cancelled) {
+            ctrl.abort('cancelled')
+            return
+          }
+          if (!resp.ok) {
+            ctrl.abort('http_error')
             setBuffering(false)
-            setStreamErr('播放中断或格式不支持，请重试')
-          })
+            if (resp.status === 504) {
+              setStreamErr('频道源无响应或连接超时，请重试或切换频道')
+            } else if (resp.status === 403) {
+              setStreamErr('当前频道已停用或无权访问')
+            } else {
+              setStreamErr('频道源无法访问，请重试或切换频道')
+            }
+            return
+          }
+          const hdrFmt = (resp.headers.get('X-YiJie-Stream-Format') || '').toLowerCase()
+          const ct = (resp.headers.get('Content-Type') || '').toLowerCase()
+          ctrl.abort('probed')
 
-          hls.loadSource(streamUrl)
-          hls.attachMedia(video)
-        } else {
-          attachNative()
-        }
-      })
-      .catch(() => {
-        attachNative()
-      })
+          if (hdrFmt === 'hls' || ct.includes('mpegurl')) {
+            attachHls()
+          } else if (hdrFmt === 'mpegts' || ct.includes('mp2t')) {
+            attachMpegts('mpegts')
+          } else if (hdrFmt === 'flv' || ct.includes('x-flv')) {
+            attachMpegts('flv')
+          } else {
+            attachNative()
+          }
+        })
+        .catch(() => {
+          if (probeTimer !== null) {
+            window.clearTimeout(probeTimer)
+            probeTimer = null
+          }
+          if (cancelled) return
+          const reason = ctrl.signal.reason
+          if (reason === 'probed' || reason === 'http_error' || reason === 'cancelled') return
+          setBuffering(false)
+          if (reason === 'timeout') {
+            setStreamErr('频道源无响应或连接超时，请重试或切换频道')
+          } else {
+            setStreamErr('频道源无法访问，请重试或切换频道')
+          }
+        })
+    }
 
     return () => {
       cancelled = true
+      clearWatchdogs()
+      if (probeController) {
+        probeController.abort('cancelled')
+      }
       video.removeEventListener('playing', onPlaying)
       video.removeEventListener('pause', onPause)
       video.removeEventListener('waiting', onWaiting)
       video.removeEventListener('canplay', onCanPlay)
       video.removeEventListener('error', onNativeError)
-      destroyHls()
+      destroyPlayers()
       stopVideo()
     }
     // Intentionally only re-attach when channel or explicit reloadNonce changes (not on volume/mute changes)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeChannel?.id, activeChannel?.stream_url, reloadNonce, destroyHls])
+  }, [activeChannel?.id, activeChannel?.stream_url, activeChannel?.stream_format, reloadNonce, destroyPlayers])
 
   const togglePlay = useCallback(() => {
     const v = videoRef.current

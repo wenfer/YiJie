@@ -154,10 +154,10 @@ func applyResourceLimits(pol Policy) {
 
 	if pol.MaxMemBytes > 0 {
 		_ = unix.Setrlimit(unix.RLIMIT_DATA, &unix.Rlimit{Cur: pol.MaxMemBytes, Max: pol.MaxMemBytes})
-		// Go 64-bit runtime reserves ~512MB-1GB PROT_NONE virtual pageAlloc summary at boot, so RLIMIT_AS must be >= 2GiB
-		// while blocking multi-GB mmap exhaustion bombs without allocating physical RAM.
+		// Go 64-bit runtime reserves PROT_NONE virtual pageAlloc summary at boot; allow >= 4GiB on 64-bit hosts
+		// (including ARM64 16KB/64KB page kernels) while still blocking multi-GB mmap exhaustion bombs.
 		asLimit := pol.MaxMemBytes
-		const minGo64VirtualAS = 2 * 1024 * 1024 * 1024
+		const minGo64VirtualAS = 4 * 1024 * 1024 * 1024
 		if asLimit < minGo64VirtualAS {
 			asLimit = minGo64VirtualAS
 		}

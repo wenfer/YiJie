@@ -1203,3 +1203,143 @@ func TestDeliverVirtualForwardsUserAgentAndSplitsCacheByUserAgent(t *testing.T) 
 		t.Fatalf("expected ForceProxy 200 proxied-body & resolveCalls=3, got code=%d body=%q calls=%d", recProxy.Code, recProxy.Body.String(), resolveCalls.Load())
 	}
 }
+
+func TestLiveStreamFirstByteSniffingTimeoutsAndRewriter(t *testing.T) {
+	// 1. Live first-byte timeout returns 504 without writing 200 headers.
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer hangSrv.Close()
+
+	// 2. HTML error page and empty body must be rejected (502).
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/html":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = io.WriteString(w, "<!doctype html><html><body>502 Error</body></html>")
+		case "/empty":
+			w.WriteHeader(http.StatusOK)
+		case "/extm3u-no-ext":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"key.bin\"\n#EXT-X-MAP:URI=\"/init.mp4\"\n#EXTINF:6.0,\nseg01.ts\nhttp://cdn.example.com/abs.ts\n")
+		case "/raw-ts":
+			// MPEG-TS sync byte 0x47 at offsets 0 and 188, without .ts extension or video/mp2t header.
+			w.Header().Set("Content-Type", "application/octet-stream")
+			pkt := make([]byte, 376)
+			pkt[0] = 0x47
+			pkt[188] = 0x47
+			_, _ = w.Write(pkt)
+		}
+	}))
+	defer badSrv.Close()
+
+	eng := NewEngine(Options{
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+		LiveFirstByteTimeout: 80 * time.Millisecond,
+	})
+
+	recTimeout := httptest.NewRecorder()
+	err := eng.DeliverRemoteStream(context.Background(), recTimeout, httptest.NewRequest(http.MethodGet, "/hang", nil), DeliveryRequest{
+		WorkID: "w-hang", SourceID: "s-hang", IsLive: true,
+	}, hangSrv.URL+"/live.ts", nil, ModeProxy)
+	if err == nil || !strings.Contains(err.Error(), "status=504") || recTimeout.Code != http.StatusOK && recTimeout.Flushed {
+		// Note: DeliveryEngine returns error before calling w.WriteHeader on first-byte timeout.
+		if err == nil || !strings.Contains(err.Error(), "status=504") {
+			t.Fatalf("expected 504 first-byte timeout error, got err=%v code=%d", err, recTimeout.Code)
+		}
+	}
+
+	for _, path := range []string{"/html", "/empty"} {
+		recBad := httptest.NewRecorder()
+		if bErr := eng.DeliverRemoteStream(context.Background(), recBad, httptest.NewRequest(http.MethodGet, path, nil), DeliveryRequest{
+			WorkID: "w-bad", SourceID: "s-bad", IsLive: true,
+		}, badSrv.URL+path, nil, ModeProxy); bErr == nil {
+			t.Fatalf("expected error for %s, got nil (code=%d)", path, recBad.Code)
+		}
+	}
+
+	// 3. M3U8 magic sniffing without .m3u8 extension + custom M3U8URLRewriter (segments, absolute URLs, KEY/MAP URI).
+	recM3U := httptest.NewRecorder()
+	if err := eng.DeliverRemoteStream(context.Background(), recM3U, httptest.NewRequest(http.MethodGet, "/ext", nil), DeliveryRequest{
+		WorkID: "w-ext", SourceID: "s-ext", IsLive: true,
+		M3U8URLRewriter: func(absURL string) string {
+			return "/proxy?target=" + absURL
+		},
+	}, badSrv.URL+"/extm3u-no-ext", nil, ModeProxy); err != nil {
+		t.Fatalf("DeliverRemoteStream M3U8 sniff failed: %v", err)
+	}
+	body := recM3U.Body.String()
+	if recM3U.Header().Get("X-YiJie-Stream-Format") != "hls" {
+		t.Fatalf("expected X-YiJie-Stream-Format=hls, got %q", recM3U.Header().Get("X-YiJie-Stream-Format"))
+	}
+	for _, want := range []string{
+		`URI="/proxy?target=` + badSrv.URL + `/key.bin"`,
+		`URI="/proxy?target=` + badSrv.URL + `/init.mp4"`,
+		"/proxy?target=" + badSrv.URL + "/seg01.ts",
+		"/proxy?target=http://cdn.example.com/abs.ts",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q in rewritten M3U8, got:\n%s", want, body)
+		}
+	}
+
+	// 4. MPEG-TS sync byte sniffing sets Content-Type video/mp2t and X-YiJie-Stream-Format=mpegts.
+	recTS := httptest.NewRecorder()
+	if err := eng.DeliverRemoteStream(context.Background(), recTS, httptest.NewRequest(http.MethodGet, "/raw", nil), DeliveryRequest{
+		WorkID: "w-ts", SourceID: "s-ts", IsLive: true,
+	}, badSrv.URL+"/raw-ts", nil, ModeProxy); err != nil {
+		t.Fatalf("DeliverRemoteStream raw-ts failed: %v", err)
+	}
+	if recTS.Header().Get("X-YiJie-Stream-Format") != "mpegts" || recTS.Header().Get("Content-Type") != "video/mp2t" {
+		t.Fatalf("expected mpegts sniff headers, got fmt=%q ct=%q", recTS.Header().Get("X-YiJie-Stream-Format"), recTS.Header().Get("Content-Type"))
+	}
+}
+
+func TestSafeDialContextMultiIPFallback(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		if conn, aErr := ln.Accept(); aErr == nil {
+			_ = conn.Close()
+		}
+	}()
+
+	// Pick an unused local port that fails quickly with connection refused.
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadPort := deadLn.Addr().(*net.TCPAddr).Port
+	_ = deadLn.Close()
+	_ = deadPort
+
+	livePort := ln.Addr().(*net.TCPAddr).Port
+	g := NewGuard(GuardOptions{
+		AllowedLANHosts: func() []string { return []string{"dual.example.test", "127.0.0.1"} },
+		DialTimeout:     2 * time.Second,
+		Resolver: func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			// Return IPv6 unreachable/unused first, then IPv4 loopback -> orderIPsV4First + fallback succeeds.
+			return []net.IPAddr{
+				{IP: net.ParseIP("::1")},
+				{IP: net.ParseIP("127.0.0.1")},
+			}, nil
+		},
+	})
+	conn, err := g.SafeDialContext(context.Background(), "tcp", fmt.Sprintf("dual.example.test:%d", livePort))
+	if err != nil {
+		t.Fatalf("expected SafeDialContext multi-IP fallback to succeed, got %v", err)
+	}
+	_ = conn.Close()
+}

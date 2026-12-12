@@ -14,18 +14,29 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"yijie/internal/config"
 	"yijie/internal/delivery"
+	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
 )
 
 const (
-	marketplaceCacheTTL        = 5 * time.Minute
-	maxMarketplaceIndexBytes   = 4 << 20
-	maxMarketplaceArchiveBytes = 256 << 20
+	marketplaceCacheTTL          = 5 * time.Minute
+	maxMarketplaceIndexBytes     = 4 << 20
+	maxMarketplaceArchiveBytes   = 256 << 20
+	defaultMarketReadStallTime   = 25 * time.Second
+	defaultMarketAsyncTimeout    = 3 * time.Minute
 )
+
+type MarketplaceInstallState struct {
+	PluginID  string `json:"plugin_id"`
+	Status    string `json:"status"` // pending | running | succeeded | failed
+	Error     string `json:"error,omitempty"`
+	UpdatedAt string `json:"updated_at"`
+}
 
 type Registry struct {
 	SchemaVersion int              `json:"schema_version"`
@@ -122,8 +133,10 @@ func (m *Manager) newMarketplaceGuard() *delivery.Guard {
 			}
 			return m.cfg.Get().ScrapeProxyURL
 		},
+		DialTimeout:           10 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
 		MaxRedirects:          8,
-		ResponseHeaderTimeout: 30 * time.Second,
 	})
 }
 
@@ -132,6 +145,50 @@ func (m *Manager) marketplaceHTTPClient(guard *delivery.Guard, timeout time.Dura
 		return m.marketHTTPClient
 	}
 	return guard.HTTPClient(timeout)
+}
+
+func (m *Manager) marketplaceDownloadClient(guard *delivery.Guard, mirrorPrefix string, timeout time.Duration) *http.Client {
+	if m.marketHTTPClient != nil {
+		return m.marketHTTPClient
+	}
+	cli := guard.HTTPClient(timeout)
+	baseCheck := cli.CheckRedirect
+	trimmedMirror := strings.TrimSpace(mirrorPrefix)
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if baseCheck != nil {
+			if err := baseCheck(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 8 {
+			return errors.New("too many redirects")
+		}
+		if err := guard.ValidateHTTPURL(req.URL.String()); err != nil {
+			return err
+		}
+		if len(via) > 0 {
+			origHost := via[0].URL.Host
+			prevHost := via[len(via)-1].URL.Host
+			if !strings.EqualFold(req.URL.Host, origHost) || !strings.EqualFold(req.URL.Host, prevHost) {
+				delivery.StripSensitiveHeaders(req.Header)
+			}
+		}
+		if trimmedMirror != "" {
+			rewritten := applyMirrorPrefix(req.URL.String(), trimmedMirror)
+			if rewritten != req.URL.String() {
+				u, err := url.Parse(rewritten)
+				if err != nil {
+					return err
+				}
+				if err := guard.ValidateHTTPURL(u.String()); err != nil {
+					return err
+				}
+				req.URL = u
+				req.Host = u.Host
+			}
+		}
+		return nil
+	}
+	return cli
 }
 
 func (m *Manager) effectiveMarketplaceConfig() (registryURL, customURL, mirrorPrefix string) {
@@ -354,7 +411,7 @@ func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (
 		return nil, fmt.Errorf("不支持的插件包格式: %s", downloadURL)
 	}
 
-	tmpPath, err := m.downloadAndVerifyAsset(ctx, guard, downloadURL, ext, asset.SHA256)
+	tmpPath, err := m.downloadAndVerifyAsset(ctx, guard, downloadURL, mirror, ext, asset.SHA256)
 	if err != nil {
 		return nil, err
 	}
@@ -368,6 +425,64 @@ func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (
 		return m.GetPlugin(ctx, targetID)
 	}
 	return m.installFromArchiveWithExpectedID(ctx, tmpPath, targetID)
+}
+
+// StartInstallFromMarketplaceAsync launches an asynchronous marketplace plugin install/upgrade
+// insulated from client/reverse-proxy request timeouts and tracks its progress in memory.
+func (m *Manager) StartInstallFromMarketplaceAsync(pluginID string) (MarketplaceInstallState, error) {
+	targetID := strings.TrimSpace(pluginID)
+	if targetID == "" {
+		return MarketplaceInstallState{}, errors.New("缺少插件 ID")
+	}
+
+	m.marketMu.Lock()
+	if cur, ok := m.marketInstallStatus[targetID]; ok && cur.Status == "running" {
+		m.marketMu.Unlock()
+		return cur, fmt.Errorf("插件 %q 正在安装或升级中，请勿重复操作", targetID)
+	}
+	if m.marketInstalling[targetID] {
+		m.marketMu.Unlock()
+		return MarketplaceInstallState{PluginID: targetID, Status: "running", UpdatedAt: m.now().UTC().Format(time.RFC3339Nano)}, fmt.Errorf("插件 %q 正在安装或升级中，请勿重复操作", targetID)
+	}
+	if m.marketInstallStatus == nil {
+		m.marketInstallStatus = make(map[string]MarketplaceInstallState)
+	}
+	st := MarketplaceInstallState{
+		PluginID:  targetID,
+		Status:    "running",
+		UpdatedAt: m.now().UTC().Format(time.RFC3339Nano),
+	}
+	m.marketInstallStatus[targetID] = st
+	m.marketMu.Unlock()
+
+	go func() {
+		bgCtx, cancel := context.WithTimeout(context.Background(), defaultMarketAsyncTimeout)
+		defer cancel()
+		_, err := m.InstallFromMarketplace(bgCtx, targetID)
+		m.marketMu.Lock()
+		next := MarketplaceInstallState{
+			PluginID:  targetID,
+			Status:    "succeeded",
+			UpdatedAt: m.now().UTC().Format(time.RFC3339Nano),
+		}
+		if err != nil {
+			next.Status = "failed"
+			next.Error = telemetry.RedactURLsInText(err.Error())
+		}
+		m.marketInstallStatus[targetID] = next
+		m.marketMu.Unlock()
+	}()
+
+	return st, nil
+}
+
+// GetMarketplaceInstallState returns the latest async marketplace installation state for pluginID.
+func (m *Manager) GetMarketplaceInstallState(pluginID string) (MarketplaceInstallState, bool) {
+	targetID := strings.TrimSpace(pluginID)
+	m.marketMu.Lock()
+	defer m.marketMu.Unlock()
+	st, ok := m.marketInstallStatus[targetID]
+	return st, ok
 }
 
 func (m *Manager) findCachedPlugin(pluginID, regURL, mirror string) (RegistryPlugin, bool) {
@@ -426,62 +541,116 @@ func (m *Manager) fetchRegistry(ctx context.Context, guard *delivery.Guard, regU
 	return reg, nil
 }
 
-func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Guard, downloadURL, ext, expectedSHA256 string) (string, error) {
+func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string) (string, error) {
 	if err := guard.ValidateHTTPURL(downloadURL); err != nil {
 		return "", fmt.Errorf("插件下载地址不安全: %w", err)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
+	stallTimeout := m.marketReadStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = defaultMarketReadStallTime
+	}
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			return "", fmt.Errorf("下载插件安装包已取消或超时: %w", ctx.Err())
+		}
+		tmpPath, retryable, err := m.downloadAndVerifyAttempt(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, stallTimeout)
+		if err == nil {
+			return tmpPath, nil
+		}
+		lastErr = err
+		if !retryable || ctx.Err() != nil {
+			return "", err
+		}
+	}
+	return "", lastErr
+}
+
+type idleTimeoutReader struct {
+	r       io.Reader
+	timeout time.Duration
+	onStall func()
+}
+
+func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
+	timer := time.AfterFunc(ir.timeout, ir.onStall)
+	n, err := ir.r.Read(p)
+	timer.Stop()
+	return n, err
+}
+
+func (m *Manager) downloadAndVerifyAttempt(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string, stallTimeout time.Duration) (string, bool, error) {
+	attemptCtx, cancelAttempt := context.WithTimeout(ctx, defaultMarketAsyncTimeout)
+	defer cancelAttempt()
+
+	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
-		return "", fmt.Errorf("构造插件下载请求失败: %w", err)
+		return "", false, fmt.Errorf("构造插件下载请求失败: %w", err)
 	}
 	req.Header.Set("User-Agent", "YiJie/"+config.AppVersion)
 
-	client := m.marketplaceHTTPClient(guard, 5*time.Minute)
+	client := m.marketplaceDownloadClient(guard, mirrorPrefix, defaultMarketAsyncTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("下载插件安装包失败: %w", err)
+		return "", ctx.Err() == nil, fmt.Errorf("下载插件安装包失败（请检查网络或配置下载加速镜像/代理）: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("下载插件安装包失败（HTTP %d）", resp.StatusCode)
+		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout
+		return "", retryable, fmt.Errorf("下载插件安装包失败（HTTP %d）", resp.StatusCode)
 	}
 
 	tmp, err := os.CreateTemp("", "yijie-market-*"+ext)
 	if err != nil {
-		return "", fmt.Errorf("创建临时下载文件失败: %w", err)
+		return "", false, fmt.Errorf("创建临时下载文件失败: %w", err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
 
+	var stalled atomic.Bool
+	watchBody := &idleTimeoutReader{
+		r:       io.LimitReader(resp.Body, maxMarketplaceArchiveBytes+1),
+		timeout: stallTimeout,
+		onStall: func() {
+			stalled.Store(true)
+			cancelAttempt()
+		},
+	}
+
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(resp.Body, maxMarketplaceArchiveBytes+1))
+	written, copyErr := io.Copy(io.MultiWriter(tmp, h), watchBody)
 	closeErr := tmp.Close()
+	if stalled.Load() {
+		cleanup()
+		return "", ctx.Err() == nil, fmt.Errorf("下载插件安装包卡住（超过 %s 无数据），请配置下载加速镜像或网络代理后重试", stallTimeout)
+	}
 	if copyErr != nil {
 		cleanup()
-		return "", fmt.Errorf("保存插件安装包失败: %w", copyErr)
+		return "", ctx.Err() == nil, fmt.Errorf("保存插件安装包失败: %w", copyErr)
 	}
 	if closeErr != nil {
 		cleanup()
-		return "", fmt.Errorf("关闭临时文件失败: %w", closeErr)
+		return "", false, fmt.Errorf("关闭临时文件失败: %w", closeErr)
 	}
 	if written == 0 {
 		cleanup()
-		return "", errors.New("下载的插件安装包为空")
+		return "", false, errors.New("下载的插件安装包为空")
 	}
 	if written > maxMarketplaceArchiveBytes {
 		cleanup()
-		return "", errors.New("下载的插件安装包超过 256 MB 大小限制")
+		return "", false, errors.New("下载的插件安装包超过 256 MB 大小限制")
 	}
 
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	wantSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	if actualSHA != wantSHA {
 		cleanup()
-		return "", fmt.Errorf("插件安装包 SHA256 校验失败（期望 %s，实际 %s）", wantSHA, actualSHA)
+		return "", false, fmt.Errorf("插件安装包 SHA256 校验失败（期望 %s，实际 %s）", wantSHA, actualSHA)
 	}
-	return tmpPath, nil
+	return tmpPath, false, nil
 }
 
 func resolveCompatibleAsset(guard *delivery.Guard, p RegistryPlugin, regURL, mirrorPrefix, platform string) (RegistryAsset, bool, string) {

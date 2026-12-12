@@ -237,3 +237,110 @@ func TestLiveTVStreamChannelUsesUnifiedDeliveryEngine(t *testing.T) {
 		t.Fatalf("expected 1 proxy delivery trace for channel, got traces=%+v err=%v", traces, err)
 	}
 }
+
+func TestLiveTVChannelAvailabilityCheckAndSegmentTokens(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cfgMgr.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfgMgr.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+
+	tsHealth := make([]byte, 189)
+	tsHealth[0] = 0x47
+	tsHealth[188] = 0x47
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			_, _ = w.Write(tsHealth)
+		case "/dead":
+			http.Error(w, "gone", http.StatusNotFound)
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("<!doctype html><html>error</html>"))
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(database.DB, cfgMgr, nil)
+	src, _, err := svc.CreateSource(ctx, SourceInput{
+		Name:       "CheckSource",
+		SourceType: "inline",
+		Content: "#EXTM3U\n" +
+			"#EXTINF:-1,OK-TS\n" + srv.URL + "/ok.ts\n" +
+			"#EXTINF:-1,DEAD-404\n" + srv.URL + "/dead\n",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := svc.StartChannelCheck(ctx, ChannelCheckRequest{
+		SourceID:    src.ID,
+		Concurrency: 2,
+		TimeoutMs:   2000,
+		Sync:        true,
+	})
+	if err != nil {
+		t.Fatalf("StartChannelCheck failed: %v", err)
+	}
+	if st.Running || st.Total != 2 || st.Checked != 2 || st.OK != 1 || st.Dead != 1 {
+		t.Fatalf("unexpected check status: %+v", st)
+	}
+
+	channels, _, err := svc.ListChannels(ctx, ChannelFilter{SourceID: src.ID})
+	if err != nil || len(channels) != 2 {
+		t.Fatal(err)
+	}
+	var okCh, deadCh LiveChannel
+	for _, ch := range channels {
+		if ch.Name == "OK-TS" {
+			okCh = ch
+		} else {
+			deadCh = ch
+		}
+	}
+	if okCh.CheckStatus != "ok" || okCh.StreamFormat != "mpegts" || !okCh.Enabled {
+		t.Fatalf("unexpected OK channel state: %+v", okCh)
+	}
+	if deadCh.CheckStatus != "dead" || deadCh.Enabled {
+		t.Fatalf("expected dead channel disabled with check_status=dead: %+v", deadCh)
+	}
+
+	// Re-sync must preserve check status & disabled state.
+	if _, err := svc.SyncSource(ctx, src.ID); err != nil {
+		t.Fatal(err)
+	}
+	deadReloaded, err := svc.GetChannel(ctx, deadCh.ID)
+	if err != nil || deadReloaded.CheckStatus != "dead" || deadReloaded.Enabled {
+		t.Fatalf("expected sync to preserve dead check_status and disabled state, got %+v err=%v", deadReloaded, err)
+	}
+
+	// Segment token roundtrip + tamper rejection.
+	tok, err := svc.sealSegmentToken(okCh.ID, srv.URL+"/ok.ts", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotURL, err := svc.openSegmentToken(okCh.ID, tok)
+	if err != nil || gotURL != srv.URL+"/ok.ts" {
+		t.Fatalf("openSegmentToken mismatch: got=%q err=%v", gotURL, err)
+	}
+	if _, err := svc.openSegmentToken(deadCh.ID, tok); err == nil {
+		t.Fatalf("expected cross-channel segment token rejected")
+	}
+	if _, err := svc.openSegmentToken(okCh.ID, tok+"x"); err == nil {
+		t.Fatalf("expected tampered segment token rejected")
+	}
+}

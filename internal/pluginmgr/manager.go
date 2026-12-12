@@ -62,6 +62,7 @@ type runningProc struct {
 	proxy     *sandbox.OutboundProxy
 	socket    string
 	sockDir   string
+	waitCh    chan error
 	cancelMon context.CancelFunc
 	logs      []string
 	logMu     sync.Mutex
@@ -69,34 +70,37 @@ type runningProc struct {
 
 // Manager manages independent plugin processes, Linux 5-layer OS sandbox, gRPC health checks, encrypted secrets, and upgrade rollback (D10/D46).
 type Manager struct {
-	db               *sql.DB
-	cfg              *config.Manager
-	events           *telemetry.EventStore
-	logger           *slog.Logger
-	mu               sync.Mutex
-	procs            map[string]*runningProc
-	degradedApproved map[string]bool
-	now              func() time.Time
-	sandboxHost      sandbox.HostReport
-	sandboxHelperBin string
-	marketMu         sync.Mutex
-	marketCache      *marketplaceCacheEntry
-	marketInstalling map[string]bool
-	marketHTTPClient *http.Client
-	marketPlatform   string
+	db                     *sql.DB
+	cfg                    *config.Manager
+	events                 *telemetry.EventStore
+	logger                 *slog.Logger
+	mu                     sync.Mutex
+	procs                  map[string]*runningProc
+	degradedApproved       map[string]bool
+	now                    func() time.Time
+	sandboxHost            sandbox.HostReport
+	sandboxHelperBin       string
+	marketMu               sync.Mutex
+	marketCache            *marketplaceCacheEntry
+	marketInstalling       map[string]bool
+	marketInstallStatus    map[string]MarketplaceInstallState
+	marketHTTPClient       *http.Client
+	marketPlatform         string
+	marketReadStallTimeout time.Duration
 }
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
 	return &Manager{
-		db:               db,
-		cfg:              cfg,
-		events:           events,
-		logger:           logger,
-		procs:            make(map[string]*runningProc),
-		degradedApproved: make(map[string]bool),
-		marketInstalling: make(map[string]bool),
-		now:              func() time.Time { return time.Now().UTC() },
-		sandboxHost:      sandbox.ProbeHost(),
+		db:                  db,
+		cfg:                 cfg,
+		events:              events,
+		logger:              logger,
+		procs:               make(map[string]*runningProc),
+		degradedApproved:    make(map[string]bool),
+		marketInstalling:    make(map[string]bool),
+		marketInstallStatus: make(map[string]MarketplaceInstallState),
+		now:                 func() time.Time { return time.Now().UTC() },
+		sandboxHost:         sandbox.ProbeHost(),
 	}
 }
 
@@ -152,6 +156,9 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath string) (*
 }
 
 func (m *Manager) installFromArchiveWithExpectedID(ctx context.Context, archivePath, expectedID string) (*PluginRecord, error) {
+	if err := os.MkdirAll(m.cfg.PluginsDir(), 0o750); err != nil {
+		return nil, err
+	}
 	stageDir, err := os.MkdirTemp(m.cfg.PluginsDir(), ".stage_*")
 	if err != nil {
 		return nil, err
@@ -367,6 +374,9 @@ func (m *Manager) Disable(ctx context.Context, pluginID string) error {
 
 // UpgradeFromArchive extracts an archive safely and upgrades the installed plugin (FR-34 / DEC-05).
 func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath string) error {
+	if err := os.MkdirAll(m.cfg.PluginsDir(), 0o750); err != nil {
+		return err
+	}
 	stageDir, err := os.MkdirTemp(m.cfg.PluginsDir(), ".upgrade_stage_*")
 	if err != nil {
 		return err
@@ -691,20 +701,43 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	}
 
 	monCtx, cancelMon := context.WithCancel(context.Background())
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
 	rp := &runningProc{
 		cmd:       cmd,
 		proxy:     proxy,
 		socket:    sockPath,
 		sockDir:   sockDir,
+		waitCh:    waitCh,
 		cancelMon: cancelMon,
 	}
 	go captureLogs(rp, stdout)
 	go captureLogs(rp, stderr)
 
-	// Wait briefly for unix socket to appear cleanly even under busy container/host startup.
+	// Wait for unix socket and gRPC Handshake, aborting immediately if process exits early.
 	var client *pluginv2.Client
-	deadline := time.Now().Add(6 * time.Second)
+	earlyExit := false
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
+		select {
+		case exitErr := <-waitCh:
+			earlyExit = true
+			time.Sleep(30 * time.Millisecond)
+			lastLog := lastNonEmptyLog(rp)
+			if lastLog != "" {
+				err = fmt.Errorf("插件进程启动后立即退出 (%v): %s", exitErr, lastLog)
+			} else {
+				err = fmt.Errorf("插件进程启动后立即退出: %v", exitErr)
+			}
+		case <-ctx.Done():
+			err = ctx.Err()
+		default:
+		}
+		if earlyExit || ctx.Err() != nil {
+			break
+		}
 		if _, stErr := os.Stat(sockPath); stErr == nil {
 			c, dErr := pluginv2.Dial("unix://" + sockPath)
 			if dErr == nil {
@@ -733,14 +766,23 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 
 	if client == nil {
 		cancelMon()
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		_ = cmd.Wait()
+		if !earlyExit && cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			select {
+			case <-waitCh:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		if rp.proxy != nil {
 			_ = rp.proxy.Close()
 		}
 		_ = os.RemoveAll(sockDir)
 		if err == nil {
-			err = errors.New("插件握手超时")
+			if lastLog := lastNonEmptyLog(rp); lastLog != "" {
+				err = fmt.Errorf("插件握手超时: %s", lastLog)
+			} else {
+				err = errors.New("插件握手超时")
+			}
 		}
 		m.markPluginError(ctx, pluginID, err.Error())
 		return err
@@ -758,11 +800,28 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	return nil
 }
 
+func lastNonEmptyLog(rp *runningProc) string {
+	if rp == nil {
+		return ""
+	}
+	rp.logMu.Lock()
+	defer rp.logMu.Unlock()
+	for i := len(rp.logs) - 1; i >= 0; i-- {
+		if line := strings.TrimSpace(rp.logs[i]); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
 func (m *Manager) monitorLoop(ctx context.Context, pluginID string, rp *runningProc) {
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- rp.cmd.Wait()
-	}()
+	waitCh := rp.waitCh
+	if waitCh == nil {
+		waitCh = make(chan error, 1)
+		go func() {
+			waitCh <- rp.cmd.Wait()
+		}()
+	}
 
 	ticker := time.NewTicker(5 * time.Second)
 	defer ticker.Stop()
@@ -860,11 +919,17 @@ func (m *Manager) stopProcess(pluginID string) {
 	if rp.cmd != nil && rp.cmd.Process != nil {
 		// Kill entire process group so no orphan subprocess remains (FR-32).
 		_ = syscall.Kill(-rp.cmd.Process.Pid, syscall.SIGTERM)
-		done := make(chan struct{})
-		go func() {
-			_, _ = rp.cmd.Process.Wait()
-			close(done)
-		}()
+		var done <-chan error
+		if rp.waitCh != nil {
+			done = rp.waitCh
+		} else {
+			ch := make(chan error, 1)
+			go func() {
+				_, wErr := rp.cmd.Process.Wait()
+				ch <- wErr
+			}()
+			done = ch
+		}
 		select {
 		case <-done:
 		case <-time.After(2 * time.Second):

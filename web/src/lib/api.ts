@@ -780,6 +780,7 @@ export interface CinemaLiveChannel {
   group_title: string
   channel_number?: number
   logo_url?: string
+  stream_format?: 'hls' | 'mpegts' | 'flv' | 'auto'
   stream_url: string
 }
 

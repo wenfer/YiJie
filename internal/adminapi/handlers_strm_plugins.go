@@ -306,12 +306,38 @@ func (s *Server) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.R
 		return
 	}
 	id := r.PathValue("id")
+	qAsync := strings.TrimSpace(r.URL.Query().Get("async"))
+	if qAsync == "1" || strings.EqualFold(qAsync, "true") {
+		st, err := s.plugins.StartInstallFromMarketplaceAsync(id)
+		if err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, st)
+		return
+	}
 	rec, err := s.plugins.InstallFromMarketplace(r.Context(), id)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleGetMarketplaceInstallStatus(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if st, ok := s.plugins.GetMarketplaceInstallState(id); ok {
+		writeJSON(w, http.StatusOK, st)
+		return
+	}
+	writeJSON(w, http.StatusOK, pluginmgr.MarketplaceInstallState{
+		PluginID: id,
+		Status:   "unknown",
+	})
 }
 
 func (s *Server) handleEnablePlugin(w http.ResponseWriter, r *http.Request) {
