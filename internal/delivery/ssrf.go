@@ -7,9 +7,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/net/proxy"
 
 	"yijie/internal/telemetry"
@@ -190,9 +192,12 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			if g.proxyURLFn != nil {
 				if raw := strings.TrimSpace(g.proxyURLFn()); raw != "" {
-					if u, err := url.Parse(raw); err == nil {
+					if u, err := parseProxyURL(raw); err == nil {
 						sc := strings.ToLower(u.Scheme)
 						if sc == "socks5" || sc == "socks5h" {
+							if isCloudMetadataHost(normalizeHost(u.Hostname())) {
+								return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+							}
 							host, _, splitErr := net.SplitHostPort(addr)
 							if splitErr != nil {
 								return nil, splitErr
@@ -211,7 +216,7 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 								pw, _ := u.User.Password()
 								auth = &proxy.Auth{User: u.User.Username(), Password: pw}
 							}
-							sd, sErr := proxy.SOCKS5("tcp", u.Host, auth, dialer)
+							sd, sErr := proxy.SOCKS5("tcp", canonicalProxyAddr(u), auth, dialer)
 							if sErr != nil {
 								return nil, sErr
 							}
@@ -220,15 +225,27 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 							}
 							return sd.Dial(network, addr)
 						}
+						if proxyAddr := canonicalProxyAddr(u); proxyAddr != "" && strings.EqualFold(addr, proxyAddr) {
+							return g.dialProxyWithDialer(ctx, dialer, network, addr)
+						}
 					}
+				} else if matchesEnvProxyAddr(addr) {
+					return g.dialProxyWithDialer(ctx, dialer, network, addr)
 				}
+			} else if matchesEnvProxyAddr(addr) {
+				return g.dialProxyWithDialer(ctx, dialer, network, addr)
 			}
 			return g.safeDialWithDialer(ctx, dialer, network, addr)
 		},
 		Proxy: func(req *http.Request) (*url.URL, error) {
+			if req != nil && req.URL != nil {
+				if err := g.ValidateHTTPURL(req.URL.String()); err != nil {
+					return nil, err
+				}
+			}
 			if g.proxyURLFn != nil {
 				if raw := strings.TrimSpace(g.proxyURLFn()); raw != "" {
-					u, err := url.Parse(raw)
+					u, err := parseProxyURL(raw)
 					if err != nil {
 						return nil, err
 					}
@@ -236,10 +253,24 @@ func (g *Guard) HTTPClient(timeout time.Duration) *http.Client {
 					if sc == "socks5" || sc == "socks5h" {
 						return nil, nil
 					}
+					if isCloudMetadataHost(normalizeHost(u.Hostname())) {
+						return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+					}
 					return u, nil
 				}
 			}
-			return http.ProxyFromEnvironment(req)
+			var proxyURL *url.URL
+			var err error
+			if req != nil && req.URL != nil {
+				proxyURL, err = httpproxy.FromEnvironment().ProxyFunc()(req.URL)
+			}
+			if err != nil {
+				return nil, err
+			}
+			if proxyURL != nil && isCloudMetadataHost(normalizeHost(proxyURL.Hostname())) {
+				return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+			}
+			return proxyURL, nil
 		},
 		TLSHandshakeTimeout:   g.tlsHandshakeTimeout,
 		ResponseHeaderTimeout: g.responseHeaderTimeout,
@@ -391,4 +422,105 @@ func isCloudMetadataHost(normHost string) bool {
 		normHost == "metadata.google.internal" ||
 		normHost == "metadata.goog" ||
 		normHost == "fd00:ec2::254"
+}
+
+func parseProxyURL(raw string) (*url.URL, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty proxy URL")
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	return url.Parse(trimmed)
+}
+
+func canonicalProxyAddr(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	host := u.Hostname()
+	if host == "" {
+		return ""
+	}
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
+}
+
+func isProxyIPBlocked(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		ip = v4
+	}
+	if awsIPv6MetadataIP != nil && ip.Equal(awsIPv6MetadataIP) {
+		return true
+	}
+	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+}
+
+func matchesEnvProxyAddr(addr string) bool {
+	for _, key := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"} {
+		raw := strings.TrimSpace(os.Getenv(key))
+		if raw == "" {
+			continue
+		}
+		u, err := parseProxyURL(raw)
+		if err != nil {
+			continue
+		}
+		if canonical := canonicalProxyAddr(u); canonical != "" && strings.EqualFold(addr, canonical) {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *Guard) dialProxyWithDialer(ctx context.Context, dialer *net.Dialer, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, err
+	}
+	normHost := normalizeHost(host)
+	if isCloudMetadataHost(normHost) {
+		return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+	}
+	if ip := net.ParseIP(normHost); ip != nil {
+		if isProxyIPBlocked(ip) {
+			return nil, errors.New("blocked unsafe proxy IP address (SSRF guard)")
+		}
+		return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+	}
+	ips, err := g.resolver(ctx, normHost)
+	if err != nil || len(ips) == 0 {
+		return nil, fmt.Errorf("DNS lookup failed for proxy %s", normHost)
+	}
+	for _, ipa := range ips {
+		if isProxyIPBlocked(ipa.IP) {
+			return nil, errors.New("blocked unsafe resolved proxy IP address (SSRF guard)")
+		}
+	}
+	var lastErr error
+	for _, ipa := range ips {
+		conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+		if dErr == nil {
+			return conn, nil
+		}
+		lastErr = dErr
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return nil, fmt.Errorf("failed to dial proxy %s", addr)
 }

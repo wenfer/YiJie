@@ -1005,3 +1005,84 @@ func (f *flushingResponseWriter) Flush() {
 		f.onFlush()
 	}
 }
+
+func TestGuardHTTPClientAllowsLocalHTTPProxyWhileBlockingSSRFTargets(t *testing.T) {
+	var proxyHits atomic.Int32
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("proxied-ok:" + r.URL.String()))
+	}))
+	defer proxySrv.Close()
+
+	// Do NOT add 127.0.0.1 to AllowedLANHosts: proxy itself must still be reachable,
+	// while SSRF targets (metadata/private/loopback) must remain blocked.
+	offlineResolver := func(_ context.Context, host string) ([]net.IPAddr, error) {
+		return nil, fmt.Errorf("offline test resolver blocked DNS for %s", host)
+	}
+
+	t.Run("configured ProxyURL", func(t *testing.T) {
+		g := NewGuard(GuardOptions{
+			ProxyURL: func() string { return proxySrv.URL },
+			Resolver: offlineResolver,
+		})
+		cli := g.HTTPClient(5 * time.Second)
+		resp, err := cli.Get("http://example.com/registry.json")
+		if err != nil {
+			t.Fatalf("expected public URL through local HTTP proxy to succeed, got: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "proxied-ok:") {
+			t.Fatalf("unexpected proxied response: status=%d body=%s", resp.StatusCode, string(body))
+		}
+		if proxyHits.Load() != 1 {
+			t.Fatalf("expected 1 proxy hit, got %d", proxyHits.Load())
+		}
+
+		// Targets that violate SSRF rules must still be blocked before touching proxy.
+		for _, badTarget := range []string{
+			"http://169.254.169.254/latest/meta-data/",
+			"http://127.0.0.1:8080/secret",
+			"http://192.168.1.1/admin",
+		} {
+			if _, err := cli.Get(badTarget); err == nil {
+				t.Fatalf("expected SSRF target %q blocked even with HTTP proxy configured", badTarget)
+			}
+		}
+		if proxyHits.Load() != 1 {
+			t.Fatalf("SSRF targets must not reach proxy, hits=%d", proxyHits.Load())
+		}
+	})
+
+	t.Run("env HTTP_PROXY", func(t *testing.T) {
+		t.Setenv("HTTP_PROXY", proxySrv.URL)
+		t.Setenv("http_proxy", proxySrv.URL)
+		t.Setenv("NO_PROXY", "")
+		t.Setenv("no_proxy", "")
+		before := proxyHits.Load()
+
+		g := NewGuard(GuardOptions{
+			Resolver: offlineResolver,
+		})
+		cli := g.HTTPClient(5 * time.Second)
+		resp, err := cli.Get("http://example.com/from-env")
+		if err != nil {
+			t.Fatalf("expected public URL through env HTTP_PROXY to succeed, got: %v", err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || proxyHits.Load() != before+1 {
+			t.Fatalf("expected env proxy hit, status=%d hits=%d", resp.StatusCode, proxyHits.Load())
+		}
+	})
+
+	t.Run("cloud metadata ProxyURL rejected", func(t *testing.T) {
+		g := NewGuard(GuardOptions{
+			ProxyURL: func() string { return "http://169.254.169.254:80" },
+			Resolver: offlineResolver,
+		})
+		if _, err := g.HTTPClient(2 * time.Second).Get("http://example.com/blocked-proxy"); err == nil {
+			t.Fatalf("expected cloud metadata ProxyURL to be rejected")
+		}
+	})
+}

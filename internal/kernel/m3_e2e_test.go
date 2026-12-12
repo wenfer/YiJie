@@ -59,6 +59,9 @@ func TestM3CrossPlatformEndToEndEnrichmentNotifyCatalogAndProfiles(t *testing.T)
 	}
 	if err := cfg.Update(func(c *config.Config) error {
 		c.AllowedLANHosts = []string{"127.0.0.1", "localhost"}
+		c.EnableTMDB = false
+		c.TMDBAPIKey = ""
+		c.EnableDouban = false
 		return nil
 	}); err != nil {
 		t.Fatal(err)
