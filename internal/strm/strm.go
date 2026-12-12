@@ -183,24 +183,34 @@ func (s *Service) DeliverHTTPStrmProxy(ctx context.Context, w http.ResponseWrite
 
 // DeliverVirtualStrmProxy resolves a plugin:// virtual source and always proxies through the Delivery Engine.
 func (s *Service) DeliverVirtualStrmProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, sourceID, pluginID, fileID, clientName string) error {
+	ua := ""
+	if r != nil {
+		ua = strings.TrimSpace(r.Header.Get("User-Agent"))
+	}
 	return s.deliveryEngine().DeliverVirtual(ctx, w, r, delivery.DeliveryRequest{
 		WorkID:     itemID,
 		SourceID:   sourceID,
 		ProviderID: pluginID,
 		RemoteRef:  fileID,
 		ClientName: clientName,
+		UserAgent:  ua,
 		ForceProxy: true,
 	})
 }
 
 // DeliverVirtualStrm resolves a plugin:// virtual source via the Unified Delivery Engine (singleflight + 302/proxy + 403 retry).
 func (s *Service) DeliverVirtualStrm(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, sourceID, pluginID, fileID, clientName string) error {
+	ua := ""
+	if r != nil {
+		ua = strings.TrimSpace(r.Header.Get("User-Agent"))
+	}
 	return s.deliveryEngine().DeliverVirtual(ctx, w, r, delivery.DeliveryRequest{
 		WorkID:     itemID,
 		SourceID:   sourceID,
 		ProviderID: pluginID,
 		RemoteRef:  fileID,
 		ClientName: clientName,
+		UserAgent:  ua,
 	})
 }
 

@@ -939,6 +939,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			RemoteRef:  remoteRef,
 			ClientName: "YiJie Web",
 			ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
+			UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 			Container:  src.container,
 			ForceProxy: true,
 			IsLive:     src.sourceKind == "live" || src.kind == "live",

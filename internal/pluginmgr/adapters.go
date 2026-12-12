@@ -51,6 +51,7 @@ func (a *StreamResolverAdapter) ResolveStream(ctx context.Context, req delivery.
 		RemoteRef:     req.RemoteRef,
 		ClientName:    req.ClientName,
 		RemoteIP:      req.ClientIP,
+		UserAgent:     strings.TrimSpace(req.UserAgent),
 		PreferredMode: preferredMode,
 	})
 	if err != nil {

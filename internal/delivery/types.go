@@ -79,6 +79,7 @@ type DeliveryRequest struct {
 	RemoteRef  string            `json:"remote_ref,omitempty"`
 	ClientName string            `json:"client_name,omitempty"`
 	ClientIP   string            `json:"client_ip,omitempty"`
+	UserAgent  string            `json:"user_agent,omitempty"`
 	Container  string            `json:"container,omitempty"`
 	ForceProxy bool              `json:"force_proxy,omitempty"`
 	IsLive     bool              `json:"is_live,omitempty"`

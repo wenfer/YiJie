@@ -198,11 +198,21 @@ func (e *Engine) maxLinkTTL() time.Duration {
 	return defaultMaxLinkTTL
 }
 
-// InvalidateCache removes a cached direct link entry for the given provider/ref/client tuple.
+// InvalidateCache removes any cached direct link entries for the given provider/ref/client tuple.
 func (e *Engine) InvalidateCache(providerID, remoteRef, clientName string) {
-	key := makeCacheKey(providerID, remoteRef, clientName)
+	prefix := makeCacheKeyPrefix(providerID, remoteRef, clientName)
 	e.mu.Lock()
-	delete(e.cache, key)
+	for k := range e.cache {
+		if k == prefix || strings.HasPrefix(k, prefix+"\x00") {
+			delete(e.cache, k)
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) invalidateCacheKey(cacheKey string) {
+	e.mu.Lock()
+	delete(e.cache, cacheKey)
 	e.mu.Unlock()
 }
 
@@ -351,7 +361,10 @@ func (e *Engine) DeliverVirtual(ctx context.Context, w http.ResponseWriter, r *h
 		return err
 	}
 
-	cacheKey := makeCacheKey(req.ProviderID, req.RemoteRef, req.ClientName)
+	if strings.TrimSpace(req.UserAgent) == "" && r != nil {
+		req.UserAgent = strings.TrimSpace(r.Header.Get("User-Agent"))
+	}
+	cacheKey := makeCacheKey(req.ProviderID, req.RemoteRef, req.ClientName, req.UserAgent, req.ForceProxy)
 	var recovered403Count int
 
 	for attempt := 0; attempt < e.maxAttempts; attempt++ {
@@ -408,7 +421,7 @@ func (e *Engine) DeliverVirtual(ctx context.Context, w http.ResponseWriter, r *h
 
 		if upstreamStatus == http.StatusForbidden && !wroteHeader && attempt < e.maxAttempts-1 {
 			recovered403Count++
-			e.InvalidateCache(req.ProviderID, req.RemoteRef, req.ClientName)
+			e.invalidateCacheKey(cacheKey)
 			e.recordTraceBestEffort(ctx, req, DecisionProxy, fmt.Sprintf("upstream_403_refresh_attempt_%d", attempt+1), http.StatusForbidden, started)
 			continue
 		}
@@ -501,7 +514,7 @@ func (e *Engine) ResolveTranscodeInput(ctx context.Context, req DeliveryRequest,
 	if e.getResolver() == nil {
 		return "", errors.New("stream resolver unavailable")
 	}
-	cacheKey := makeCacheKey(req.ProviderID, req.RemoteRef, req.ClientName)
+	cacheKey := makeCacheKey(req.ProviderID, req.RemoteRef, req.ClientName, req.UserAgent, req.ForceProxy)
 	entry, _, err := e.resolveWithCoalesce(ctx, cacheKey, req, false)
 	if err != nil {
 		return "", err
@@ -563,11 +576,17 @@ func (e *Engine) resolveWithCoalesce(ctx context.Context, cacheKey string, req D
 	callCtx, cancel := context.WithTimeout(ctx, e.resolveTimeout())
 	defer cancel()
 
+	var extra map[string]string
+	if req.ForceProxy {
+		extra = map[string]string{"preferred_mode": ModeProxy}
+	}
 	resp, err := resolver.ResolveStream(callCtx, ResolveRequest{
 		ProviderID: req.ProviderID,
 		RemoteRef:  req.RemoteRef,
 		ClientName: req.ClientName,
 		ClientIP:   req.ClientIP,
+		UserAgent:  strings.TrimSpace(req.UserAgent),
+		Extra:      extra,
 	})
 	if err != nil {
 		f.err = err
@@ -815,8 +834,16 @@ func ContentTypeForContainer(container string) string {
 	}
 }
 
-func makeCacheKey(providerID, remoteRef, clientName string) string {
+func makeCacheKeyPrefix(providerID, remoteRef, clientName string) string {
 	return providerID + "\x00" + remoteRef + "\x00" + clientName
+}
+
+func makeCacheKey(providerID, remoteRef, clientName, userAgent string, forceProxy bool) string {
+	modeMarker := "auto"
+	if forceProxy {
+		modeMarker = "proxy"
+	}
+	return makeCacheKeyPrefix(providerID, remoteRef, clientName) + "\x00" + strings.TrimSpace(userAgent) + "\x00" + modeMarker
 }
 
 func cloneHeaders(in map[string]string) map[string]string {

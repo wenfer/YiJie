@@ -1186,6 +1186,7 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 		RemoteRef:  src.effectiveRemoteRef(),
 		ClientName: clientName,
 		ClientIP:   remoteIP,
+		UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 		Container:  src.container,
 	}
 
@@ -1365,6 +1366,8 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 		ProviderID: src.effectiveProviderID(),
 		RemoteRef:  src.effectiveRemoteRef(),
 		ClientName: "download",
+		ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
+		UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 		Container:  src.container,
 	}
 	switch src.kind {

@@ -1086,3 +1086,120 @@ func TestGuardHTTPClientAllowsLocalHTTPProxyWhileBlockingSSRFTargets(t *testing.
 		}
 	})
 }
+
+func TestDeliverVirtualForwardsUserAgentAndSplitsCacheByUserAgent(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("proxied-body"))
+	}))
+	defer upstream.Close()
+
+	var resolveCalls atomic.Int32
+	resolver := funcResolver(func(_ context.Context, req ResolveRequest) (*ResolvedStream, error) {
+		n := resolveCalls.Add(1)
+		pref := ""
+		if req.Extra != nil {
+			pref = req.Extra["preferred_mode"]
+		}
+		if pref == ModeProxy {
+			return &ResolvedStream{
+				URL:       upstream.URL + "/proxy.mkv",
+				Headers:   map[string]string{"User-Agent": "ServerChrome/1.0"},
+				Mode:      ModeProxy,
+				Kind:      KindOriginal,
+				ExpiresAt: time.Now().Add(10 * time.Minute),
+			}, nil
+		}
+		return &ResolvedStream{
+			URL:       upstream.URL + "/direct.mkv?ua=" + strings.ReplaceAll(req.UserAgent, " ", "_") + "&n=" + fmt.Sprintf("%d", n),
+			Mode:      ModeRedirect,
+			Kind:      KindOriginal,
+			ExpiresAt: time.Now().Add(10 * time.Minute),
+		}, nil
+	})
+
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	eng := NewEngine(Options{
+		DB:       db,
+		Resolver: resolver,
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+	})
+
+	// 1. Infuse UA -> 302 redirect carrying UA-specific URL
+	req1 := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	req1.Header.Set("User-Agent", "Infuse/8.1")
+	rec1 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec1, req1, DeliveryRequest{
+		WorkID:     "w-ua",
+		SourceID:   "s-ua",
+		ProviderID: "pan115-storage",
+		RemoteRef:  "pc123",
+		ClientName: "AppleTV",
+	}); err != nil {
+		t.Fatalf("DeliverVirtual req1 failed: %v", err)
+	}
+	if rec1.Code != http.StatusFound || !strings.Contains(rec1.Header().Get("Location"), "ua=Infuse/8.1") {
+		t.Fatalf("expected 302 redirect with Infuse UA, got code=%d loc=%q", rec1.Code, rec1.Header().Get("Location"))
+	}
+
+	// 2. Different UA under same ClientName -> cache miss, resolves separately for VidHub UA
+	req2 := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	req2.Header.Set("User-Agent", "VidHub/2.0")
+	rec2 := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec2, req2, DeliveryRequest{
+		WorkID:     "w-ua",
+		SourceID:   "s-ua",
+		ProviderID: "pan115-storage",
+		RemoteRef:  "pc123",
+		ClientName: "AppleTV",
+	}); err != nil {
+		t.Fatalf("DeliverVirtual req2 failed: %v", err)
+	}
+	if rec2.Code != http.StatusFound || !strings.Contains(rec2.Header().Get("Location"), "ua=VidHub/2.0") {
+		t.Fatalf("expected 302 redirect with VidHub UA, got code=%d loc=%q", rec2.Code, rec2.Header().Get("Location"))
+	}
+	if resolveCalls.Load() != 2 {
+		t.Fatalf("expected 2 distinct resolve calls for distinct UAs, got %d", resolveCalls.Load())
+	}
+
+	// 3. Repeated Infuse UA -> hits cache (resolveCalls stays 2)
+	req1Again := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	req1Again.Header.Set("User-Agent", "Infuse/8.1")
+	rec1Again := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), rec1Again, req1Again, DeliveryRequest{
+		WorkID:     "w-ua",
+		SourceID:   "s-ua",
+		ProviderID: "pan115-storage",
+		RemoteRef:  "pc123",
+		ClientName: "AppleTV",
+	}); err != nil {
+		t.Fatalf("DeliverVirtual req1Again failed: %v", err)
+	}
+	if resolveCalls.Load() != 2 {
+		t.Fatalf("expected cache hit for repeated Infuse UA, got resolveCalls=%d", resolveCalls.Load())
+	}
+
+	// 4. ForceProxy passes preferred_mode=proxy and proxies without colliding with redirect cache
+	reqProxy := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	reqProxy.Header.Set("User-Agent", "Infuse/8.1")
+	recProxy := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), recProxy, reqProxy, DeliveryRequest{
+		WorkID:     "w-ua",
+		SourceID:   "s-ua",
+		ProviderID: "pan115-storage",
+		RemoteRef:  "pc123",
+		ClientName: "AppleTV",
+		ForceProxy: true,
+	}); err != nil {
+		t.Fatalf("DeliverVirtual ForceProxy failed: %v", err)
+	}
+	if recProxy.Code != http.StatusOK || recProxy.Body.String() != "proxied-body" || resolveCalls.Load() != 3 {
+		t.Fatalf("expected ForceProxy 200 proxied-body & resolveCalls=3, got code=%d body=%q calls=%d", recProxy.Code, recProxy.Body.String(), resolveCalls.Load())
+	}
+}
