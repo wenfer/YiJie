@@ -185,6 +185,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [resumeMinPct, setResumeMinPct] = useState('5')
   const [directLinkTTL, setDirectLinkTTL] = useState('3600')
   const [pluginTimeoutSec, setPluginTimeoutSec] = useState('10')
+  const [pluginMaxMemoryMB, setPluginMaxMemoryMB] = useState('0')
   const [trustedProxiesText, setTrustedProxiesText] = useState('')
   const [allowedLanHostsText, setAllowedLanHostsText] = useState('')
   const [mediaDirsText, setMediaDirsText] = useState('')
@@ -284,6 +285,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       setResumeMinPct(String(s.resume_min_pct ?? 5))
       setDirectLinkTTL(String(s.direct_link_max_ttl_sec ?? 3600))
       setPluginTimeoutSec(String(s.plugin_timeout_sec ?? 10))
+      setPluginMaxMemoryMB(String(s.plugin_max_memory_mb ?? 0))
       setTrustedProxiesText(Array.isArray(s.trusted_proxies) ? s.trusted_proxies.join(', ') : '')
       setAllowedLanHostsText(Array.isArray(s.allowed_lan_hosts) ? s.allowed_lan_hosts.join(', ') : '')
       setMediaDirsText(Array.isArray(s.media_dirs) ? s.media_dirs.join('\n') : '')
@@ -562,6 +564,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
+    const parsedPluginMem = parseNumber(pluginMaxMemoryMB, 0)
+    if (parsedPluginMem !== 0 && (parsedPluginMem < 64 || parsedPluginMem > 2048)) {
+      toast.err('单插件内存上限需为 0（按插件声明）或 64–2048 MB')
+      return
+    }
     setSaving(true)
     try {
       const mediaDirs = mediaDirsText.split('\n').map(d => d.trim()).filter(Boolean)
@@ -580,6 +587,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
           resume_min_pct: parseNumber(resumeMinPct, 5, true),
           direct_link_max_ttl_sec: parseNumber(directLinkTTL, 3600),
           plugin_timeout_sec: parseNumber(pluginTimeoutSec, 10),
+          plugin_max_memory_mb: parseNumber(pluginMaxMemoryMB, 0),
           trusted_proxies: splitList(trustedProxiesText),
           allowed_lan_hosts: splitList(allowedLanHostsText),
           media_dirs: mediaDirs
@@ -866,6 +874,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
               <label>
                 插件调用超时（秒）
                 <input type="number" min={1} value={pluginTimeoutSec} onChange={(e) => setPluginTimeoutSec(e.target.value)} />
+              </label>
+              <label>
+                单插件内存上限（MB）
+                <input type="number" min={0} max={2048} value={pluginMaxMemoryMB} onChange={(e) => setPluginMaxMemoryMB(e.target.value)} />
+                <span className="field-hint">0 为按插件声明（默认上限 256 MB）；填 64–2048 可全局收紧单插件内存及 GC 软上限，重启插件后生效</span>
               </label>
               <label>
                 反代服务器 IP（逗号分隔）

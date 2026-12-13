@@ -506,6 +506,93 @@ func TestUploadInstallAndUpgradePluginArchive(t *testing.T) {
 	if !strings.Contains(goodSrcRec.Body.String(), `"mirror_prefix":"https://gh-proxy.com/"`) {
 		t.Fatalf("expected mirror_prefix in response, got %s", goodSrcRec.Body.String())
 	}
+
+	// Async multipart upload install + task status + SSE stream
+	asyncRec := sendUpload("/api/v1/plugins/install?async=1", "upload-async-0.1.0.tar.gz", makeTestPluginTarGz(t, "upload-async", "0.1.0"))
+	if asyncRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on async multipart install, got %d: %s", asyncRec.Code, asyncRec.Body.String())
+	}
+	var asyncTask struct {
+		TaskID string `json:"task_id"`
+		Status string `json:"status"`
+	}
+	if err := json.Unmarshal(asyncRec.Body.Bytes(), &asyncTask); err != nil {
+		t.Fatalf("decode async task failed: %v", err)
+	}
+	if asyncTask.TaskID == "" {
+		t.Fatalf("expected non-empty task_id, got %s", asyncRec.Body.String())
+	}
+
+	streamReq := httptest.NewRequest(http.MethodGet, "/api/v1/plugin-install-tasks/"+asyncTask.TaskID+"/stream", nil)
+	for _, c := range cookies {
+		streamReq.AddCookie(c)
+	}
+	streamRec := httptest.NewRecorder()
+	srv.ServeHTTP(streamRec, streamReq)
+	if streamRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on SSE stream, got %d: %s", streamRec.Code, streamRec.Body.String())
+	}
+	if ct := streamRec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream Content-Type, got %q", ct)
+	}
+	streamBody := streamRec.Body.String()
+	if !strings.Contains(streamBody, "event: progress") || !strings.Contains(streamBody, `"status":"succeeded"`) {
+		t.Fatalf("expected SSE progress stream to reach succeeded, got: %s", streamBody)
+	}
+
+	statusReq := httptest.NewRequest(http.MethodGet, "/api/v1/plugin-install-tasks/"+asyncTask.TaskID, nil)
+	for _, c := range cookies {
+		statusReq.AddCookie(c)
+	}
+	statusRec := httptest.NewRecorder()
+	srv.ServeHTTP(statusRec, statusReq)
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusRec.Body.String(), `"progress":100`) {
+		t.Fatalf("expected task status progress=100, got %d: %s", statusRec.Code, statusRec.Body.String())
+	}
+
+	// Async enable: fake binary exits immediately -> SSE stream must report failed with error log and keep enabled=false.
+	enableReq := httptest.NewRequest(http.MethodPost, "/api/v1/plugins/upload-async/enable?async=1", bytes.NewBufferString(`{"risk_confirmed":true,"degraded_confirmed":true}`))
+	enableReq.Header.Set("Content-Type", "application/json")
+	for _, c := range cookies {
+		enableReq.AddCookie(c)
+	}
+	enableRec := httptest.NewRecorder()
+	srv.ServeHTTP(enableRec, enableReq)
+	if enableRec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on async enable, got %d: %s", enableRec.Code, enableRec.Body.String())
+	}
+	var enableTask struct {
+		TaskID string `json:"task_id"`
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal(enableRec.Body.Bytes(), &enableTask); err != nil {
+		t.Fatalf("decode async enable task failed: %v", err)
+	}
+	if enableTask.TaskID == "" || enableTask.Action != "enable" {
+		t.Fatalf("unexpected async enable task payload: %s", enableRec.Body.String())
+	}
+
+	enableStreamReq := httptest.NewRequest(http.MethodGet, "/api/v1/plugin-install-tasks/"+enableTask.TaskID+"/stream", nil)
+	for _, c := range cookies {
+		enableStreamReq.AddCookie(c)
+	}
+	enableStreamRec := httptest.NewRecorder()
+	srv.ServeHTTP(enableStreamRec, enableStreamReq)
+	if enableStreamRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on enable SSE stream, got %d: %s", enableStreamRec.Code, enableStreamRec.Body.String())
+	}
+	enableStreamBody := enableStreamRec.Body.String()
+	if !strings.Contains(enableStreamBody, "event: progress") || !strings.Contains(enableStreamBody, `"status":"failed"`) {
+		t.Fatalf("expected enable SSE stream to reach failed on dummy binary, got: %s", enableStreamBody)
+	}
+
+	recAfterFail, err := pm.GetPlugin(ctx, "upload-async")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recAfterFail.Enabled || recAfterFail.Status != "error" || recAfterFail.LastError == "" {
+		t.Fatalf("expected failed enable to clear enabled flag and record error, got %+v", recAfterFail)
+	}
 }
 
 func TestAdminDeleteItemAndUserDeletePermission(t *testing.T) {

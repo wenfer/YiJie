@@ -3,11 +3,13 @@ package pluginmgr
 import (
 	"archive/zip"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"yijie/internal/config"
 	"yijie/internal/db"
@@ -102,5 +104,108 @@ func TestZipSlipRejectedAndUpgradeRollbackAndRestartCap(t *testing.T) {
 	}
 	if resp, err := cli.Health(ctx); err != nil || !resp.Healthy {
 		t.Fatalf("restored plugin health check failed: %+v err=%v", resp, err)
+	}
+}
+
+func TestResolvePluginResourceLimits(t *testing.T) {
+	// 1. Default limits when manifest omits ResourceLimits -> 256 MB, GOMEMLIMIT=192 MiB.
+	def := resolvePluginResourceLimits(nil, 0)
+	if def.maxMemMB != 256 || def.goMemLimitMB != 192 || def.maxCPUMilli != 1000 || def.maxPids != 64 || def.maxOpenFiles != 512 {
+		t.Fatalf("unexpected defaults: %+v", def)
+	}
+
+	// 2. Plugin declares 256 MB, global cap 0 -> 256 MB / 192 MiB.
+	rl256 := &pluginv2.ResourceLimits{MaxMemoryMB: 256, MaxCPUMilli: 500, MaxPids: 64}
+	got := resolvePluginResourceLimits(rl256, 0)
+	if got.maxMemMB != 256 || got.goMemLimitMB != 192 || got.maxCPUMilli != 500 || got.maxPids != 64 {
+		t.Fatalf("unexpected 256MB limits: %+v", got)
+	}
+
+	// 3. Global cap tightens 256 MB down to 128 MB -> GOMEMLIMIT=96 MiB.
+	tightened := resolvePluginResourceLimits(rl256, 128)
+	if tightened.maxMemMB != 128 || tightened.goMemLimitMB != 96 || tightened.maxMemBytes != 128*1024*1024 {
+		t.Fatalf("unexpected tightened limits: %+v", tightened)
+	}
+
+	// 4. Global cap (128 MB) must NOT widen a plugin declaring 64 MB -> stays 64 MB / 48 MiB.
+	rl64 := &pluginv2.ResourceLimits{MaxMemoryMB: 64}
+	notWidened := resolvePluginResourceLimits(rl64, 128)
+	if notWidened.maxMemMB != 64 || notWidened.goMemLimitMB != 48 {
+		t.Fatalf("expected 64MB not widened by 128MB cap, got: %+v", notWidened)
+	}
+
+	// 5. Boundary clamping: tiny values clamp up, oversized values clamp down.
+	clamped := resolvePluginResourceLimits(&pluginv2.ResourceLimits{
+		MaxMemoryMB:  8,
+		MaxCPUMilli:  10,
+		MaxOpenFiles: 4,
+		MaxPids:      2,
+	}, 0)
+	if clamped.maxMemMB != 32 || clamped.goMemLimitMB != 32 || clamped.maxCPUMilli != 100 || clamped.maxOpenFiles != 16 || clamped.maxPids != 16 {
+		t.Fatalf("unexpected lower clamp: %+v", clamped)
+	}
+
+	over := resolvePluginResourceLimits(&pluginv2.ResourceLimits{MaxMemoryMB: 8192}, 4096)
+	if over.maxMemMB != 2048 || over.goMemLimitMB != 1536 {
+		t.Fatalf("unexpected upper clamp: %+v", over)
+	}
+}
+
+func TestInstallTaskRetryResetPruningAndMarkErrorPreservesEnabled(t *testing.T) {
+	ctx := context.Background()
+	pm, _ := setupMarketplaceTestManager(t)
+
+	// 1. resetTransferForRetry resets downloaded bytes and allows progress to step back cleanly.
+	pm.marketMu.Lock()
+	task := pm.newInstallTaskLocked("demo-p", "Demo Plugin", "marketplace", "install")
+	pm.marketInstallTaskID["demo-p"] = task.state.TaskID
+	pm.marketMu.Unlock()
+
+	task.updateTransfer(6000, 10000, 1024, 55)
+	if st := task.snapshot(); st.Progress != 55 || st.DownloadedBytes != 6000 {
+		t.Fatalf("unexpected progress before retry: %+v", st)
+	}
+	task.resetTransferForRetry("重试下载安装包", 10)
+	if st := task.snapshot(); st.Progress != 10 || st.DownloadedBytes != 0 || st.StageLabel != "重试下载安装包" {
+		t.Fatalf("expected retry reset to progress=10 and downloaded=0, got %+v", st)
+	}
+	task.complete(&PluginRecord{ID: "demo-p", Name: "Demo Plugin", Version: "1.0.0"})
+
+	// 2. Evicting completed tasks beyond maxRetainedInstallTasks also cleans stale index entries.
+	firstTaskID := task.state.TaskID
+	for i := 0; i < maxRetainedInstallTasks+2; i++ {
+		pid := fmt.Sprintf("p-%d", i)
+		pm.marketMu.Lock()
+		extra := pm.newInstallTaskLocked(pid, pid, "enable", "enable")
+		pm.enableTaskID[pid] = extra.state.TaskID
+		pm.marketMu.Unlock()
+		extra.complete(&PluginRecord{ID: pid, Name: pid, Version: "1.0.0"})
+	}
+	if _, ok := pm.GetInstallTask(firstTaskID); ok {
+		t.Fatalf("expected oldest completed task %q to be pruned", firstTaskID)
+	}
+	pm.marketMu.Lock()
+	_, stillMapped := pm.marketInstallTaskID["demo-p"]
+	pm.marketMu.Unlock()
+	if stillMapped {
+		t.Fatalf("expected pruned task ID to be removed from marketInstallTaskID")
+	}
+
+	// 3. markPluginError preserves enabled=1 so auto-start & crash-restart policies remain intact.
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err := pm.db.ExecContext(ctx, `
+		INSERT INTO plugins(id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, binary_path, status, enabled, risk_confirmed, installed_at, updated_at)
+		VALUES('crash-p', 'Crash Plugin', '1.0.0', '2.0', '[]', '{}', '[]', '/tmp/crash-p', 'running', 1, 1, ?, ?)
+	`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pm.markPluginError(ctx, "crash-p", "simulated crash")
+	rec, err := pm.GetPlugin(ctx, "crash-p")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec.Status != "error" || !rec.Enabled || rec.LastError != "simulated crash" {
+		t.Fatalf("expected status=error with enabled=true preserved, got %+v", rec)
 	}
 }

@@ -19,24 +19,16 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/delivery"
-	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
 )
 
 const (
-	marketplaceCacheTTL          = 5 * time.Minute
-	maxMarketplaceIndexBytes     = 4 << 20
-	maxMarketplaceArchiveBytes   = 256 << 20
-	defaultMarketReadStallTime   = 25 * time.Second
-	defaultMarketAsyncTimeout    = 3 * time.Minute
+	marketplaceCacheTTL        = 5 * time.Minute
+	maxMarketplaceIndexBytes   = 4 << 20
+	maxMarketplaceArchiveBytes = 256 << 20
+	defaultMarketReadStallTime = 25 * time.Second
+	defaultMarketAsyncTimeout  = 3 * time.Minute
 )
-
-type MarketplaceInstallState struct {
-	PluginID  string `json:"plugin_id"`
-	Status    string `json:"status"` // pending | running | succeeded | failed
-	Error     string `json:"error,omitempty"`
-	UpdatedAt string `json:"updated_at"`
-}
 
 type Registry struct {
 	SchemaVersion int              `json:"schema_version"`
@@ -365,6 +357,10 @@ func (m *Manager) ListMarketplace(ctx context.Context, forceRefresh bool) (*Mark
 
 // InstallFromMarketplace downloads, verifies SHA256, and installs or upgrades a plugin from the marketplace.
 func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (*PluginRecord, error) {
+	return m.installFromMarketplaceWithTask(ctx, pluginID, nil)
+}
+
+func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID string, task *installTask) (*PluginRecord, error) {
 	targetID := strings.TrimSpace(pluginID)
 	if targetID == "" {
 		return nil, errors.New("缺少插件 ID")
@@ -383,6 +379,9 @@ func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (
 		m.marketMu.Unlock()
 	}()
 
+	platform := m.currentPlatform()
+	task.setStage("fetching_index", "获取插件市场索引", 6)
+	task.log("info", "目标平台: %s，正在查询插件市场索引…", platform)
 	if _, err := m.ListMarketplace(ctx, false); err != nil {
 		return nil, err
 	}
@@ -390,6 +389,7 @@ func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (
 	regURL, _, mirror := m.effectiveMarketplaceConfig()
 	targetPlugin, found := m.findCachedPlugin(targetID, regURL, mirror)
 	if !found {
+		task.log("info", "本地索引缓存未命中，正在强制刷新插件市场索引…")
 		if _, err := m.ListMarketplace(ctx, true); err != nil {
 			return nil, err
 		}
@@ -401,7 +401,6 @@ func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (
 	}
 
 	guard := m.newMarketplaceGuard()
-	platform := m.currentPlatform()
 	asset, compatible, downloadURL := resolveCompatibleAsset(guard, targetPlugin, regURL, mirror, platform)
 	if !compatible {
 		return nil, fmt.Errorf("插件 %q 暂不支持当前平台 %s 或安装包元数据无效", targetID, platform)
@@ -411,24 +410,41 @@ func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (
 		return nil, fmt.Errorf("不支持的插件包格式: %s", downloadURL)
 	}
 
-	tmpPath, err := m.downloadAndVerifyAsset(ctx, guard, downloadURL, mirror, ext, asset.SHA256)
+	existing, getErr := m.GetPlugin(ctx, targetID)
+	isUpgrade := getErr == nil && existing != nil && existing.Status != "uninstalled"
+	action := "install"
+	if isUpgrade {
+		action = "upgrade"
+	}
+	task.setMeta(targetID, targetPlugin.Name, targetPlugin.Version, action)
+	if asset.Size > 0 {
+		task.updateTransfer(0, asset.Size, 0, 8)
+		task.log("info", "已定位插件 %s (%s) v%s，包大小 %s", targetPlugin.Name, targetID, targetPlugin.Version, formatByteSize(asset.Size))
+	} else {
+		task.log("info", "已定位插件 %s (%s) v%s", targetPlugin.Name, targetID, targetPlugin.Version)
+	}
+	if strings.TrimSpace(mirror) != "" {
+		task.log("info", "已启用下载加速前缀")
+	}
+	task.log("info", "开始下载安装包: %s", downloadURL)
+
+	tmpPath, err := m.downloadAndVerifyAssetWithTask(ctx, guard, downloadURL, mirror, ext, asset.SHA256, asset.Size, task)
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(tmpPath)
 
-	existing, getErr := m.GetPlugin(ctx, targetID)
-	if getErr == nil && existing != nil && existing.Status != "uninstalled" {
-		if err := m.UpgradeFromArchive(ctx, targetID, tmpPath); err != nil {
+	if isUpgrade {
+		if err := m.upgradeFromArchiveWithTask(ctx, targetID, tmpPath, task); err != nil {
 			return nil, err
 		}
 		return m.GetPlugin(ctx, targetID)
 	}
-	return m.installFromArchiveWithExpectedID(ctx, tmpPath, targetID)
+	return m.installFromArchiveWithExpectedIDAndTask(ctx, tmpPath, targetID, task)
 }
 
 // StartInstallFromMarketplaceAsync launches an asynchronous marketplace plugin install/upgrade
-// insulated from client/reverse-proxy request timeouts and tracks its progress in memory.
+// insulated from client/reverse-proxy request timeouts and tracks its progress and logs in memory.
 func (m *Manager) StartInstallFromMarketplaceAsync(pluginID string) (MarketplaceInstallState, error) {
 	targetID := strings.TrimSpace(pluginID)
 	if targetID == "" {
@@ -436,53 +452,71 @@ func (m *Manager) StartInstallFromMarketplaceAsync(pluginID string) (Marketplace
 	}
 
 	m.marketMu.Lock()
-	if cur, ok := m.marketInstallStatus[targetID]; ok && cur.Status == "running" {
-		m.marketMu.Unlock()
-		return cur, fmt.Errorf("插件 %q 正在安装或升级中，请勿重复操作", targetID)
+	if curTaskID := m.marketInstallTaskID[targetID]; curTaskID != "" {
+		if curTask := m.installTasks[curTaskID]; curTask != nil {
+			cur := curTask.snapshot()
+			if cur.Status == "running" {
+				m.marketMu.Unlock()
+				return cur, fmt.Errorf("插件 %q 正在安装或升级中，请勿重复操作", targetID)
+			}
+		}
 	}
 	if m.marketInstalling[targetID] {
 		m.marketMu.Unlock()
 		return MarketplaceInstallState{PluginID: targetID, Status: "running", UpdatedAt: m.now().UTC().Format(time.RFC3339Nano)}, fmt.Errorf("插件 %q 正在安装或升级中，请勿重复操作", targetID)
 	}
-	if m.marketInstallStatus == nil {
-		m.marketInstallStatus = make(map[string]MarketplaceInstallState)
+
+	pluginName := targetID
+	pluginVer := ""
+	if m.marketCache != nil {
+		for _, p := range m.marketCache.registry.Plugins {
+			if p.ID == targetID {
+				if strings.TrimSpace(p.Name) != "" {
+					pluginName = p.Name
+				}
+				pluginVer = p.Version
+				break
+			}
+		}
 	}
-	st := MarketplaceInstallState{
-		PluginID:  targetID,
-		Status:    "running",
-		UpdatedAt: m.now().UTC().Format(time.RFC3339Nano),
-	}
-	m.marketInstallStatus[targetID] = st
+
+	task := m.newInstallTaskLocked(targetID, pluginName, "marketplace", "install")
+	m.marketInstallTaskID[targetID] = task.state.TaskID
 	m.marketMu.Unlock()
+
+	if pluginVer != "" {
+		task.setMeta(targetID, pluginName, pluginVer, "install")
+	}
+	task.log("info", "已创建安装任务，准备从插件市场安装 %s", pluginName)
 
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), defaultMarketAsyncTimeout)
 		defer cancel()
-		_, err := m.InstallFromMarketplace(bgCtx, targetID)
-		m.marketMu.Lock()
-		next := MarketplaceInstallState{
-			PluginID:  targetID,
-			Status:    "succeeded",
-			UpdatedAt: m.now().UTC().Format(time.RFC3339Nano),
-		}
+		rec, err := m.installFromMarketplaceWithTask(bgCtx, targetID, task)
 		if err != nil {
-			next.Status = "failed"
-			next.Error = telemetry.RedactURLsInText(err.Error())
+			task.fail(err)
+			return
 		}
-		m.marketInstallStatus[targetID] = next
-		m.marketMu.Unlock()
+		task.complete(rec)
 	}()
 
-	return st, nil
+	return task.snapshot(), nil
 }
 
 // GetMarketplaceInstallState returns the latest async marketplace installation state for pluginID.
 func (m *Manager) GetMarketplaceInstallState(pluginID string) (MarketplaceInstallState, bool) {
 	targetID := strings.TrimSpace(pluginID)
 	m.marketMu.Lock()
-	defer m.marketMu.Unlock()
-	st, ok := m.marketInstallStatus[targetID]
-	return st, ok
+	taskID := m.marketInstallTaskID[targetID]
+	var task *installTask
+	if taskID != "" {
+		task = m.installTasks[taskID]
+	}
+	m.marketMu.Unlock()
+	if task == nil {
+		return MarketplaceInstallState{}, false
+	}
+	return task.snapshot(), true
 }
 
 func (m *Manager) findCachedPlugin(pluginID, regURL, mirror string) (RegistryPlugin, bool) {
@@ -542,6 +576,10 @@ func (m *Manager) fetchRegistry(ctx context.Context, guard *delivery.Guard, regU
 }
 
 func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string) (string, error) {
+	return m.downloadAndVerifyAssetWithTask(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, 0, nil)
+}
+
+func (m *Manager) downloadAndVerifyAssetWithTask(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string, expectedSize int64, task *installTask) (string, error) {
 	if err := guard.ValidateHTTPURL(downloadURL); err != nil {
 		return "", fmt.Errorf("插件下载地址不安全: %w", err)
 	}
@@ -556,7 +594,11 @@ func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Gu
 		if ctx.Err() != nil {
 			return "", fmt.Errorf("下载插件安装包已取消或超时: %w", ctx.Err())
 		}
-		tmpPath, retryable, err := m.downloadAndVerifyAttempt(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, stallTimeout)
+		if attempt > 0 {
+			task.resetTransferForRetry("重试下载安装包", 10)
+			task.log("warn", "正在进行第 %d 次下载重试…", attempt+1)
+		}
+		tmpPath, retryable, err := m.downloadAndVerifyAttemptWithTask(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSize, stallTimeout, task)
 		if err == nil {
 			return tmpPath, nil
 		}
@@ -564,6 +606,7 @@ func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Gu
 		if !retryable || ctx.Err() != nil {
 			return "", err
 		}
+		task.log("warn", "下载尝试失败: %v", err)
 	}
 	return "", lastErr
 }
@@ -581,10 +624,64 @@ func (ir *idleTimeoutReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (m *Manager) downloadAndVerifyAttempt(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string, stallTimeout time.Duration) (string, bool, error) {
+type progressCountingWriter struct {
+	task          *installTask
+	totalBytes    int64
+	startedAt     time.Time
+	lastEmitAt    time.Time
+	lastLogAt     time.Time
+	lastMilestone int
+	written       int64
+}
+
+func (pw *progressCountingWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 || pw.task == nil {
+		return n, nil
+	}
+	pw.written += int64(n)
+	now := time.Now()
+	if now.Sub(pw.lastEmitAt) < 200*time.Millisecond {
+		return n, nil
+	}
+	pw.emit(now)
+	return n, nil
+}
+
+func (pw *progressCountingWriter) emit(now time.Time) {
+	if pw.task == nil {
+		return
+	}
+	elapsed := now.Sub(pw.startedAt).Seconds()
+	var speed int64
+	if elapsed > 0.05 {
+		speed = int64(float64(pw.written) / elapsed)
+	}
+	pct := 15
+	if pw.totalBytes > 0 {
+		ratio := float64(pw.written) / float64(pw.totalBytes)
+		if ratio > 1 {
+			ratio = 1
+		}
+		pct = 10 + int(ratio*65)
+		milestone := int(ratio*100) / 25 * 25
+		if milestone >= 25 && milestone < 100 && milestone > pw.lastMilestone {
+			pw.lastMilestone = milestone
+			pw.task.log("info", "下载进度 %d%% (%s / %s, %s/s)", milestone, formatByteSize(pw.written), formatByteSize(pw.totalBytes), formatByteSize(speed))
+		}
+	} else if now.Sub(pw.lastLogAt) >= 3*time.Second {
+		pw.lastLogAt = now
+		pw.task.log("info", "已下载 %s (%s/s)", formatByteSize(pw.written), formatByteSize(speed))
+	}
+	pw.lastEmitAt = now
+	pw.task.updateTransfer(pw.written, pw.totalBytes, speed, pct)
+}
+
+func (m *Manager) downloadAndVerifyAttemptWithTask(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string, expectedSize int64, stallTimeout time.Duration, task *installTask) (string, bool, error) {
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, defaultMarketAsyncTimeout)
 	defer cancelAttempt()
 
+	task.setStage("downloading", "下载插件安装包", 10)
 	req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return "", false, fmt.Errorf("构造插件下载请求失败: %w", err)
@@ -601,6 +698,14 @@ func (m *Manager) downloadAndVerifyAttempt(ctx context.Context, guard *delivery.
 	if resp.StatusCode != http.StatusOK {
 		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout
 		return "", retryable, fmt.Errorf("下载插件安装包失败（HTTP %d）", resp.StatusCode)
+	}
+
+	totalBytes := expectedSize
+	if resp.ContentLength > 0 {
+		totalBytes = resp.ContentLength
+	}
+	if totalBytes > 0 {
+		task.updateTransfer(0, totalBytes, 0, 10)
 	}
 
 	tmp, err := os.CreateTemp("", "yijie-market-*"+ext)
@@ -620,8 +725,16 @@ func (m *Manager) downloadAndVerifyAttempt(ctx context.Context, guard *delivery.
 		},
 	}
 
+	now := time.Now()
+	progWriter := &progressCountingWriter{
+		task:       task,
+		totalBytes: totalBytes,
+		startedAt:  now,
+		lastEmitAt: now,
+		lastLogAt:  now,
+	}
 	h := sha256.New()
-	written, copyErr := io.Copy(io.MultiWriter(tmp, h), watchBody)
+	written, copyErr := io.Copy(io.MultiWriter(tmp, h, progWriter), watchBody)
 	closeErr := tmp.Close()
 	if stalled.Load() {
 		cleanup()
@@ -644,12 +757,22 @@ func (m *Manager) downloadAndVerifyAttempt(ctx context.Context, guard *delivery.
 		return "", false, errors.New("下载的插件安装包超过 256 MB 大小限制")
 	}
 
+	elapsed := time.Since(now).Seconds()
+	var avgSpeed int64
+	if elapsed > 0.01 {
+		avgSpeed = int64(float64(written) / elapsed)
+	}
+	task.updateTransfer(written, written, avgSpeed, 75)
+	task.log("info", "安装包下载完成（%s，平均 %s/s）", formatByteSize(written), formatByteSize(avgSpeed))
+
+	task.setStage("verifying", "校验 SHA256 摘要", 78)
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	wantSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	if actualSHA != wantSHA {
 		cleanup()
 		return "", false, fmt.Errorf("插件安装包 SHA256 校验失败（期望 %s，实际 %s）", wantSHA, actualSHA)
 	}
+	task.log("info", "SHA256 校验通过 (%s…)", actualSHA[:12])
 	return tmpPath, false, nil
 }
 

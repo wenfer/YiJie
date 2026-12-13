@@ -153,7 +153,14 @@ func applyResourceLimits(pol Policy) {
 	_ = unix.Setrlimit(unix.RLIMIT_NOFILE, &unix.Rlimit{Cur: maxFiles, Max: maxFiles})
 
 	if pol.MaxMemBytes > 0 {
-		_ = unix.Setrlimit(unix.RLIMIT_DATA, &unix.Rlimit{Cur: pol.MaxMemBytes, Max: pol.MaxMemBytes})
+		// Linux >= 4.7 counts private anonymous mmap reservations (Go heap arena + glibc thread stacks) against RLIMIT_DATA.
+		// Keep at least 512 MiB so Go/CGO plugins are not aborted on pthread_create while still blocking multi-GB allocations.
+		dataLimit := pol.MaxMemBytes
+		const minGo64VirtualData = 512 * 1024 * 1024
+		if dataLimit < minGo64VirtualData {
+			dataLimit = minGo64VirtualData
+		}
+		_ = unix.Setrlimit(unix.RLIMIT_DATA, &unix.Rlimit{Cur: dataLimit, Max: dataLimit})
 		// Go 64-bit runtime reserves PROT_NONE virtual pageAlloc summary at boot; allow >= 4GiB on 64-bit hosts
 		// (including ARM64 16KB/64KB page kernels) while still blocking multi-GB mmap exhaustion bombs.
 		asLimit := pol.MaxMemBytes

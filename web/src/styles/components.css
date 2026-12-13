@@ -1577,6 +1577,176 @@ table td .tag.tag-wrap {
   object-fit: contain;
 }
 
+.plugin-install-modal {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.plugin-install-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.plugin-install-stage-label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plugin-install-pct {
+  font-size: var(--text-sm);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  flex-shrink: 0;
+}
+
+.plugin-install-track {
+  width: 100%;
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-muted);
+  overflow: hidden;
+}
+
+.plugin-install-fill {
+  height: 100%;
+  border-radius: var(--radius-pill);
+  background: var(--primary);
+  transition: width var(--dur-base) var(--ease-apple), background-color var(--dur-base) var(--ease-apple);
+}
+
+.plugin-install-fill.is-ok {
+  background: var(--ok);
+}
+
+.plugin-install-fill.is-err {
+  background: var(--danger);
+}
+
+.plugin-install-fill.is-indeterminate {
+  animation: plugin-install-pulse 1.4s ease-in-out infinite;
+}
+
+@keyframes plugin-install-pulse {
+  0%, 100% {
+    opacity: 0.45;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.plugin-install-steps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.plugin-install-step {
+  font-size: var(--text-xs);
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-subtle);
+  border: 1px solid var(--glass-hairline);
+  color: var(--text-tertiary);
+}
+
+.plugin-install-step.is-active {
+  color: var(--primary-text);
+  background: var(--primary-soft);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.plugin-install-step.is-done {
+  color: var(--ok-text);
+  background: var(--tag-ok-bg);
+  border-color: transparent;
+}
+
+.plugin-install-step.is-err {
+  color: var(--danger-text);
+  background: var(--tag-err-bg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.plugin-install-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.plugin-install-metrics strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.plugin-install-log-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.plugin-install-log-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.btn-inline {
+  min-height: 26px;
+  padding: 2px 10px;
+  font-size: var(--text-xs);
+}
+
+.plugin-install-log-box {
+  height: 240px;
+  max-height: 240px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.plugin-install-log-empty {
+  color: #8e8e93;
+}
+
+.plugin-install-log-line {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  color: #f5f5f7;
+}
+
+.plugin-install-log-time {
+  color: #8e8e93;
+  flex-shrink: 0;
+}
+
+.plugin-install-log-line.is-warn .plugin-install-log-msg {
+  color: #ffd60a;
+}
+
+.plugin-install-log-line.is-error .plugin-install-log-msg {
+  color: #ff6961;
+}
+
+.plugin-install-log-line.is-success .plugin-install-log-msg {
+  color: #30d158;
+}
+
 /* ============================================================
  * 媒体库封面卡片、封面配置与分页组件
  * ============================================================ */

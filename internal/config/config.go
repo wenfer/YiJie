@@ -75,6 +75,7 @@ type Config struct {
 	WatchMinSizeMB               int64    `json:"watch_min_size_mb"`
 	DirectLinkMaxTTLSec          int      `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec             int      `json:"plugin_timeout_sec"`
+	PluginMaxMemoryMB            int      `json:"plugin_max_memory_mb,omitempty"`
 	PluginRegistryURL            string   `json:"plugin_registry_url,omitempty"`
 	PluginMirrorPrefix           string   `json:"plugin_mirror_prefix,omitempty"`
 	LoginMaxFailures             int      `json:"login_max_failures"`

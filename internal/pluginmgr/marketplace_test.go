@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -450,24 +451,128 @@ func TestMarketplaceMirrorRedirectReadStallAndAsyncInstall(t *testing.T) {
 		t.Fatalf("expected stalled download to fail fast, took %v", elapsed)
 	}
 
-	// 3. Async install lifecycle completes and reports succeeded.
+	// 3. Async install lifecycle completes and reports succeeded with live progress & logs.
 	if err := pm.UpdateMarketplaceSource(srv.URL+"/registry.json", ""); err != nil {
 		t.Fatal(err)
 	}
 	st, err := pm.StartInstallFromMarketplaceAsync("arm-plugin")
-	if err != nil || st.Status != "running" {
+	if err != nil || st.Status != "running" || st.TaskID == "" {
 		t.Fatalf("StartInstallFromMarketplaceAsync unexpected: st=%+v err=%v", st, err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		cur, ok := pm.GetMarketplaceInstallState("arm-plugin")
-		if ok && cur.Status == "succeeded" {
-			return
-		}
-		if ok && cur.Status == "failed" {
-			t.Fatalf("async install failed: %s", cur.Error)
-		}
-		time.Sleep(25 * time.Millisecond)
+
+	snap, ch, cancel, ok := pm.SubscribeInstallTask(st.TaskID)
+	if !ok {
+		t.Fatalf("SubscribeInstallTask(%q) returned ok=false", st.TaskID)
 	}
-	t.Fatalf("async install did not finish before deadline")
+	defer cancel()
+
+	var finalState MarketplaceInstallState
+	if snap.Status == "succeeded" || snap.Status == "failed" {
+		finalState = snap
+	} else {
+		timeout := time.After(5 * time.Second)
+	loop:
+		for {
+			select {
+			case upd, open := <-ch:
+				if !open {
+					break loop
+				}
+				finalState = upd
+				if upd.Status == "succeeded" || upd.Status == "failed" {
+					break loop
+				}
+			case <-timeout:
+				t.Fatalf("async install stream did not finish before deadline")
+			}
+		}
+	}
+	if finalState.Status != "succeeded" {
+		t.Fatalf("async install failed: %+v", finalState)
+	}
+	if finalState.Progress != 100 || finalState.DownloadedBytes <= 0 || len(finalState.Logs) < 3 {
+		t.Fatalf("expected progress=100, downloaded_bytes>0 and logs>=3, got %+v", finalState)
+	}
+	cur, ok := pm.GetMarketplaceInstallState("arm-plugin")
+	if !ok || cur.TaskID != st.TaskID || cur.Status != "succeeded" {
+		t.Fatalf("GetMarketplaceInstallState mismatch: cur=%+v ok=%v", cur, ok)
+	}
+}
+
+func TestArchiveAsyncInstallProgressAndFailureStream(t *testing.T) {
+	pm, _ := setupMarketplaceTestManager(t)
+	m := pluginv2.Manifest{
+		ID:              "local-async-plugin",
+		Name:            "Local Async Plugin",
+		Version:         "1.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "local-async-plugin",
+		Capabilities:    []string{pluginv2.CapabilityStorage},
+	}
+	arc, _ := buildMarketplaceTestTarGz(t, m)
+	tmpFile := filepath.Join(t.TempDir(), "local-async-plugin.tar.gz")
+	if err := os.WriteFile(tmpFile, arc, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cleaned := make(chan struct{}, 1)
+	st, err := pm.StartInstallFromArchiveAsync(tmpFile, "local-async-plugin.tar.gz", "upload", func() {
+		select {
+		case cleaned <- struct{}{}:
+		default:
+		}
+	})
+	if err != nil || st.TaskID == "" {
+		t.Fatalf("StartInstallFromArchiveAsync failed: st=%+v err=%v", st, err)
+	}
+
+	snap, ch, cancel, ok := pm.SubscribeInstallTask(st.TaskID)
+	if !ok {
+		t.Fatalf("SubscribeInstallTask failed")
+	}
+	defer cancel()
+
+	final := snap
+	if final.Status != "succeeded" && final.Status != "failed" {
+		timeout := time.After(5 * time.Second)
+		for upd := range ch {
+			final = upd
+			if upd.Status == "succeeded" || upd.Status == "failed" {
+				break
+			}
+			select {
+			case <-timeout:
+				t.Fatalf("archive async install timeout")
+			default:
+			}
+		}
+	}
+	if final.Status != "succeeded" || final.Progress != 100 || final.PluginID != "local-async-plugin" {
+		t.Fatalf("unexpected archive install final state: %+v", final)
+	}
+	select {
+	case <-cleaned:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected cleanup callback to be invoked")
+	}
+
+	// Failure case: invalid archive path should emit failed state with error log and close stream.
+	badSt, err := pm.StartInstallFromArchiveAsync(filepath.Join(t.TempDir(), "missing.tar.gz"), "missing.tar.gz", "path", nil)
+	if err != nil {
+		t.Fatalf("StartInstallFromArchiveAsync(missing) unexpected sync err: %v", err)
+	}
+	badSnap, badCh, badCancel, ok := pm.SubscribeInstallTask(badSt.TaskID)
+	if !ok {
+		t.Fatalf("SubscribeInstallTask(bad) failed")
+	}
+	defer badCancel()
+	badFinal := badSnap
+	if badFinal.Status != "failed" {
+		for upd := range badCh {
+			badFinal = upd
+		}
+	}
+	if badFinal.Status != "failed" || badFinal.Error == "" || len(badFinal.Logs) == 0 {
+		t.Fatalf("expected failed state with error and logs, got %+v", badFinal)
+	}
 }

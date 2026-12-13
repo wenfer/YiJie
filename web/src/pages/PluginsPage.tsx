@@ -3,9 +3,13 @@ import { api } from '../lib/api'
 import { formatBytes } from '../lib/format'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
+import { usePluginTask } from '../hooks/usePluginTask'
 import { pluginStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
+import PluginInstallProgressModal, {
+  type PluginInstallTaskState
+} from '../components/PluginInstallProgressModal'
 import SegmentedControl from '../components/SegmentedControl'
 import FileDropzone from '../components/FileDropzone'
 import LoadingButton from '../components/LoadingButton'
@@ -105,6 +109,8 @@ export default function PluginsPage() {
   const [riskConfirm, setRiskConfirm] = useState(false)
   const [degradedConfirm, setDegradedConfirm] = useState(false)
   const [enabling, setEnabling] = useState(false)
+  const [enablingPluginId, setEnablingPluginId] = useState('')
+  const [enableErr, setEnableErr] = useState('')
 
   const [selected, setSelected] = useState<any>(null)
   const [detailTab, setDetailTab] = useState<'config' | 'upgrade' | 'logs'>('config')
@@ -156,6 +162,31 @@ export default function PluginsPage() {
       setMarketLoading(false)
     }
   }
+
+  const {
+    task: installTask,
+    setTask: setInstallTask,
+    open: installProgressOpen,
+    setOpen: setInstallProgressOpen,
+    openRef: installProgressOpenRef,
+    retryTarget: installRetryTarget,
+    setRetryTarget: setInstallRetryTarget,
+    failTask,
+    subscribeTask,
+    uploadArchiveWithProgress
+  } = usePluginTask({
+    onRefreshPlugins: load,
+    onRefreshMarketplace: () => loadMarketplace(false, true)
+  })
+
+  const clearTaskFlags = () => {
+    setInstalling(false)
+    setInstallingMarketId('')
+    setEnabling(false)
+    setEnablingPluginId('')
+  }
+
+  const hasRunningTask = Boolean(installing || installingMarketId || enabling || enablingPluginId)
 
   useEffect(() => {
     load()
@@ -257,34 +288,72 @@ export default function PluginsPage() {
   }
 
   const installMarketPlugin = async (item: any) => {
+    if (installingMarketId === item.id && installTask?.plugin_id === item.id) {
+      setInstallProgressOpen(true)
+      return
+    }
+    if (hasRunningTask) {
+      toast.show('已有插件任务正在进行中，请稍候', 'info')
+      return
+    }
+    const isUpgrade = item.state === 'update_available'
+    const nowIso = new Date().toISOString()
     setInstallingMarketId(item.id)
-    try {
-      await api(`/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install?async=1`, {
-        method: 'POST',
-        timeoutMs: 30_000
-      })
-
-      const deadline = Date.now() + 210_000
-      while (Date.now() < deadline) {
-        await new Promise((r) => window.setTimeout(r, 1200))
-        const st = await api<{ status: string; error?: string }>(
-          `/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install-status`,
-          { timeoutMs: 15_000 }
-        )
-        if (st?.status === 'succeeded') {
-          toast.ok(item.state === 'update_available' ? `插件 ${item.name} 升级成功` : '安装成功，配置后即可启用')
-          await Promise.all([load(), loadMarketplace(false, true)])
-          return
+    setInstallRetryTarget({ kind: 'marketplace', item })
+    setInstallTask({
+      plugin_id: item.id,
+      plugin_name: item.name,
+      version: item.version,
+      source: 'marketplace',
+      action: isUpgrade ? 'upgrade' : 'install',
+      status: 'running',
+      stage: 'preparing',
+      stage_label: '正在提交安装任务…',
+      progress: 0,
+      started_at: nowIso,
+      updated_at: nowIso,
+      logs: [
+        {
+          seq: 1,
+          timestamp: nowIso,
+          level: 'info',
+          message: `发起${isUpgrade ? '升级' : '安装'}请求: ${item.name} (${item.id})`
         }
-        if (st?.status === 'failed') {
-          throw new Error(st.error || '安装失败')
+      ]
+    })
+    setInstallProgressOpen(true)
+
+    try {
+      const st = await api<PluginInstallTaskState>(
+        `/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install?async=1`,
+        {
+          method: 'POST',
+          timeoutMs: 30_000
+        }
+      )
+      if (!st?.task_id) {
+        throw new Error('服务端未返回安装任务 ID')
+      }
+      setInstallTask(st)
+      subscribeTask(st.task_id, { isUpgrade, onFinished: clearTaskFlags })
+    } catch (e: any) {
+      if (e?.status === 409) {
+        try {
+          const cur = await api<PluginInstallTaskState>(
+            `/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install-status`,
+            { timeoutMs: 15_000 }
+          )
+          if (cur?.task_id) {
+            setInstallTask(cur)
+            subscribeTask(cur.task_id, { isUpgrade, onFinished: clearTaskFlags })
+            return
+          }
+        } catch {
+          // Fall through to error display
         }
       }
-      throw new Error('安装超时，请稍后刷新查看或配置加速镜像/网络代理')
-    } catch (e: any) {
-      toast.err(e?.message || '操作失败')
-    } finally {
       setInstallingMarketId('')
+      failTask('启动安装失败', e?.message || '操作失败')
     }
   }
 
@@ -376,37 +445,70 @@ export default function PluginsPage() {
   const installArchive = async (e: React.FormEvent) => {
     e.preventDefault()
     setInstallErr('')
-    setInstalling(true)
-    try {
-      if (installMode === 'upload') {
-        if (!installFile) {
-          setInstallErr('请选择插件包')
-          return
-        }
-        const form = new FormData()
-        form.append('file', installFile)
-        await api('/api/v1/plugins/install', { method: 'POST', body: form, timeoutMs: 120_000 })
-      } else {
-        const trimmed = archivePath.trim()
-        if (!trimmed) {
-          setInstallErr('请输入插件包路径')
-          return
-        }
-        await api('/api/v1/plugins/install', {
-          method: 'POST',
-          body: JSON.stringify({ archive_path: trimmed })
-        })
+    if (hasRunningTask) {
+      setInstallErr('已有插件任务正在进行中，请稍候')
+      return
+    }
+
+    if (installMode === 'upload') {
+      if (!installFile) {
+        setInstallErr('请选择插件包')
+        return
       }
       setInstallOpen(false)
-      setInstallFile(null)
+      setInstalling(true)
+      uploadArchiveWithProgress(installFile, {
+        onUploaded: () => setInstallFile(null),
+        onFinished: clearTaskFlags
+      })
+      return
+    }
+
+    const trimmed = archivePath.trim()
+    if (!trimmed) {
+      setInstallErr('请输入插件包路径')
+      return
+    }
+    const startedAt = new Date().toISOString()
+    setInstallOpen(false)
+    setInstalling(true)
+    setInstallRetryTarget({ kind: 'local', mode: 'path' })
+    setInstallTask({
+      plugin_id: '',
+      plugin_name: trimmed.split('/').pop() || trimmed,
+      source: 'path',
+      action: 'install',
+      status: 'running',
+      stage: 'preparing',
+      stage_label: '正在提交安装任务…',
+      progress: 0,
+      started_at: startedAt,
+      updated_at: startedAt,
+      logs: [
+        {
+          seq: 1,
+          timestamp: startedAt,
+          level: 'info',
+          message: `发起服务器路径安装: ${trimmed}`
+        }
+      ]
+    })
+    setInstallProgressOpen(true)
+
+    try {
+      const st = await api<PluginInstallTaskState>('/api/v1/plugins/install?async=1', {
+        method: 'POST',
+        body: JSON.stringify({ archive_path: trimmed })
+      })
+      if (!st?.task_id) {
+        throw new Error('服务端未返回安装任务 ID')
+      }
       setArchivePath('')
-      toast.ok('安装成功，配置后即可启用')
-      load()
-      loadMarketplace(false, true)
+      setInstallTask(st)
+      subscribeTask(st.task_id, { onFinished: clearTaskFlags })
     } catch (e: any) {
-      setInstallErr(e.message)
-    } finally {
       setInstalling(false)
+      failTask('安装失败', e?.message || '安装失败')
     }
   }
 
@@ -490,23 +592,56 @@ export default function PluginsPage() {
     }
   }
 
+  const startEnablePlugin = async (target: any, riskConfirmedVal: boolean, degradedConfirmedVal: boolean) => {
+    if (hasRunningTask && enablingPluginId !== target.id) {
+      toast.show('已有插件任务正在进行中，请稍候', 'info')
+      return
+    }
+    setEnableErr('')
+    setEnabling(true)
+    setEnablingPluginId(target.id)
+    setInstallRetryTarget({
+      kind: 'enable',
+      plugin: target,
+      riskConfirmed: riskConfirmedVal,
+      degradedConfirmed: degradedConfirmedVal
+    })
+    try {
+      const st = await api<PluginInstallTaskState>(
+        `/api/v1/plugins/${encodeURIComponent(target.id)}/enable?async=1`,
+        {
+          method: 'POST',
+          timeoutMs: 30_000,
+          body: JSON.stringify({
+            risk_confirmed: riskConfirmedVal,
+            degraded_confirmed: degradedConfirmedVal
+          })
+        }
+      )
+      if (!st?.task_id) {
+        throw new Error('服务端未返回启用任务 ID')
+      }
+      setEnableTarget(null)
+      setInstallTask(st)
+      setInstallProgressOpen(true)
+      subscribeTask(st.task_id, { onFinished: clearTaskFlags })
+    } catch (e: any) {
+      const msg = e?.message || '启用插件失败'
+      setEnableErr(msg)
+      setEnabling(false)
+      setEnablingPluginId('')
+      if (installProgressOpenRef.current) {
+        failTask('启用失败', msg)
+      }
+      toast.err(msg)
+      void load()
+    }
+  }
+
   const confirmEnable = async () => {
     if (!enableTarget || !riskConfirm) return
     if (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm) return
-    setEnabling(true)
-    try {
-      await api(`/api/v1/plugins/${enableTarget.id}/enable`, {
-        method: 'POST',
-        body: JSON.stringify({ risk_confirmed: true, degraded_confirmed: degradedConfirm })
-      })
-      toast.ok(`插件 ${enableTarget.name} 已启用`)
-      setEnableTarget(null)
-      load()
-    } catch (e: any) {
-      toast.err(e.message)
-    } finally {
-      setEnabling(false)
-    }
+    await startEnablePlugin(enableTarget, true, degradedConfirm)
   }
 
   const isPan115Selected = Boolean(selected && String(selected.id || '').toLowerCase().includes('115'))
@@ -520,7 +655,7 @@ export default function PluginsPage() {
         <div className="row" style={{ flexShrink: 0, gap: 8 }}>
           <button type="button" onClick={openSourceModal}>市场源</button>
           <button type="button" onClick={() => (activeTab === 'market' ? loadMarketplace(true) : load())}>刷新</button>
-          <button type="button" className="primary" onClick={openInstallModal}>+ 本地安装</button>
+          <button type="button" className="primary" disabled={hasRunningTask} onClick={openInstallModal}>+ 本地安装</button>
         </div>
       </div>
 
@@ -615,11 +750,24 @@ export default function PluginsPage() {
                             >
                               停止
                             </button>
+                          ) : enablingPluginId === p.id ? (
+                            <button
+                              type="button"
+                              className="tinted"
+                              onClick={() => setInstallProgressOpen(true)}
+                            >
+                              <span className="btn-content">
+                                <span className="spinner" aria-hidden="true" />
+                                查看进度
+                              </span>
+                            </button>
                           ) : (
                             <button
                               type="button"
                               className="tinted"
+                              disabled={hasRunningTask}
                               onClick={() => {
+                                setEnableErr('')
                                 setEnableTarget(p)
                                 setRiskConfirm(Boolean(p.risk_confirmed))
                                 setDegradedConfirm(false)
@@ -726,28 +874,35 @@ export default function PluginsPage() {
                           <span className="muted">不支持当前平台</span>
                         ) : item.state === 'installed' ? (
                           <span className="tag ok">已是最新</span>
-                        ) : item.state === 'update_available' ? (
-                          <LoadingButton
+                        ) : installingMarketId === item.id ? (
+                          <button
                             type="button"
                             className="tinted"
-                            loading={installingMarketId === item.id}
-                            loadingText="升级中…"
-                            disabled={Boolean(installingMarketId && installingMarketId !== item.id)}
+                            onClick={() => setInstallProgressOpen(true)}
+                          >
+                            <span className="btn-content">
+                              <span className="spinner" aria-hidden="true" />
+                              查看进度
+                            </span>
+                          </button>
+                        ) : item.state === 'update_available' ? (
+                          <button
+                            type="button"
+                            className="tinted"
+                            disabled={hasRunningTask}
                             onClick={() => installMarketPlugin(item)}
                           >
                             升级
-                          </LoadingButton>
+                          </button>
                         ) : (
-                          <LoadingButton
+                          <button
                             type="button"
                             className="primary"
-                            loading={installingMarketId === item.id}
-                            loadingText="安装中…"
-                            disabled={Boolean(installingMarketId && installingMarketId !== item.id)}
+                            disabled={hasRunningTask}
                             onClick={() => installMarketPlugin(item)}
                           >
                             安装
-                          </LoadingButton>
+                          </button>
                         )}
                       </div>
                     </td>
@@ -856,16 +1011,17 @@ export default function PluginsPage() {
         title={enableTarget ? `启用插件：${enableTarget.name}` : '启用插件'}
         subtitle={enableTarget ? `${enableTarget.id} · ${enableTarget.version}` : undefined}
         width="min(560px, 100%)"
-        onClose={() => setEnableTarget(null)}
+        dismissOnBackdrop={!enabling}
+        onClose={() => !enabling && setEnableTarget(null)}
         footer={
           enableTarget ? (
             <>
-              <button type="button" onClick={() => setEnableTarget(null)}>取消</button>
+              <button type="button" disabled={enabling} onClick={() => setEnableTarget(null)}>取消</button>
               <LoadingButton
                 type="button"
                 className="primary"
                 loading={enabling}
-                loadingText="启用中…"
+                loadingText="提交中…"
                 disabled={!riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
                 onClick={confirmEnable}
               >
@@ -877,6 +1033,7 @@ export default function PluginsPage() {
       >
         {enableTarget && (
           <>
+            {enableErr && <div className="alert err" style={{ marginBottom: 0 }}>{enableErr}</div>}
             <div className="plugin-perm-list">
               <div className="plugin-perm-row">
                 <span className="plugin-perm-label">插件能力</span>
@@ -904,22 +1061,38 @@ export default function PluginsPage() {
               )}
               {enableTarget.permissions?.resource_limits && (
                 <div className="plugin-perm-row">
-                  <span className="plugin-perm-label">资源配额</span>
-                  <span>
-                    {[
-                      enableTarget.permissions.resource_limits.max_memory_mb
-                        ? `内存 ${enableTarget.permissions.resource_limits.max_memory_mb} MB`
-                        : '',
-                      enableTarget.permissions.resource_limits.max_cpu_milli
-                        ? `CPU ${enableTarget.permissions.resource_limits.max_cpu_milli}m`
-                        : '',
-                      enableTarget.permissions.resource_limits.max_pids
-                        ? `进程 ${enableTarget.permissions.resource_limits.max_pids}`
-                        : ''
-                    ]
-                      .filter(Boolean)
-                      .join(' · ') || '默认'}
-                  </span>
+                  <span className="plugin-perm-label">资源上限</span>
+                  <div>
+                    <div>
+                      {(() => {
+                        const rl = enableTarget.permissions.resource_limits
+                        const declaredMem = Number(rl.max_memory_mb || 0)
+                        const globalCap = Number(sandboxInfo?.plugin_max_memory_mb || 0)
+                        let memText = ''
+                        if (declaredMem > 0) {
+                          if (globalCap >= 64 && globalCap < declaredMem) {
+                            memText = `内存 ${globalCap} MB（全局收紧，声明 ${declaredMem} MB）`
+                          } else {
+                            memText = `内存 ${declaredMem} MB`
+                          }
+                        } else if (globalCap >= 64 && globalCap < 256) {
+                          memText = `内存 ${globalCap} MB（全局上限）`
+                        }
+                        return (
+                          [
+                            memText,
+                            rl.max_cpu_milli ? `CPU ${rl.max_cpu_milli}m` : '',
+                            rl.max_pids ? `进程 ${rl.max_pids}` : ''
+                          ]
+                            .filter(Boolean)
+                            .join(' · ') || '默认'
+                        )
+                      })()}
+                    </div>
+                    <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
+                      仅作沙箱安全上限，按需占用，不会预分配内存
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -1247,6 +1420,47 @@ export default function PluginsPage() {
           onClose={() => setCfgLocalDirKey('')}
         />
       )}
+
+      <PluginInstallProgressModal
+        open={installProgressOpen}
+        task={installTask}
+        onClose={() => setInstallProgressOpen(false)}
+        onRetry={
+          installRetryTarget
+            ? () => {
+                if (installRetryTarget.kind === 'marketplace') {
+                  void installMarketPlugin(installRetryTarget.item)
+                } else if (installRetryTarget.kind === 'enable') {
+                  void startEnablePlugin(
+                    installRetryTarget.plugin,
+                    installRetryTarget.riskConfirmed,
+                    installRetryTarget.degradedConfirmed
+                  )
+                } else {
+                  setInstallProgressOpen(false)
+                  setInstallMode(installRetryTarget.mode)
+                  setInstallErr('')
+                  setInstallOpen(true)
+                }
+              }
+            : undefined
+        }
+        onConfigure={async (pluginId) => {
+          setInstallProgressOpen(false)
+          setActiveTab('installed')
+          try {
+            const list = await api<any[]>('/api/v1/plugins')
+            const items = list || []
+            setPlugins(items)
+            const target = items.find((p) => p.id === pluginId)
+            if (target) {
+              void inspectPlugin(target)
+            }
+          } catch (e: any) {
+            toast.err(e?.message || '刷新插件列表失败')
+          }
+        }}
+      />
     </div>
   )
 }

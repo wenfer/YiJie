@@ -6,10 +6,13 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"yijie/internal/pluginmgr"
+	"yijie/internal/sandbox"
 	"yijie/internal/strm"
 	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
@@ -133,28 +136,28 @@ func pluginArchiveExt(filename string) string {
 	}
 }
 
-func saveUploadedPluginArchive(w http.ResponseWriter, r *http.Request) (string, func(), error) {
+func saveUploadedPluginArchive(w http.ResponseWriter, r *http.Request) (string, string, func(), error) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxPluginUploadBytes)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		return "", nil, fmt.Errorf("解析上传表单失败（单文件上限 256MB）: %w", err)
+		return "", "", nil, fmt.Errorf("解析上传表单失败（单文件上限 256MB）: %w", err)
 	}
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
 		file, hdr, err = r.FormFile("archive")
 		if err != nil {
-			return "", nil, fmt.Errorf("请上传插件安装包文件（表单字段 file）")
+			return "", "", nil, fmt.Errorf("请上传插件安装包文件（表单字段 file）")
 		}
 	}
 	defer file.Close()
 
 	ext := pluginArchiveExt(hdr.Filename)
 	if ext == "" {
-		return "", nil, fmt.Errorf("不支持的插件包格式 %q，仅支持 .tar.gz / .tgz / .zip", hdr.Filename)
+		return "", "", nil, fmt.Errorf("不支持的插件包格式 %q，仅支持 .tar.gz / .tgz / .zip", hdr.Filename)
 	}
 
 	tmp, err := os.CreateTemp("", "yijie-plugin-upload-*"+ext)
 	if err != nil {
-		return "", nil, fmt.Errorf("创建临时上传文件失败: %w", err)
+		return "", "", nil, fmt.Errorf("创建临时上传文件失败: %w", err)
 	}
 	tmpPath := tmp.Name()
 	cleanup := func() { _ = os.Remove(tmpPath) }
@@ -163,28 +166,40 @@ func saveUploadedPluginArchive(w http.ResponseWriter, r *http.Request) (string, 
 	closeErr := tmp.Close()
 	if copyErr != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("写入插件安装包失败: %w", copyErr)
+		return "", "", nil, fmt.Errorf("写入插件安装包失败: %w", copyErr)
 	}
 	if closeErr != nil {
 		cleanup()
-		return "", nil, fmt.Errorf("关闭临时文件失败: %w", closeErr)
+		return "", "", nil, fmt.Errorf("关闭临时文件失败: %w", closeErr)
 	}
 	if written == 0 {
 		cleanup()
-		return "", nil, fmt.Errorf("上传的插件安装包为空")
+		return "", "", nil, fmt.Errorf("上传的插件安装包为空")
 	}
 	if written > maxPluginUploadBytes {
 		cleanup()
-		return "", nil, fmt.Errorf("插件安装包超过 256MB 大小限制")
+		return "", "", nil, fmt.Errorf("插件安装包超过 256MB 大小限制")
 	}
-	return tmpPath, cleanup, nil
+	return tmpPath, filepath.Base(hdr.Filename), cleanup, nil
 }
 
 func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
+	qAsync := strings.TrimSpace(r.URL.Query().Get("async"))
+	isAsync := qAsync == "1" || strings.EqualFold(qAsync, "true")
+
 	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
-		tmpPath, cleanup, err := saveUploadedPluginArchive(w, r)
+		tmpPath, origName, cleanup, err := saveUploadedPluginArchive(w, r)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if isAsync {
+			st, err := s.plugins.StartInstallFromArchiveAsync(tmpPath, origName, "upload", cleanup)
+			if err != nil {
+				writeErr(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			writeJSON(w, http.StatusAccepted, st)
 			return
 		}
 		defer cleanup()
@@ -206,6 +221,19 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
+	if isAsync {
+		if strings.TrimSpace(req.ArchivePath) == "" {
+			writeErr(w, http.StatusBadRequest, "异步安装仅支持插件安装包路径")
+			return
+		}
+		st, err := s.plugins.StartInstallFromArchiveAsync(req.ArchivePath, filepath.Base(req.ArchivePath), "path", nil)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, st)
+		return
+	}
 	var (
 		rec *pluginmgr.PluginRecord
 		err error
@@ -225,7 +253,7 @@ func (s *Server) handleInstallPlugin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUpgradePlugin(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
-		tmpPath, cleanup, err := saveUploadedPluginArchive(w, r)
+		tmpPath, _, cleanup, err := saveUploadedPluginArchive(w, r)
 		if err != nil {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
@@ -262,7 +290,17 @@ func (s *Server) handleUpgradePlugin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePluginSandbox(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, s.plugins.SandboxReport())
+	maxMemMB := 0
+	if s.cfg != nil {
+		maxMemMB = s.cfg.Get().PluginMaxMemoryMB
+	}
+	writeJSON(w, http.StatusOK, struct {
+		sandbox.HostReport
+		PluginMaxMemoryMB int `json:"plugin_max_memory_mb"`
+	}{
+		HostReport:        s.plugins.SandboxReport(),
+		PluginMaxMemoryMB: maxMemMB,
+	})
 }
 
 func (s *Server) handleListPluginMarketplace(w http.ResponseWriter, r *http.Request) {
@@ -340,13 +378,106 @@ func (s *Server) handleGetMarketplaceInstallStatus(w http.ResponseWriter, r *htt
 	})
 }
 
+func (s *Server) handleGetPluginInstallTask(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("taskId"))
+	st, ok := s.plugins.GetInstallTask(taskID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "安装任务不存在")
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (s *Server) handleStreamPluginInstallTask(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	taskID := strings.TrimSpace(r.PathValue("taskId"))
+	snap, ch, cancel, ok := s.plugins.SubscribeInstallTask(taskID)
+	if !ok {
+		writeErr(w, http.StatusNotFound, "安装任务不存在")
+		return
+	}
+	defer cancel()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache, no-transform")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+
+	fl, _ := w.(http.Flusher)
+	sendSnapshot := func(st pluginmgr.MarketplaceInstallState) bool {
+		raw, err := json.Marshal(st)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: progress\ndata: %s\n\n", raw); err != nil {
+			return false
+		}
+		if fl != nil {
+			fl.Flush()
+		}
+		return true
+	}
+
+	if !sendSnapshot(snap) {
+		return
+	}
+	if snap.Status == "succeeded" || snap.Status == "failed" {
+		return
+	}
+
+	heartbeat := time.NewTicker(15 * time.Second)
+	defer heartbeat.Stop()
+
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case <-heartbeat.C:
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
+			if fl != nil {
+				fl.Flush()
+			}
+		case next, open := <-ch:
+			if !open {
+				return
+			}
+			if !sendSnapshot(next) {
+				return
+			}
+			if next.Status == "succeeded" || next.Status == "failed" {
+				return
+			}
+		}
+	}
+}
+
 func (s *Server) handleEnablePlugin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		RiskConfirmed     bool `json:"risk_confirmed"`
 		DegradedConfirmed bool `json:"degraded_confirmed"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if err := s.plugins.Enable(r.Context(), r.PathValue("id"), req.RiskConfirmed, req.DegradedConfirmed); err != nil {
+	id := r.PathValue("id")
+	qAsync := strings.TrimSpace(r.URL.Query().Get("async"))
+	if qAsync == "1" || strings.EqualFold(qAsync, "true") {
+		st, err := s.plugins.StartEnableAsync(id, req.RiskConfirmed, req.DegradedConfirmed)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, st)
+		return
+	}
+	if err := s.plugins.Enable(r.Context(), id, req.RiskConfirmed, req.DegradedConfirmed); err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}

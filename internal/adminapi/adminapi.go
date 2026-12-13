@@ -435,6 +435,8 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/plugins/marketplace/{id}/install", s.requirePerm(auth.PermAdminPlugins, s.handleInstallMarketplacePlugin))
 	s.mux.HandleFunc("GET /api/v1/plugins/marketplace/{id}/install-status", s.requirePerm(auth.PermAdminPlugins, s.handleGetMarketplaceInstallStatus))
 	s.mux.HandleFunc("POST /api/v1/plugins/install", s.requirePerm(auth.PermAdminPlugins, s.handleInstallPlugin))
+	s.mux.HandleFunc("GET /api/v1/plugin-install-tasks/{taskId}", s.requirePerm(auth.PermAdminPlugins, s.handleGetPluginInstallTask))
+	s.mux.HandleFunc("GET /api/v1/plugin-install-tasks/{taskId}/stream", s.requirePerm(auth.PermAdminPlugins, s.handleStreamPluginInstallTask))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/upgrade", s.requirePerm(auth.PermAdminPlugins, s.handleUpgradePlugin))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/enable", s.requirePerm(auth.PermAdminPlugins, s.handleEnablePlugin))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/disable", s.requirePerm(auth.PermAdminPlugins, s.handleDisablePlugin))

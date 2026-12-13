@@ -3,7 +3,7 @@ package pluginmgr
 import (
 	"archive/tar"
 	"archive/zip"
-	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"database/sql"
@@ -19,6 +19,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -27,6 +28,9 @@ import (
 	"yijie/internal/sandbox"
 	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -83,7 +87,12 @@ type Manager struct {
 	marketMu               sync.Mutex
 	marketCache            *marketplaceCacheEntry
 	marketInstalling       map[string]bool
-	marketInstallStatus    map[string]MarketplaceInstallState
+	marketInstallTaskID    map[string]string
+	enableTaskID           map[string]string
+	enableCancel           map[string]context.CancelFunc
+	installTasks           map[string]*installTask
+	installTaskOrder       []string
+	installTaskSeq         atomic.Uint64
 	marketHTTPClient       *http.Client
 	marketPlatform         string
 	marketReadStallTimeout time.Duration
@@ -98,7 +107,10 @@ func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, l
 		procs:               make(map[string]*runningProc),
 		degradedApproved:    make(map[string]bool),
 		marketInstalling:    make(map[string]bool),
-		marketInstallStatus: make(map[string]MarketplaceInstallState),
+		marketInstallTaskID: make(map[string]string),
+		enableTaskID:        make(map[string]string),
+		enableCancel:        make(map[string]context.CancelFunc),
+		installTasks:        make(map[string]*installTask),
 		now:                 func() time.Time { return time.Now().UTC() },
 		sandboxHost:         sandbox.ProbeHost(),
 	}
@@ -119,6 +131,10 @@ func (m *Manager) SandboxReport() sandbox.HostReport           { return m.sandbo
 
 // InstallFromBinary installs a manifest + executable directly (useful for local/SDK development & tests).
 func (m *Manager) InstallFromBinary(ctx context.Context, manifest pluginv2.Manifest, srcBinPath string) (*PluginRecord, error) {
+	return m.installFromBinaryWithTask(ctx, manifest, srcBinPath, nil)
+}
+
+func (m *Manager) installFromBinaryWithTask(ctx context.Context, manifest pluginv2.Manifest, srcBinPath string, task *installTask) (*PluginRecord, error) {
 	if err := pluginv2.ValidateManifest(manifest); err != nil {
 		return nil, err
 	}
@@ -127,11 +143,13 @@ func (m *Manager) InstallFromBinary(ctx context.Context, manifest pluginv2.Manif
 		return nil, fmt.Errorf("插件 ID %q 已安装，请使用升级接口", manifest.ID)
 	}
 
+	task.setStage("installing", "部署插件文件与注册信息", task.stageProgress(90, 75))
 	destDir := filepath.Join(m.cfg.PluginsDir(), manifest.ID)
 	if err := os.MkdirAll(destDir, 0o750); err != nil {
 		return nil, err
 	}
 	destBin := filepath.Join(destDir, filepath.Base(manifest.Entrypoint))
+	task.log("info", "复制插件可执行文件到 %s", destDir)
 	if err := copyExecutable(srcBinPath, destBin); err != nil {
 		return nil, err
 	}
@@ -139,6 +157,8 @@ func (m *Manager) InstallFromBinary(ctx context.Context, manifest pluginv2.Manif
 		return nil, err
 	}
 
+	task.setStage("installing", "写入插件注册表", task.stageProgress(95, 92))
+	task.log("info", "正在写入数据库插件记录…")
 	rec, err := m.savePluginRow(ctx, manifest, destBin, "installed")
 	if err == nil && m.events != nil {
 		m.events.RecordEvent(ctx, "plugin_installed", map[string]any{
@@ -156,6 +176,10 @@ func (m *Manager) InstallFromArchive(ctx context.Context, archivePath string) (*
 }
 
 func (m *Manager) installFromArchiveWithExpectedID(ctx context.Context, archivePath, expectedID string) (*PluginRecord, error) {
+	return m.installFromArchiveWithExpectedIDAndTask(ctx, archivePath, expectedID, nil)
+}
+
+func (m *Manager) installFromArchiveWithExpectedIDAndTask(ctx context.Context, archivePath, expectedID string, task *installTask) (*PluginRecord, error) {
 	if err := os.MkdirAll(m.cfg.PluginsDir(), 0o750); err != nil {
 		return nil, err
 	}
@@ -165,9 +189,12 @@ func (m *Manager) installFromArchiveWithExpectedID(ctx context.Context, archiveP
 	}
 	defer os.RemoveAll(stageDir)
 
+	task.setStage("extracting", "解压安装包", task.stageProgress(82, 20))
+	task.log("info", "正在安全解压插件安装包…")
 	if err := extractArchiveSafe(archivePath, stageDir, maxArchiveBytes); err != nil {
 		return nil, err
 	}
+	task.setStage("extracting", "校验插件清单 (manifest.json)", task.stageProgress(86, 48))
 	manifestPath := filepath.Join(stageDir, "manifest.json")
 	raw, err := os.ReadFile(manifestPath)
 	if err != nil {
@@ -183,12 +210,15 @@ func (m *Manager) installFromArchiveWithExpectedID(ctx context.Context, archiveP
 	if expectedID != "" && manifest.ID != expectedID {
 		return nil, fmt.Errorf("安装包插件 ID %q 与市场目标 %q 不匹配", manifest.ID, expectedID)
 	}
+	task.setMeta(manifest.ID, manifest.Name, manifest.Version, "install")
+	task.log("info", "清单校验通过: %s (%s) v%s · 协议 %s", manifest.Name, manifest.ID, manifest.Version, manifest.ContractVersion)
 
 	entrySrc := filepath.Join(stageDir, manifest.Entrypoint)
 	if _, err := os.Stat(entrySrc); err != nil {
 		return nil, fmt.Errorf("插件入口文件不存在 %q: %w", manifest.Entrypoint, err)
 	}
-	return m.InstallFromBinary(ctx, manifest, entrySrc)
+	task.log("info", "已定位插件入口文件: %s", manifest.Entrypoint)
+	return m.installFromBinaryWithTask(ctx, manifest, entrySrc, task)
 }
 
 func (m *Manager) savePluginRow(ctx context.Context, manifest pluginv2.Manifest, binPath, status string) (*PluginRecord, error) {
@@ -311,18 +341,21 @@ func (m *Manager) decryptConfig(ctx context.Context, pluginID string) (map[strin
 	return out, nil
 }
 
-// Enable starts the plugin process and enforces sandbox level policy (requires riskConfirmed=true per SEC-07,
-// and degradedConfirmed=true on partial/none hosts per DEC-12).
-func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed bool, degradedConfirmed ...bool) error {
+type enablePrepared struct {
+	plugin   *PluginRecord
+	degraded bool
+}
+
+func (m *Manager) prepareEnable(ctx context.Context, pluginID string, riskConfirmed bool, degradedConfirmed ...bool) (*enablePrepared, error) {
 	p, err := m.GetPlugin(ctx, pluginID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if strings.TrimSpace(p.ContractVersion) != pluginv2.ContractVersion {
-		return fmt.Errorf("契约版本 %s 不受支持（仅支持 yijie.plugin.v2 契约 %s）", p.ContractVersion, pluginv2.ContractVersion)
+		return nil, fmt.Errorf("契约版本 %s 不受支持（仅支持 yijie.plugin.v2 契约 %s）", p.ContractVersion, pluginv2.ContractVersion)
 	}
 	if !riskConfirmed && !p.RiskConfirmed {
-		return errors.New("启用第三方插件前必须先确认权限与风险声明（SEC-07）")
+		return nil, errors.New("启用第三方插件前必须先确认权限与风险声明（SEC-07）")
 	}
 
 	sandboxMeta := loadPluginSandboxMeta(filepath.Dir(p.BinaryPath))
@@ -331,7 +364,7 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 
 	if m.sandboxHost.Level != sandbox.LevelStrict {
 		if !degraded && !allowDegraded {
-			return fmt.Errorf("当前宿主机沙箱等级为 %q（缺失：%s），默认拒绝启用；请管理员显式确认降级运行",
+			return nil, fmt.Errorf("当前宿主机沙箱等级为 %q（缺失：%s），默认拒绝启用；请管理员显式确认降级运行",
 				m.sandboxHost.Level, strings.Join(m.sandboxHost.MissingLayers, "、"))
 		}
 		if m.events != nil {
@@ -357,12 +390,122 @@ func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed boo
 	}
 	m.mu.Unlock()
 
+	return &enablePrepared{plugin: p, degraded: degraded}, nil
+}
+
+// Enable starts the plugin process and enforces sandbox level policy (requires riskConfirmed=true per SEC-07,
+// and degradedConfirmed=true on partial/none hosts per DEC-12).
+func (m *Manager) Enable(ctx context.Context, pluginID string, riskConfirmed bool, degradedConfirmed ...bool) error {
+	if _, err := m.prepareEnable(ctx, pluginID, riskConfirmed, degradedConfirmed...); err != nil {
+		return err
+	}
+	if err := m.startProcessWithTask(ctx, pluginID, nil); err != nil {
+		return err
+	}
 	now := m.now().UTC().Format(time.RFC3339Nano)
-	_, _ = m.db.ExecContext(ctx, `UPDATE plugins SET enabled = 1, risk_confirmed = 1, updated_at = ? WHERE id = ?`, now, pluginID)
-	return m.startProcess(ctx, pluginID)
+	_, err := m.db.ExecContext(ctx, `UPDATE plugins SET enabled = 1, risk_confirmed = 1, status = 'running', last_error = '', updated_at = ? WHERE id = ?`, now, pluginID)
+	return err
+}
+
+func (m *Manager) runningEnableTaskLocked(pluginID string) (MarketplaceInstallState, bool) {
+	if curTaskID := m.enableTaskID[pluginID]; curTaskID != "" {
+		if curTask := m.installTasks[curTaskID]; curTask != nil {
+			cur := curTask.snapshot()
+			if cur.Status == "running" {
+				return cur, true
+			}
+		}
+	}
+	return MarketplaceInstallState{}, false
+}
+
+func (m *Manager) cancelPendingEnable(pluginID string) {
+	m.marketMu.Lock()
+	cancelFn := m.enableCancel[pluginID]
+	delete(m.enableCancel, pluginID)
+	m.marketMu.Unlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
+}
+
+// StartEnableAsync validates enable policy and launches plugin startup asynchronously with live stage & log tracking.
+// If an enable task is already running for pluginID, it returns that running task state idempotently.
+func (m *Manager) StartEnableAsync(pluginID string, riskConfirmed bool, degradedConfirmed ...bool) (MarketplaceInstallState, error) {
+	targetID := strings.TrimSpace(pluginID)
+	if targetID == "" {
+		return MarketplaceInstallState{}, errors.New("缺少插件 ID")
+	}
+
+	m.marketMu.Lock()
+	if cur, ok := m.runningEnableTaskLocked(targetID); ok {
+		m.marketMu.Unlock()
+		return cur, nil
+	}
+	m.marketMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	prep, err := m.prepareEnable(ctx, targetID, riskConfirmed, degradedConfirmed...)
+	if err != nil {
+		return MarketplaceInstallState{}, err
+	}
+
+	m.marketMu.Lock()
+	if cur, ok := m.runningEnableTaskLocked(targetID); ok {
+		m.marketMu.Unlock()
+		return cur, nil
+	}
+	task := m.newInstallTaskLocked(targetID, prep.plugin.Name, "enable", "enable")
+	m.enableTaskID[targetID] = task.state.TaskID
+	bgCtx, bgCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	if m.enableCancel == nil {
+		m.enableCancel = make(map[string]context.CancelFunc)
+	}
+	m.enableCancel[targetID] = bgCancel
+	m.marketMu.Unlock()
+
+	task.setMeta(targetID, prep.plugin.Name, prep.plugin.Version, "enable")
+	task.setStage("preparing", "校验沙箱策略与资源上限", 10)
+	task.log("info", "准备启用插件 %s (%s) v%s", prep.plugin.Name, targetID, prep.plugin.Version)
+
+	go func() {
+		defer func() {
+			bgCancel()
+			m.marketMu.Lock()
+			delete(m.enableCancel, targetID)
+			m.marketMu.Unlock()
+		}()
+		if err := m.startProcessWithTask(bgCtx, targetID, task); err != nil {
+			task.fail(err)
+			return
+		}
+		if bgCtx.Err() != nil {
+			m.stopProcess(targetID)
+			task.fail(errors.New("启用已取消"))
+			return
+		}
+		now := m.now().UTC().Format(time.RFC3339Nano)
+		res, execErr := m.db.ExecContext(bgCtx, `UPDATE plugins SET enabled = 1, risk_confirmed = 1, status = 'running', last_error = '', updated_at = ? WHERE id = ? AND status != 'uninstalled'`, now, targetID)
+		if execErr == nil {
+			if rows, rErr := res.RowsAffected(); rErr == nil && rows == 0 {
+				m.stopProcess(targetID)
+				task.fail(errors.New("插件已卸载"))
+				return
+			}
+		}
+		rec, getErr := m.GetPlugin(bgCtx, targetID)
+		if getErr != nil {
+			rec = prep.plugin
+		}
+		task.complete(rec)
+	}()
+
+	return task.snapshot(), nil
 }
 
 func (m *Manager) Disable(ctx context.Context, pluginID string) error {
+	m.cancelPendingEnable(pluginID)
 	m.stopProcess(pluginID)
 	m.mu.Lock()
 	delete(m.degradedApproved, pluginID)
@@ -374,6 +517,10 @@ func (m *Manager) Disable(ctx context.Context, pluginID string) error {
 
 // UpgradeFromArchive extracts an archive safely and upgrades the installed plugin (FR-34 / DEC-05).
 func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath string) error {
+	return m.upgradeFromArchiveWithTask(ctx, pluginID, archivePath, nil)
+}
+
+func (m *Manager) upgradeFromArchiveWithTask(ctx context.Context, pluginID, archivePath string, task *installTask) error {
 	if err := os.MkdirAll(m.cfg.PluginsDir(), 0o750); err != nil {
 		return err
 	}
@@ -383,9 +530,12 @@ func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath 
 	}
 	defer os.RemoveAll(stageDir)
 
+	task.setStage("extracting", "解压升级包", task.stageProgress(82, 20))
+	task.log("info", "正在安全解压插件升级包…")
 	if err := extractArchiveSafe(archivePath, stageDir, maxArchiveBytes); err != nil {
 		return err
 	}
+	task.setStage("extracting", "校验升级包清单 (manifest.json)", task.stageProgress(85, 42))
 	raw, err := os.ReadFile(filepath.Join(stageDir, "manifest.json"))
 	if err != nil {
 		return fmt.Errorf("升级包缺少 manifest.json: %w", err)
@@ -398,11 +548,15 @@ func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath 
 	if _, err := os.Stat(entrySrc); err != nil {
 		return fmt.Errorf("升级包入口文件不存在 %q: %w", manifest.Entrypoint, err)
 	}
-	return m.Upgrade(ctx, pluginID, manifest, entrySrc)
+	return m.upgradeWithTask(ctx, pluginID, manifest, entrySrc, task)
 }
 
 // Upgrade replaces binary/manifest and rolls back to previous binary, manifest & config and disables on failure (FR-34 / DEC-05 / V0.1-FUNC-02).
 func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest pluginv2.Manifest, newBinPath string) error {
+	return m.upgradeWithTask(ctx, pluginID, newManifest, newBinPath, nil)
+}
+
+func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManifest pluginv2.Manifest, newBinPath string, task *installTask) error {
 	if newManifest.ID != pluginID {
 		return errors.New("升级包插件 ID 与目标不匹配")
 	}
@@ -413,10 +567,17 @@ func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest plug
 	if err != nil {
 		return err
 	}
+	task.setMeta(newManifest.ID, newManifest.Name, newManifest.Version, "upgrade")
+	task.log("info", "准备从 v%s 升级至 v%s", oldRec.Version, newManifest.Version)
 
 	wasRunning := oldRec.Status == "running" || oldRec.Enabled
+	if wasRunning {
+		task.setStage("upgrading", "停止旧版插件进程", task.stageProgress(88, 55))
+		task.log("info", "正在停止运行中的旧版插件进程…")
+	}
 	m.stopProcess(pluginID)
 
+	task.setStage("upgrading", "备份旧版并写入新版插件", task.stageProgress(90, 65))
 	pluginDir := filepath.Dir(oldRec.BinaryPath)
 	manifestFile := filepath.Join(pluginDir, "manifest.json")
 	backupManifest := manifestFile + ".bak"
@@ -439,6 +600,7 @@ func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest plug
 		_ = copyExecutable(backupBin, oldRec.BinaryPath)
 		return fmt.Errorf("写入新版 manifest 失败: %w", err)
 	}
+	task.log("info", "已替换新版二进制与 manifest.json")
 
 	capsJSON, _ := json.Marshal(newManifest.Capabilities)
 	permsJSON, _ := json.Marshal(newManifest.Permissions)
@@ -451,7 +613,10 @@ func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest plug
 	`, newManifest.Name, newManifest.Version, newManifest.ContractVersion, string(capsJSON), string(permsJSON), string(schemaJSON), newTargetBin, backupBin, oldEncCfg, now, pluginID)
 
 	if wasRunning {
+		task.setStage("restarting", "重启插件并验证握手", task.stageProgress(95, 88))
+		task.log("info", "正在启动新版插件并执行 gRPC 握手验证…")
 		if err := m.startProcess(ctx, pluginID); err != nil {
+			task.log("warn", "新版启动失败，正在自动回滚到 v%s…", oldRec.Version)
 			// DEC-05 / FR-34: automatic rollback to previous binary + manifest + config + set status disabled + alert!
 			if newTargetBin != oldRec.BinaryPath {
 				_ = os.Remove(newTargetBin)
@@ -474,6 +639,7 @@ func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest plug
 			}
 			return fmt.Errorf("升级失败已回退旧版并禁用: %w", err)
 		}
+		task.log("info", "新版插件已成功启动并完成握手")
 		if newTargetBin != oldRec.BinaryPath {
 			_ = os.Remove(oldRec.BinaryPath)
 		}
@@ -489,6 +655,7 @@ func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest plug
 }
 
 func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeConfig bool) error {
+	m.cancelPendingEnable(pluginID)
 	m.stopProcess(pluginID)
 	if purgeConfig {
 		_ = os.RemoveAll(filepath.Join(m.cfg.PluginsDir(), pluginID))
@@ -562,7 +729,57 @@ func (m *Manager) GetLogs(pluginID string) []string {
 	return out
 }
 
+type resolvedPluginLimits struct {
+	maxOpenFiles uint64
+	maxMemMB     uint64
+	maxMemBytes  uint64
+	maxCPUMilli  uint32
+	maxPids      int
+	goMemLimitMB uint64
+}
+
+func resolvePluginResourceLimits(rl *pluginv2.ResourceLimits, globalCapMB int) resolvedPluginLimits {
+	maxOpenFiles := uint64(512)
+	maxMemMB := uint64(256)
+	maxCPUMilli := uint32(1000)
+	maxPids := 64
+
+	if rl != nil {
+		if rl.MaxOpenFiles > 0 {
+			maxOpenFiles = max(uint64(16), min(rl.MaxOpenFiles, 4096))
+		}
+		if rl.MaxMemoryMB > 0 {
+			maxMemMB = max(uint64(32), min(rl.MaxMemoryMB, 2048))
+		}
+		if rl.MaxCPUMilli > 0 {
+			maxCPUMilli = max(uint32(100), min(rl.MaxCPUMilli, 4000))
+		}
+		if rl.MaxPids > 0 {
+			maxPids = max(16, min(rl.MaxPids, 256))
+		}
+	}
+	if globalCapMB >= 64 {
+		capped := uint64(min(globalCapMB, 2048))
+		if capped < maxMemMB {
+			maxMemMB = capped
+		}
+	}
+	goMemLimitMB := max(uint64(32), (maxMemMB*75)/100)
+	return resolvedPluginLimits{
+		maxOpenFiles: maxOpenFiles,
+		maxMemMB:     maxMemMB,
+		maxMemBytes:  maxMemMB * 1024 * 1024,
+		maxCPUMilli:  maxCPUMilli,
+		maxPids:      maxPids,
+		goMemLimitMB: goMemLimitMB,
+	}
+}
+
 func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
+	return m.startProcessWithTask(ctx, pluginID, nil)
+}
+
+func (m *Manager) startProcessWithTask(ctx context.Context, pluginID string, task *installTask) error {
 	m.stopProcess(pluginID)
 
 	p, err := m.GetPlugin(ctx, pluginID)
@@ -601,6 +818,10 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	sockPath := filepath.Join(sockDir, "p.sock")
 	proxySock := filepath.Join(sockDir, "out.sock")
 
+	task.setStage("starting_proxy", "启动出站白名单代理", 25)
+	task.log("info", "沙箱等级: %s，启动 UDS 出站代理（允许域名: %s）",
+		m.sandboxHost.Level, strings.Join(p.Permissions.NetworkDomains, ", "))
+
 	var proxy *sandbox.OutboundProxy
 	allowedLANFn := func() []string {
 		if m.cfg == nil {
@@ -628,33 +849,24 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		return pErr
 	}
 
+	globalCapMB := 0
+	if m.cfg != nil {
+		globalCapMB = m.cfg.Get().PluginMaxMemoryMB
+	}
+	limits := resolvePluginResourceLimits(p.Permissions.ResourceLimits, globalCapMB)
+	task.log("info", "资源上限: 内存 %d MB (GOMEMLIMIT=%dMiB) · CPU %dm · 进程 %d",
+		limits.maxMemMB, limits.goMemLimitMB, limits.maxCPUMilli, limits.maxPids)
+
 	cleanEnv := []string{
 		"PATH=/usr/local/bin:/usr/bin:/bin",
 		"YIJIE_PLUGIN_SOCKET=unix://" + sockPath,
 		pluginv2.EnvOutboundProxySock + "=" + proxySock,
-		"GOMEMLIMIT=256MiB",
+		fmt.Sprintf("GOMEMLIMIT=%dMiB", limits.goMemLimitMB),
 	}
 
+	task.setStage("spawning", "启动插件进程", 45)
 	var cmd *exec.Cmd
 	if helperBin != "" {
-		maxOpenFiles := uint64(512)
-		maxMemBytes := uint64(512 * 1024 * 1024)
-		maxCPUMilli := uint32(1000)
-		maxPids := 64
-		if rl := p.Permissions.ResourceLimits; rl != nil {
-			if rl.MaxOpenFiles > 0 {
-				maxOpenFiles = min(rl.MaxOpenFiles, 4096)
-			}
-			if rl.MaxMemoryMB > 0 {
-				maxMemBytes = min(rl.MaxMemoryMB, 2048) * 1024 * 1024
-			}
-			if rl.MaxCPUMilli > 0 {
-				maxCPUMilli = min(rl.MaxCPUMilli, 4000)
-			}
-			if rl.MaxPids > 0 {
-				maxPids = min(rl.MaxPids, 256)
-			}
-		}
 		pol := sandbox.Policy{
 			PluginID:       pluginID,
 			WorkDir:        pluginDir,
@@ -665,10 +877,10 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			EnableNetNS:    m.sandboxHost.NetworkNS.Available,
 			EnableLandlock: m.sandboxHost.Landlock.Available,
 			EnableSeccomp:  m.sandboxHost.Seccomp.Available,
-			MaxOpenFiles:   maxOpenFiles,
-			MaxMemBytes:    maxMemBytes,
-			MaxCPUMilli:    maxCPUMilli,
-			MaxPids:        maxPids,
+			MaxOpenFiles:   limits.maxOpenFiles,
+			MaxMemBytes:    limits.maxMemBytes,
+			MaxCPUMilli:    limits.maxCPUMilli,
+			MaxPids:        limits.maxPids,
 			Env:            cleanEnv,
 		}
 		polPath := filepath.Join(sockDir, "sandbox-policy.json")
@@ -679,6 +891,8 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			m.markPluginError(ctx, pluginID, err.Error())
 			return err
 		}
+		task.log("info", "通过 sandbox-exec 启动沙箱进程（NetNS=%v, Landlock=%v, Seccomp=%v）",
+			pol.EnableNetNS, pol.EnableLandlock, pol.EnableSeccomp)
 	} else {
 		if prlimitBin, pErr := exec.LookPath("prlimit"); pErr == nil {
 			cmd = exec.Command(prlimitBin, "--nofile=1024", "--fsize=268435456", "--", p.BinaryPath, "--socket", "unix://"+sockPath)
@@ -688,10 +902,18 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		cmd.Env = cleanEnv
 		cmd.Dir = pluginDir
 		cmd.SysProcAttr = pluginSysProcAttr()
+		task.log("warn", "沙箱辅助入口不可用，以基础隔离模式启动插件进程")
 	}
 
-	stdout, _ := cmd.StdoutPipe()
-	stderr, _ := cmd.StderrPipe()
+	rp := &runningProc{
+		proxy:   proxy,
+		socket:  sockPath,
+		sockDir: sockDir,
+	}
+	logWriter := newPluginLogWriter(rp, task)
+	defer logWriter.detachTask()
+	cmd.Stdout = logWriter
+	cmd.Stderr = logWriter
 
 	if err := cmd.Start(); err != nil {
 		_ = proxy.Close()
@@ -705,29 +927,26 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	go func() {
 		waitCh <- cmd.Wait()
 	}()
-	rp := &runningProc{
-		cmd:       cmd,
-		proxy:     proxy,
-		socket:    sockPath,
-		sockDir:   sockDir,
-		waitCh:    waitCh,
-		cancelMon: cancelMon,
-	}
-	go captureLogs(rp, stdout)
-	go captureLogs(rp, stderr)
+	rp.cmd = cmd
+	rp.waitCh = waitCh
+	rp.cancelMon = cancelMon
 
-	// Wait for unix socket and gRPC Handshake, aborting immediately if process exits early.
+	// Wait for unix socket and gRPC Handshake, aborting immediately if process exits early or Handshake rejects config.
+	task.setStage("waiting_socket", "等待插件就绪", 60)
+	task.log("info", "插件进程已启动 (PID %d)，等待 UDS 监听就绪…", cmd.Process.Pid)
+
 	var client *pluginv2.Client
 	earlyExit := false
-	deadline := time.Now().Add(10 * time.Second)
+	handshakeLogged := false
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case exitErr := <-waitCh:
 			earlyExit = true
 			time.Sleep(30 * time.Millisecond)
-			lastLog := lastNonEmptyLog(rp)
-			if lastLog != "" {
-				err = fmt.Errorf("插件进程启动后立即退出 (%v): %s", exitErr, lastLog)
+			summary := summarizeStartupErrorLog(rp)
+			if summary != "" {
+				err = fmt.Errorf("插件进程启动后立即退出 (%v): %s", exitErr, summary)
 			} else {
 				err = fmt.Errorf("插件进程启动后立即退出: %v", exitErr)
 			}
@@ -739,9 +958,21 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 			break
 		}
 		if _, stErr := os.Stat(sockPath); stErr == nil {
+			if !handshakeLogged {
+				handshakeLogged = true
+				task.setStage("handshaking", "执行 gRPC 握手与能力校验", 80)
+				task.log("info", "UDS 已就绪，正在执行 gRPC 握手…")
+			}
 			c, dErr := pluginv2.Dial("unix://" + sockPath)
 			if dErr == nil {
-				hCtx, hCancel := context.WithTimeout(ctx, 3*time.Second)
+				rem := time.Until(deadline)
+				if rem > 5*time.Second {
+					rem = 5 * time.Second
+				}
+				if rem < 500*time.Millisecond {
+					rem = 500 * time.Millisecond
+				}
+				hCtx, hCancel := context.WithTimeout(ctx, rem)
 				hsResp, hErr := c.Handshake(hCtx, pluginv2.HandshakeRequest{
 					CoreVersion:     config.AppVersion,
 					ContractVersion: pluginv2.ContractVersion,
@@ -754,11 +985,17 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 						err = vErr
 						break
 					}
+					task.log("info", "握手成功：插件 %s v%s（能力: %s）", hsResp.PluginID, hsResp.PluginVersion, strings.Join(hsResp.Capabilities, ", "))
 					client = c
 					break
 				}
 				_ = c.Close()
 				err = hErr
+				// Short-circuit immediately when plugin process responded with an application/config error instead of retrying transport.
+				if st, ok := status.FromError(hErr); ok && st.Code() != codes.Unavailable && st.Code() != codes.DeadlineExceeded {
+					err = fmt.Errorf("插件握手失败: %s", st.Message())
+					break
+				}
 			}
 		}
 		time.Sleep(80 * time.Millisecond)
@@ -768,6 +1005,7 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		cancelMon()
 		if !earlyExit && cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+			_ = cmd.Process.Kill()
 			select {
 			case <-waitCh:
 			case <-time.After(2 * time.Second):
@@ -778,8 +1016,8 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 		}
 		_ = os.RemoveAll(sockDir)
 		if err == nil {
-			if lastLog := lastNonEmptyLog(rp); lastLog != "" {
-				err = fmt.Errorf("插件握手超时: %s", lastLog)
+			if summary := summarizeStartupErrorLog(rp); summary != "" {
+				err = fmt.Errorf("插件握手超时: %s", summary)
 			} else {
 				err = errors.New("插件握手超时")
 			}
@@ -800,16 +1038,40 @@ func (m *Manager) startProcess(ctx context.Context, pluginID string) error {
 	return nil
 }
 
-func lastNonEmptyLog(rp *runningProc) string {
+func summarizeStartupErrorLog(rp *runningProc) string {
 	if rp == nil {
 		return ""
 	}
 	rp.logMu.Lock()
 	defer rp.logMu.Unlock()
-	for i := len(rp.logs) - 1; i >= 0; i-- {
-		if line := strings.TrimSpace(rp.logs[i]); line != "" {
-			return line
+	keywords := []string{
+		"sandbox-exec error:",
+		"fatal error:",
+		"panic:",
+		"pthread_create",
+		"exec format error",
+		"no such file",
+		"permission denied",
+		"error",
+		"failed",
+	}
+	for _, kw := range keywords {
+		for _, raw := range rp.logs {
+			line := strings.TrimSpace(raw)
+			if line == "" {
+				continue
+			}
+			if strings.Contains(strings.ToLower(line), kw) {
+				return line
+			}
 		}
+	}
+	for i := len(rp.logs) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(rp.logs[i])
+		if line == "" || strings.HasPrefix(line, "gs ") || strings.HasPrefix(line, "fs ") || strings.HasPrefix(line, "cs ") {
+			continue
+		}
+		return line
 	}
 	return ""
 }
@@ -1085,19 +1347,72 @@ func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 	return out, rows.Err()
 }
 
-func captureLogs(rp *runningProc, r io.Reader) {
-	if r == nil {
-		return
+type pluginLogWriter struct {
+	rp   *runningProc
+	mu   sync.Mutex
+	buf  []byte
+	task *installTask
+}
+
+func newPluginLogWriter(rp *runningProc, task *installTask) *pluginLogWriter {
+	return &pluginLogWriter{rp: rp, task: task}
+}
+
+func (w *pluginLogWriter) detachTask() {
+	w.mu.Lock()
+	var rem string
+	if len(w.buf) > 0 {
+		rem = strings.TrimRight(string(w.buf), "\r\n")
+		w.buf = nil
 	}
-	sc := bufio.NewScanner(io.LimitReader(r, 4*1024*1024))
-	for sc.Scan() {
-		line := sc.Text()
-		rp.logMu.Lock()
-		rp.logs = append(rp.logs, line)
-		if len(rp.logs) > maxLogLines {
-			rp.logs = rp.logs[len(rp.logs)-maxLogLines:]
+	task := w.task
+	w.task = nil
+	w.mu.Unlock()
+	if rem != "" {
+		w.recordLine(rem, task)
+	}
+}
+
+func (w *pluginLogWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	w.mu.Lock()
+	w.buf = append(w.buf, p...)
+	var lines []string
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			break
 		}
-		rp.logMu.Unlock()
+		line := strings.TrimRight(string(w.buf[:idx]), "\r")
+		w.buf = w.buf[idx+1:]
+		lines = append(lines, line)
+	}
+	if len(w.buf) > 4096 {
+		lines = append(lines, string(w.buf))
+		w.buf = nil
+	}
+	task := w.task
+	w.mu.Unlock()
+
+	for _, line := range lines {
+		w.recordLine(line, task)
+	}
+	return len(p), nil
+}
+
+func (w *pluginLogWriter) recordLine(line string, task *installTask) {
+	if w.rp != nil {
+		w.rp.logMu.Lock()
+		w.rp.logs = append(w.rp.logs, line)
+		if len(w.rp.logs) > maxLogLines {
+			w.rp.logs = w.rp.logs[len(w.rp.logs)-maxLogLines:]
+		}
+		w.rp.logMu.Unlock()
+	}
+	if task != nil && strings.TrimSpace(line) != "" {
+		task.log("info", "[插件] %s", line)
 	}
 }
 

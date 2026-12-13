@@ -376,6 +376,7 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"watch_min_size_mb":        c.WatchMinSizeMB,
 		"direct_link_max_ttl_sec":  c.DirectLinkMaxTTLSec,
 		"plugin_timeout_sec":       c.PluginTimeoutSec,
+		"plugin_max_memory_mb":     c.PluginMaxMemoryMB,
 		"plugin_registry_url":      c.PluginRegistryURL,
 		"plugin_mirror_prefix":     c.PluginMirrorPrefix,
 		"login_max_failures":       c.LoginMaxFailures,
@@ -440,6 +441,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		WatchMinSizeMB          *int64   `json:"watch_min_size_mb"`
 		DirectLinkMaxTTLSec     *int     `json:"direct_link_max_ttl_sec"`
 		PluginTimeoutSec        *int     `json:"plugin_timeout_sec"`
+		PluginMaxMemoryMB       *int     `json:"plugin_max_memory_mb"`
 		PluginRegistryURL       *string  `json:"plugin_registry_url"`
 		PluginMirrorPrefix      *string  `json:"plugin_mirror_prefix"`
 		LogLevel                *string  `json:"log_level"`
@@ -553,6 +555,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		if req.PluginTimeoutSec != nil && *req.PluginTimeoutSec > 0 {
 			c.PluginTimeoutSec = *req.PluginTimeoutSec
+		}
+		if req.PluginMaxMemoryMB != nil {
+			v := *req.PluginMaxMemoryMB
+			if v != 0 && (v < 64 || v > 2048) {
+				return fmt.Errorf("单插件内存上限需为 0（不限制）或 64–2048 MB")
+			}
+			c.PluginMaxMemoryMB = v
 		}
 		if req.PluginRegistryURL != nil {
 			c.PluginRegistryURL = strings.TrimSpace(*req.PluginRegistryURL)
