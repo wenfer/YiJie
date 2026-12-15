@@ -88,6 +88,7 @@ type SessionInfo struct {
 	UserID           string         `json:"user_id"`
 	DeviceID         string         `json:"device_id,omitempty"`
 	ItemID           string         `json:"item_id"`
+	ItemTitle        string         `json:"item_title,omitempty"`
 	MediaSourceID    string         `json:"media_source_id"`
 	Format           string         `json:"format"`
 	RequestedBackend string         `json:"requested_backend"`

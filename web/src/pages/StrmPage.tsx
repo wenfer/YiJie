@@ -23,10 +23,9 @@ function hasStorageCapability(p: any): boolean {
 }
 
 export default function StrmPage() {
-  const [tab, setTab] = useState<'mounts' | 'cache' | 'strm'>('mounts')
+  const [tab, setTab] = useState<'mounts' | 'strm'>('mounts')
   const [mounts, setMounts] = useState<VirtualMount[]>([])
   const [tasks, setTasks] = useState<any[]>([])
-  const [cache, setCache] = useState<any[]>([])
   const [plugins, setPlugins] = useState<any[]>([])
   const [libs, setLibs] = useState<any[]>([])
   const [busyKey, setBusyKey] = useState('')
@@ -74,16 +73,14 @@ export default function StrmPage() {
 
   const load = async () => {
     try {
-      const [m, t, c, p, l] = await Promise.all([
+      const [m, t, p, l] = await Promise.all([
         listVirtualMounts().catch(() => [] as VirtualMount[]),
         api('/api/v1/strm/tasks').catch(() => []),
-        api('/api/v1/strm/cache').catch(() => []),
         api('/api/v1/plugins').catch(() => []),
         api('/api/v1/libraries').catch(() => [])
       ])
       setMounts(m)
       setTasks(Array.isArray(t) ? t : [])
-      setCache(Array.isArray(c) ? c : [])
       const pluginList = Array.isArray(p) ? p : []
       const libList = Array.isArray(l) ? l : []
       setPlugins(pluginList)
@@ -154,7 +151,7 @@ export default function StrmPage() {
   const removeMount = async (m: VirtualMount) => {
     const ok = await confirm({
       title: `删除挂载「${m.name}」`,
-      message: '仅移除挂载配置，不会删除云端原始文件。',
+      message: '取消该网盘目录的挂载并下线对应片源。',
       confirmLabel: '删除挂载',
       destructive: true
     })
@@ -249,36 +246,19 @@ export default function StrmPage() {
     }
   }
 
-  const clearCache = async () => {
-    const ok = await confirm({
-      title: '清空缓存',
-      confirmLabel: '清空缓存',
-      destructive: true
-    })
-    if (!ok) return
-    try {
-      const r = await api('/api/v1/strm/cache', { method: 'DELETE' })
-      toast.ok(`已清理 ${r.removed ?? 0} 条播放缓存`)
-      load()
-    } catch (e: any) {
-      toast.err(e.message)
-    }
-  }
-
   return (
     <div>
       <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>网盘挂载</h1>
+        <h1 style={{ margin: 0 }}>云端挂载与导出</h1>
         <SegmentedControl
           className="page-header-tabs"
           options={[
-            { value: 'mounts', label: `挂载目录 (${mounts.length})` },
-            { value: 'cache', label: `播放缓存 (${cache.length})` },
-            { value: 'strm', label: `.strm 导出 (${tasks.length})` }
+            { value: 'mounts', label: `全部挂载 (${mounts.length})` },
+            { value: 'strm', label: `.strm 兼容导出 (${tasks.length})` }
           ]}
           value={tab}
           onChange={setTab}
-          ariaLabel="网盘挂载视图"
+          ariaLabel="云端挂载与导出视图"
         />
         <div className="page-header-actions">
           <button type="button" onClick={load}>刷新</button>
@@ -382,57 +362,6 @@ export default function StrmPage() {
                       </tr>
                     )
                   })}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
-      {tab === 'cache' && (
-        <div className="card">
-          <div className="card-header">
-            <h2 style={{ margin: 0 }}>播放缓存</h2>
-            {cache.length > 0 && (
-              <button type="button" onClick={clearCache}>清空缓存</button>
-            )}
-          </div>
-          {cache.length === 0 ? (
-            <div className="empty-state">暂无缓存记录</div>
-          ) : (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="播放缓存">
-              <table>
-                <thead>
-                  <tr>
-                    <th className="col-nowrap">插件</th>
-                    <th className="col-path">文件 ID</th>
-                    <th className="col-nowrap">播放方式</th>
-                    <th className="col-url">播放地址</th>
-                    <th className="col-nowrap">状态</th>
-                    <th className="col-nowrap">过期时间</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {cache.map((c) => (
-                    <tr key={c.cache_key}>
-                      <td data-label="插件" className="col-nowrap">{c.plugin_id}</td>
-                      <td data-label="文件 ID" className="col-path"><code>{c.file_id}</code></td>
-                      <td data-label="播放方式" className="col-nowrap">
-                        {c.mode === 'proxy' ? '服务器转发' : c.mode === 'redirect' ? '直连播放' : c.mode}
-                      </td>
-                      <td data-label="播放地址" className="col-url">
-                        <code className="cell-ellipsis" title={c.url_masked || ''}>
-                          {c.url_masked || '-'}
-                        </code>
-                      </td>
-                      <td data-label="状态" className="col-nowrap">
-                        <span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>
-                          {c.status === 'valid' ? '有效' : '失效'}
-                        </span>
-                      </td>
-                      <td data-label="过期时间" className="col-nowrap">{c.expires_at}</td>
-                    </tr>
-                  ))}
                 </tbody>
               </table>
             </div>
@@ -631,7 +560,7 @@ export default function StrmPage() {
               <input
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="如：外部播放器兼容导出"
+                placeholder="如：Kodi / Emby 兼容导出"
                 required
               />
             </label>

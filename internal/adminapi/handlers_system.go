@@ -322,6 +322,14 @@ func (s *Server) handleListTranscodeSessions(w http.ResponseWriter, r *http.Requ
 			})
 		}
 	}
+	for i := range out {
+		if out[i].ItemTitle == "" && out[i].ItemID != "" && s.db != nil {
+			var title string
+			if s.db.QueryRowContext(r.Context(), `SELECT COALESCE(title, '') FROM media_items WHERE id = ?`, out[i].ItemID).Scan(&title) == nil && title != "" {
+				out[i].ItemTitle = title
+			}
+		}
+	}
 	writeJSON(w, http.StatusOK, out)
 }
 
@@ -334,21 +342,94 @@ func (s *Server) handleStopTranscodeSession(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, map[string]bool{"stopped": ok})
 }
 
+func maskedSecret(v string) string {
+	if v != "" {
+		return "********"
+	}
+	return ""
+}
+
+func scrapePrimaryOrDefault(v string) string {
+	if strings.TrimSpace(v) == "" {
+		return "tmdb"
+	}
+	return v
+}
+
+func (s *Server) handleGetMediaDirs(w http.ResponseWriter, _ *http.Request) {
+	c := s.cfg.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"media_dirs": nonNilStrings(c.MediaDirs),
+	})
+}
+
+func (s *Server) handleGetScrapeSettings(w http.ResponseWriter, _ *http.Request) {
+	c := s.cfg.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"scrape_primary_provider": scrapePrimaryOrDefault(c.ScrapePrimaryProvider),
+		"scrape_fallback_enabled": c.ScrapeFallbackEnabled,
+		"scrape_proxy_url":        c.ScrapeProxyURL,
+		"metadata_languages":      c.MetadataLanguages,
+		"enable_tmdb":             c.EnableTMDB,
+		"has_tmdb_api_key":        c.TMDBAPIKey != "",
+		"tmdb_api_key_masked":     maskedSecret(c.TMDBAPIKey),
+		"tmdb_base_url":           c.TMDBBaseURL,
+		"tmdb_image_base_url":     c.TMDBImageBaseURL,
+		"enable_douban":           c.EnableDouban,
+		"has_douban_cookie":       c.DoubanCookie != "",
+		"douban_cookie_masked":    maskedSecret(c.DoubanCookie),
+		"douban_base_url":         c.DoubanBaseURL,
+	})
+}
+
+func (s *Server) handleGetTranscodeSettings(w http.ResponseWriter, _ *http.Request) {
+	c := s.cfg.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"enable_transcoding":              c.EnableTranscoding,
+		"enable_adaptive_transcoding":     c.EnableAdaptiveTranscoding,
+		"enable_experimental_hw_backends": c.EnableExperimentalHWBackends,
+		"transcode_backend":               c.TranscodeBackend,
+		"transcode_device":                c.TranscodeDevice,
+		"transcode_hw_profile":            c.TranscodeHWProfile,
+		"transcode_format":                c.TranscodeFormat,
+		"transcode_preset":                c.TranscodePreset,
+		"transcode_max_concurrent":        c.TranscodeMaxConcurrent,
+		"transcode_throttle_secs":         c.TranscodeThrottleSecs,
+		"transcode_min_free_mb":           c.TranscodeMinFreeMB,
+		"direct_link_max_ttl_sec":         c.DirectLinkMaxTTLSec,
+		"enable_preview_thumbnails":       c.EnablePreviewThumbnails,
+		"played_threshold_pct":            c.PlayedThresholdPct,
+		"resume_min_pct":                  c.ResumeMinPct,
+	})
+}
+
+func (s *Server) handleGetPluginsSettings(w http.ResponseWriter, _ *http.Request) {
+	c := s.cfg.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"plugin_registry_url":  c.PluginRegistryURL,
+		"plugin_mirror_prefix": c.PluginMirrorPrefix,
+		"plugin_timeout_sec":   c.PluginTimeoutSec,
+		"plugin_max_memory_mb": c.PluginMaxMemoryMB,
+		"sandbox_status":       s.plugins.SandboxReport(),
+	})
+}
+
+func (s *Server) handleGetOrganizeSettings(w http.ResponseWriter, _ *http.Request) {
+	c := s.cfg.Get()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"local_transfer_intake_mode": c.LocalTransferIntakeMode,
+		"default_transfer_plugin_id": c.DefaultTransferPluginID,
+		"watch_stable_seconds":       c.WatchStableSeconds,
+		"watch_min_size_mb":          c.WatchMinSizeMB,
+	})
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	c := s.cfg.Get()
 	// SEC-02: mask TMDB API key & Douban cookie in GET response.
-	maskedKey := ""
-	if c.TMDBAPIKey != "" {
-		maskedKey = "********"
-	}
-	maskedDoubanCookie := ""
-	if c.DoubanCookie != "" {
-		maskedDoubanCookie = "********"
-	}
-	primaryProv := c.ScrapePrimaryProvider
-	if primaryProv == "" {
-		primaryProv = "tmdb"
-	}
+	maskedKey := maskedSecret(c.TMDBAPIKey)
+	maskedDoubanCookie := maskedSecret(c.DoubanCookie)
+	primaryProv := scrapePrimaryOrDefault(c.ScrapePrimaryProvider)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"server_id":                      c.ServerID,
 		"server_name":                    c.ServerName,
@@ -414,56 +495,53 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
-func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ServerName              *string   `json:"server_name"`
-		Language                *string   `json:"language"`
-		MediaDirs               *[]string `json:"media_dirs"`
-		EnableUDPDiscovery      *bool     `json:"enable_udp_discovery"`
-		EnableQuickConnect      *bool     `json:"enable_quick_connect"`
-		TrustedProxies          *[]string `json:"trusted_proxies"`
-		AllowedLANHosts         *[]string `json:"allowed_lan_hosts"`
-		ScrapePrimaryProvider   *string   `json:"scrape_primary_provider"`
-		ScrapeFallbackEnabled   *bool     `json:"scrape_fallback_enabled"`
-		ScrapeProxyURL          *string   `json:"scrape_proxy_url"`
-		EnableTMDB              *bool     `json:"enable_tmdb"`
-		TMDBAPIKey              *string   `json:"tmdb_api_key"`
-		TMDBBaseURL             *string   `json:"tmdb_base_url"`
-		TMDBImageBaseURL        *string   `json:"tmdb_image_base_url"`
-		EnableDouban            *bool     `json:"enable_douban"`
-		DoubanCookie            *string   `json:"douban_cookie"`
-		DoubanBaseURL           *string   `json:"douban_base_url"`
-		MetadataLanguages       []string `json:"metadata_languages"`
-		MinFreeSpaceMB          *int64   `json:"min_free_space_mb"`
-		LocalTransferIntakeMode *string  `json:"local_transfer_intake_mode"`
-		DefaultTransferPluginID *string  `json:"default_transfer_plugin_id"`
-		WatchStableSeconds      *int     `json:"watch_stable_seconds"`
-		WatchMinSizeMB          *int64   `json:"watch_min_size_mb"`
-		DirectLinkMaxTTLSec     *int     `json:"direct_link_max_ttl_sec"`
-		PluginTimeoutSec        *int     `json:"plugin_timeout_sec"`
-		PluginMaxMemoryMB       *int     `json:"plugin_max_memory_mb"`
-		PluginRegistryURL       *string  `json:"plugin_registry_url"`
-		PluginMirrorPrefix      *string  `json:"plugin_mirror_prefix"`
-		LogLevel                *string  `json:"log_level"`
-		PlayedThresholdPct      *float64 `json:"played_threshold_pct"`
-		ResumeMinPct            *float64 `json:"resume_min_pct"`
-		EnableTranscoding            *bool    `json:"enable_transcoding"`
-		EnableAdaptiveTranscoding    *bool    `json:"enable_adaptive_transcoding"`
-		EnableExperimentalHWBackends *bool            `json:"enable_experimental_hw_backends"`
-		TranscodeBackend             *string          `json:"transcode_backend"`
-		TranscodeDevice              *string          `json:"transcode_device"`
-		TranscodeHWProfile           *json.RawMessage `json:"transcode_hw_profile"`
-		TranscodeFormat         *string  `json:"transcode_format"`
-		TranscodePreset         *string  `json:"transcode_preset"`
-		TranscodeMaxConcurrent  *int     `json:"transcode_max_concurrent"`
-		TranscodeThrottleSecs   *int     `json:"transcode_throttle_secs"`
-		TranscodeMinFreeMB      *int64   `json:"transcode_min_free_mb"`
-		EnablePreviewThumbnails *bool    `json:"enable_preview_thumbnails"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
+type settingsUpdateRequest struct {
+	ServerName                   *string          `json:"server_name"`
+	Language                     *string          `json:"language"`
+	MediaDirs                    *[]string        `json:"media_dirs"`
+	EnableUDPDiscovery           *bool            `json:"enable_udp_discovery"`
+	EnableQuickConnect           *bool            `json:"enable_quick_connect"`
+	TrustedProxies               *[]string        `json:"trusted_proxies"`
+	AllowedLANHosts              *[]string        `json:"allowed_lan_hosts"`
+	ScrapePrimaryProvider        *string          `json:"scrape_primary_provider"`
+	ScrapeFallbackEnabled        *bool            `json:"scrape_fallback_enabled"`
+	ScrapeProxyURL               *string          `json:"scrape_proxy_url"`
+	EnableTMDB                   *bool            `json:"enable_tmdb"`
+	TMDBAPIKey                   *string          `json:"tmdb_api_key"`
+	TMDBBaseURL                  *string          `json:"tmdb_base_url"`
+	TMDBImageBaseURL             *string          `json:"tmdb_image_base_url"`
+	EnableDouban                 *bool            `json:"enable_douban"`
+	DoubanCookie                 *string          `json:"douban_cookie"`
+	DoubanBaseURL                *string          `json:"douban_base_url"`
+	MetadataLanguages            []string         `json:"metadata_languages"`
+	MinFreeSpaceMB               *int64           `json:"min_free_space_mb"`
+	LocalTransferIntakeMode      *string          `json:"local_transfer_intake_mode"`
+	DefaultTransferPluginID      *string          `json:"default_transfer_plugin_id"`
+	WatchStableSeconds           *int             `json:"watch_stable_seconds"`
+	WatchMinSizeMB               *int64           `json:"watch_min_size_mb"`
+	DirectLinkMaxTTLSec          *int             `json:"direct_link_max_ttl_sec"`
+	PluginTimeoutSec             *int             `json:"plugin_timeout_sec"`
+	PluginMaxMemoryMB            *int             `json:"plugin_max_memory_mb"`
+	PluginRegistryURL            *string          `json:"plugin_registry_url"`
+	PluginMirrorPrefix           *string          `json:"plugin_mirror_prefix"`
+	LogLevel                     *string          `json:"log_level"`
+	PlayedThresholdPct           *float64         `json:"played_threshold_pct"`
+	ResumeMinPct                 *float64         `json:"resume_min_pct"`
+	EnableTranscoding            *bool            `json:"enable_transcoding"`
+	EnableAdaptiveTranscoding    *bool            `json:"enable_adaptive_transcoding"`
+	EnableExperimentalHWBackends *bool            `json:"enable_experimental_hw_backends"`
+	TranscodeBackend             *string          `json:"transcode_backend"`
+	TranscodeDevice              *string          `json:"transcode_device"`
+	TranscodeHWProfile           *json.RawMessage `json:"transcode_hw_profile"`
+	TranscodeFormat              *string          `json:"transcode_format"`
+	TranscodePreset              *string          `json:"transcode_preset"`
+	TranscodeMaxConcurrent       *int             `json:"transcode_max_concurrent"`
+	TranscodeThrottleSecs        *int             `json:"transcode_throttle_secs"`
+	TranscodeMinFreeMB           *int64           `json:"transcode_min_free_mb"`
+	EnablePreviewThumbnails      *bool            `json:"enable_preview_thumbnails"`
+}
+
+func (s *Server) applySettingsUpdate(w http.ResponseWriter, req settingsUpdateRequest) {
 	err := s.cfg.Update(func(c *config.Config) error {
 		if req.ServerName != nil && strings.TrimSpace(*req.ServerName) != "" {
 			c.ServerName = strings.TrimSpace(*req.ServerName)
@@ -647,6 +725,127 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		s.discover.ResetOnSettingsChanged()
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	var req settingsUpdateRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	s.applySettingsUpdate(w, req)
+}
+
+func (s *Server) handleUpdateScrapeSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ScrapePrimaryProvider *string  `json:"scrape_primary_provider"`
+		ScrapeFallbackEnabled *bool    `json:"scrape_fallback_enabled"`
+		ScrapeProxyURL        *string  `json:"scrape_proxy_url"`
+		MetadataLanguages     []string `json:"metadata_languages"`
+		EnableTMDB            *bool    `json:"enable_tmdb"`
+		TMDBAPIKey            *string  `json:"tmdb_api_key"`
+		TMDBBaseURL           *string  `json:"tmdb_base_url"`
+		TMDBImageBaseURL      *string  `json:"tmdb_image_base_url"`
+		EnableDouban          *bool    `json:"enable_douban"`
+		DoubanCookie          *string  `json:"douban_cookie"`
+		DoubanBaseURL         *string  `json:"douban_base_url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	s.applySettingsUpdate(w, settingsUpdateRequest{
+		ScrapePrimaryProvider: body.ScrapePrimaryProvider,
+		ScrapeFallbackEnabled: body.ScrapeFallbackEnabled,
+		ScrapeProxyURL:        body.ScrapeProxyURL,
+		MetadataLanguages:     body.MetadataLanguages,
+		EnableTMDB:            body.EnableTMDB,
+		TMDBAPIKey:            body.TMDBAPIKey,
+		TMDBBaseURL:           body.TMDBBaseURL,
+		TMDBImageBaseURL:      body.TMDBImageBaseURL,
+		EnableDouban:          body.EnableDouban,
+		DoubanCookie:          body.DoubanCookie,
+		DoubanBaseURL:         body.DoubanBaseURL,
+	})
+}
+
+func (s *Server) handleUpdateTranscodeSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		EnableTranscoding            *bool            `json:"enable_transcoding"`
+		EnableAdaptiveTranscoding    *bool            `json:"enable_adaptive_transcoding"`
+		EnableExperimentalHWBackends *bool            `json:"enable_experimental_hw_backends"`
+		TranscodeBackend             *string          `json:"transcode_backend"`
+		TranscodeDevice              *string          `json:"transcode_device"`
+		TranscodeHWProfile           *json.RawMessage `json:"transcode_hw_profile"`
+		TranscodeFormat              *string          `json:"transcode_format"`
+		TranscodePreset              *string          `json:"transcode_preset"`
+		TranscodeMaxConcurrent       *int             `json:"transcode_max_concurrent"`
+		TranscodeThrottleSecs        *int             `json:"transcode_throttle_secs"`
+		TranscodeMinFreeMB           *int64           `json:"transcode_min_free_mb"`
+		DirectLinkMaxTTLSec          *int             `json:"direct_link_max_ttl_sec"`
+		EnablePreviewThumbnails      *bool            `json:"enable_preview_thumbnails"`
+		PlayedThresholdPct           *float64         `json:"played_threshold_pct"`
+		ResumeMinPct                 *float64         `json:"resume_min_pct"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	s.applySettingsUpdate(w, settingsUpdateRequest{
+		EnableTranscoding:            body.EnableTranscoding,
+		EnableAdaptiveTranscoding:    body.EnableAdaptiveTranscoding,
+		EnableExperimentalHWBackends: body.EnableExperimentalHWBackends,
+		TranscodeBackend:             body.TranscodeBackend,
+		TranscodeDevice:              body.TranscodeDevice,
+		TranscodeHWProfile:           body.TranscodeHWProfile,
+		TranscodeFormat:              body.TranscodeFormat,
+		TranscodePreset:              body.TranscodePreset,
+		TranscodeMaxConcurrent:       body.TranscodeMaxConcurrent,
+		TranscodeThrottleSecs:        body.TranscodeThrottleSecs,
+		TranscodeMinFreeMB:           body.TranscodeMinFreeMB,
+		DirectLinkMaxTTLSec:          body.DirectLinkMaxTTLSec,
+		EnablePreviewThumbnails:      body.EnablePreviewThumbnails,
+		PlayedThresholdPct:           body.PlayedThresholdPct,
+		ResumeMinPct:                 body.ResumeMinPct,
+	})
+}
+
+func (s *Server) handleUpdatePluginsSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		PluginRegistryURL  *string `json:"plugin_registry_url"`
+		PluginMirrorPrefix *string `json:"plugin_mirror_prefix"`
+		PluginTimeoutSec   *int    `json:"plugin_timeout_sec"`
+		PluginMaxMemoryMB  *int    `json:"plugin_max_memory_mb"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	s.applySettingsUpdate(w, settingsUpdateRequest{
+		PluginRegistryURL:  body.PluginRegistryURL,
+		PluginMirrorPrefix: body.PluginMirrorPrefix,
+		PluginTimeoutSec:   body.PluginTimeoutSec,
+		PluginMaxMemoryMB:  body.PluginMaxMemoryMB,
+	})
+}
+
+func (s *Server) handleUpdateOrganizeSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		LocalTransferIntakeMode *string `json:"local_transfer_intake_mode"`
+		DefaultTransferPluginID *string `json:"default_transfer_plugin_id"`
+		WatchStableSeconds      *int    `json:"watch_stable_seconds"`
+		WatchMinSizeMB          *int64  `json:"watch_min_size_mb"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	s.applySettingsUpdate(w, settingsUpdateRequest{
+		LocalTransferIntakeMode: body.LocalTransferIntakeMode,
+		DefaultTransferPluginID: body.DefaultTransferPluginID,
+		WatchStableSeconds:      body.WatchStableSeconds,
+		WatchMinSizeMB:          body.WatchMinSizeMB,
+	})
 }
 
 func (s *Server) handleListBackgroundTasks(w http.ResponseWriter, _ *http.Request) {

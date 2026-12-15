@@ -4,11 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -117,6 +122,18 @@ type Engine struct {
 	flights  map[string]*resolveFlight
 	resMu    sync.RWMutex
 	clockMu  sync.RWMutex
+
+	tcSecret  [16]byte
+	tcMu      sync.Mutex
+	tcServer  *http.Server
+	tcBaseURL string
+	tcEntries map[string]*transcodeInputEntry
+}
+
+type transcodeInputEntry struct {
+	req       DeliveryRequest
+	remoteURL string
+	createdAt time.Time
 }
 
 // NewEngine constructs a Unified Delivery Engine.
@@ -161,7 +178,7 @@ func NewEngine(opts Options) *Engine {
 	if liveReadIdle <= 0 {
 		liveReadIdle = defaultLiveReadIdleTimeout
 	}
-	return &Engine{
+	eng := &Engine{
 		guard:                guard,
 		httpCli:              guard.HTTPClient(0), // No total Client.Timeout so long movies & infinite live streams never cut off.
 		liveHTTPCli:          guard.HTTPClientWithTimeouts(0, liveDial, liveDial, liveRespHdr),
@@ -177,7 +194,27 @@ func NewEngine(opts Options) *Engine {
 		onTrace:              opts.OnTrace,
 		cache:                make(map[string]*cachedEntry),
 		flights:              make(map[string]*resolveFlight),
+		tcEntries:            make(map[string]*transcodeInputEntry),
 	}
+	_, _ = rand.Read(eng.tcSecret[:])
+	return eng
+}
+
+// Close shuts down the internal loopback transcode input server, if started.
+func (e *Engine) Close() error {
+	if e == nil {
+		return nil
+	}
+	e.tcMu.Lock()
+	srv := e.tcServer
+	e.tcServer = nil
+	e.tcBaseURL = ""
+	e.tcEntries = make(map[string]*transcodeInputEntry)
+	e.tcMu.Unlock()
+	if srv != nil {
+		return srv.Close()
+	}
+	return nil
 }
 
 // Guard returns the canonical SSRF guard owned by this Engine so other modules share one guard.
@@ -441,16 +478,28 @@ func (e *Engine) DeliverVirtual(ctx context.Context, w http.ResponseWriter, r *h
 
 		if !mustProxy {
 			http.Redirect(w, r, entry.URL, http.StatusFound)
-			e.recordTraceBestEffort(ctx, req, DecisionRedirect302, "", http.StatusFound, started)
+			if !req.SkipSuccessTrace {
+				e.recordTraceBestEffort(ctx, req, DecisionRedirect302, "", http.StatusFound, started)
+			}
 			return nil
 		}
 
-		upstreamStatus, wroteHeader, proxyErr := e.proxyHTTPStream(ctx, w, r, entry.URL, mergedHeaders, req.IsLive, nil)
+		if req.UserAgent != "" && !hasHeaderFold(mergedHeaders, "user-agent") {
+			if mergedHeaders == nil {
+				mergedHeaders = map[string]string{"User-Agent": req.UserAgent}
+			} else {
+				mergedHeaders["User-Agent"] = req.UserAgent
+			}
+		}
+
+		upstreamStatus, wroteHeader, proxyErr := e.proxyHTTPStream(ctx, w, r, entry.URL, mergedHeaders, req.IsLive, req.Container, nil)
 		if proxyErr == nil {
 			if recovered403Count > 0 {
 				reasons = append(reasons, fmt.Sprintf("recovered_after_403_refresh_x%d", recovered403Count))
 			}
-			e.recordTraceBestEffort(ctx, req, DecisionProxy, strings.Join(reasons, ";"), upstreamStatus, started)
+			if !req.SkipSuccessTrace {
+				e.recordTraceBestEffort(ctx, req, DecisionProxy, strings.Join(reasons, ";"), upstreamStatus, started)
+			}
 			return nil
 		}
 
@@ -505,14 +554,26 @@ func (e *Engine) DeliverRemoteStream(ctx context.Context, w http.ResponseWriter,
 		return nil
 	}
 
+	if strings.TrimSpace(req.UserAgent) == "" && r != nil {
+		req.UserAgent = strings.TrimSpace(r.Header.Get("User-Agent"))
+	}
 	mergedHeaders := mergeHeaders(req.Headers, headers)
 	mode := strings.ToLower(strings.TrimSpace(proxyMode))
 	mustProxy := mode == ModeProxy || req.ForceProxy || len(mergedHeaders) > 0
 
 	if !mustProxy {
 		http.Redirect(w, r, trimmedURL, http.StatusFound)
-		e.recordTraceBestEffort(ctx, req, DecisionRedirect302, "", http.StatusFound, started)
+		if !req.SkipSuccessTrace {
+			e.recordTraceBestEffort(ctx, req, DecisionRedirect302, "", http.StatusFound, started)
+		}
 		return nil
+	}
+	if req.UserAgent != "" && !hasHeaderFold(mergedHeaders, "user-agent") {
+		if mergedHeaders == nil {
+			mergedHeaders = map[string]string{"User-Agent": req.UserAgent}
+		} else {
+			mergedHeaders["User-Agent"] = req.UserAgent
+		}
 	}
 
 	var reasons []string
@@ -523,7 +584,7 @@ func (e *Engine) DeliverRemoteStream(ctx context.Context, w http.ResponseWriter,
 		reasons = append(reasons, "forced_proxy_headers")
 	}
 
-	upstreamStatus, _, proxyErr := e.proxyHTTPStream(ctx, w, r, trimmedURL, mergedHeaders, req.IsLive, req.M3U8URLRewriter)
+	upstreamStatus, _, proxyErr := e.proxyHTTPStream(ctx, w, r, trimmedURL, mergedHeaders, req.IsLive, req.Container, req.M3U8URLRewriter)
 	if proxyErr != nil {
 		redacted := RedactText(proxyErr.Error())
 		e.recordTraceBestEffort(ctx, req, DecisionProxy, redacted, upstreamStatus, started)
@@ -563,6 +624,155 @@ func (e *Engine) ResolveTranscodeInput(ctx context.Context, req DeliveryRequest,
 		return "", errors.New("virtual source requires custom headers and cannot be passed directly to ffmpeg")
 	}
 	return entry.URL, nil
+}
+
+// ResolveProxyTranscodeInput validates or resolves a remote/virtual source for FFmpeg/FFprobe.
+// When the source is virtual or requires custom headers / User-Agent binding, it returns an internal
+// 127.0.0.1 loopback URL backed by this Engine so FFmpeg/FFprobe inherit headers, User-Agent,
+// SSRF protection, and automatic 403 link refresh without exposing secrets in CLI arguments.
+func (e *Engine) ResolveProxyTranscodeInput(ctx context.Context, req DeliveryRequest, remoteURL string) (string, error) {
+	if trimmed := strings.TrimSpace(remoteURL); trimmed != "" {
+		if err := e.guard.ValidateHTTPURL(trimmed); err != nil {
+			return "", err
+		}
+		if len(req.Headers) == 0 && strings.TrimSpace(req.UserAgent) == "" {
+			return trimmed, nil
+		}
+		proxyReq := req
+		proxyReq.ForceProxy = true
+		proxyReq.SkipSuccessTrace = true
+		proxyReq.Headers = cloneHeaders(req.Headers)
+		return e.registerTranscodeLoopback(proxyReq, trimmed)
+	}
+	if strings.TrimSpace(req.ProviderID) == "" || strings.TrimSpace(req.RemoteRef) == "" {
+		return "", errors.New("provider_id and remote_ref required")
+	}
+	if e.getResolver() == nil {
+		return "", errors.New("stream resolver unavailable")
+	}
+	proxyReq := req
+	proxyReq.ForceProxy = true
+	proxyReq.SkipSuccessTrace = true
+	proxyReq.UserAgent = strings.TrimSpace(req.UserAgent)
+	proxyReq.Headers = cloneHeaders(req.Headers)
+	cacheKey := makeCacheKey(proxyReq.ProviderID, proxyReq.RemoteRef, proxyReq.ClientName, proxyReq.UserAgent, true)
+	entry, _, err := e.resolveWithCoalesce(ctx, cacheKey, proxyReq, false)
+	if err != nil {
+		return "", err
+	}
+	if err := e.guard.ValidateHTTPURL(entry.URL); err != nil {
+		return "", err
+	}
+	return e.registerTranscodeLoopback(proxyReq, "")
+}
+
+func (e *Engine) registerTranscodeLoopback(req DeliveryRequest, remoteURL string) (string, error) {
+	baseURL, err := e.ensureTranscodeLoopback()
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, e.tcSecret[:])
+	_, _ = fmt.Fprintf(mac, "%s\x00%s\x00%s\x00%s\x00%s\x00%s",
+		req.ProviderID, req.RemoteRef, req.ClientName, req.UserAgent, remoteURL, req.Container)
+	token := hex.EncodeToString(mac.Sum(nil))[:24]
+
+	e.tcMu.Lock()
+	if e.tcEntries == nil {
+		e.tcEntries = make(map[string]*transcodeInputEntry)
+	}
+	if len(e.tcEntries) >= 256 {
+		var oldestKey string
+		var oldestAt time.Time
+		for k, v := range e.tcEntries {
+			if oldestKey == "" || v.createdAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.createdAt
+			}
+		}
+		if oldestKey != "" {
+			delete(e.tcEntries, oldestKey)
+		}
+	}
+	e.tcEntries[token] = &transcodeInputEntry{
+		req:       req,
+		remoteURL: remoteURL,
+		createdAt: e.now(),
+	}
+	e.tcMu.Unlock()
+
+	return baseURL + "/t/" + token + "/" + sanitizeMediaFilename(req.Container), nil
+}
+
+func (e *Engine) ensureTranscodeLoopback() (string, error) {
+	e.tcMu.Lock()
+	defer e.tcMu.Unlock()
+	if e.tcBaseURL != "" {
+		return e.tcBaseURL, nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", fmt.Errorf("start transcode loopback listener: %w", err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/t/", e.handleTranscodeLoopback)
+	srv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	e.tcServer = srv
+	e.tcBaseURL = "http://" + ln.Addr().String()
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+	return e.tcBaseURL, nil
+}
+
+func (e *Engine) handleTranscodeLoopback(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/t/")
+	token := rest
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		token = rest[:idx]
+	}
+	if token == "" {
+		http.NotFound(w, r)
+		return
+	}
+	e.tcMu.Lock()
+	ent := e.tcEntries[token]
+	e.tcMu.Unlock()
+	if ent == nil {
+		http.NotFound(w, r)
+		return
+	}
+
+	req := ent.req
+	req.ForceProxy = true
+	req.SkipSuccessTrace = true
+	req.Headers = cloneHeaders(ent.req.Headers)
+	if ent.remoteURL != "" {
+		if err := e.DeliverRemoteStream(r.Context(), w, r, req, ent.remoteURL, nil, ModeProxy); err != nil {
+			http.Error(w, "upstream transcode input failed", http.StatusBadGateway)
+		}
+		return
+	}
+	if err := e.DeliverVirtual(r.Context(), w, r, req); err != nil {
+		http.Error(w, "virtual transcode input failed", http.StatusBadGateway)
+	}
+}
+
+func sanitizeMediaFilename(container string) string {
+	ext := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(container), "."))
+	for i := 0; i < len(ext); i++ {
+		c := ext[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			ext = ""
+			break
+		}
+	}
+	if ext == "" || ext == "strm" {
+		return "media"
+	}
+	return "media." + ext
 }
 
 func (e *Engine) resolveWithCoalesce(ctx context.Context, cacheKey string, req DeliveryRequest, forceRefresh bool) (*cachedEntry, resolveMeta, error) {
@@ -734,7 +944,7 @@ func (e *Engine) setCachedEntry(cacheKey string, entry *cachedEntry) {
 	e.mu.Unlock()
 }
 
-func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *http.Request, targetURL string, headers map[string]string, isLive bool, m3u8Rewriter func(string) string) (int, bool, error) {
+func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *http.Request, targetURL string, headers map[string]string, isLive bool, containerHint string, m3u8Rewriter func(string) string) (int, bool, error) {
 	method := r.Method
 	if method == "" {
 		method = http.MethodGet
@@ -898,6 +1108,14 @@ func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *
 	}
 
 	copySafeStreamHeaders(w, resp)
+	if !isLive && containerHint != "" {
+		curCT := strings.ToLower(strings.TrimSpace(w.Header().Get("Content-Type")))
+		if curCT == "" || curCT == "application/octet-stream" {
+			if ctHint := ContentTypeForContainer(containerHint); ctHint != "" {
+				w.Header().Set("Content-Type", ctHint)
+			}
+		}
+	}
 	if isLive {
 		w.Header().Set("Cache-Control", "no-store")
 		if fmtHint := DetectStreamFormatFromURL(targetURL); fmtHint != "auto" {
@@ -1095,6 +1313,15 @@ func makeCacheKey(providerID, remoteRef, clientName, userAgent string, forceProx
 		modeMarker = "proxy"
 	}
 	return makeCacheKeyPrefix(providerID, remoteRef, clientName) + "\x00" + strings.TrimSpace(userAgent) + "\x00" + modeMarker
+}
+
+func hasHeaderFold(headers map[string]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), name) {
+			return true
+		}
+	}
+	return false
 }
 
 func cloneHeaders(in map[string]string) map[string]string {

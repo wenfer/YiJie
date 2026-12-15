@@ -330,6 +330,16 @@ export default function TheaterPlayer({
     [selectedSubId, session]
   )
 
+  const activeSource = useMemo(
+    () => session?.sources.find((s) => s.id === session.active_source_id),
+    [session]
+  )
+  const isCloudSource = Boolean(
+    activeSource &&
+      (activeSource.source_kind === 'virtual' ||
+        (activeSource.kind !== 'local' && activeSource.kind !== 'live'))
+  )
+
   // Decide DirectPlay vs HLS Transcode
   const playbackMode: 'direct' | 'hls' = useMemo(() => {
     if (!session) return 'direct'
@@ -343,6 +353,10 @@ export default function TheaterPlayer({
       return 'hls'
     }
 
+    if (quality === 'original' || isCloudSource) {
+      return 'direct'
+    }
+
     const canDirect = canBrowserDirectPlay({
       container: session.active_container,
       videoCodec: session.active_video_codec,
@@ -350,11 +364,8 @@ export default function TheaterPlayer({
       dynamicRange: session.dynamic_range,
       videoEl: videoRef.current
     })
-    if (quality === 'original' || canDirect) {
-      return 'direct'
-    }
-    return 'hls'
-  }, [audioIndex, autoFallbackHls, quality, session, subMode])
+    return canDirect ? 'direct' : 'hls'
+  }, [audioIndex, autoFallbackHls, isCloudSource, quality, session, subMode])
 
   useEffect(() => {
     playMethodRef.current = playbackMode === 'hls' ? 'Transcode' : 'DirectPlay'

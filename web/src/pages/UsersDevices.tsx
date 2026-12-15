@@ -287,15 +287,15 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
   const revokeUserSessions = async (u: UserRecord) => {
     const ok = await confirm({
-      title: `注销「${u.username}」的所有会话`,
+      title: `踢出「${u.username}」的所有设备`,
       message: '该用户在所有设备上的登录将立即失效。',
-      confirmLabel: '全部下线',
+      confirmLabel: '确认踢出',
       destructive: true
     })
     if (!ok) return
     try {
       await api(`/api/v1/users/${u.id}/revoke-sessions`, { method: 'POST' })
-      toast.ok(`已注销「${u.username}」的全部会话`)
+      toast.ok(`已踢出「${u.username}」的所有设备`)
       load()
     } catch (e: any) {
       toast.err(e.message)
@@ -409,9 +409,9 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
 
   const revokeDevice = async (d: any) => {
     const ok = await confirm({
-      title: `强制下线设备「${d.device_name || d.client_name || d.username}」`,
+      title: `下线设备「${d.device_name || d.client_name || d.username}」`,
       message: '该设备的登录状态将立即失效。',
-      confirmLabel: '强制下线',
+      confirmLabel: '下线',
       destructive: true
     })
     if (!ok) return
@@ -571,7 +571,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                           <button type="button" disabled={u.id === currentUserId} onClick={() => toggleDisableUser(u)}>
                             {u.disabled ? '启用' : '禁用'}
                           </button>
-                          <button type="button" onClick={() => revokeUserSessions(u)}>强制下线</button>
+                          <button type="button" onClick={() => revokeUserSessions(u)}>踢出所有设备</button>
                           <button type="button" className="danger" disabled={u.id === currentUserId} onClick={() => deleteUser(u)}>
                             删除
                           </button>
@@ -651,7 +651,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
         <>
           <div className="card">
             <div className="card-header">
-              <h2>快捷码登录（QuickConnect）</h2>
+              <h2>快速连接码（QuickConnect）</h2>
             </div>
             <form onSubmit={authorizeQuickConnect} className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
               <input
@@ -715,7 +715,7 @@ export default function UsersDevices({ currentUserId }: UsersDevicesProps) {
                         <td data-label="最近活跃" className="col-nowrap">{d.last_active_at}</td>
                         <td data-label="操作" className="col-actions">
                           <div className="table-actions">
-                            <button type="button" className="danger" onClick={() => revokeDevice(d)}>强制下线</button>
+                            <button type="button" className="danger" onClick={() => revokeDevice(d)}>下线</button>
                           </div>
                         </td>
                       </tr>

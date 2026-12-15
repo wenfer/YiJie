@@ -18,6 +18,7 @@ import (
 	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/telemetry"
+	"yijie/internal/transcode"
 )
 
 type stubStreamResolver func(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error)
@@ -72,9 +73,12 @@ func TestJellyfinDeliveryEngineAndWorkGraphMirroring(t *testing.T) {
 		}),
 	})
 
+	tm := transcode.NewManager(d.DB, cfg, events, nil)
+	defer tm.ShutdownAll()
 	jf := NewServer(d.DB, cfg, authSvc, events, nil)
 	jf.SetDeliveryEngine(delEng)
 	jf.SetWorkGraph(wg)
+	jf.SetTranscodeManager(tm)
 
 	user, err := authSvc.CreateUser(ctx, "admin", "pass1234", auth.RoleAdmin)
 	if err != nil {
@@ -227,5 +231,22 @@ func TestJellyfinDeliveryEngineAndWorkGraphMirroring(t *testing.T) {
 	st2, err := wg.GetUserWorkState(ctx, user.ID, work.ID)
 	if err != nil || !st2.Played || !st2.IsFavorite {
 		t.Fatalf("expected played=true and favorite preserved in user_work_state, got %+v err=%v", st2, err)
+	}
+
+	// 4. Remote virtual source must NOT be forced into transcoding by passive bw.Estimate
+	//    when EnableDirectPlay is omitted and no explicit bandwidth/adaptive cap is requested.
+	jf.bw.SetExplicit("dev1", "", 1_500_000)
+	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
+		c.EnableAdaptiveTranscoding = true
+		return nil
+	})
+	_, _ = d.DB.ExecContext(ctx, `UPDATE media_sources SET bitrate = 8000000 WHERE id = ?`, vSrc.ID)
+	pbResp := doReq(http.MethodPost, "/Items/"+vSrc.ItemID+"/PlaybackInfo", []byte(`{"MediaSourceId":"`+vSrc.ID+`"}`), map[string]string{"Content-Type": "application/json"})
+	var pbOut PlaybackInfoResponse
+	_ = json.NewDecoder(pbResp.Body).Decode(&pbOut)
+	pbResp.Body.Close()
+	if pbResp.StatusCode != http.StatusOK || len(pbOut.MediaSources) != 1 || !pbOut.MediaSources[0].SupportsDirectPlay || pbOut.MediaSources[0].TranscodingUrl != "" {
+		t.Fatalf("expected remote virtual source to keep DirectPlay without passive bw transcode, got status=%d pb=%+v", pbResp.StatusCode, pbOut)
 	}
 }

@@ -1,19 +1,32 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api } from '../lib/api'
+import {
+  api,
+  createVirtualMount,
+  deleteVirtualMount,
+  listVirtualMounts,
+  runEnrichmentBatch,
+  type VirtualMount
+} from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
-import { mediaTypeLabel, scanStatusLabel } from '../lib/labels'
+import { mediaTypeLabel, scrapeStatusLabel, scanStatusLabel } from '../lib/labels'
 import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
 import Modal from '../components/Modal'
 import DirPickerModal from '../components/DirPickerModal'
 import LoadingButton from '../components/LoadingButton'
+import SegmentedControl from '../components/SegmentedControl'
+import Pagination from '../components/Pagination'
+import AdminMediaItemModal from '../components/AdminMediaItemModal'
+import ScraperConfig from './ScraperConfig'
 import { SkeletonCard } from '../components/Skeleton'
-import { IconLibrary } from '../components/icons'
+import { IconCloud, IconLibrary } from '../components/icons'
 
 interface Props {
   currentUser?: AdminUserInfo | null
   onNavigate?: (key: NavKey) => void
   onOpenInCinema?: (libraryId: string) => void
+  inspectItemId?: string
+  onClearInspectItem?: () => void
 }
 
 interface BgTask {
@@ -25,6 +38,11 @@ interface BgTask {
   error?: string
   started_at: string
   finished_at?: string
+}
+
+interface PendingCloudMount {
+  plugin_id: string
+  remote_path: string
 }
 
 function libraryCoverUrl(lib: any): string {
@@ -58,16 +76,36 @@ function formatDateTime(iso?: string): string {
   return d.toLocaleString('zh-CN', { hour12: false })
 }
 
-export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCinema }: Props) {
+export default function AdminLibrariesPage({
+  currentUser,
+  onNavigate,
+  onOpenInCinema,
+  inspectItemId,
+  onClearInspectItem
+}: Props) {
   const canManageOrganize = hasUserPerm(currentUser, 'admin.organize')
-  const canReadSettings = hasUserPerm(currentUser, 'admin.settings')
 
+  const [tab, setTab] = useState<'libraries' | 'items' | 'scraper'>('libraries')
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
   const [tasks, setTasks] = useState<BgTask[]>([])
   const [needsConfirmCount, setNeedsConfirmCount] = useState(0)
   const [boundDirs, setBoundDirs] = useState<string[]>([])
+  const [virtualMounts, setVirtualMounts] = useState<VirtualMount[]>([])
+  const [storagePlugins, setStoragePlugins] = useState<Array<{ id: string; name: string }>>([])
   const [scanningAll, setScanningAll] = useState(false)
+  const [enriching, setEnriching] = useState(false)
+
+  // Item catalog tab state (Console item operations)
+  const [items, setItems] = useState<any[]>([])
+  const [itemsTotal, setItemsTotal] = useState(0)
+  const [itemsLoading, setItemsLoading] = useState(false)
+  const [itemLibFilter, setItemLibFilter] = useState('')
+  const [itemQuery, setItemQuery] = useState('')
+  const [itemQueryApplied, setItemQueryApplied] = useState('')
+  const [itemOnlyMissing, setItemOnlyMissing] = useState(false)
+  const [itemPage, setItemPage] = useState(1)
+  const [editingItemId, setEditingItemId] = useState('')
 
   // Create / Edit Modal
   const [modalOpen, setModalOpen] = useState(false)
@@ -77,6 +115,11 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
   const [scanIntervalMins, setScanIntervalMins] = useState(0)
   const [libPaths, setLibPaths] = useState<string[]>([])
   const [pathDraft, setPathDraft] = useState('')
+  const [pendingCloudMounts, setPendingCloudMounts] = useState<PendingCloudMount[]>([])
+  const [removedMountIds, setRemovedMountIds] = useState<string[]>([])
+  const [mountPluginIdDraft, setMountPluginIdDraft] = useState('')
+  const [mountPathDraft, setMountPathDraft] = useState('')
+  const [remotePickerOpen, setRemotePickerOpen] = useState(false)
   const [coverFile, setCoverFile] = useState<File | null>(null)
   const [coverObjectUrl, setCoverObjectUrl] = useState('')
   const [removeCover, setRemoveCover] = useState(false)
@@ -107,13 +150,59 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
   }, [coverFile])
 
   const loadAuxMeta = useCallback(async () => {
-    const [nc, sys] = await Promise.all([
+    const [nc, dirsRes, mountList, pluginList] = await Promise.all([
       canManageOrganize ? api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null) : Promise.resolve(null),
-      canReadSettings ? api('/api/v1/system/settings').catch(() => null) : Promise.resolve(null)
+      api('/api/v1/system/media-dirs').catch(() => null),
+      listVirtualMounts().catch(() => [] as VirtualMount[]),
+      api<any[]>('/api/v1/plugins').catch(() => [] as any[])
     ])
     if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
-    if (Array.isArray(sys?.media_dirs)) setBoundDirs(sys.media_dirs)
-  }, [canManageOrganize, canReadSettings])
+    if (Array.isArray(dirsRes?.media_dirs)) setBoundDirs(dirsRes.media_dirs)
+    setVirtualMounts(Array.isArray(mountList) ? mountList : [])
+    const rawPlugins = Array.isArray(pluginList) ? pluginList : []
+    const storageList = rawPlugins
+      .filter((p) => Array.isArray(p?.capabilities) && p.capabilities.some((c: unknown) => String(c || '').toLowerCase() === 'storage'))
+      .sort((a, b) => Number(b?.status === 'running') - Number(a?.status === 'running'))
+      .map((p) => ({ id: String(p.id), name: String(p.name || p.id) }))
+    setStoragePlugins(storageList)
+    setMountPluginIdDraft((prev) => prev || storageList[0]?.id || '')
+  }, [canManageOrganize])
+
+  const loadItems = useCallback(async () => {
+    setItemsLoading(true)
+    try {
+      const limit = 30
+      const offset = (itemPage - 1) * limit
+      const qs = new URLSearchParams({
+        paged: '1',
+        limit: String(limit),
+        offset: String(offset)
+      })
+      if (itemLibFilter) qs.set('library_id', itemLibFilter)
+      if (itemQueryApplied) qs.set('q', itemQueryApplied)
+      if (itemOnlyMissing) qs.set('missing', '1')
+      const res = await api(`/api/v1/items?${qs.toString()}`)
+      setItems(Array.isArray(res?.items) ? res.items : [])
+      setItemsTotal(Number(res?.total || 0))
+    } catch (e: any) {
+      toast.err(e?.message || '加载条目失败')
+    } finally {
+      setItemsLoading(false)
+    }
+  }, [itemLibFilter, itemOnlyMissing, itemPage, itemQueryApplied, toast])
+
+  useEffect(() => {
+    if (tab === 'items') {
+      loadItems()
+    }
+  }, [tab, loadItems])
+
+  useEffect(() => {
+    if (!inspectItemId) return
+    setTab('items')
+    setEditingItemId(inspectItemId)
+    onClearInspectItem?.()
+  }, [inspectItemId, onClearInspectItem])
 
   const loadLibraries = useCallback(
     async (silent = false) => {
@@ -148,7 +237,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
         typeof t.key === 'string' &&
         t.key.startsWith('scrape:')
       ) {
-        runningScrape[t.key.slice('scrape:'.length)] = { message: t.message || '正在批量刮削…' }
+        runningScrape[t.key.slice('scrape:'.length)] = { message: t.message || '刮削中…' }
       }
     }
     const nextIds = Object.keys(runningScrape)
@@ -208,7 +297,10 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
         }
         libsSnapshotRef.current = next
         if (changed) setLibs(next)
-        if (scanFinished) loadTasks()
+        if (scanFinished) {
+          loadTasks()
+          loadAuxMeta()
+        }
       } catch {
         // silent poll failure
       } finally {
@@ -216,7 +308,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
       }
     }, 2500)
     return () => clearInterval(timer)
-  }, [hasScanningLib, loadTasks])
+  }, [hasScanningLib, loadAuxMeta, loadTasks])
 
   const totalItems = useMemo(
     () => libs.reduce((sum, l) => sum + Number(l.item_count || 0), 0),
@@ -230,6 +322,18 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     }
     return m
   }, [libs])
+
+  const mountsByLibraryId = useMemo(() => {
+    const map = new Map<string, VirtualMount[]>()
+    for (const m of virtualMounts) {
+      const lid = m.library_id || m.target_library_id || ''
+      if (!lid) continue
+      const arr = map.get(lid) || []
+      arr.push(m)
+      map.set(lid, arr)
+    }
+    return map
+  }, [virtualMounts])
 
   const resolveTaskTarget = (t: BgTask): string => {
     if (t.key.startsWith('scrape:')) {
@@ -259,6 +363,25 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     if (coverInputRef.current) coverInputRef.current.value = ''
   }
 
+  const addPendingCloudMount = () => {
+    const pluginId = mountPluginIdDraft.trim()
+    const cleanPath = mountPathDraft.trim() || '/'
+    if (!pluginId) {
+      setModalErr('请先启用存储插件（如 115 / WebDAV / OpenList）')
+      return
+    }
+    const existing = editingLib ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id)) : []
+    if (
+      existing.some((m) => m.plugin_id === pluginId && m.remote_path === cleanPath) ||
+      pendingCloudMounts.some((m) => m.plugin_id === pluginId && m.remote_path === cleanPath)
+    ) {
+      return
+    }
+    setModalErr('')
+    setPendingCloudMounts((prev) => [...prev, { plugin_id: pluginId, remote_path: cleanPath }])
+    setMountPathDraft('')
+  }
+
   const openCreateModal = () => {
     setEditingLib(null)
     setLibName('')
@@ -266,6 +389,10 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     setScanIntervalMins(0)
     setLibPaths([])
     setPathDraft('')
+    setPendingCloudMounts([])
+    setRemovedMountIds([])
+    setMountPluginIdDraft(storagePlugins[0]?.id || '')
+    setMountPathDraft('')
     resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
@@ -278,6 +405,10 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     setScanIntervalMins(Number(lib.scan_interval_mins || 0))
     setLibPaths(Array.isArray(lib.paths) ? [...lib.paths] : [])
     setPathDraft('')
+    setPendingCloudMounts([])
+    setRemovedMountIds([])
+    setMountPluginIdDraft(storagePlugins[0]?.id || '')
+    setMountPathDraft('')
     resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
@@ -332,8 +463,24 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     const pendingDraft = pathDraft.trim()
     const paths =
       pendingDraft && !libPaths.includes(pendingDraft) ? [...libPaths, pendingDraft] : libPaths
-    if (paths.length === 0) {
-      setModalErr('请至少添加一个媒体库目录路径')
+    const keptExistingMounts = editingLib
+      ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id))
+      : []
+
+    let mountsToCreate = [...pendingCloudMounts]
+    const draftMountPath = mountPathDraft.trim()
+    if (draftMountPath && mountPluginIdDraft.trim()) {
+      const pid = mountPluginIdDraft.trim()
+      const alreadyExists =
+        keptExistingMounts.some((m) => m.plugin_id === pid && m.remote_path === draftMountPath) ||
+        mountsToCreate.some((m) => m.plugin_id === pid && m.remote_path === draftMountPath)
+      if (!alreadyExists) {
+        mountsToCreate.push({ plugin_id: pid, remote_path: draftMountPath })
+      }
+    }
+
+    if (paths.length === 0 && keptExistingMounts.length === 0 && mountsToCreate.length === 0) {
+      setModalErr('请至少添加一个本地目录或网盘目录')
       return
     }
     setSaving(true)
@@ -356,6 +503,35 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
           })
         })
         targetId = created?.id || ''
+        if (created?.id) {
+          // Switch modal into edit mode immediately so a mount error on retry won't create duplicate libraries.
+          setEditingLib(created)
+        }
+      }
+
+      if (removedMountIds.length > 0) {
+        const remainingRemovals = [...removedMountIds]
+        for (const rmId of removedMountIds) {
+          await deleteVirtualMount(rmId)
+          remainingRemovals.shift()
+          setRemovedMountIds([...remainingRemovals])
+        }
+      }
+      if (mountsToCreate.length > 0) {
+        const remainingMounts = [...mountsToCreate]
+        for (const pm of mountsToCreate) {
+          if (!targetId) continue
+          await createVirtualMount({
+            name: `${libName.trim()} (${pm.plugin_id})`,
+            plugin_id: pm.plugin_id,
+            remote_path: pm.remote_path,
+            library_id: targetId,
+            enabled: true
+          })
+          remainingMounts.shift()
+          setPendingCloudMounts([...remainingMounts])
+        }
+        setMountPathDraft('')
       }
 
       if (targetId && coverFile) {
@@ -366,12 +542,21 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
         await api(`/api/v1/libraries/${editingLib.id}/cover`, { method: 'DELETE' })
       }
 
-      toast.ok(editingLib ? '媒体库已更新' : '媒体库创建成功')
+      if (targetId && mountsToCreate.length > 0) {
+        await api(`/api/v1/libraries/${targetId}/scan`, { method: 'POST' }).catch(() => null)
+      }
+
+      toast.ok(
+        mountsToCreate.length > 0
+          ? (editingLib ? '媒体库已更新并开始同步网盘目录' : '媒体库创建成功并开始同步网盘目录')
+          : (editingLib ? '媒体库已更新' : '媒体库创建成功')
+      )
       setModalOpen(false)
       resetCoverDraft()
-      await loadLibraries(true)
+      await Promise.all([loadLibraries(true), loadAuxMeta(), loadTasks()])
     } catch (e: any) {
       setModalErr(e.message)
+      await Promise.all([loadLibraries(true), loadAuxMeta()]).catch(() => {})
     } finally {
       setSaving(false)
     }
@@ -420,7 +605,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     setScrapeSubmitting((prev) => ({ ...prev, [id]: true }))
     try {
       await api(`/api/v1/libraries/${id}/scrape`, { method: 'POST' })
-      setScrapeTasks((prev) => ({ ...prev, [id]: { message: '正在准备批量刮削…' } }))
+      setScrapeTasks((prev) => ({ ...prev, [id]: { message: '准备刮削…' } }))
       if (!prevScrapingIdsRef.current.includes(id)) {
         prevScrapingIdsRef.current = [...prevScrapingIdsRef.current, id]
       }
@@ -438,13 +623,39 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     }
   }
 
-  const cleanupMissing = async (id: string) => {
+  const cleanupMissing = async (l: any) => {
+    const ok = await confirm({
+      title: `清理「${l.name}」的缺失记录`,
+      message: '清理已找不到源文件的条目记录。',
+      confirmLabel: '清理缺失'
+    })
+    if (!ok) return
     try {
-      const res = await api(`/api/v1/libraries/${id}/cleanup-missing`, { method: 'POST' })
+      const res = await api(`/api/v1/libraries/${l.id}/cleanup-missing`, { method: 'POST' })
       toast.ok(`已清理 ${res.removed} 条缺失记录`)
       loadLibraries(true)
     } catch (e: any) {
       toast.err(e.message)
+    }
+  }
+
+  const handleTriggerEnrichment = async () => {
+    setEnriching(true)
+    try {
+      const res = await runEnrichmentBatch()
+      const summary = `信息补全完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
+      if (res.failed > 0 && res.enriched === 0) {
+        toast.err(`信息补全失败：${res.failed}/${res.processed} 项失败（跳过 ${res.skipped}）`)
+      } else if (res.failed > 0) {
+        toast.show(summary, 'info', 4500)
+      } else {
+        toast.ok(summary)
+      }
+      loadLibraries(true)
+    } catch (e: any) {
+      toast.err(e?.message || '补全信息失败')
+    } finally {
+      setEnriching(false)
     }
   }
 
@@ -458,7 +669,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
     try {
       await api(`/api/v1/libraries/${l.id}`, { method: 'DELETE' })
       toast.ok(`已删除媒体库「${l.name}」`)
-      loadLibraries(true)
+      await Promise.all([loadLibraries(true), loadAuxMeta()])
     } catch (e: any) {
       toast.err(e.message)
     }
@@ -469,45 +680,182 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
 
   return (
     <div>
-      <div className="page-header">
+      <div className="page-header has-tabs">
         <div>
-          <h1>媒体库管理</h1>
+          <h1 style={{ margin: 0 }}>媒体库与刮削</h1>
           <p className="muted" style={{ margin: '4px 0 0' }}>
             共 {libs.length} 个媒体库 · {totalItems} 条媒体
           </p>
         </div>
+        <SegmentedControl
+          className="page-header-tabs"
+          options={[
+            { value: 'libraries', label: `媒体库 (${libs.length})` },
+            { value: 'items', label: '条目管理' },
+            { value: 'scraper', label: '刮削配置' }
+          ]}
+          value={tab}
+          onChange={setTab}
+          ariaLabel="媒体库与刮削模块"
+        />
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-          {canManageOrganize && needsConfirmCount > 0 && onNavigate && (
-            <button type="button" onClick={() => onNavigate('organize')}>
-              {needsConfirmCount} 条待确认整理
-            </button>
+          {tab === 'libraries' && (
+            <>
+              {canManageOrganize && needsConfirmCount > 0 && onNavigate && (
+                <button type="button" onClick={() => onNavigate('organize')}>
+                  {needsConfirmCount} 条待确认整理
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  loadLibraries()
+                  loadTasks()
+                }}
+              >
+                刷新
+              </button>
+              {libs.length > 0 && (
+                <>
+                  <LoadingButton
+                    type="button"
+                    loading={enriching}
+                    loadingText="补全中…"
+                    onClick={handleTriggerEnrichment}
+                  >
+                    补全媒体信息
+                  </LoadingButton>
+                  <LoadingButton
+                    type="button"
+                    loading={scanningAll}
+                    loadingText="扫描中…"
+                    onClick={scanAllLibs}
+                  >
+                    全部扫描
+                  </LoadingButton>
+                </>
+              )}
+              <button type="button" className="primary" onClick={openCreateModal}>
+                + 新建媒体库
+              </button>
+            </>
           )}
-          <button
-            type="button"
-            onClick={() => {
-              loadLibraries()
-              loadTasks()
-            }}
-          >
-            刷新
-          </button>
-          {libs.length > 0 && (
-            <LoadingButton
-              type="button"
-              loading={scanningAll}
-              loadingText="扫描中…"
-              onClick={scanAllLibs}
-            >
-              全部扫描
-            </LoadingButton>
-          )}
-          <button type="button" className="primary" onClick={openCreateModal}>
-            + 新建媒体库
-          </button>
         </div>
       </div>
 
-      {libsLoading ? (
+      {tab === 'scraper' && <ScraperConfig embedded />}
+
+      {tab === 'items' && (
+        <div className="card">
+          <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
+            <h2 style={{ margin: 0 }}>条目管理</h2>
+            <form
+              className="row"
+              style={{ flexWrap: 'wrap', gap: 8 }}
+              onSubmit={(e) => {
+                e.preventDefault()
+                setItemPage(1)
+                setItemQueryApplied(itemQuery.trim())
+              }}
+            >
+              <select
+                aria-label="筛选媒体库"
+                value={itemLibFilter}
+                onChange={(e) => {
+                  setItemLibFilter(e.target.value)
+                  setItemPage(1)
+                }}
+                style={{ width: 150 }}
+              >
+                <option value="">全部媒体库</option>
+                {libs.map((l) => (
+                  <option key={l.id} value={l.id}>{l.name}</option>
+                ))}
+              </select>
+              <input
+                value={itemQuery}
+                onChange={(e) => setItemQuery(e.target.value)}
+                placeholder="搜索片名 / 原标题"
+                style={{ width: 200 }}
+              />
+              <label className="row" style={{ gap: 6, fontSize: 13 }}>
+                <input
+                  type="checkbox"
+                  checked={itemOnlyMissing}
+                  onChange={(e) => {
+                    setItemOnlyMissing(e.target.checked)
+                    setItemPage(1)
+                  }}
+                  style={{ width: 'auto' }}
+                />
+                <span>仅看缺失</span>
+              </label>
+              <button type="submit" className="primary">筛选</button>
+            </form>
+          </div>
+
+          {itemsLoading && items.length === 0 ? (
+            <SkeletonCard />
+          ) : items.length === 0 ? (
+            <div className="empty-state">暂无匹配条目</div>
+          ) : (
+            <>
+              <div className="table-scroll">
+                <table>
+                  <thead>
+                    <tr>
+                      <th className="col-title">标题</th>
+                      <th className="col-nowrap">类型 / 年份</th>
+                      <th className="col-nowrap">所属媒体库</th>
+                      <th className="col-nowrap">刮削状态</th>
+                      <th className="col-actions">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {items.map((it) => (
+                      <tr key={it.id}>
+                        <td data-label="标题" className="col-title">
+                          <strong>{it.title}</strong>
+                          {it.original_title && it.original_title !== it.title && (
+                            <div className="muted" style={{ fontSize: 12 }}>{it.original_title}</div>
+                          )}
+                        </td>
+                        <td data-label="类型 / 年份" className="col-nowrap">
+                          {mediaTypeLabel(it.type)}{it.year ? ` · ${it.year}` : ''}
+                        </td>
+                        <td data-label="所属媒体库" className="col-nowrap">
+                          {libNameMap.get(it.library_id) || '—'}
+                        </td>
+                        <td data-label="刮削状态" className="col-nowrap">
+                          <span className={`tag ${it.missing ? 'err' : it.scrape_status === 'completed' ? 'ok' : it.scrape_status === 'failed' ? 'err' : 'warn'}`}>
+                            {it.missing ? '源文件缺失' : scrapeStatusLabel(it.scrape_status)}
+                          </span>
+                        </td>
+                        <td data-label="操作" className="col-actions">
+                          <div className="table-actions">
+                            <button type="button" className="tinted" onClick={() => setEditingItemId(it.id)}>
+                              管理
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <Pagination
+                page={itemPage}
+                totalPages={Math.max(1, Math.ceil(itemsTotal / 30))}
+                totalItems={itemsTotal}
+                pageSize={30}
+                onPageChange={setItemPage}
+              />
+            </>
+          )}
+        </div>
+      )}
+
+      {tab === 'libraries' && (libsLoading ? (
         <SkeletonCard />
       ) : libs.length === 0 ? (
         <div className="card" style={{ textAlign: 'center', padding: '40px 20px' }}>
@@ -524,6 +872,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
           {libs.map((l) => {
             const coverSrc = libraryCoverUrl(l)
             const scraping = isLibScraping(l.id)
+            const libMounts = mountsByLibraryId.get(l.id) || []
             return (
               <article key={l.id} className="library-card">
                 <button
@@ -561,13 +910,27 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
 
                   <div className="library-card-meta">
                     <span className="tag">{mediaTypeLabel(l.type)}</span>
+                    {(l.paths || []).length > 0 && <span className="tag">本地目录 {(l.paths || []).length}</span>}
+                    {libMounts.length > 0 && <span className="tag ok">网盘目录 {libMounts.length}</span>}
                     <span className="tag">{scanIntervalLabel(l.scan_interval_mins)}</span>
                     {scraping && <span className="tag warn">刮削中</span>}
                   </div>
 
                   {(l.paths || []).length > 0 && (
                     <div className="muted" style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                      <code>{(l.paths || []).join(' , ')}</code>
+                      本地：<code>{(l.paths || []).join(' , ')}</code>
+                    </div>
+                  )}
+
+                  {libMounts.length > 0 && (
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                      {libMounts.map((m) => (
+                        <div key={m.id} className="muted" style={{ fontSize: 12, wordBreak: 'break-all' }}>
+                          <span className="tag" style={{ marginRight: 6 }}>{m.plugin_id}</span>
+                          <code>{m.remote_path}</code>
+                          {typeof m.mounted_count === 'number' && <span> · {m.mounted_count} 项</span>}
+                        </div>
+                      ))}
                     </div>
                   )}
 
@@ -591,7 +954,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
                     <button type="button" onClick={() => openEditModal(l)}>
                       编辑
                     </button>
-                    <button type="button" onClick={() => cleanupMissing(l.id)}>
+                    <button type="button" onClick={() => cleanupMissing(l)}>
                       清理缺失
                     </button>
                     {onOpenInCinema && (
@@ -608,9 +971,10 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
             )
           })}
         </div>
-      )}
+      ))}
 
       {/* 扫描与批量刮削任务历史 */}
+      {tab === 'libraries' && (
       <section className="card" style={{ marginTop: 18 }}>
         <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 10 }}>
           <h2 style={{ margin: 0 }}>扫描与刮削任务</h2>
@@ -659,6 +1023,22 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
           </div>
         )}
       </section>
+      )}
+
+      {editingItemId && (
+        <AdminMediaItemModal
+          itemId={editingItemId}
+          onClose={() => setEditingItemId('')}
+          onUpdated={() => {
+            loadLibraries(true)
+            if (tab === 'items') loadItems()
+          }}
+          onDeleted={() => {
+            loadLibraries(true)
+            if (tab === 'items') loadItems()
+          }}
+        />
+      )}
 
       {/* 新建 / 编辑媒体库弹窗 */}
       <Modal
@@ -776,13 +1156,13 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
               <option value={30}>每 30 分钟</option>
               <option value={60}>每 1 小时</option>
               <option value={360}>每 6 小时</option>
-              <option value={1440}>每天（24 小时）</option>
+              <option value={1440}>每天</option>
             </select>
           </label>
 
           <div>
             <label>
-              添加目录路径
+              本地目录
               <div className="input-action-row">
                 <input
                   value={pathDraft}
@@ -815,7 +1195,7 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
 
           {boundDirs.length > 0 && (
             <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <span className="muted" style={{ fontSize: 12 }}>快捷选择：</span>
+              <span className="muted" style={{ fontSize: 12 }}>常用目录：</span>
               {boundDirs.map((dir) => {
                 const added = libPaths.includes(dir)
                 return (
@@ -842,16 +1222,16 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
           <div>
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
               <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                已选目录
+                已选本地目录
               </span>
               <span className="muted" style={{ fontSize: 12 }}>
-                {libPaths.length} 个路径
+                {libPaths.length} 个
               </span>
             </div>
             {libPaths.length === 0 ? (
-              <div className="path-list-empty">尚未添加目录</div>
+              <div className="path-list-empty">未添加</div>
             ) : (
-              <ul className="path-list" style={{ maxHeight: 200, overflowY: 'auto' }}>
+              <ul className="path-list" style={{ maxHeight: 160, overflowY: 'auto' }}>
                 {libPaths.map((p) => (
                   <li key={p} className="path-list-item">
                     <div className="path-list-main">
@@ -867,6 +1247,85 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
             )}
           </div>
 
+          <div>
+            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                网盘目录
+              </span>
+              <span className="muted" style={{ fontSize: 12 }}>
+                {(editingLib ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id)).length : 0) + pendingCloudMounts.length} 个
+              </span>
+            </div>
+            <div className="input-action-row" style={{ marginBottom: 8 }}>
+              <select
+                aria-label="选择存储插件"
+                value={mountPluginIdDraft}
+                onChange={(e) => setMountPluginIdDraft(e.target.value)}
+                style={{ width: 150, flex: '0 0 auto' }}
+              >
+                {storagePlugins.length === 0 && <option value="">无可用存储插件</option>}
+                {storagePlugins.map((p) => (
+                  <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
+                ))}
+              </select>
+              <input
+                value={mountPathDraft}
+                onChange={(e) => setMountPathDraft(e.target.value)}
+                placeholder="/"
+              />
+              <button type="button" disabled={!mountPluginIdDraft} onClick={() => setRemotePickerOpen(true)}>
+                浏览网盘
+              </button>
+              <button type="button" disabled={!mountPluginIdDraft} onClick={addPendingCloudMount}>
+                添加
+              </button>
+            </div>
+            {(() => {
+              const existingList = editingLib
+                ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id))
+                : []
+              if (existingList.length === 0 && pendingCloudMounts.length === 0) {
+                return <div className="path-list-empty">未添加</div>
+              }
+              return (
+                <ul className="path-list" style={{ maxHeight: 160, overflowY: 'auto' }}>
+                  {existingList.map((m) => (
+                    <li key={m.id} className="path-list-item">
+                      <div className="path-list-main">
+                        <IconCloud size={14} />
+                        <span className="tag">{m.plugin_id}</span>
+                        <code>{m.remote_path}</code>
+                      </div>
+                      <button
+                        type="button"
+                        className="path-remove-btn"
+                        onClick={() => setRemovedMountIds((prev) => [...prev, m.id])}
+                      >
+                        移除
+                      </button>
+                    </li>
+                  ))}
+                  {pendingCloudMounts.map((pm, idx) => (
+                    <li key={`${pm.plugin_id}:${pm.remote_path}:${idx}`} className="path-list-item">
+                      <div className="path-list-main">
+                        <IconCloud size={14} />
+                        <span className="tag ok">{pm.plugin_id} · 待保存</span>
+                        <code>{pm.remote_path}</code>
+                      </div>
+                      <button
+                        type="button"
+                        className="path-remove-btn"
+                        onClick={() => setPendingCloudMounts((prev) => prev.filter((_, i) => i !== idx))}
+                      >
+                        移除
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )
+            })()}
+          </div>
+
         </form>
       </Modal>
 
@@ -874,9 +1333,19 @@ export default function AdminLibrariesPage({ currentUser, onNavigate, onOpenInCi
         open={pickerOpen}
         initialPath={libPaths[libPaths.length - 1] || boundDirs[0] || ''}
         mode="system"
-        title="选择媒体库目录"
+        title="选择本地目录"
         onSelect={(dir) => addPath(dir)}
         onClose={() => setPickerOpen(false)}
+      />
+
+      <DirPickerModal
+        open={remotePickerOpen}
+        pluginId={mountPluginIdDraft}
+        initialPath={mountPathDraft || '/'}
+        mode="plugin"
+        title="选择网盘目录"
+        onSelect={(dir) => setMountPathDraft(dir)}
+        onClose={() => setRemotePickerOpen(false)}
       />
     </div>
   )

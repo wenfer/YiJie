@@ -8,6 +8,7 @@ import {
 import { formatShortDateTime } from '../lib/format'
 import { transcodeSessionStatusLabel } from '../lib/labels'
 import { useToast } from '../hooks/useToast'
+import { useConfirm } from '../hooks/useConfirm'
 import LoadingButton from '../components/LoadingButton'
 import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
@@ -60,7 +61,7 @@ function formatKbpsOrMbps(bps?: number): string {
 
 function subtitleMethodLabel(method?: string): string {
   if (!method) return '无 / 外挂'
-  if (method.toLowerCase() === 'encode') return '烧录 (Encode)'
+  if (method.toLowerCase() === 'encode') return '字幕烧录'
   return method
 }
 
@@ -127,10 +128,11 @@ function isHardwareBackend(raw?: string): boolean {
 }
 
 export default function PlaybackProbe() {
-  const [tab, setTab] = useState<'live' | 'config'>('live')
+  const [tab, setTab] = useState<'live' | 'cache' | 'config'>('live')
   const [probe, setProbe] = useState<any>(null)
   const [settings, setSettings] = useState<any>(null)
   const [sessions, setSessions] = useState<any[]>([])
+  const [deliveryCache, setDeliveryCache] = useState<any[]>([])
   const [selectedSession, setSelectedSession] = useState<any | null>(null)
   const [bench, setBench] = useState<any>(null)
   const [gpu, setGpu] = useState<GPUSnapshot | null>(null)
@@ -156,7 +158,9 @@ export default function PlaybackProbe() {
   const [maxConc, setMaxConc] = useState('2')
   const [throttleSecs, setThrottleSecs] = useState('30')
   const [minFreeMB, setMinFreeMB] = useState('1024')
+  const [directLinkTTL, setDirectLinkTTL] = useState('3600')
   const toast = useToast()
+  const confirm = useConfirm()
 
   const loadGPU = async () => {
     try {
@@ -209,14 +213,16 @@ export default function PlaybackProbe() {
   const loadAll = async () => {
     setLoading(true)
     try {
-      const [p, s, sess, g] = await Promise.all([
+      const [p, s, sess, g, cacheList] = await Promise.all([
         api('/api/v1/system/probe'),
-        api('/api/v1/system/settings'),
+        api('/api/v1/transcode/settings'),
         api('/api/v1/transcode/sessions'),
         api<GPUSnapshot>('/api/v1/system/gpu').catch(() => null),
+        api('/api/v1/delivery/cache').catch(() => [])
       ])
       setProbe(p)
       setSettings(s)
+      setDeliveryCache(Array.isArray(cacheList) ? cacheList : [])
       const nextSess = Array.isArray(sess) ? sess : []
       setSessions(nextSess)
       setSelectedSession((prev: any) => (prev ? nextSess.find((x: any) => x.id === prev.id) || prev : null))
@@ -229,6 +235,7 @@ export default function PlaybackProbe() {
         setMaxConc(String(s.transcode_max_concurrent || 2))
         setThrottleSecs(String(s.transcode_throttle_secs || 30))
         setMinFreeMB(String(s.transcode_min_free_mb || 1024))
+        setDirectLinkTTL(String(s.direct_link_max_ttl_sec || 3600))
 
         const activeBk = String(s.transcode_backend || '').toLowerCase()
         const enabled = isHardwareBackend(activeBk)
@@ -270,6 +277,13 @@ export default function PlaybackProbe() {
   }
 
   useEffect(() => { loadAll() }, [])
+
+  useEffect(() => {
+    if (tab !== 'cache') return
+    void api('/api/v1/delivery/cache')
+      .then((list) => setDeliveryCache(Array.isArray(list) ? list : []))
+      .catch(() => {})
+  }, [tab])
 
   useEffect(() => {
     if (tab !== 'live') return
@@ -320,7 +334,7 @@ export default function PlaybackProbe() {
       if (isHardwareBackend(settings?.transcode_backend)) {
         setHwSaving(true)
         try {
-          await api('/api/v1/system/settings', {
+          await api('/api/v1/transcode/settings', {
             method: 'PUT',
             body: JSON.stringify({
               transcode_backend: 'software',
@@ -361,7 +375,7 @@ export default function PlaybackProbe() {
     setHwSaving(true)
     try {
       const needExp = selectedCandidate.backend !== 'vaapi'
-      await api('/api/v1/system/settings', {
+      await api('/api/v1/transcode/settings', {
         method: 'PUT',
         body: JSON.stringify({
           enable_experimental_hw_backends: needExp,
@@ -399,12 +413,12 @@ export default function PlaybackProbe() {
       if (next && (curBackend === '' || curBackend === 'auto')) {
         payload.transcode_backend = 'software'
       }
-      await api('/api/v1/system/settings', {
+      await api('/api/v1/transcode/settings', {
         method: 'PUT',
         body: JSON.stringify(payload)
       })
       setSettings((prev: any) => (prev ? { ...prev, ...payload } : prev))
-      toast.ok(next ? '已开启按需转码' : '已切换为直接串流')
+      toast.ok(next ? '已开启按需转码' : '已切换为原画直出')
     } catch (e: any) {
       setEnableTranscoding(prevVal)
       toast.err(e?.message || '切换失败')
@@ -417,7 +431,7 @@ export default function PlaybackProbe() {
     e.preventDefault()
     setSaving(true)
     try {
-      await api('/api/v1/system/settings', {
+      await api('/api/v1/transcode/settings', {
         method: 'PUT',
         body: JSON.stringify({
           enable_adaptive_transcoding: enableAdaptive,
@@ -426,9 +440,10 @@ export default function PlaybackProbe() {
           transcode_max_concurrent: parseNonNegInt(maxConc, 2),
           transcode_throttle_secs: parseNonNegInt(throttleSecs, 30),
           transcode_min_free_mb: parseNonNegInt(minFreeMB, 1024),
+          direct_link_max_ttl_sec: Math.max(30, parseNonNegInt(directLinkTTL, 3600)),
         }),
       })
-      toast.ok('转码参数配置已保存')
+      toast.ok('参数配置已保存')
     } catch (e: any) {
       toast.err(e.message)
     } finally {
@@ -444,30 +459,43 @@ export default function PlaybackProbe() {
     } catch (e: any) { toast.err(e.message) }
   }
 
-  const savedHWActive = isHardwareBackend(settings?.transcode_backend)
-  const savedHWLabel = !enableTranscoding
-    ? '不转码'
-    : savedHWActive
-      ? `${String(settings.transcode_backend).toUpperCase()}${settings.transcode_device ? ` (${settings.transcode_device})` : ''}`
-      : '软件解码'
+  const clearCache = async () => {
+    const ok = await confirm({
+      title: '清空直链缓存',
+      confirmLabel: '清空缓存',
+      destructive: true
+    })
+    if (!ok) return
+    try {
+      const r = await api('/api/v1/delivery/cache', { method: 'DELETE' })
+      toast.ok(`已清理 ${r.removed ?? 0} 条直链缓存`)
+      loadAll()
+    } catch (e: any) {
+      toast.err(e?.message || '清理失败')
+    }
+  }
 
   return (
     <div>
       <div className="page-header has-tabs">
-        <h1 style={{ margin: 0 }}>播放与诊断</h1>
+        <h1 style={{ margin: 0 }}>转码与诊断</h1>
         <SegmentedControl
           className="page-header-tabs"
           options={[
             { value: 'live', label: '诊断与硬件' },
-            { value: 'config', label: '转码参数配置' }
+            { value: 'cache', label: `直链缓存 (${deliveryCache.length})` },
+            { value: 'config', label: '参数配置' }
           ]}
           value={tab}
           onChange={setTab}
-          ariaLabel="播放与诊断视图"
+          ariaLabel="转码与诊断视图"
         />
         <div className="page-header-actions">
-          <button type="button" className="primary" onClick={runBenchmark} disabled={benchLoading}>
-            {benchLoading ? '测试中…' : '转码测试'}
+          {tab === 'cache' && (
+            <button type="button" onClick={loadAll}>刷新</button>
+          )}
+          <button type="button" onClick={runBenchmark} disabled={benchLoading}>
+            {benchLoading ? '测试中…' : '硬件转码测试'}
           </button>
         </div>
       </div>
@@ -478,19 +506,6 @@ export default function PlaybackProbe() {
         <div className="summary-strip" aria-label="环境摘要">
           <span className="summary-strip-item">
             平台 <code>{probe.os}/{probe.arch}</code>
-          </span>
-          <span className="summary-strip-item">
-            模式{' '}
-            {!enableTranscoding ? (
-              <span className="tag">直接串流</span>
-            ) : probe.ffmpeg_found ? (
-              <span className="tag ok">按需转码</span>
-            ) : (
-              <span className="tag warn">缺少 ffmpeg</span>
-            )}
-          </span>
-          <span className="summary-strip-item">
-            解码 <strong className={enableTranscoding && savedHWActive ? undefined : 'muted'}>{savedHWLabel}</strong>
           </span>
           <span className="summary-strip-item">
             ffmpeg <span className={`tag ${probe.ffmpeg_found ? 'ok' : 'warn'}`} title={probe.ffmpeg_found ? probe.ffmpeg_version : probe.ffmpeg_error}>{probe.ffmpeg_found ? shortToolVersion(probe.ffmpeg_version) : '缺失'}</span>
@@ -813,7 +828,7 @@ export default function PlaybackProbe() {
                 <table>
                   <thead>
                     <tr>
-                      <th className="col-nowrap">会话 ID</th>
+                      <th className="col-title">影片</th>
                       <th className="col-nowrap">格式</th>
                       <th className="col-nowrap">分辨率 / 码率</th>
                       <th className="col-nowrap">转码方式</th>
@@ -827,11 +842,11 @@ export default function PlaybackProbe() {
                       const brMbps = s.bitrate ? `${(s.bitrate / 1_000_000).toFixed(2)} Mbps` : '-'
                       return (
                         <tr key={s.id}>
-                          <td data-label="会话 ID" className="col-nowrap"><code>{String(s.id || '').slice(0, 12)}</code></td>
+                          <td data-label="影片" className="col-title">{s.item_title || String(s.item_id || s.id || '').slice(0, 12)}</td>
                           <td data-label="格式" className="col-nowrap">{s.format}</td>
                           <td data-label="分辨率 / 码率" className="col-nowrap">{resLabel} · {brMbps}</td>
                           <td data-label="转码方式" className="col-nowrap">{s.requested_backend} → <strong>{s.actual_backend}</strong></td>
-                          <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '节流中' : transcodeSessionStatusLabel(s.status)}</span></td>
+                          <td data-label="状态" className="col-nowrap"><span className={`tag ${s.status === 'running' ? (s.throttled ? 'warn' : 'ok') : s.status === 'failed' ? 'err' : 'warn'}`}>{s.throttled ? '已达缓冲上限' : transcodeSessionStatusLabel(s.status)}</span></td>
                           <td data-label="操作" className="col-actions">
                             <div className="table-actions">
                               <button type="button" onClick={() => setSelectedSession(s)}>详情</button>
@@ -849,11 +864,60 @@ export default function PlaybackProbe() {
             )}
           </div>
         </>
+      ) : tab === 'cache' ? (
+        <div className="card">
+          <div className="card-header">
+            <h2 style={{ margin: 0 }}>直链缓存</h2>
+            {deliveryCache.length > 0 && (
+              <button type="button" onClick={clearCache}>清空缓存</button>
+            )}
+          </div>
+          {deliveryCache.length === 0 ? (
+            <div className="empty-state">暂无缓存记录</div>
+          ) : (
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="直链缓存">
+              <table>
+                <thead>
+                  <tr>
+                    <th className="col-nowrap">插件</th>
+                    <th className="col-path">文件 ID</th>
+                    <th className="col-nowrap">播放方式</th>
+                    <th className="col-url">播放地址</th>
+                    <th className="col-nowrap">状态</th>
+                    <th className="col-nowrap">过期时间</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {deliveryCache.map((c) => (
+                    <tr key={c.cache_key}>
+                      <td data-label="插件" className="col-nowrap">{c.plugin_id}</td>
+                      <td data-label="文件 ID" className="col-path"><code>{c.file_id}</code></td>
+                      <td data-label="播放方式" className="col-nowrap">
+                        {c.mode === 'proxy' ? '服务器代理' : c.mode === 'redirect' ? '直链播放' : c.mode}
+                      </td>
+                      <td data-label="播放地址" className="col-url">
+                        <code className="cell-ellipsis" title={c.url_masked || ''}>
+                          {c.url_masked || '-'}
+                        </code>
+                      </td>
+                      <td data-label="状态" className="col-nowrap">
+                        <span className={`tag ${c.status === 'valid' ? 'ok' : 'err'}`}>
+                          {c.status === 'valid' ? '有效' : '失效'}
+                        </span>
+                      </td>
+                      <td data-label="过期时间" className="col-nowrap">{c.expires_at}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
       ) : (
         settings && (
         <div className="card">
           <div className="card-header">
-            <h2>转码参数配置</h2>
+            <h2>参数配置</h2>
           </div>
           <form onSubmit={saveTranscodeCfg}>
             <div className="config-sections">
@@ -872,11 +936,11 @@ export default function PlaybackProbe() {
                   <label>
                     编码速度
                     <select value={preset} onChange={(e) => setPreset(e.target.value)}>
-                      <option value="ultrafast">ultrafast（最快）</option>
-                      <option value="superfast">superfast</option>
-                      <option value="veryfast">veryfast（推荐）</option>
-                      <option value="fast">fast</option>
-                      <option value="medium">medium（高压缩）</option>
+                      <option value="ultrafast">极快（ultrafast）</option>
+                      <option value="superfast">超快（superfast）</option>
+                      <option value="veryfast">较快 · 推荐（veryfast）</option>
+                      <option value="fast">标准（fast）</option>
+                      <option value="medium">高压缩（medium）</option>
                     </select>
                   </label>
                   <label className="toggle-card">
@@ -903,12 +967,16 @@ export default function PlaybackProbe() {
                     <input type="number" min={1} max={16} value={maxConc} onChange={(e) => setMaxConc(e.target.value)} />
                   </label>
                   <label>
-                    转码缓冲（秒）
+                    最大预转码缓冲（秒）
                     <input type="number" min={5} value={throttleSecs} onChange={(e) => setThrottleSecs(e.target.value)} />
                   </label>
                   <label>
                     磁盘剩余保护（MB）
                     <input type="number" min={100} value={minFreeMB} onChange={(e) => setMinFreeMB(e.target.value)} />
+                  </label>
+                  <label>
+                    直链缓存有效期（秒）
+                    <input type="number" min={30} value={directLinkTTL} onChange={(e) => setDirectLinkTTL(e.target.value)} />
                   </label>
                 </div>
               </section>
@@ -916,7 +984,7 @@ export default function PlaybackProbe() {
 
             <div className="form-footer" style={{ justifyContent: 'flex-end' }}>
               <LoadingButton type="submit" className="primary" loading={saving} loadingText="保存中…">
-                保存转码配置
+                保存配置
               </LoadingButton>
             </div>
           </form>
@@ -939,7 +1007,7 @@ export default function PlaybackProbe() {
             <div className="inset-panel" style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div className="row" style={{ flexWrap: 'wrap', gap: 10 }}>
                 <span className={`tag ${selectedSession.status === 'running' ? (selectedSession.throttled ? 'warn' : 'ok') : selectedSession.status === 'failed' ? 'err' : 'warn'}`}>
-                  {selectedSession.throttled ? '节流中' : transcodeSessionStatusLabel(selectedSession.status)}
+                  {selectedSession.throttled ? '已达缓冲上限' : transcodeSessionStatusLabel(selectedSession.status)}
                 </span>
                 <span className="muted" style={{ fontSize: 'var(--text-xs)' }}>
                   退出码：<code>{typeof selectedSession.exit_code === 'number' ? selectedSession.exit_code : '-'}</code>
@@ -983,7 +1051,7 @@ export default function PlaybackProbe() {
                   起始位置：<strong><code>{formatTicksHMS(selectedSession.start_ticks)}</code></strong>
                 </div>
                 <div className="inset-panel">
-                  节流缓冲：<strong>{selectedSession.throttle_secs ? `${selectedSession.throttle_secs} 秒` : '关闭'}</strong>
+                  最大预转码缓冲：<strong>{selectedSession.throttle_secs ? `${selectedSession.throttle_secs} 秒` : '关闭'}</strong>
                 </div>
               </div>
             </div>

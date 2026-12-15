@@ -247,13 +247,14 @@ func (s *Service) CreateLibrary(ctx context.Context, name string, typ LibraryTyp
 	if typ != TypeMovie && typ != TypeSeries && typ != TypeOther {
 		return nil, errors.New("library type must be movie, series, or other")
 	}
-	if len(paths) == 0 {
-		return nil, errors.New("at least one path required")
-	}
 	cleanPaths := make([]string, 0, len(paths))
 	seen := make(map[string]bool)
 	for _, p := range paths {
-		cp := filepath.Clean(strings.TrimSpace(p))
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		cp := filepath.Clean(trimmed)
 		if err := ValidateDirAccessible(cp, false); err != nil {
 			return nil, err
 		}
@@ -331,16 +332,24 @@ func (s *Service) GetLibrary(ctx context.Context, id string) (*Library, error) {
 
 func (s *Service) UpdateLibrary(ctx context.Context, id, name string, paths []string) error {
 	name = strings.TrimSpace(name)
-	if name == "" || len(paths) == 0 {
-		return errors.New("library name and at least one path are required")
+	if name == "" {
+		return errors.New("library name is required")
 	}
 	cleanPaths := make([]string, 0, len(paths))
+	seen := make(map[string]bool)
 	for _, p := range paths {
-		cp := filepath.Clean(strings.TrimSpace(p))
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		cp := filepath.Clean(trimmed)
 		if err := ValidateDirAccessible(cp, false); err != nil {
 			return err
 		}
-		cleanPaths = append(cleanPaths, cp)
+		if !seen[cp] {
+			seen[cp] = true
+			cleanPaths = append(cleanPaths, cp)
+		}
 	}
 	pathsRaw, _ := json.Marshal(cleanPaths)
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -445,6 +454,7 @@ func (s *Service) removeManagedCoverFile(oldCover, keepCover string) {
 func (s *Service) DeleteLibrary(ctx context.Context, id string) error {
 	var oldCover string
 	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(cover_path,'') FROM libraries WHERE id = ?`, id).Scan(&oldCover)
+	_, _ = s.db.ExecContext(ctx, `DELETE FROM virtual_mounts WHERE target_library_id = ?`, id)
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM libraries WHERE id = ?`, id); err != nil {
 		return err
 	}
@@ -563,7 +573,7 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 
 	sort.Slice(discovered, func(i, j int) bool { return discovered[i].filePath < discovered[j].filePath })
 
-	// Load existing sources for incremental comparison.
+	// Load existing local/disk sources for incremental comparison; never treat native cloud virtual sources (virtual://) as missing during local scan.
 	existing := make(map[string]struct {
 		id      string
 		itemID  string
@@ -571,7 +581,7 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 		mtime   int64
 		missing bool
 	})
-	rows, err := s.db.QueryContext(ctx, `SELECT id, item_id, file_path, size_bytes, mtime_unix, missing FROM media_sources WHERE library_id = ?`, libraryID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, item_id, file_path, size_bytes, mtime_unix, missing FROM media_sources WHERE library_id = ? AND file_path NOT LIKE 'virtual://%'`, libraryID)
 	if err != nil {
 		return nil, err
 	}

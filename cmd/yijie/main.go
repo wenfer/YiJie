@@ -176,6 +176,7 @@ func main() {
 			})
 		},
 	})
+	defer func() { _ = deliveryEng.Close() }()
 	reconciler := kernel.NewReconciler(database.DB, workGraph, eventBus, kernel.ReconcilerConfig{
 		Resolver:    pluginmgr.NewCandidateResolverAdapter(pm),
 		Transfer:    pluginmgr.NewTransferSubmitterAdapter(pm),

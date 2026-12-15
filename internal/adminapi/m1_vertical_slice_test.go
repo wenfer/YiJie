@@ -441,6 +441,15 @@ func TestM1AdminAPIVerticalSliceEndToEnd(t *testing.T) {
 	if vmListRR.Code != http.StatusOK || !strings.Contains(vmListRR.Body.String(), vm.ID) {
 		t.Fatalf("GET /virtual-mounts status=%d body=%s", vmListRR.Code, vmListRR.Body.String())
 	}
+	vmDupRR := doJSON(http.MethodPost, "/api/v1/virtual-mounts", map[string]any{
+		"name":        "Duplicate Cloud Movies",
+		"plugin_id":   "example-v2",
+		"remote_path": "/movies",
+		"library_id":  lib.ID,
+	})
+	if vmDupRR.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for duplicate virtual mount, got %d body=%s", vmDupRR.Code, vmDupRR.Body.String())
+	}
 	vmDelRR := doJSON(http.MethodDelete, "/api/v1/virtual-mounts/"+vm.ID, nil)
 	if vmDelRR.Code != http.StatusOK {
 		t.Fatalf("DELETE /virtual-mounts status=%d body=%s", vmDelRR.Code, vmDelRR.Body.String())

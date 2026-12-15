@@ -10,7 +10,6 @@ import {
   listQualityProfiles,
   pollAcquisition,
   reconcileIntent,
-  runEnrichmentBatch,
   updateQualityProfile,
   type AcquisitionTask,
   type QualityProfile,
@@ -107,7 +106,6 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
   const [err, setErr] = useState('')
 
   const [busyKey, setBusyKey] = useState('')
-  const [enriching, setEnriching] = useState(false)
   const [targetProviderByIntent, setTargetProviderByIntent] = useState<Record<string, string>>({})
   const [profileByIntent, setProfileByIntent] = useState<Record<string, string>>({})
 
@@ -126,9 +124,12 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
   const [pfExclude, setPfExclude] = useState('')
   const [pfMinSizeMB, setPfMinSizeMB] = useState('100')
   const [pfMaxSizeMB, setPfMaxSizeMB] = useState('20480')
-  const [pfMinConfidence, setPfMinConfidence] = useState('0.75')
+  const [pfMinConfidence, setPfMinConfidence] = useState('75')
   const [pfSaving, setPfSaving] = useState(false)
   const [pfErr, setPfErr] = useState('')
+  const [localIntakeMode, setLocalIntakeMode] = useState('hardlink')
+  const [defaultTransferId, setDefaultTransferId] = useState('')
+  const [intakeSaving, setIntakeSaving] = useState(false)
 
   const toast = useToast()
   const confirm = useConfirm()
@@ -137,16 +138,21 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     setLoading(true)
     setErr('')
     try {
-      const [intentList, taskList, profileList, pluginList] = await Promise.all([
+      const [intentList, taskList, profileList, pluginList, orgSettings] = await Promise.all([
         listIntents(),
         listAcquisitions(),
         listQualityProfiles().catch(() => [] as QualityProfile[]),
-        api<PluginSummary[]>('/api/v1/plugins').catch(() => [] as PluginSummary[])
+        api<PluginSummary[]>('/api/v1/plugins').catch(() => [] as PluginSummary[]),
+        api<any>('/api/v1/organize/settings').catch(() => null)
       ])
       setIntents(intentList)
       setTasks(taskList)
       setProfiles(profileList)
       setPlugins(Array.isArray(pluginList) ? pluginList : [])
+      if (orgSettings) {
+        setLocalIntakeMode(orgSettings.local_transfer_intake_mode || 'hardlink')
+        setDefaultTransferId(orgSettings.default_transfer_plugin_id || '')
+      }
     } catch (e: any) {
       setErr(e?.message || '加载失败')
       toast.err(e?.message || '加载失败')
@@ -164,36 +170,45 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     [intents]
   )
 
+  const otherIntents = useMemo(
+    () => intents.filter((it) => it.state !== 'awaiting_confirm'),
+    [intents]
+  )
+
   const storagePlugins = useMemo(() => {
     const matched = plugins.filter((p) => hasCapability(p, 'storage'))
     return matched.length > 0 ? matched : plugins
   }, [plugins])
+
+  const transferPlugins = useMemo(
+    () => plugins.filter((p) => hasCapability(p, 'transfer')),
+    [plugins]
+  )
+
+  const saveIntakeSettings = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setIntakeSaving(true)
+    try {
+      await api('/api/v1/organize/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          local_transfer_intake_mode: localIntakeMode,
+          default_transfer_plugin_id: defaultTransferId
+        })
+      })
+      toast.ok('下载与入库默认策略已保存')
+    } catch (e: any) {
+      toast.err(e?.message || '保存失败')
+    } finally {
+      setIntakeSaving(false)
+    }
+  }
 
   const profileNameMap = useMemo(() => {
     const map = new Map<string, string>()
     for (const p of profiles) map.set(p.id, p.name)
     return map
   }, [profiles])
-
-  const handleTriggerEnrichment = async () => {
-    setEnriching(true)
-    try {
-      const res = await runEnrichmentBatch()
-      const summary = `信息补全完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
-      if (res.failed > 0 && res.enriched === 0) {
-        toast.err(`信息补全失败：${res.failed}/${res.processed} 项失败（跳过 ${res.skipped}）`)
-      } else if (res.failed > 0) {
-        toast.show(summary, 'info', 4500)
-      } else {
-        toast.ok(summary)
-      }
-      await loadAll()
-    } catch (e: any) {
-      toast.err(e?.message || '补全信息失败')
-    } finally {
-      setEnriching(false)
-    }
-  }
 
   const handleConfirmCandidate = async (
     intent: WorkIntent,
@@ -290,7 +305,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     setPfExclude('cam, ts, tc')
     setPfMinSizeMB('100')
     setPfMaxSizeMB('20480')
-    setPfMinConfidence('0.75')
+    setPfMinConfidence('75')
     setPfErr('')
     setProfileModalOpen(true)
   }
@@ -310,7 +325,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     setPfExclude((rules.exclude_keywords || []).join(', '))
     setPfMinSizeMB(rules.min_size_mb !== undefined ? String(rules.min_size_mb) : '')
     setPfMaxSizeMB(rules.max_size_mb !== undefined ? String(rules.max_size_mb) : '')
-    setPfMinConfidence(rules.min_confidence !== undefined ? String(rules.min_confidence) : '0.75')
+    setPfMinConfidence(rules.min_confidence !== undefined ? String(Math.round(rules.min_confidence * 100)) : '75')
     setPfErr('')
     setProfileModalOpen(true)
   }
@@ -331,7 +346,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
     }
     const minSize = pfMinSizeMB.trim() === '' ? undefined : Math.max(0, Number(pfMinSizeMB))
     const maxSize = pfMaxSizeMB.trim() === '' ? undefined : Math.max(0, Number(pfMaxSizeMB))
-    const minConf = pfMinConfidence.trim() === '' ? undefined : Math.min(1, Math.max(0, Number(pfMinConfidence)))
+    const minConf = pfMinConfidence.trim() === '' ? undefined : Math.min(1, Math.max(0, Number(pfMinConfidence) / 100))
     const payload: QualityProfile = {
       id: cleanId,
       name: cleanName,
@@ -406,14 +421,6 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
           ariaLabel="入库任务视图"
         />
         <div className="page-header-actions">
-          <LoadingButton
-            type="button"
-            loading={enriching}
-            loadingText="补全中…"
-            onClick={handleTriggerEnrichment}
-          >
-            补全媒体信息
-          </LoadingButton>
           <button type="button" onClick={loadAll} disabled={loading}>
             {loading ? '刷新中…' : '刷新'}
           </button>
@@ -426,21 +433,6 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
       </div>
 
       {err && <div className="alert err">{err}</div>}
-
-      <div className="summary-strip" aria-label="入库摘要">
-        <span className="summary-strip-item">
-          待确认{' '}
-          <span className={`tag ${awaitingIntents.length > 0 ? 'warn' : 'ok'}`}>
-            {awaitingIntents.length}
-          </span>
-        </span>
-        <span className="summary-strip-item">
-          执行中任务 <strong>{activeTaskCount}</strong>
-        </span>
-        <span className="summary-strip-item">
-          画质策略 <strong>{profiles.length}</strong>
-        </span>
-      </div>
 
       {loading && intents.length === 0 && tasks.length === 0 && profiles.length === 0 ? (
         <SkeletonCard />
@@ -473,7 +465,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               )}
                               <span className="tag warn">
                                 {intent.intent_type === 'subscribe' ? '追更' : '想看'} ·{' '}
-                                {intent.autonomy_mode === 'auto' ? '自动' : '手动'}
+                                {intent.autonomy_mode === 'auto' ? '自动入库' : '手动选源'}
                               </span>
                               {seriesProgress && <span className="tag ok">{seriesProgress}</span>}
                             </div>
@@ -520,10 +512,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                               <LoadingButton
                                 type="button"
                                 loading={busyKey === `reconcile:${intent.id}`}
-                                loadingText="搜索中…"
+                                loadingText="匹配中…"
                                 onClick={() => handleReconcile(intent)}
                               >
-                                重新搜索
+                                重新匹配
                               </LoadingButton>
                               <button
                                 type="button"
@@ -572,10 +564,9 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                       <tr key={c.candidate_id || c.resource_token || idx}>
                                         <td data-label="候选资源" className="col-wide">
                                           <div><strong>{c.title}</strong></div>
-                                          {c.resolver_plugin_id && (
+                                          {c.provider_hint && (
                                             <div className="muted" style={{ fontSize: 12 }}>
-                                              <code>{c.resolver_plugin_id}</code>
-                                              {c.provider_hint ? ` → ${c.provider_hint}` : ''}
+                                              目标：{c.provider_hint}
                                             </div>
                                           )}
                                         </td>
@@ -638,8 +629,10 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                 <div className="card-header">
                   <h2>想看与追更</h2>
                 </div>
-                {intents.length === 0 ? (
-                  <div className="empty-state">暂无记录</div>
+                {otherIntents.length === 0 ? (
+                  <div className="empty-state">
+                    {awaitingIntents.length > 0 ? '所有记录均在上方待确认中' : '暂无记录'}
+                  </div>
                 ) : (
                   <div className="table-scroll" tabIndex={0} role="region" aria-label="想看与追更列表">
                     <table>
@@ -654,7 +647,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                         </tr>
                       </thead>
                       <tbody>
-                        {intents.map((it) => {
+                        {otherIntents.map((it) => {
                           const seriesProgress = formatSeriesProgress(it)
                           const selectedProfile =
                             profileByIntent[it.id] ?? it.quality_profile_id ?? ''
@@ -665,10 +658,11 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                   <strong>{it.work_title || it.work_id}</strong>
                                   {seriesProgress && <span className="tag ok">{seriesProgress}</span>}
                                 </div>
-                                <div className="muted" style={{ fontSize: 12 }}>
-                                  {it.work_kind ? `${mediaTypeLabel(it.work_kind)} · ` : ''}
-                                  <code>{it.work_id.slice(0, 12)}</code>
-                                </div>
+                                {it.work_kind && (
+                                  <div className="muted" style={{ fontSize: 12 }}>
+                                    {mediaTypeLabel(it.work_kind)}
+                                  </div>
+                                )}
                               </td>
                               <td data-label="类型 / 模式" className="col-nowrap">
                                 {it.intent_type === 'subscribe' ? '追更' : '想看'} ·{' '}
@@ -856,10 +850,47 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
           )}
 
           {tab === 'profiles' && (
-            <div className="card">
-              <div className="card-header">
-                <h2>画质策略</h2>
+            <>
+              <div className="card" style={{ marginBottom: 16 }}>
+                <div className="card-header">
+                  <h2>默认下载与入库方式</h2>
+                </div>
+                <form onSubmit={saveIntakeSettings}>
+                  <div className="form-grid">
+                    <label>
+                      默认下载器
+                      <select value={defaultTransferId} onChange={(e) => setDefaultTransferId(e.target.value)}>
+                        <option value="">自动选择</option>
+                        {transferPlugins.map((p) => (
+                          <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
+                        ))}
+                        {defaultTransferId && !transferPlugins.some((p) => p.id === defaultTransferId) && (
+                          <option value={defaultTransferId}>{defaultTransferId}</option>
+                        )}
+                      </select>
+                    </label>
+                    <label>
+                      下载器自动入库方式
+                      <select value={localIntakeMode} onChange={(e) => setLocalIntakeMode(e.target.value)}>
+                        <option value="hardlink">硬链接（推荐）</option>
+                        <option value="readonly_mount">直接使用原路径</option>
+                        <option value="copy">复制到媒体库</option>
+                        <option value="move">移动到媒体库</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div className="form-footer" style={{ justifyContent: 'flex-end' }}>
+                    <LoadingButton type="submit" className="primary" loading={intakeSaving} loadingText="保存中…">
+                      保存策略
+                    </LoadingButton>
+                  </div>
+                </form>
               </div>
+
+              <div className="card">
+                <div className="card-header">
+                  <h2>画质策略</h2>
+                </div>
               {profiles.length === 0 ? (
                 <div className="empty-state">暂无画质策略</div>
               ) : (
@@ -892,10 +923,11 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                                 <strong>{p.name}</strong>
                                 {p.is_default && <span className="tag ok">默认</span>}
                               </div>
-                              <div className="muted" style={{ fontSize: 12 }}>
-                                <code>{p.id}</code>
-                                {p.description ? ` · ${p.description}` : ''}
-                              </div>
+                              {p.description && (
+                                <div className="muted" style={{ fontSize: 12 }}>
+                                  {p.description}
+                                </div>
+                              )}
                             </td>
                             <td data-label="分辨率 / 编码 / HDR" className="col-tags">
                               <div className="tag-group">
@@ -924,7 +956,7 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                             </td>
                             <td data-label="体积 / 匹配度" className="col-nowrap">
                               <div>{sizeText}</div>
-                              <div className="muted" style={{ fontSize: 12 }}>置信度 {confText}</div>
+                              <div className="muted" style={{ fontSize: 12 }}>匹配度 {confText}</div>
                             </td>
                             <td data-label="操作" className="col-actions">
                               <div className="table-actions">
@@ -949,7 +981,8 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
                   </table>
                 </div>
               )}
-            </div>
+              </div>
+            </>
           )}
         </>
       )}
@@ -1062,15 +1095,15 @@ export default function AcquisitionsPage({ onOpenLocalItem, onPlayItem }: Acquis
               />
             </label>
             <label>
-              最低置信度（0–1）
+              最低匹配度（%）
               <input
                 type="number"
                 min={0}
-                max={1}
-                step={0.05}
+                max={100}
+                step={5}
                 value={pfMinConfidence}
                 onChange={(e) => setPfMinConfidence(e.target.value)}
-                placeholder="0.75"
+                placeholder="75"
               />
             </label>
           </div>

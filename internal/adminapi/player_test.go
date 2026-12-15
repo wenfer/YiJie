@@ -10,15 +10,24 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/delivery"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/scraper"
 	"yijie/internal/telemetry"
 	"yijie/internal/thumbs"
 )
+
+type stubPlayerStreamResolver func(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error)
+
+func (f stubPlayerStreamResolver) ResolveStream(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error) {
+	return f(ctx, req)
+}
 
 func TestAdminPlayerSessionStreamSubtitlesAndProgress(t *testing.T) {
 	ctx := context.Background()
@@ -245,5 +254,124 @@ func TestBuildQualityPresetsWidescreen1080pAnd4K(t *testing.T) {
 	}
 	if p4k[2].ID != "2160p" || p4k[2].Width != 3840 || p4k[2].Height != 1600 {
 		t.Fatalf("unexpected 4K preset entry: %+v", p4k[2])
+	}
+}
+
+func TestPlayerVirtualCloudSourceWithCustomHeadersAndUA(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = cfg.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		return nil
+	})
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("User-Agent") != "Pan115UA/1.0" || r.Header.Get("Cookie") != "UID=abc" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("PAN115_MKV_STREAM"))
+	}))
+	defer upstream.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	bus := kernel.NewEventBus()
+	wg := kernel.NewWorkGraph(d.DB, bus)
+	delEng := delivery.NewEngine(delivery.Options{
+		DB: d.DB,
+		GuardOpts: delivery.GuardOptions{
+			AllowedLANHosts: func() []string { return cfg.Get().AllowedLANHosts },
+		},
+		Resolver: stubPlayerStreamResolver(func(_ context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error) {
+			return &delivery.ResolvedStream{
+				URL:       upstream.URL + "/movie.mkv",
+				Headers:   map[string]string{"User-Agent": "Pan115UA/1.0", "Cookie": "UID=abc"},
+				Mode:      delivery.ModeProxy,
+				ExpiresAt: time.Now().UTC().Add(5 * time.Minute),
+			}, nil
+		}),
+	})
+	defer func() { _ = delEng.Close() }()
+
+	_, err = authSvc.CreateUser(ctx, "cloudplayer", "secret123", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, adminTok, err := authSvc.Authenticate(ctx, "cloudplayer", "secret123", "admin", auth.ClientInfo{ClientName: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mediaDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(mediaDir, 0o755)
+	lib, err := libSvc.CreateLibrary(ctx, "CloudMovies", library.TypeMovie, []string{mediaDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+		Kind:          kernel.WorkKindMovie,
+		Title:         "Cloud Movie",
+		Year:          2025,
+		CanonicalKeys: kernel.CanonicalKeys{TMDB: "999901"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vSrc, err := wg.MountSource(ctx, kernel.MountSourceInput{
+		WorkID:     work.ID,
+		LibraryID:  lib.ID,
+		ProviderID: "pan115-storage",
+		SourceKind: kernel.SourceKindVirtual,
+		RemoteRef:  "pc_115_mkv",
+		Priority:   100,
+		TechProfile: kernel.TechProfile{
+			Container:  "mkv",
+			VideoCodec: "hevc",
+			AudioCodec: "aac",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Events: events, WorkGraph: wg, Delivery: delEng})
+
+	// 1. resolveSourceMediaInput succeeds via Delivery Engine loopback even when pan115 requires Cookie/UA headers.
+	inputURL, err := srv.resolveSourceMediaInput(ctx, &playerMediaSourceRow{
+		id:         vSrc.ID,
+		workID:     work.ID,
+		providerID: "pan115-storage",
+		sourceKind: "virtual",
+		remoteRef:  "pc_115_mkv",
+		kind:       "virtual_strm",
+		container:  "mkv",
+	}, "BrowserUA/1.0")
+	if err != nil || !strings.HasPrefix(inputURL, "http://127.0.0.1:") {
+		t.Fatalf("expected loopback transcode input URL for pan115 source, got url=%q err=%v", inputURL, err)
+	}
+
+	// 2. Direct stream endpoint delivers pan115 MKV with video/x-matroska Content-Type.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/player/items/"+vSrc.ItemID+"/stream?source_id="+vSrc.ID, nil)
+	req.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: adminTok})
+	req.Header.Set("User-Agent", "BrowserUA/1.0")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "PAN115_MKV_STREAM" {
+		t.Fatalf("expected 200 PAN115_MKV_STREAM, got code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Content-Type") != "video/x-matroska" {
+		t.Fatalf("expected video/x-matroska Content-Type, got %q", rec.Header().Get("Content-Type"))
 	}
 }

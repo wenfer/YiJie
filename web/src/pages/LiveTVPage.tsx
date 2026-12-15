@@ -611,7 +611,7 @@ export default function LiveTVPage() {
                     <td data-label="导入方式" className="col-nowrap">{SOURCE_TYPE_LABELS[src.source_type] || src.source_type}</td>
                     <td data-label="频道数" className="col-nowrap">{src.channel_count}</td>
                     <td data-label="自动拉取" className="col-nowrap">{src.source_type === 'inline' ? '不自动更新' : formatRefreshLabel(src.refresh_interval_mins)}</td>
-                    <td data-label="播放方式" className="col-nowrap">{src.proxy_mode === 'proxy' ? '服务器转发' : '直连播放'}</td>
+                    <td data-label="播放方式" className="col-nowrap">{src.proxy_mode === 'proxy' ? '服务器代理' : '直链播放'}</td>
                     <td data-label="状态" className="col-nowrap">
                       {formatSyncBadge(src, syncingId === src.id)}
                       {src.last_sync_at && (
@@ -973,8 +973,8 @@ export default function LiveTVPage() {
                 value={srcProxyMode}
                 onChange={(e) => setSrcProxyMode(e.target.value as 'redirect' | 'proxy')}
               >
-                <option value="redirect">直连播放</option>
-                <option value="proxy">服务器转发</option>
+                <option value="redirect">直链播放</option>
+                <option value="proxy">服务器代理</option>
               </select>
             </label>
           </div>

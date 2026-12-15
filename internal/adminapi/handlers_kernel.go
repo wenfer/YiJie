@@ -1105,12 +1105,52 @@ func (s *Server) handleCreateVirtualMount(w http.ResponseWriter, r *http.Request
 		enabled = *req.Enabled
 	}
 
-	id := "vm_" + crypto.RandomGUID()[:16]
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var libArg any
 	if libID != "" {
 		libArg = libID
 	}
+
+	// Check if (plugin_id, remote_path) already exists due to UNIQUE(plugin_id, remote_path).
+	var existingID, existingLibID string
+	_ = s.db.QueryRowContext(r.Context(),
+		`SELECT id, COALESCE(target_library_id, '') FROM virtual_mounts WHERE plugin_id = ? AND remote_path = ? LIMIT 1`,
+		pluginID, remotePath,
+	).Scan(&existingID, &existingLibID)
+	if existingID != "" {
+		if existingLibID == "" && libID != "" {
+			// Reclaim orphaned mount left by a previously deleted library.
+			if _, uErr := s.db.ExecContext(r.Context(), `
+				UPDATE virtual_mounts
+				SET name = ?, target_library_id = ?, enabled = ?, sync_cursor = '', last_status = 'idle', last_error = '', mounted_count = 0, updated_at = ?
+				WHERE id = ?
+			`, name, libArg, boolToInt(enabled), now, existingID); uErr != nil {
+				writeErr(w, http.StatusInternalServerError, uErr.Error())
+				return
+			}
+			writeJSON(w, http.StatusCreated, virtualMountView{
+				ID:              existingID,
+				Name:            name,
+				PluginID:        pluginID,
+				RemotePath:      remotePath,
+				LibraryID:       libID,
+				TargetLibraryID: libID,
+				Enabled:         enabled,
+				LastStatus:      "idle",
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			})
+			return
+		}
+		if existingLibID == libID && libID != "" {
+			writeErr(w, http.StatusConflict, "该网盘目录已绑定到当前媒体库，无需重复添加")
+			return
+		}
+		writeErr(w, http.StatusConflict, "该网盘目录已挂载到其他媒体库，请先移除原挂载后再绑定")
+		return
+	}
+
+	id := "vm_" + crypto.RandomGUID()[:16]
 	_, err := s.db.ExecContext(r.Context(), `
 		INSERT INTO virtual_mounts(
 			id, name, plugin_id, remote_path, target_library_id, enabled,
@@ -1141,6 +1181,12 @@ func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	var pluginID, remotePath, targetLibID string
+	_ = s.db.QueryRowContext(r.Context(),
+		`SELECT plugin_id, remote_path, COALESCE(target_library_id, '') FROM virtual_mounts WHERE id = ?`,
+		id,
+	).Scan(&pluginID, &remotePath, &targetLibID)
+
 	res, err := s.db.ExecContext(r.Context(), `DELETE FROM virtual_mounts WHERE id = ?`, id)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -1150,6 +1196,29 @@ func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request
 	if n == 0 {
 		writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
 		return
+	}
+
+	// Unmount virtual sources belonging to this mount cleanly (preserving user progress on Works).
+	if s.workGraph != nil && pluginID != "" && remotePath != "" {
+		query := `SELECT id FROM media_sources WHERE provider_id = ? AND root_path = ? AND source_kind = 'virtual' AND missing = 0`
+		args := []any{pluginID, remotePath}
+		if targetLibID != "" {
+			query += ` AND library_id = ?`
+			args = append(args, targetLibID)
+		}
+		if rows, qErr := s.db.QueryContext(r.Context(), query, args...); qErr == nil {
+			var srcIDs []string
+			for rows.Next() {
+				var srcID string
+				if rows.Scan(&srcID) == nil && srcID != "" {
+					srcIDs = append(srcIDs, srcID)
+				}
+			}
+			_ = rows.Close()
+			for _, srcID := range srcIDs {
+				_ = s.workGraph.UnmountSource(r.Context(), srcID, false)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -1277,12 +1346,31 @@ func (s *Server) handleGetSchedulerStatus(w http.ResponseWriter, r *http.Request
 	})
 }
 
+func schedulerJobRequiredPerm(id string) string {
+	switch strings.TrimSpace(id) {
+	case "library_scheduled_scans":
+		return auth.PermAdminLibraries
+	case "playback_session_reap":
+		return auth.PermAdminPlayback
+	case "livetv_sync":
+		return auth.PermAdminLiveTV
+	case "discover_cache_prune":
+		return auth.PermAdminSettings
+	default:
+		return auth.PermAdminOrganize
+	}
+}
+
 func (s *Server) handleRunSchedulerJob(w http.ResponseWriter, r *http.Request) {
 	if s.scheduler == nil {
 		writeErr(w, http.StatusServiceUnavailable, "内核调度器未初始化")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
+	if sess := currentAdminSession(r); sess == nil || !sess.User.HasPermission(schedulerJobRequiredPerm(id)) {
+		writeErr(w, http.StatusForbidden, "当前角色缺少触发该调度任务的权限")
+		return
+	}
 	if err := s.scheduler.RunNow(r.Context(), id); err != nil {
 		if errors.Is(err, kernel.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "调度任务不存在")

@@ -26,11 +26,11 @@ interface CapabilityMeta {
 }
 
 const V2_CAPABILITY_META: Record<string, CapabilityMeta> = {
-  catalog: { label: 'Catalog', title: '片单与元数据', className: 'tag cap-catalog' },
-  storage: { label: 'Storage', title: '云端存储与播放', className: 'tag cap-storage' },
-  resolver: { label: 'Resolver', title: '资源检索与解析', className: 'tag cap-resolver' },
-  transfer: { label: 'Transfer', title: '转存与下载', className: 'tag cap-transfer' },
-  'auth.qrcode': { label: 'QRAuth', title: '扫码认证', className: 'tag cap-qrauth' }
+  catalog: { label: '片单刮削', title: '提供片单推荐与元数据', className: 'tag cap-catalog' },
+  storage: { label: '网盘存储', title: '挂载云端目录并获取播放地址', className: 'tag cap-storage' },
+  resolver: { label: '资源搜索', title: '按影片检索可用资源', className: 'tag cap-resolver' },
+  transfer: { label: '下载转存', title: '执行离线下载或转存入库', className: 'tag cap-transfer' },
+  'auth.qrcode': { label: '扫码登录', title: '支持二维码授权登录', className: 'tag cap-qrauth' }
 }
 
 function getV2Capabilities(raw?: unknown): string[] {
@@ -95,6 +95,8 @@ export default function PluginsPage() {
   const [sourceOpen, setSourceOpen] = useState(false)
   const [sourceRegistryUrl, setSourceRegistryUrl] = useState('')
   const [sourceMirrorPrefix, setSourceMirrorPrefix] = useState('')
+  const [pluginTimeoutSec, setPluginTimeoutSec] = useState('10')
+  const [pluginMaxMemoryMB, setPluginMaxMemoryMB] = useState('0')
   const [savingSource, setSavingSource] = useState(false)
   const [sourceErr, setSourceErr] = useState('')
 
@@ -226,19 +228,17 @@ export default function PluginsPage() {
 
   const openSourceModal = async () => {
     setSourceErr('')
-    if (market?.source) {
-      setSourceRegistryUrl(market.source.custom_registry_url || '')
-      setSourceMirrorPrefix(market.source.mirror_prefix || '')
-      setSourceOpen(true)
-      return
-    }
     try {
-      const sys = await api('/api/v1/system/settings')
-      setSourceRegistryUrl(sys?.plugin_registry_url || '')
-      setSourceMirrorPrefix(sys?.plugin_mirror_prefix || '')
+      const cfg = await api('/api/v1/plugins/settings')
+      setSourceRegistryUrl(cfg?.plugin_registry_url || market?.source?.custom_registry_url || '')
+      setSourceMirrorPrefix(cfg?.plugin_mirror_prefix || market?.source?.mirror_prefix || '')
+      setPluginTimeoutSec(String(cfg?.plugin_timeout_sec ?? 10))
+      setPluginMaxMemoryMB(String(cfg?.plugin_max_memory_mb ?? 0))
     } catch {
-      setSourceRegistryUrl('')
-      setSourceMirrorPrefix('')
+      setSourceRegistryUrl(market?.source?.custom_registry_url || '')
+      setSourceMirrorPrefix(market?.source?.mirror_prefix || '')
+      setPluginTimeoutSec('10')
+      setPluginMaxMemoryMB('0')
     }
     setSourceOpen(true)
   }
@@ -246,21 +246,28 @@ export default function PluginsPage() {
   const saveMarketplaceSource = async (e: React.FormEvent) => {
     e.preventDefault()
     setSourceErr('')
+    const timeoutVal = Math.max(1, Number.parseInt(pluginTimeoutSec, 10) || 10)
+    const memVal = Number.parseInt(pluginMaxMemoryMB, 10) || 0
+    if (memVal !== 0 && (memVal < 64 || memVal > 2048)) {
+      setSourceErr('单插件内存上限需为 0（按插件声明）或 64–2048 MB')
+      return
+    }
     setSavingSource(true)
     try {
-      await api('/api/v1/plugins/marketplace/source', {
+      await api('/api/v1/plugins/settings', {
         method: 'PUT',
         body: JSON.stringify({
-          registry_url: sourceRegistryUrl.trim(),
-          mirror_prefix: sourceMirrorPrefix.trim()
+          plugin_registry_url: sourceRegistryUrl.trim(),
+          plugin_mirror_prefix: sourceMirrorPrefix.trim(),
+          plugin_timeout_sec: timeoutVal,
+          plugin_max_memory_mb: memVal
         })
       })
       setSourceOpen(false)
-      toast.ok('市场源设置已保存')
-      setActiveTab('market')
+      toast.ok('插件设置已保存')
       loadMarketplace(true)
     } catch (e: any) {
-      setSourceErr(e?.message || '保存市场源设置失败')
+      setSourceErr(e?.message || '保存插件设置失败')
     } finally {
       setSavingSource(false)
     }
@@ -653,7 +660,7 @@ export default function PluginsPage() {
           <h1 style={{ margin: 0 }}>插件管理</h1>
         </div>
         <div className="row" style={{ flexShrink: 0, gap: 8 }}>
-          <button type="button" onClick={openSourceModal}>市场源</button>
+          <button type="button" onClick={openSourceModal}>插件设置</button>
           <button type="button" onClick={() => (activeTab === 'market' ? loadMarketplace(true) : load())}>刷新</button>
           <button type="button" className="primary" disabled={hasRunningTask} onClick={openInstallModal}>+ 本地安装</button>
         </div>
@@ -676,9 +683,6 @@ export default function PluginsPage() {
         />
         {sandboxInfo && (
           <div className="summary-strip" aria-label="插件运行环境" style={{ marginBottom: 0 }}>
-            <span className="summary-strip-item">
-              协议 <code>yijie.plugin.v2</code>
-            </span>
             <span className="summary-strip-item">
               安全隔离{' '}
               <span className={`tag ${sandboxInfo.level === 'strict' ? 'ok' : 'warn'}`}>
@@ -712,12 +716,7 @@ export default function PluginsPage() {
                 {plugins.map((p) => (
                     <tr key={p.id}>
                       <td data-label="插件" className="col-title">
-                        <div className="row" style={{ gap: 6 }}>
-                          <strong>{p.name}</strong>
-                          {p.contract_version && (
-                            <span className="tag">v{p.contract_version}</span>
-                          )}
-                        </div>
+                        <strong>{p.name}</strong>
                         <div className="muted" style={{ fontSize: 12 }}><code>{p.id}</code></div>
                       </td>
                       <td data-label="版本" className="col-nowrap">{p.version}</td>
@@ -736,7 +735,7 @@ export default function PluginsPage() {
                       </td>
                       <td data-label="操作" className="col-actions">
                         <div className="table-actions">
-                          <button type="button" onClick={() => inspectPlugin(p)}>配置与详情</button>
+                          <button type="button" onClick={() => inspectPlugin(p)}>管理</button>
                           {p.status === 'running' ? (
                             <button
                               type="button"
@@ -917,7 +916,7 @@ export default function PluginsPage() {
 
       <Modal
         open={sourceOpen}
-        title="市场源设置"
+        title="插件与市场源设置"
         width="min(540px, 100%)"
         onClose={() => !savingSource && setSourceOpen(false)}
         footer={
@@ -932,8 +931,30 @@ export default function PluginsPage() {
       >
         {sourceErr && <div className="alert err" style={{ marginBottom: 0 }}>{sourceErr}</div>}
         <form id="plugins-source-form" onSubmit={saveMarketplaceSource} className="config-fields">
+          <div className="settings-fields-2col">
+            <label>
+              插件调用超时（秒）
+              <input
+                type="number"
+                min={1}
+                value={pluginTimeoutSec}
+                onChange={(e) => setPluginTimeoutSec(e.target.value)}
+              />
+            </label>
+            <label>
+              单插件内存上限（MB）
+              <input
+                type="number"
+                min={0}
+                max={2048}
+                value={pluginMaxMemoryMB}
+                onChange={(e) => setPluginMaxMemoryMB(e.target.value)}
+              />
+              <span className="field-hint">0 表示沿用插件默认值（256 MB），修改后重启插件生效</span>
+            </label>
+          </div>
           <label>
-            索引地址（留空使用官方源）
+            市场索引地址（留空使用官方源）
             <input
               type="url"
               value={sourceRegistryUrl}
@@ -1022,7 +1043,7 @@ export default function PluginsPage() {
                 className="primary"
                 loading={enabling}
                 loadingText="提交中…"
-                disabled={!riskConfirm || (sandboxInfo && sandboxInfo.level !== 'strict' && !degradedConfirm)}
+                disabled={!riskConfirm}
                 onClick={confirmEnable}
               >
                 确认启用
@@ -1063,35 +1084,30 @@ export default function PluginsPage() {
                 <div className="plugin-perm-row">
                   <span className="plugin-perm-label">资源上限</span>
                   <div>
-                    <div>
-                      {(() => {
-                        const rl = enableTarget.permissions.resource_limits
-                        const declaredMem = Number(rl.max_memory_mb || 0)
-                        const globalCap = Number(sandboxInfo?.plugin_max_memory_mb || 0)
-                        let memText = ''
-                        if (declaredMem > 0) {
-                          if (globalCap >= 64 && globalCap < declaredMem) {
-                            memText = `内存 ${globalCap} MB（全局收紧，声明 ${declaredMem} MB）`
-                          } else {
-                            memText = `内存 ${declaredMem} MB`
-                          }
-                        } else if (globalCap >= 64 && globalCap < 256) {
-                          memText = `内存 ${globalCap} MB（全局上限）`
+                    {(() => {
+                      const rl = enableTarget.permissions.resource_limits
+                      const declaredMem = Number(rl.max_memory_mb || 0)
+                      const globalCap = Number(sandboxInfo?.plugin_max_memory_mb || 0)
+                      let memText = ''
+                      if (declaredMem > 0) {
+                        if (globalCap >= 64 && globalCap < declaredMem) {
+                          memText = `内存 ${globalCap} MB（全局收紧，插件声明 ${declaredMem} MB）`
+                        } else {
+                          memText = `内存 ${declaredMem} MB`
                         }
-                        return (
-                          [
-                            memText,
-                            rl.max_cpu_milli ? `CPU ${rl.max_cpu_milli}m` : '',
-                            rl.max_pids ? `进程 ${rl.max_pids}` : ''
-                          ]
-                            .filter(Boolean)
-                            .join(' · ') || '默认'
-                        )
-                      })()}
-                    </div>
-                    <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                      仅作沙箱安全上限，按需占用，不会预分配内存
-                    </div>
+                      } else if (globalCap >= 64 && globalCap < 256) {
+                        memText = `内存 ${globalCap} MB（全局上限）`
+                      }
+                      return (
+                        [
+                          memText,
+                          rl.max_cpu_milli ? `CPU ${rl.max_cpu_milli}m` : '',
+                          rl.max_pids ? `进程 ${rl.max_pids}` : ''
+                        ]
+                          .filter(Boolean)
+                          .join(' · ') || '默认'
+                      )
+                    })()}
                   </div>
                 </div>
               )}
@@ -1102,25 +1118,17 @@ export default function PluginsPage() {
                 <input
                   type="checkbox"
                   checked={riskConfirm}
-                  onChange={(e) => setRiskConfirm(e.target.checked)}
+                  onChange={(e) => {
+                    setRiskConfirm(e.target.checked)
+                    setDegradedConfirm(e.target.checked)
+                  }}
                   style={{ width: 'auto' }}
                 />
-                <span>已知悉上述权限并确认启用</span>
+                <span>
+                  已知悉上述权限并确认启用
+                  {sandboxInfo && sandboxInfo.level !== 'strict' ? '（当前环境仅基础隔离）' : ''}
+                </span>
               </label>
-
-              {sandboxInfo && sandboxInfo.level !== 'strict' && (
-                <label className="row" style={{ gap: 8, margin: 0, color: 'var(--danger-text)' }}>
-                  <input
-                    type="checkbox"
-                    checked={degradedConfirm}
-                    onChange={(e) => setDegradedConfirm(e.target.checked)}
-                    style={{ width: 'auto' }}
-                  />
-                  <span>
-                    当前仅基础隔离，确认继续
-                  </span>
-                </label>
-              )}
             </div>
 
           </>
@@ -1129,8 +1137,8 @@ export default function PluginsPage() {
 
       <Modal
         open={Boolean(selected)}
-        title={selected?.name || '插件配置与详情'}
-        subtitle={selected ? `${selected.id} · ${selected.version} · 联网域名：${(selected.permissions?.network_domains || []).join(', ') || '无'}` : undefined}
+        title={selected?.name || '插件管理'}
+        subtitle={selected ? `${selected.id} · ${selected.version}` : undefined}
         width="min(660px, 100%)"
         onClose={() => setSelected(null)}
         footer={

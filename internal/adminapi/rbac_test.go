@@ -91,14 +91,88 @@ func TestRoleCRUDAndDelegatedPermissionEnforcement(t *testing.T) {
 		t.Fatalf("expected 200 on /api/v1/libraries for manager, got %d %s", libRec.Code, libRec.Body.String())
 	}
 
-	// Manager must be blocked on /api/v1/users and /api/v1/system/settings -> 403
-	for _, path := range []string{"/api/v1/users", "/api/v1/system/settings"} {
+	// Manager has domain ops perms (libraries/organize/playback) -> 200 on those scoped settings & delivery cache
+	for _, path := range []string{
+		"/api/v1/scrape/settings",
+		"/api/v1/transcode/settings",
+		"/api/v1/organize/settings",
+		"/api/v1/delivery/cache",
+		"/api/v1/system/media-dirs",
+	} {
+		okReq := httptest.NewRequest("GET", path, nil)
+		okReq.Header.Set("Authorization", "Bearer "+loginRes.Token)
+		okRec := httptest.NewRecorder()
+		srv.ServeHTTP(okRec, okReq)
+		if okRec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s for manager, got %d (%s)", path, okRec.Code, okRec.Body.String())
+		}
+	}
+
+	// Manager lacks admin.users, admin.plugins, admin.settings -> 403
+	for _, path := range []string{"/api/v1/users", "/api/v1/plugins/settings", "/api/v1/system/settings"} {
 		forbidReq := httptest.NewRequest("GET", path, nil)
 		forbidReq.Header.Set("Authorization", "Bearer "+loginRes.Token)
 		forbidRec := httptest.NewRecorder()
 		srv.ServeHTTP(forbidRec, forbidReq)
 		if forbidRec.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 on %s for manager, got %d", path, forbidRec.Code)
+		}
+	}
+
+	// Single-domain role (admin.libraries only) must be isolated from other domain settings
+	libOnlyBody, _ := json.Marshal(map[string]any{
+		"name":        "仅片库专员",
+		"description": "仅管理媒体库与刮削",
+		"permissions": []string{auth.PermAdminLibraries},
+	})
+	libOnlyRoleReq := httptest.NewRequest("POST", "/api/v1/roles", bytes.NewReader(libOnlyBody))
+	libOnlyRoleReq.Header.Set("Authorization", "Bearer "+adminTok)
+	libOnlyRoleRec := httptest.NewRecorder()
+	srv.ServeHTTP(libOnlyRoleRec, libOnlyRoleReq)
+	if libOnlyRoleRec.Code != http.StatusCreated {
+		t.Fatalf("create lib-only role failed: %d %s", libOnlyRoleRec.Code, libOnlyRoleRec.Body.String())
+	}
+	var libOnlyRole auth.RoleDef
+	_ = json.Unmarshal(libOnlyRoleRec.Body.Bytes(), &libOnlyRole)
+	libUserBody, _ := json.Marshal(map[string]any{
+		"username": "libonly",
+		"password": "lib12345",
+		"role_id":  libOnlyRole.ID,
+	})
+	libUserReq := httptest.NewRequest("POST", "/api/v1/users", bytes.NewReader(libUserBody))
+	libUserReq.Header.Set("Authorization", "Bearer "+adminTok)
+	libUserRec := httptest.NewRecorder()
+	srv.ServeHTTP(libUserRec, libUserReq)
+	if libUserRec.Code != http.StatusCreated {
+		t.Fatalf("create lib-only user failed: %d %s", libUserRec.Code, libUserRec.Body.String())
+	}
+	libLoginBody, _ := json.Marshal(map[string]any{"username": "libonly", "password": "lib12345"})
+	libLoginReq := httptest.NewRequest("POST", "/api/v1/auth/login", bytes.NewReader(libLoginBody))
+	libLoginRec := httptest.NewRecorder()
+	srv.ServeHTTP(libLoginRec, libLoginReq)
+	if libLoginRec.Code != http.StatusOK {
+		t.Fatalf("lib-only login failed: %d %s", libLoginRec.Code, libLoginRec.Body.String())
+	}
+	var libLoginRes struct {
+		Token string `json:"token"`
+	}
+	_ = json.Unmarshal(libLoginRec.Body.Bytes(), &libLoginRes)
+	for _, path := range []string{"/api/v1/scrape/settings", "/api/v1/system/media-dirs"} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+libLoginRes.Token)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected 200 on %s for libonly, got %d (%s)", path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, path := range []string{"/api/v1/transcode/settings", "/api/v1/plugins/settings", "/api/v1/organize/settings", "/api/v1/delivery/cache", "/api/v1/system/settings"} {
+		req := httptest.NewRequest("GET", path, nil)
+		req.Header.Set("Authorization", "Bearer "+libLoginRes.Token)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 on %s for libonly, got %d", path, rec.Code)
 		}
 	}
 

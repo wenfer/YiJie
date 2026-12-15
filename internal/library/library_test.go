@@ -163,3 +163,71 @@ func TestSequentialScanRateNFR04(t *testing.T) {
 		t.Fatalf("expected %d skipped on incremental scan, got %+v", count, sumInc)
 	}
 }
+
+func TestCloudOnlyLibraryAndHybridScanPreservesVirtualSources(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	svc := NewService(d.DB, cfg, nil)
+
+	// 1. Cloud-only library with empty local paths succeeds and scans cleanly.
+	cloudLib, err := svc.CreateLibrary(ctx, "云盘电影", TypeMovie, nil)
+	if err != nil {
+		t.Fatalf("CreateLibrary with empty paths failed: %v", err)
+	}
+	if len(cloudLib.Paths) != 0 {
+		t.Fatalf("expected 0 local paths, got %v", cloudLib.Paths)
+	}
+	if _, err := svc.ScanLibrary(ctx, cloudLib.ID, false); err != nil {
+		t.Fatalf("ScanLibrary on cloud-only library failed: %v", err)
+	}
+
+	// 2. Hybrid library: local ScanLibrary must NOT mark virtual:// sources missing.
+	localDir := filepath.Join(tmp, "hybrid")
+	_ = os.MkdirAll(localDir, 0o755)
+	_ = os.WriteFile(filepath.Join(localDir, "Local.Movie.2024.mkv"), []byte("local-video"), 0o644)
+
+	hybridLib, err := svc.CreateLibrary(ctx, "混合电影", TypeMovie, []string{localDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := "2026-01-01T00:00:00Z"
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO media_items(id, library_id, type, title, created_at, updated_at)
+		VALUES('v-item', ?, 'Movie', 'Cloud Movie', ?, ?)
+	`, hybridLib.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO media_sources(id, item_id, library_id, provider_id, source_kind, remote_ref, root_path, file_path, kind, health_state, missing, created_at, updated_at)
+		VALUES('v-src', 'v-item', ?, 'pan115', 'virtual', 'f-1', '/Movies', 'virtual://pan115/f-1', 'virtual_strm', 'healthy', 0, ?, ?)
+	`, hybridLib.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err := svc.ScanLibrary(ctx, hybridLib.ID, false)
+	if err != nil {
+		t.Fatalf("ScanLibrary on hybrid library failed: %v", err)
+	}
+	if sum.Added != 1 || sum.Missing != 0 {
+		t.Fatalf("unexpected hybrid scan summary: %+v", sum)
+	}
+
+	var missing int
+	var health string
+	if err := d.QueryRowContext(ctx, `SELECT missing, health_state FROM media_sources WHERE id = 'v-src'`).Scan(&missing, &health); err != nil {
+		t.Fatal(err)
+	}
+	if missing != 0 || health != "healthy" {
+		t.Fatalf("virtual source was corrupted by local scan: missing=%d health=%q", missing, health)
+	}
+}

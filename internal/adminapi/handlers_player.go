@@ -342,7 +342,7 @@ func pickPlayerSource(sources []playerMediaSourceRow, sourceID string) (*playerM
 	return nil, false
 }
 
-func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSourceRow) (string, error) {
+func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSourceRow, userAgent string) (string, error) {
 	if s.delivery != nil {
 		providerID := src.providerID
 		if providerID == "" {
@@ -358,6 +358,7 @@ func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSo
 			ProviderID: providerID,
 			RemoteRef:  remoteRef,
 			ClientName: "YiJie Web",
+			UserAgent:  strings.TrimSpace(userAgent),
 			Container:  src.container,
 			IsLive:     src.sourceKind == "live" || src.kind == "live",
 		}
@@ -372,16 +373,16 @@ func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSo
 			if target == "" {
 				target = remoteRef
 			}
-			return s.delivery.ResolveTranscodeInput(ctx, req, target)
+			return s.delivery.ResolveProxyTranscodeInput(ctx, req, target)
 		case src.kind == "virtual_strm" || src.kind == "virtual" || src.sourceKind == "virtual":
 			if providerID != "" && providerID != "http" && providerID != "https" {
-				return s.delivery.ResolveTranscodeInput(ctx, req, "")
+				return s.delivery.ResolveProxyTranscodeInput(ctx, req, "")
 			}
 			target := src.strmTarget
 			if target == "" {
 				target = remoteRef
 			}
-			return s.delivery.ResolveTranscodeInput(ctx, req, target)
+			return s.delivery.ResolveProxyTranscodeInput(ctx, req, target)
 		}
 	}
 
@@ -591,7 +592,7 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var detailed *probe.DetailedMediaInfo
-	if inputPath, rErr := s.resolveSourceMediaInput(r.Context(), activeSrc); rErr == nil && inputPath != "" {
+	if inputPath, rErr := s.resolveSourceMediaInput(r.Context(), activeSrc, r.Header.Get("User-Agent")); rErr == nil && inputPath != "" {
 		detailed = s.getCachedDetailedProbe(r.Context(), activeSrc.id, inputPath)
 	}
 
@@ -1143,7 +1144,7 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	inputPath, rErr := s.resolveSourceMediaInput(r.Context(), src)
+	inputPath, rErr := s.resolveSourceMediaInput(r.Context(), src, r.Header.Get("User-Agent"))
 	if rErr != nil {
 		http.Error(w, telemetry.RedactURLsInText(rErr.Error()), http.StatusBadRequest)
 		return
@@ -1415,7 +1416,7 @@ func (s *Server) handlePlayerSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	inputPath, rErr := s.resolveSourceMediaInput(r.Context(), src)
+	inputPath, rErr := s.resolveSourceMediaInput(r.Context(), src, r.Header.Get("User-Agent"))
 	if rErr != nil {
 		http.Error(w, telemetry.RedactURLsInText(rErr.Error()), http.StatusBadRequest)
 		return

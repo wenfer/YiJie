@@ -157,7 +157,6 @@ const Favorites = lazyWithRetry(() => import('./pages/Favorites'))
 const MediaDetail = lazyWithRetry(() => import('./pages/MediaDetail'))
 const AcquisitionsPage = lazyWithRetry(() => import('./pages/AcquisitionsPage'))
 const WatchOrganize = lazyWithRetry(() => import('./pages/WatchOrganize'))
-const ScraperConfig = lazyWithRetry(() => import('./pages/ScraperConfig'))
 const StrmPage = lazyWithRetry(() => import('./pages/StrmPage'))
 const LiveTVPage = lazyWithRetry(() => import('./pages/LiveTVPage'))
 const LiveTVWatchPage = lazyWithRetry(() => import('./pages/LiveTVWatchPage'))
@@ -246,6 +245,7 @@ function Shell() {
   const [librariesResetNonce, setLibrariesResetNonce] = useState(0)
   const [playTarget, setPlayTarget] = useState<{ itemId: string; startFromZero?: boolean; sourceId?: string } | null>(null)
   const [detailRefreshNonce, setDetailRefreshNonce] = useState(0)
+  const [inspectItemId, setInspectItemId] = useState('')
   const [quickSearchOpen, setQuickSearchOpen] = useState(false)
   const [cinemaTheme, setCinemaTheme] = useState<CinemaTheme>(() => {
     try {
@@ -611,6 +611,10 @@ function Shell() {
                         setPlayTarget({ itemId: id, startFromZero: opts?.startFromZero, sourceId: opts?.sourceId })
                       }
                       onSelectItem={(id: string) => navigate('detail', id)}
+                      onManageInConsole={(id: string) => {
+                        setInspectItemId(id)
+                        navigate('admin_libraries')
+                      }}
                       refreshNonce={detailRefreshNonce}
                       backLabel={
                         detailOriginRef.current === 'discover'
@@ -682,11 +686,13 @@ function Shell() {
           <div key={nav} className="page-enter">
             <PageErrorBoundary key={nav}>
               <Suspense fallback={<SkeletonCard />}>
-                {nav === 'dashboard' && <Dashboard />}
+                {nav === 'dashboard' && <Dashboard onNavigate={navigate} />}
                 {nav === 'admin_libraries' && (
                   <AdminLibrariesPage
                     currentUser={currentUser}
                     onNavigate={navigate}
+                    inspectItemId={inspectItemId}
+                    onClearInspectItem={() => setInspectItemId('')}
                     onOpenInCinema={(libId) => {
                       librariesBrowseRef.current = {
                         ...librariesBrowseRef.current,
@@ -707,7 +713,6 @@ function Shell() {
                   />
                 )}
                 {nav === 'organize' && <WatchOrganize />}
-                {nav === 'scraper' && <ScraperConfig />}
                 {nav === 'strm' && <StrmPage />}
                 {nav === 'livetv' && <LiveTVPage />}
                 {nav === 'plugins' && <PluginsPage />}

@@ -47,17 +47,15 @@ interface StageStep {
 function getStageSteps(source?: string, action?: string): StageStep[] {
   if (action === 'enable') {
     return [
-      { key: 'preparing', label: '策略校验' },
-      { key: 'starting_proxy', label: '出站代理' },
-      { key: 'spawning', label: '启动进程' },
-      { key: 'waiting_socket', label: '等待就绪' },
-      { key: 'handshaking', label: '握手验证' }
+      { key: 'preparing', label: '检查权限' },
+      { key: 'spawning', label: '启动插件' },
+      { key: 'handshaking', label: '就绪验证' }
     ]
   }
-  const finalLabel = action === 'upgrade' ? '升级' : '部署'
+  const finalLabel = action === 'upgrade' ? '升级' : '完成'
   if (source === 'marketplace') {
     return [
-      { key: 'fetching_index', label: '索引' },
+      { key: 'fetching_index', label: '获取索引' },
       { key: 'downloading', label: '下载' },
       { key: 'verifying', label: '校验' },
       { key: 'extracting', label: '解压' },
@@ -68,18 +66,20 @@ function getStageSteps(source?: string, action?: string): StageStep[] {
     return [
       { key: 'uploading', label: '上传' },
       { key: 'extracting', label: '解压' },
-      { key: 'installing', label: '部署' }
+      { key: 'installing', label: '安装' }
     ]
   }
   return [
     { key: 'extracting', label: '解压' },
-    { key: 'installing', label: '部署' }
+    { key: 'installing', label: '安装' }
   ]
 }
 
 function normalizeStageKey(stage?: string): string {
   if (!stage) return ''
   if (stage === 'restarting') return 'upgrading'
+  if (stage === 'starting_proxy') return 'preparing'
+  if (stage === 'waiting_socket') return 'spawning'
   return stage
 }
 

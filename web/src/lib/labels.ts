@@ -215,11 +215,11 @@ export function acquisitionStateLabel(s?: string): string {
 export function playMethodLabel(m?: string): string {
   switch (m) {
     case 'DirectPlay':
-      return '直放'
+      return '原画直放'
     case 'Transcode':
-      return '转码'
+      return '实时转码'
     case 'DirectStream':
-      return '直连流'
+      return '直链播放'
     default:
       return m || '-'
   }
@@ -269,5 +269,28 @@ export function transcodeSessionStatusLabel(s?: string): string {
       return '失败'
     default:
       return s || '未知'
+  }
+}
+
+export function opsTaskKindLabel(kind?: string): string {
+  switch (kind) {
+    case 'library_scan':
+      return '媒体库扫描'
+    case 'library_scrape':
+      return '媒体库刮削'
+    case 'auto_scrape':
+      return '自动刮削'
+    case 'enrichment':
+      return '补全媒体信息'
+    case 'backup':
+      return '数据库备份'
+    case 'plugin_install':
+      return '插件安装'
+    case 'plugin_upgrade':
+      return '插件升级'
+    case 'plugin_enable':
+      return '插件启动'
+    default:
+      return kind || '-'
   }
 }

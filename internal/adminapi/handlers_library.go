@@ -243,7 +243,36 @@ func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
 				s.onLibraryChanged(id, sum.NewItemIDs)
 			}
 		}
-		return err
+		// Sync enabled virtual cloud mounts bound to this library in the same scan pass.
+		var mountSyncErrs []string
+		if s.strm != nil && s.db != nil && ctx.Err() == nil {
+			var mountIDs []string
+			if rows, qErr := s.db.QueryContext(ctx, `SELECT id FROM virtual_mounts WHERE target_library_id = ? AND enabled = 1`, id); qErr == nil {
+				for rows.Next() {
+					var mid string
+					if rows.Scan(&mid) == nil && mid != "" {
+						mountIDs = append(mountIDs, mid)
+					}
+				}
+				_ = rows.Close()
+			}
+			for _, mid := range mountIDs {
+				if ctx.Err() != nil {
+					break
+				}
+				update("正在同步挂载的网盘目录")
+				if _, sErr := s.strm.SyncVirtualMount(ctx, mid); sErr != nil && !strings.Contains(sErr.Error(), "正在运行中") {
+					mountSyncErrs = append(mountSyncErrs, sErr.Error())
+				}
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if len(mountSyncErrs) > 0 {
+			return fmt.Errorf("网盘目录同步失败：%s", strings.Join(mountSyncErrs, "；"))
+		}
+		return nil
 	})
 	if err != nil {
 		writeErr(w, http.StatusConflict, err.Error())

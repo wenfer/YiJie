@@ -128,9 +128,9 @@ export default function SetupWizard({ onDone }: Props) {
       })
       setBundlePreflight(rep)
       if (!rep.valid) {
-        setErr(`配置包预检失败：${(rep.errors || []).join('；')}`)
+        setErr(`配置包校验失败：${(rep.errors || []).join('；')}`)
       } else {
-        setBundleNotice(`预检通过（${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录）`)
+        setBundleNotice(`校验通过（${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录）`)
       }
     } catch (e: any) { setErr(e.message) }
   }
@@ -204,7 +204,7 @@ export default function SetupWizard({ onDone }: Props) {
                   </div>
                 )}
                 <div className="row" style={{ marginTop: 8 }}>
-                  <button type="button" disabled={!bundleText.trim()} onClick={preflightSetupBundle}>预检配置包</button>
+                  <button type="button" disabled={!bundleText.trim()} onClick={preflightSetupBundle}>校验配置包</button>
                   <button type="button" disabled={!bundleText.trim()} onClick={importSetupBundle}>导入配置包</button>
                 </div>
               </div>
@@ -305,20 +305,20 @@ export default function SetupWizard({ onDone }: Props) {
         {step === 3 && (
           <div>
             {probing ? (
-              <p>正在检测硬件与 ffprobe…</p>
+              <p>正在检测硬件与媒体解析组件…</p>
             ) : probe ? (
               <div>
                 <div className="row" style={{ marginBottom: 10 }}>
                   <span className={`tag ${probe.ffprobe_found ? 'ok' : 'warn'}`}>
-                    {probe.ffprobe_found ? 'ffprobe：已就绪' : 'ffprobe：未找到'}
+                    {probe.ffprobe_found ? '媒体解析组件：已就绪' : '媒体解析组件：未找到'}
                   </span>
                 </div>
                 <div className="table-scroll">
                   <table>
                     <thead>
                       <tr>
-                        <th className="col-nowrap">后端</th>
-                        <th className="col-nowrap">设备节点</th>
+                        <th className="col-nowrap">加速后端</th>
+                        <th className="col-nowrap">硬件设备</th>
                         <th className="col-nowrap">状态</th>
                         <th className="col-wide">说明</th>
                       </tr>

@@ -3,7 +3,7 @@ import { api } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { SkeletonCard } from '../components/Skeleton'
 
-export default function ScraperConfig() {
+export default function ScraperConfig({ embedded = false }: { embedded?: boolean }) {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState<'' | 'tmdb' | 'douban'>('')
@@ -29,7 +29,7 @@ export default function ScraperConfig() {
   const load = async () => {
     setLoading(true)
     try {
-      const s = await api('/api/v1/system/settings')
+      const s = await api('/api/v1/scrape/settings')
       setPrimaryProvider(s.scrape_primary_provider || 'tmdb')
       setFallbackEnabled(s.scrape_fallback_enabled !== false)
       setLangsText(
@@ -64,7 +64,7 @@ export default function ScraperConfig() {
         .split(/[,，\n]/)
         .map((x) => x.trim())
         .filter(Boolean)
-      await api('/api/v1/system/settings', {
+      await api('/api/v1/scrape/settings', {
         method: 'PUT',
         body: JSON.stringify({
           scrape_primary_provider: primaryProvider,
@@ -117,7 +117,7 @@ export default function ScraperConfig() {
   }
 
   if (loading) {
-    return (
+    return embedded ? <SkeletonCard /> : (
       <div>
         <div className="page-header">
           <div>
@@ -131,11 +131,13 @@ export default function ScraperConfig() {
 
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 style={{ margin: 0 }}>刮削配置</h1>
+      {!embedded && (
+        <div className="page-header">
+          <div>
+            <h1 style={{ margin: 0 }}>刮削配置</h1>
+          </div>
         </div>
-      </div>
+      )}
 
       {err && <div className="alert err">{err}</div>}
 
@@ -215,7 +217,7 @@ export default function ScraperConfig() {
                 </label>
 
                 <label>
-                  API 代理地址
+                  API 接口地址
                   <input
                     value={tmdbBaseUrl}
                     onChange={(e) => setTmdbBaseUrl(e.target.value)}

@@ -231,7 +231,7 @@ export default function WatchOrganize() {
           ariaLabel="监控与整理视图"
         />
         <div className="page-header-actions">
-          <button type="button" onClick={pollNow}>立即检查</button>
+          <button type="button" onClick={pollNow}>立即扫描目录</button>
           <button type="button" className="primary" onClick={openCreateModal}>+ 新增监控目录</button>
         </div>
       </div>
@@ -405,7 +405,7 @@ export default function WatchOrganize() {
                             <button type="button" className="tinted" onClick={() => runAction(t.id, 'execute')}>执行</button>
                           )}
                           {t.status === 'completed' && t.actual_mode !== 'copy' && (
-                            <button type="button" className="danger" onClick={() => runAction(t.id, 'rollback')}>回滚</button>
+                            <button type="button" className="danger" onClick={() => runAction(t.id, 'rollback')}>撤销</button>
                           )}
                           {t.status === 'completed' && t.actual_mode === 'copy' && (
                             <span className="muted">-</span>
@@ -469,7 +469,7 @@ export default function WatchOrganize() {
               <input
                 value={targetRoot}
                 onChange={(e) => setTargetRoot(e.target.value)}
-                placeholder="留空按媒体库配置归类"
+                placeholder="留空自动归入对应媒体库"
               />
               {targetRoot && (
                 <button type="button" onClick={() => setTargetRoot('')}>清空</button>

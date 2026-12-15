@@ -94,6 +94,18 @@ func (s *Server) handleRunStrmTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListStrmCache(w http.ResponseWriter, r *http.Request) {
+	if s.delivery != nil {
+		list := s.delivery.ListCacheEntries()
+		if len(list) > 100 {
+			list = list[:100]
+		}
+		writeJSON(w, http.StatusOK, list)
+		return
+	}
+	if s.strm == nil {
+		writeJSON(w, http.StatusOK, []any{})
+		return
+	}
 	list, err := s.strm.ListDirectLinkCache(r.Context(), 100)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -103,10 +115,21 @@ func (s *Server) handleListStrmCache(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleClearStrmCache(w http.ResponseWriter, r *http.Request) {
-	removed, err := s.strm.ClearDirectLinkCache(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	if s.strm != nil {
+		removed, err := s.strm.ClearDirectLinkCache(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]int64{"removed": removed})
 		return
+	}
+	var removed int64
+	if s.delivery != nil {
+		removed = int64(s.delivery.ClearCache())
+	}
+	if s.db != nil {
+		_, _ = s.db.ExecContext(r.Context(), `DELETE FROM direct_link_cache`)
 	}
 	writeJSON(w, http.StatusOK, map[string]int64{"removed": removed})
 }

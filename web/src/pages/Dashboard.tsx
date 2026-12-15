@@ -7,18 +7,19 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { organizeModeLabel, organizeStatusLabel, playMethodLabel } from '../lib/labels'
+import { type NavKey } from '../layout/nav'
 import { formatShortDateTime } from '../lib/format'
 import { Skeleton, SkeletonStats } from '../components/Skeleton'
 import LoadingButton from '../components/LoadingButton'
 
 function formatInterval(sec: number): string {
-  if (!sec || sec <= 0) return '事件触发'
+  if (!sec || sec <= 0) return '按需触发'
   if (sec % 3600 === 0) return `每 ${sec / 3600} 小时`
   if (sec % 60 === 0) return `每 ${sec / 60} 分钟`
   return `每 ${sec} 秒`
 }
 
-export default function Dashboard() {
+export default function Dashboard({ onNavigate }: { onNavigate?: (key: NavKey) => void }) {
   const [data, setData] = useState<any>(null)
   const [scheduler, setScheduler] = useState<SchedulerStatusResponse | null>(null)
   const [runningJobId, setRunningJobId] = useState('')
@@ -91,7 +92,7 @@ export default function Dashboard() {
   }
 
   const { stats, active_sessions, recent_organizes, alerts } = data
-  const pendingCount = (stats.missing || 0) + (stats.needs_confirm || 0) + (alerts?.length || 0) + (stats.plugin_alerts || 0)
+  const alertCount = (alerts?.length || 0) + (stats.plugin_alerts || 0)
 
   return (
     <div>
@@ -117,10 +118,31 @@ export default function Dashboard() {
           <div className="stat-val">{active_sessions.length}</div>
         </div>
         <div className="stat-box">
-          <div className="stat-label">待处理事项</div>
-          <div className="stat-val">{pendingCount}</div>
+          <div className="stat-label">待确认与告警</div>
+          <div className="stat-val">{(stats.needs_confirm || 0) + alertCount}</div>
           <div className="stat-sub">
-            缺失 {stats.missing} · 待确认 {stats.needs_confirm} · 告警 {alerts.length + (stats.plugin_alerts || 0)}
+            {onNavigate ? (
+              <>
+                <button
+                  type="button"
+                  style={{ background: 'none', border: 'none', padding: 0, minHeight: 'auto', font: 'inherit', color: 'inherit', textDecoration: 'underline', cursor: 'pointer' }}
+                  onClick={() => onNavigate('organize')}
+                >
+                  待确认整理 {stats.needs_confirm}
+                </button>
+                {' · '}
+                <button
+                  type="button"
+                  style={{ background: 'none', border: 'none', padding: 0, minHeight: 'auto', font: 'inherit', color: 'inherit', textDecoration: 'underline', cursor: 'pointer' }}
+                  onClick={() => onNavigate('admin_libraries')}
+                >
+                  缺失条目 {stats.missing}
+                </button>
+                {alertCount > 0 ? ` · 告警 ${alertCount}` : ''}
+              </>
+            ) : (
+              <>待确认整理 {stats.needs_confirm} · 缺失条目 {stats.missing}{alertCount > 0 ? ` · 告警 ${alertCount}` : ''}</>
+            )}
           </div>
         </div>
       </div>
@@ -210,7 +232,7 @@ export default function Dashboard() {
       {scheduler && (scheduler.jobs.length > 0 || scheduler.rate_budgets.length > 0) && (
         <div className="card" style={{ marginTop: 12 }}>
           <div className="card-header">
-            <h2 style={{ margin: 0 }}>后台任务</h2>
+            <h2 style={{ margin: 0 }}>定时任务</h2>
           </div>
 
           {scheduler.rate_budgets.length > 0 && (
@@ -221,13 +243,13 @@ export default function Dashboard() {
                   <span key={rb.provider_id} className="summary-strip-item">
                     <code>{rb.provider_id}</code>
                     <span className={`tag ${inBackoff || rb.tokens_remaining <= 0 ? 'err' : rb.consecutive_429 > 0 ? 'warn' : 'ok'}`}>
-                      余量 {rb.tokens_remaining}/{rb.capacity}
+                      可用配额 {rb.tokens_remaining}/{rb.capacity}
                     </span>
                     {inBackoff && (
                       <span className="tag warn">限流至 {formatShortDateTime(rb.backoff_until)}</span>
                     )}
                     {rb.consecutive_429 > 0 && (
-                      <span className="tag err">429 × {rb.consecutive_429}</span>
+                      <span className="tag err">触发限流 {rb.consecutive_429} 次</span>
                     )}
                   </span>
                 )
@@ -252,12 +274,7 @@ export default function Dashboard() {
                   {scheduler.jobs.map((job) => (
                     <tr key={job.id}>
                       <td data-label="任务" className="col-title">
-                        <div><strong>{job.name}</strong></div>
-                        <div className="muted" style={{ fontSize: 12, marginTop: 2 }}>
-                          <code style={{ whiteSpace: 'nowrap', wordBreak: 'keep-all', overflowWrap: 'normal' }}>
-                            {job.id}
-                          </code>
-                        </div>
+                        <strong>{job.name}</strong>
                       </td>
                       <td data-label="周期" className="col-nowrap">{formatInterval(job.interval_sec)}</td>
                       <td data-label="最近状态" className="col-text">

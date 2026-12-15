@@ -1122,6 +1122,9 @@ func TestDeliverVirtualForwardsUserAgentAndSplitsCacheByUserAgent(t *testing.T) 
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if err := NewSQLiteTraceStore(db).EnsureSchema(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 
 	eng := NewEngine(Options{
 		DB:       db,
@@ -1342,4 +1345,145 @@ func TestSafeDialContextMultiIPFallback(t *testing.T) {
 		t.Fatalf("expected SafeDialContext multi-IP fallback to succeed, got %v", err)
 	}
 	_ = conn.Close()
+}
+
+func TestResolveProxyTranscodeInputAndUserAgentFallback(t *testing.T) {
+	var upstreamCalls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := upstreamCalls.Add(1)
+		if r.URL.Path == "/expired.mkv" && n == 1 {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if r.Header.Get("User-Agent") != "BrowserUA/9.0" {
+			http.Error(w, "bad ua: "+r.Header.Get("User-Agent"), http.StatusForbidden)
+			return
+		}
+		if r.URL.Path == "/cookie.mkv" && r.Header.Get("Cookie") != "sid=secret_115" {
+			http.Error(w, "missing cookie", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if r.Header.Get("Range") == "bytes=0-4" {
+			w.Header().Set("Content-Range", "bytes 0-4/10")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("01234"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("0123456789"))
+	}))
+	defer upstream.Close()
+
+	var resolveN atomic.Int32
+	resolver := funcResolver(func(_ context.Context, req ResolveRequest) (*ResolvedStream, error) {
+		n := resolveN.Add(1)
+		switch req.RemoteRef {
+		case "ua-only":
+			return &ResolvedStream{
+				URL:       upstream.URL + "/ua.mkv",
+				Mode:      ModeProxy,
+				ExpiresAt: time.Now().Add(5 * time.Minute),
+			}, nil
+		case "with-cookie-refresh":
+			path := "/expired.mkv"
+			if n > 1 {
+				path = "/cookie.mkv"
+			}
+			return &ResolvedStream{
+				URL:       upstream.URL + path,
+				Headers:   map[string]string{"Cookie": "sid=secret_115"},
+				Mode:      ModeProxy,
+				ExpiresAt: time.Now().Add(5 * time.Minute),
+			}, nil
+		default:
+			return nil, fmt.Errorf("unknown ref %s", req.RemoteRef)
+		}
+	})
+
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := NewSQLiteTraceStore(db).EnsureSchema(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := NewEngine(Options{
+		DB:       db,
+		Resolver: resolver,
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+	})
+	defer func() { _ = eng.Close() }()
+
+	// 1. DeliverVirtual ForceProxy preserves req.UserAgent even when resolver returned no Headers,
+	//    and fills Content-Type from req.Container when upstream returns application/octet-stream.
+	reqUA := httptest.NewRequest(http.MethodGet, "/stream", nil)
+	reqUA.Header.Set("User-Agent", "BrowserUA/9.0")
+	recUA := httptest.NewRecorder()
+	if err := eng.DeliverVirtual(context.Background(), recUA, reqUA, DeliveryRequest{
+		WorkID:     "w-ua-fallback",
+		SourceID:   "s-ua-fallback",
+		ProviderID: "pan115",
+		RemoteRef:  "ua-only",
+		ClientName: "YiJie Web",
+		Container:  "mkv",
+		ForceProxy: true,
+	}); err != nil {
+		t.Fatalf("DeliverVirtual ua-only failed: %v", err)
+	}
+	if recUA.Code != http.StatusOK || recUA.Body.String() != "0123456789" {
+		t.Fatalf("unexpected ua-only response: code=%d body=%q", recUA.Code, recUA.Body.String())
+	}
+	if recUA.Header().Get("Content-Type") != "video/x-matroska" {
+		t.Fatalf("expected video/x-matroska Content-Type fallback, got %q", recUA.Header().Get("Content-Type"))
+	}
+
+	// 2. ResolveProxyTranscodeInput returns a 127.0.0.1 loopback URL for virtual sources with cookies,
+	//    supports Range 206 + automatic 403 refresh, exposes zero secrets in URL, and skips trace flooding.
+	if _, err := eng.ResolveProxyTranscodeInput(context.Background(), DeliveryRequest{}, "http://169.254.169.254/latest/meta-data/"); err == nil {
+		t.Fatalf("expected SSRF metadata URL rejected by ResolveProxyTranscodeInput")
+	}
+	resolveN.Store(0)
+	upstreamCalls.Store(0)
+	loopURL, err := eng.ResolveProxyTranscodeInput(context.Background(), DeliveryRequest{
+		WorkID:     "w-tc",
+		SourceID:   "s-tc",
+		ProviderID: "pan115",
+		RemoteRef:  "with-cookie-refresh",
+		ClientName: "YiJie Web",
+		UserAgent:  "BrowserUA/9.0",
+		Container:  "mkv",
+	}, "")
+	if err != nil {
+		t.Fatalf("ResolveProxyTranscodeInput failed: %v", err)
+	}
+	if !strings.HasPrefix(loopURL, "http://127.0.0.1:") || !strings.HasSuffix(loopURL, "/media.mkv") || strings.Contains(loopURL, "secret_115") {
+		t.Fatalf("unexpected loopback transcode URL: %q", loopURL)
+	}
+
+	rangeReq, _ := http.NewRequest(http.MethodGet, loopURL, nil)
+	rangeReq.Header.Set("Range", "bytes=0-4")
+	rangeResp, err := http.DefaultClient.Do(rangeReq)
+	if err != nil {
+		t.Fatalf("loopback Range request failed: %v", err)
+	}
+	rangeBody, _ := io.ReadAll(rangeResp.Body)
+	rangeResp.Body.Close()
+	if rangeResp.StatusCode != http.StatusPartialContent || string(rangeBody) != "01234" {
+		t.Fatalf("expected 206 '01234' from loopback transcode input, got status=%d body=%q", rangeResp.StatusCode, string(rangeBody))
+	}
+
+	traces, err := eng.ListTraces(context.Background(), TraceFilter{WorkID: "w-tc"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tr := range traces {
+		if tr.UpstreamStatus < 400 {
+			t.Fatalf("expected SkipSuccessTrace on loopback transcode reads, got success trace: %+v", tr)
+		}
+	}
 }

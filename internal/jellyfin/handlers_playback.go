@@ -528,7 +528,7 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 	effectiveBitrate := req.MaxStreamingBitrate
 	if c.EnableAdaptiveTranscoding {
 		if effectiveBitrate == 0 && safeNetBudget > 0 {
-			if explicitNetSpeed > 0 || adaptiveRequested || req.EnableDirectPlay == nil || !*req.EnableDirectPlay {
+			if explicitNetSpeed > 0 || adaptiveRequested || (!sources[0].IsRemote && (req.EnableDirectPlay == nil || !*req.EnableDirectPlay)) {
 				effectiveBitrate = safeNetBudget
 			}
 		} else if effectiveBitrate > 0 && explicitNetSpeed > 0 && safeNetBudget > 0 && safeNetBudget < effectiveBitrate {
@@ -850,12 +850,15 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 			if src.kind == "http_strm" {
 				remoteURL = src.effectiveTargetURL()
 			}
-			resolved, rErr := s.delivery.ResolveTranscodeInput(r.Context(), delivery.DeliveryRequest{
+			resolved, rErr := s.delivery.ResolveProxyTranscodeInput(r.Context(), delivery.DeliveryRequest{
 				WorkID:     src.effectiveWorkID(),
 				SourceID:   src.id,
 				ProviderID: src.effectiveProviderID(),
 				RemoteRef:  src.effectiveRemoteRef(),
 				ClientName: clientName,
+				ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
+				UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
+				Container:  src.container,
 			}, remoteURL)
 			if rErr != nil {
 				http.Error(w, "remote source not transcodable", http.StatusBadRequest)

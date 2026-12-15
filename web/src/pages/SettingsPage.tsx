@@ -29,7 +29,7 @@ import { type AdminUserInfo } from '../layout/nav'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { formatAppVersion, formatShortDateTime } from '../lib/format'
-import { taskStatusLabel } from '../lib/labels'
+import { opsTaskKindLabel, taskStatusLabel } from '../lib/labels'
 import DirPickerModal from '../components/DirPickerModal'
 import Modal from '../components/Modal'
 import SegmentedControl from '../components/SegmentedControl'
@@ -175,17 +175,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [botBusyKey, setBotBusyKey] = useState('')
   const [serverName, setServerName] = useState('YiJie')
   const [logLevel, setLogLevel] = useState('info')
-  const [localTransferIntakeMode, setLocalTransferIntakeMode] = useState('hardlink')
-  const [defaultTransferPluginId, setDefaultTransferPluginId] = useState('')
-  const [transferPlugins, setTransferPlugins] = useState<Array<{ id: string; name: string }>>([])
   const [enableThumbs, setEnableThumbs] = useState(true)
   const [enableUdpDiscovery, setEnableUdpDiscovery] = useState(true)
   const [enableQuickConnect, setEnableQuickConnect] = useState(true)
   const [playedThresholdPct, setPlayedThresholdPct] = useState('90')
   const [resumeMinPct, setResumeMinPct] = useState('5')
-  const [directLinkTTL, setDirectLinkTTL] = useState('3600')
-  const [pluginTimeoutSec, setPluginTimeoutSec] = useState('10')
-  const [pluginMaxMemoryMB, setPluginMaxMemoryMB] = useState('0')
   const [trustedProxiesText, setTrustedProxiesText] = useState('')
   const [allowedLanHostsText, setAllowedLanHostsText] = useState('')
   const [mediaDirsText, setMediaDirsText] = useState('')
@@ -252,7 +246,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   const load = async () => {
     try {
-      const [s, l, t, b, ch, imBots, imBindings, qpList, pluginsList, usersList] = await Promise.all([
+      const [s, l, t, b, ch, imBots, imBindings, qpList, usersList] = await Promise.all([
         api('/api/v1/system/settings'),
         api('/api/v1/system/logs'),
         api('/api/v1/system/tasks'),
@@ -261,7 +255,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
         listIMBots().catch(() => [] as IMBot[]),
         listIMBindings().catch(() => [] as IMBinding[]),
         listQualityProfiles().catch(() => [] as QualityProfile[]),
-        api('/api/v1/plugins').catch(() => [] as any[]),
         api<Array<{ id: string; username: string; disabled?: boolean }>>('/api/v1/users').catch(() => [])
       ])
       setSettings(s)
@@ -270,22 +263,13 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       setBindings(imBindings)
       setQualityProfiles(qpList)
       applyBindUsers(usersList)
-      const xferList = (Array.isArray(pluginsList) ? pluginsList : [])
-        .filter((p: any) => Array.isArray(p?.capabilities) && p.capabilities.includes('transfer'))
-        .map((p: any) => ({ id: String(p.id), name: String(p.name || p.id) }))
-      setTransferPlugins(xferList)
       setServerName(s.server_name)
       setLogLevel(s.log_level)
-      setLocalTransferIntakeMode(s.local_transfer_intake_mode || 'hardlink')
-      setDefaultTransferPluginId(s.default_transfer_plugin_id || '')
       setEnableThumbs(Boolean(s.enable_preview_thumbnails))
       setEnableUdpDiscovery(s.enable_udp_discovery !== false)
       setEnableQuickConnect(s.enable_quick_connect !== false)
       setPlayedThresholdPct(String(s.played_threshold_pct ?? 90))
       setResumeMinPct(String(s.resume_min_pct ?? 5))
-      setDirectLinkTTL(String(s.direct_link_max_ttl_sec ?? 3600))
-      setPluginTimeoutSec(String(s.plugin_timeout_sec ?? 10))
-      setPluginMaxMemoryMB(String(s.plugin_max_memory_mb ?? 0))
       setTrustedProxiesText(Array.isArray(s.trusted_proxies) ? s.trusted_proxies.join(', ') : '')
       setAllowedLanHostsText(Array.isArray(s.allowed_lan_hosts) ? s.allowed_lan_hosts.join(', ') : '')
       setMediaDirsText(Array.isArray(s.media_dirs) ? s.media_dirs.join('\n') : '')
@@ -564,11 +548,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   const save = async (e: React.FormEvent) => {
     e.preventDefault()
-    const parsedPluginMem = parseNumber(pluginMaxMemoryMB, 0)
-    if (parsedPluginMem !== 0 && (parsedPluginMem < 64 || parsedPluginMem > 2048)) {
-      toast.err('单插件内存上限需为 0（按插件声明）或 64–2048 MB')
-      return
-    }
     setSaving(true)
     try {
       const mediaDirs = mediaDirsText.split('\n').map(d => d.trim()).filter(Boolean)
@@ -578,16 +557,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
         body: JSON.stringify({
           server_name: serverName,
           log_level: logLevel,
-          local_transfer_intake_mode: localTransferIntakeMode,
-          default_transfer_plugin_id: defaultTransferPluginId,
           enable_preview_thumbnails: enableThumbs,
           enable_udp_discovery: enableUdpDiscovery,
           enable_quick_connect: enableQuickConnect,
           played_threshold_pct: parseNumber(playedThresholdPct, 90, true),
           resume_min_pct: parseNumber(resumeMinPct, 5, true),
-          direct_link_max_ttl_sec: parseNumber(directLinkTTL, 3600),
-          plugin_timeout_sec: parseNumber(pluginTimeoutSec, 10),
-          plugin_max_memory_mb: parseNumber(pluginMaxMemoryMB, 0),
           trusted_proxies: splitList(trustedProxiesText),
           allowed_lan_hosts: splitList(allowedLanHostsText),
           media_dirs: mediaDirs
@@ -798,27 +772,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                     <option value="error">error</option>
                   </select>
                 </label>
-                <label>
-                  本地下载入库方式
-                  <select value={localTransferIntakeMode} onChange={(e) => setLocalTransferIntakeMode(e.target.value)}>
-                    <option value="hardlink">硬链接（推荐，不占双倍空间）</option>
-                    <option value="readonly_mount">直接使用原路径</option>
-                    <option value="copy">复制到媒体库</option>
-                    <option value="move">移动到媒体库</option>
-                  </select>
-                </label>
-                <label>
-                  默认下载器
-                  <select value={defaultTransferPluginId} onChange={(e) => setDefaultTransferPluginId(e.target.value)}>
-                    <option value="">自动选择</option>
-                    {transferPlugins.map((p) => (
-                      <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
-                    ))}
-                    {defaultTransferPluginId && !transferPlugins.some((p) => p.id === defaultTransferPluginId) && (
-                      <option value={defaultTransferPluginId}>{defaultTransferPluginId}</option>
-                    )}
-                  </select>
-                </label>
                 <SwitchCard
                   title="自动生成预览/章节图"
                   checked={enableThumbs}
@@ -829,9 +782,9 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
             <section className="config-group">
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
-                <h3 className="config-group-title">允许访问的媒体目录</h3>
+                <h3 className="config-group-title">授权媒体根目录</h3>
                 <button type="button" onClick={() => setDirPickerOpen(true)} style={{ flexShrink: 0 }}>
-                  浏览添加
+                  浏览目录
                 </button>
               </div>
               <textarea
@@ -855,7 +808,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                 onChange={setEnableUdpDiscovery}
               />
               <SwitchCard
-                title="QuickConnect 登录"
+                title="快速连接码（QuickConnect）"
                 checked={enableQuickConnect}
                 onChange={setEnableQuickConnect}
               />
@@ -868,24 +821,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                 <input type="number" min={0} max={99} value={resumeMinPct} onChange={(e) => setResumeMinPct(e.target.value)} />
               </label>
               <label>
-                播放地址缓存（秒）
-                <input type="number" min={30} value={directLinkTTL} onChange={(e) => setDirectLinkTTL(e.target.value)} />
-              </label>
-              <label>
-                插件调用超时（秒）
-                <input type="number" min={1} value={pluginTimeoutSec} onChange={(e) => setPluginTimeoutSec(e.target.value)} />
-              </label>
-              <label>
-                单插件内存上限（MB）
-                <input type="number" min={0} max={2048} value={pluginMaxMemoryMB} onChange={(e) => setPluginMaxMemoryMB(e.target.value)} />
-                <span className="field-hint">0 为按插件声明（默认上限 256 MB）；填 64–2048 可全局收紧单插件内存及 GC 软上限，重启插件后生效</span>
-              </label>
-              <label>
-                反代服务器 IP（逗号分隔）
+                可信反向代理 IP（逗号分隔）
                 <input value={trustedProxiesText} onChange={(e) => setTrustedProxiesText(e.target.value)} placeholder="127.0.0.1, 172.17.0.0/16" />
               </label>
               <label>
-                局域网放行地址（逗号分隔）
+                允许访问的内网服务地址（逗号分隔）
                 <input value={allowedLanHostsText} onChange={(e) => setAllowedLanHostsText(e.target.value)} placeholder="192.168.1.10" />
               </label>
             </div>
@@ -1294,7 +1234,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                         type="password"
                         value={botCreds.webhook_secret || ''}
                         onChange={(e) => setBotCreds({ ...botCreds, webhook_secret: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : '用于校验 X-Telegram-Bot-Api-Secret-Token'}
+                        placeholder={editingBot ? '留空保持不变' : 'Webhook 回调校验密钥'}
                       />
                     </label>
                   )}
@@ -1678,13 +1618,13 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
         <details style={{ marginTop: 14 }}>
           <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-            高级选项
+            旧版配置包与单库备份
           </summary>
 
           <div className="config-fields" style={{ marginTop: 14, gap: 16 }}>
             <section className="config-group">
               <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <h3 className="config-group-title">仅配置迁移（JSON）</h3>
+                <h3 className="config-group-title">配置包迁移 (JSON)</h3>
                 <button type="button" onClick={exportConfigBundle}>导出配置包 (JSON)</button>
               </div>
               <div className="config-fields">
@@ -1790,7 +1730,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       <div className="settings-ops-grid">
         <div className="card">
           <div className="card-header">
-            <h2>后台任务</h2>
+            <h2>近期异步任务</h2>
             <button type="button" onClick={loadOps}>刷新</button>
           </div>
           {tasksList.length === 0 ? <div className="empty-state">暂无后台任务</div> : (
@@ -1807,7 +1747,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                 <tbody>
                   {tasksList.map((t: any) => (
                     <tr key={t.id}>
-                      <td data-label="类型" className="col-nowrap">{t.kind}</td>
+                      <td data-label="类型" className="col-nowrap">{opsTaskKindLabel(t.kind)}</td>
                       <td data-label="状态" className="col-nowrap"><span className={`tag ${t.status === 'completed' ? 'ok' : t.status === 'failed' ? 'err' : 'warn'}`}>{taskStatusLabel(t.status)}</span></td>
                       <td data-label="消息" className="col-text">{t.error || t.message || '-'}</td>
                       <td data-label="开始时间" className="col-nowrap">{t.started_at}</td>

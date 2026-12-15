@@ -9,7 +9,6 @@ import {
   IconUsers,
   IconGear,
   IconMore,
-  IconScrape,
   IconTV,
   IconDiscover,
   IconHeart,
@@ -31,7 +30,6 @@ export type NavKey =
   | 'admin_libraries'
   | 'acquisitions'
   | 'organize'
-  | 'scraper'
   | 'strm'
   | 'livetv'
   | 'plugins'
@@ -119,12 +117,11 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true, requiredPerm: 'admin.access', group: 'console_ops', surface: 'console' },
   { key: 'acquisitions', label: '入库任务', shortLabel: '入库', title: '入库任务', icon: IconInbox, tab: true, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
   { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
-  { key: 'admin_libraries', label: '媒体库管理', shortLabel: '媒体库', title: '媒体库管理', icon: IconLibrary, tab: true, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
-  { key: 'strm', label: '网盘挂载', title: '网盘挂载', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
+  { key: 'admin_libraries', label: '媒体库与刮削', shortLabel: '媒体库', title: '媒体库与刮削', icon: IconLibrary, tab: true, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
+  { key: 'strm', label: '云端挂载与导出', shortLabel: '云盘挂载', title: '云端挂载与导出', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
   { key: 'livetv', label: '电视直播源', title: '电视直播源', icon: IconTV, requiredPerm: 'admin.livetv', group: 'console_storage', surface: 'console' },
-  { key: 'scraper', label: '刮削配置', title: '刮削配置', icon: IconScrape, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
   { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle, requiredPerm: 'admin.plugins', group: 'console_storage', surface: 'console' },
-  { key: 'playback', label: '播放与诊断', shortLabel: '诊断', title: '播放与诊断', icon: IconPlay, tab: true, requiredPerm: 'admin.playback', group: 'console_system', surface: 'console' },
+  { key: 'playback', label: '转码与诊断', shortLabel: '转码', title: '转码与诊断', icon: IconPlay, tab: true, requiredPerm: 'admin.playback', group: 'console_system', surface: 'console' },
   { key: 'users', label: '用户与设备', title: '用户与设备', icon: IconUsers, requiredPerm: 'admin.users', group: 'console_system', surface: 'console' },
   { key: 'settings', label: '系统设置', title: '系统设置', icon: IconGear, requiredPerm: 'admin.settings', group: 'console_system', surface: 'console' },
   { key: 'more', label: '更多', title: '更多', icon: IconMore, tab: true, requiredPerm: 'admin.access', surface: 'console' }
@@ -179,8 +176,8 @@ export function parseLocationPath(pathname: string): { nav: NavKey; itemId: stri
     }
   }
 
-  // Console Media Library management (/admin/libraries)
-  if (clean === '/admin/libraries') {
+  // Console Media Library & Scraper (/admin/libraries and legacy /admin/scraper)
+  if (clean === '/admin/libraries' || clean === '/admin/scraper') {
     return { nav: 'admin_libraries', itemId: '' }
   }
 
