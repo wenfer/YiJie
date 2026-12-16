@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -11,10 +12,26 @@ import (
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
+	"yijie/internal/db"
 	"yijie/internal/delivery"
 	"yijie/internal/discover"
 	"yijie/internal/kernel"
 )
+
+func setupBotTestDB(t *testing.T) (*config.Manager, *db.DB) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfgMgr, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	database, err := db.Open(cfgMgr.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+	return cfgMgr, database
+}
 
 type mockDiscoverSearcher struct {
 	items []discover.DiscoverCard
@@ -403,6 +420,202 @@ func TestManagerEventBusPushesInteractiveNotificationToBoundUser(t *testing.T) {
 	case <-sentDone:
 		t.Fatalf("expected EventBus push to be suppressed right after direct bot reply")
 	case <-time.After(150 * time.Millisecond):
+	}
+}
+
+func TestUnifiedChannelPushTargetEventsAndInteractiveToggle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cfgMgr, database := setupBotTestDB(t)
+	_ = cfgMgr.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		return nil
+	})
+
+	var mu sync.Mutex
+	var getMeCalls int
+	var sentMessages []string
+	sentDone := make(chan struct{}, 16)
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/getMe"):
+			mu.Lock()
+			getMeCalls++
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"ok":true,"result":{"id":123,"is_bot":true,"username":"yijie_test_bot"}}`))
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			buf := make([]byte, 4096)
+			n, _ := r.Body.Read(buf)
+			mu.Lock()
+			sentMessages = append(sentMessages, string(buf[:n]))
+			mu.Unlock()
+			select {
+			case sentDone <- struct{}{}:
+			default:
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		default:
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}
+	}))
+	defer tgSrv.Close()
+
+	authSvc := auth.NewService(database.DB, cfgMgr)
+	user, _ := authSvc.CreateUser(ctx, "alice", "AlicePass123!", auth.RoleUser)
+	bus := kernel.NewEventBus()
+	wg := kernel.NewWorkGraph(database.DB, bus)
+	rec := kernel.NewReconciler(database.DB, wg, bus, kernel.ReconcilerConfig{})
+	guard := delivery.NewGuard(delivery.GuardOptions{AllowedLANHosts: func() []string { return []string{"127.0.0.1"} }})
+
+	mgr := NewManager(Deps{
+		DB:         database.DB,
+		Cfg:        cfgMgr,
+		Auth:       authSvc,
+		WorkGraph:  wg,
+		Reconciler: rec,
+		EventBus:   bus,
+		Guard:      guard,
+	})
+	defer mgr.Shutdown()
+
+	botView, err := mgr.CreateBot(ctx, CreateBotInput{
+		Name:     "UnifiedTG",
+		Platform: PlatformTelegram,
+		Credentials: BotCredentials{
+			BotToken: "111:UNIFIED",
+			APIBase:  tgSrv.URL,
+		},
+		Settings: BotSettings{
+			EnableEventPush:   boolPtr(true),
+			PushEvents:        []string{EventSourceMounted, EventIntentFulfilled},
+			PushTarget:        "-100999888",
+			EnableInteractive: boolPtr(false),
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateBot unified failed: %v", err)
+	}
+	if botView.WebhookPath != "" {
+		t.Fatalf("expected empty WebhookPath when interactive disabled, got %q", botView.WebhookPath)
+	}
+
+	stop := mgr.StartEventListener(ctx)
+	defer stop()
+
+	work, _ := wg.UpsertWork(ctx, kernel.UpsertWorkInput{Kind: kernel.WorkKindMovie, Title: "奥本海默", Year: 2023})
+
+	// 1. TopicSourceMounted pushes directly to PushTarget without any bound user.
+	bus.Publish(kernel.TopicSourceMounted, kernel.SourceMountedEvent{
+		SourceID:   "src-opp",
+		WorkID:     work.ID,
+		ProviderID: "pan115",
+		SourceKind: kernel.SourceKindVirtual,
+	})
+	select {
+	case <-sentDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for TopicSourceMounted push to PushTarget")
+	}
+
+	// 2. Unsubscribed intent.failed does NOT push; subscribed intent.fulfilled pushes once even if bound user shares same chat_id.
+	intent, err := rec.CreateIntent(ctx, kernel.CreateIntentInput{
+		UserID:     user.ID,
+		WorkID:     work.ID,
+		IntentType: kernel.IntentWant,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgr.Store().UpsertBinding(ctx, botView.ID, PlatformTelegram, "-100999888", "-100999888", "Alice", user.ID); err != nil {
+		t.Fatal(err)
+	}
+	bus.Publish(kernel.TopicIntentChanged, kernel.IntentChangedEvent{
+		IntentID: intent.ID,
+		UserID:   user.ID,
+		WorkID:   work.ID,
+		State:    kernel.IntentStateFailed,
+		Reason:   "ignored failure",
+	})
+	select {
+	case <-sentDone:
+		t.Fatalf("expected unsubscribed intent.failed not to push")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	bus.Publish(kernel.TopicIntentChanged, kernel.IntentChangedEvent{
+		IntentID: intent.ID,
+		UserID:   user.ID,
+		WorkID:   work.ID,
+		State:    kernel.IntentStateFulfilled,
+		Reason:   "4K 已就绪",
+	})
+	select {
+	case <-sentDone:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for intent.fulfilled push")
+	}
+	select {
+	case <-sentDone:
+		t.Fatalf("expected deduplicated single send when bound user shares PushTarget")
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	// 3. TestBot verifies getMe and pushes test notification to PushTarget.
+	if err := mgr.TestBot(ctx, botView.ID); err != nil {
+		t.Fatalf("TestBot failed: %v", err)
+	}
+
+	mu.Lock()
+	gotGetMe := getMeCalls
+	msgs := append([]string(nil), sentMessages...)
+	mu.Unlock()
+	if gotGetMe != 1 {
+		t.Fatalf("expected 1 getMe call from TestBot, got %d", gotGetMe)
+	}
+	if len(msgs) != 3 ||
+		!strings.Contains(msgs[0], "奥本海默") || !strings.Contains(msgs[0], "-100999888") ||
+		!strings.Contains(msgs[1], "已入库可播") ||
+		!strings.Contains(msgs[2], "YiJie 通知测试") {
+		t.Fatalf("unexpected sent messages: %#v", msgs)
+	}
+
+	// 4. Router blocks interactive commands when EnableInteractive=false, while /bind and /whoami still work.
+	botRec, err := mgr.Store().getBotRecord(ctx, botView.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repSub := mgr.Router().HandleIncoming(ctx, *botRec, IncomingEvent{
+		BotID:          botRec.ID,
+		ExternalUserID: "-100999888",
+		ExternalChatID: "-100999888",
+		Text:           "/sub 奥本海默",
+	})
+	if repSub == nil || !strings.Contains(repSub.Title, "未开启消息机器人") {
+		t.Fatalf("expected interactive disabled reply, got %+v", repSub)
+	}
+	repWho := mgr.Router().HandleIncoming(ctx, *botRec, IncomingEvent{
+		BotID:          botRec.ID,
+		ExternalUserID: "-100999888",
+		ExternalChatID: "-100999888",
+		Text:           "/whoami",
+	})
+	if repWho == nil || !strings.Contains(repWho.Body, "alice") {
+		t.Fatalf("expected /whoami to work when interactive disabled, got %+v", repWho)
+	}
+
+	bc, err := mgr.CreateBindCode(user.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repBind := mgr.Router().HandleIncoming(ctx, *botRec, IncomingEvent{
+		BotID:          botRec.ID,
+		ExternalUserID: "tg-new-user",
+		ExternalChatID: "tg-new-user",
+		Text:           "/bind " + bc.Code,
+	})
+	if repBind == nil || !strings.Contains(repBind.Title, "绑定成功") {
+		t.Fatalf("expected /bind to work when interactive disabled, got %+v", repBind)
 	}
 }
 

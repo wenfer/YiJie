@@ -24,7 +24,32 @@ const (
 	StatusConnecting = "connecting"
 	StatusStopped    = "stopped"
 	StatusError      = "error"
+
+	EventIntentFulfilled       = "intent.fulfilled"
+	EventIntentAwaitingConfirm = "intent.awaiting_confirm"
+	EventIntentFailed          = "intent.failed"
+	EventSourceMounted         = "source.mounted"
 )
+
+// ValidPushEvent reports whether ev is a supported notification event name.
+func ValidPushEvent(ev string) bool {
+	switch strings.TrimSpace(ev) {
+	case EventIntentFulfilled, EventIntentAwaitingConfirm, EventIntentFailed, EventSourceMounted:
+		return true
+	default:
+		return false
+	}
+}
+
+// AllPushEvents returns all supported notification event names.
+func AllPushEvents() []string {
+	return []string{
+		EventIntentFulfilled,
+		EventIntentAwaitingConfirm,
+		EventIntentFailed,
+		EventSourceMounted,
+	}
+}
 
 // ValidPlatform reports whether p is a supported IM bot platform.
 func ValidPlatform(p string) bool {
@@ -85,25 +110,86 @@ type BotCredentials struct {
 	APIBase           string `json:"api_base,omitempty"`
 }
 
-// BotSettings stores bot-level subscription defaults (private chat only).
+// BotSettings stores unified channel capability toggles, event push filters, and bot subscription defaults.
 type BotSettings struct {
-	DefaultAutonomyMode     string `json:"default_autonomy_mode,omitempty"` // "auto" | "manual"
-	DefaultQualityProfileID string `json:"default_quality_profile_id,omitempty"`
-	DefaultTargetProviderID string `json:"default_target_provider_id,omitempty"`
-	DefaultTargetLibraryID  string `json:"default_target_library_id,omitempty"`
+	EnableEventPush         *bool    `json:"enable_event_push,omitempty"`
+	PushEvents              []string `json:"push_events,omitempty"`
+	PushTarget              string   `json:"push_target,omitempty"`
+	EnableInteractive       *bool    `json:"enable_interactive,omitempty"`
+	DefaultAutonomyMode     string   `json:"default_autonomy_mode,omitempty"` // "auto" | "manual"
+	DefaultQualityProfileID string   `json:"default_quality_profile_id,omitempty"`
+	DefaultTargetProviderID string   `json:"default_target_provider_id,omitempty"`
+	DefaultTargetLibraryID  string   `json:"default_target_library_id,omitempty"`
 }
 
-func normalizeSettings(s BotSettings) BotSettings {
+func (s BotSettings) EventPushEnabled() bool {
+	return s.EnableEventPush == nil || *s.EnableEventPush
+}
+
+func (s BotSettings) InteractiveEnabled() bool {
+	return s.EnableInteractive == nil || *s.EnableInteractive
+}
+
+func (s BotSettings) SubscribedTo(eventName string) bool {
+	if !s.EventPushEnabled() {
+		return false
+	}
+	if len(s.PushEvents) == 0 {
+		return true
+	}
+	for _, ev := range s.PushEvents {
+		if ev == eventName {
+			return true
+		}
+	}
+	return false
+}
+
+func boolValuePtr(v bool) *bool {
+	return &v
+}
+
+func normalizeSettings(s BotSettings) (BotSettings, error) {
+	pushOn := s.EventPushEnabled()
+	botOn := s.InteractiveEnabled()
+	if !pushOn && !botOn {
+		return BotSettings{}, errInvalid("请至少开启「事件推送」或「消息机器人」中的一项")
+	}
+
+	var events []string
+	if len(s.PushEvents) > 0 {
+		seen := make(map[string]struct{}, len(s.PushEvents))
+		events = make([]string, 0, len(s.PushEvents))
+		for _, raw := range s.PushEvents {
+			ev := strings.TrimSpace(raw)
+			if ev == "" {
+				continue
+			}
+			if !ValidPushEvent(ev) {
+				return BotSettings{}, errInvalid("不支持的订阅事件: " + ev)
+			}
+			if _, ok := seen[ev]; ok {
+				continue
+			}
+			seen[ev] = struct{}{}
+			events = append(events, ev)
+		}
+	}
+
 	mode := strings.ToLower(strings.TrimSpace(s.DefaultAutonomyMode))
 	if mode != "manual" {
 		mode = "auto"
 	}
 	return BotSettings{
+		EnableEventPush:         boolValuePtr(pushOn),
+		PushEvents:              events,
+		PushTarget:              strings.TrimSpace(s.PushTarget),
+		EnableInteractive:       boolValuePtr(botOn),
 		DefaultAutonomyMode:     mode,
 		DefaultQualityProfileID: strings.TrimSpace(s.DefaultQualityProfileID),
 		DefaultTargetProviderID: strings.TrimSpace(s.DefaultTargetProviderID),
 		DefaultTargetLibraryID:  strings.TrimSpace(s.DefaultTargetLibraryID),
-	}
+	}, nil
 }
 
 // BotView is the safe external representation returned to API callers (never includes plaintext secrets).
@@ -254,7 +340,7 @@ type StatusAware interface {
 	SetStatusHook(fn func(status, lastErr string))
 }
 
-func validateCredentials(platform, transport string, c BotCredentials) error {
+func validateCredentials(platform, transport string, c BotCredentials, interactiveEnabled bool) error {
 	if strings.TrimSpace(c.APIBase) != "" {
 		u, err := url.Parse(strings.TrimSpace(c.APIBase))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -278,8 +364,11 @@ func validateCredentials(platform, transport string, c BotCredentials) error {
 		if strings.TrimSpace(c.CorpID) == "" || strings.TrimSpace(c.AgentID) == "" || strings.TrimSpace(c.CorpSecret) == "" {
 			return errInvalid("企业微信 CorpID、AgentID 与 Secret 不能为空")
 		}
-		if transport == TransportWebhook && (strings.TrimSpace(c.Token) == "" || len(strings.TrimSpace(c.EncodingAESKey)) != 43) {
-			return errInvalid("企业微信回调模式需要 Token 与 43 位 EncodingAESKey")
+		if transport == TransportWebhook && interactiveEnabled && (strings.TrimSpace(c.Token) == "" || len(strings.TrimSpace(c.EncodingAESKey)) != 43) {
+			return errInvalid("企业微信交互模式需要 Token 与 43 位 EncodingAESKey")
+		}
+		if strings.TrimSpace(c.EncodingAESKey) != "" && len(strings.TrimSpace(c.EncodingAESKey)) != 43 {
+			return errInvalid("企业微信 EncodingAESKey 必须为 43 位")
 		}
 	}
 	return nil

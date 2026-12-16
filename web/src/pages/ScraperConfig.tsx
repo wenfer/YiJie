@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react'
-import { api } from '../lib/api'
+import { api, runEnrichmentBatch } from '../lib/api'
 import { useToast } from '../hooks/useToast'
+import LoadingButton from '../components/LoadingButton'
 import { SkeletonCard } from '../components/Skeleton'
 
 export default function ScraperConfig({ embedded = false }: { embedded?: boolean }) {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [enriching, setEnriching] = useState(false)
   const [testing, setTesting] = useState<'' | 'tmdb' | 'douban'>('')
   const [err, setErr] = useState('')
 
@@ -80,7 +82,7 @@ export default function ScraperConfig({ embedded = false }: { embedded?: boolean
           douban_base_url: doubanBaseUrl,
         }),
       })
-      toast.ok('刮削配置已保存')
+      toast.ok('刮削设置已保存')
       load()
     } catch (e: any) {
       toast.err(e.message)
@@ -116,12 +118,31 @@ export default function ScraperConfig({ embedded = false }: { embedded?: boolean
     }
   }
 
+  const triggerEnrichment = async () => {
+    setEnriching(true)
+    try {
+      const res = await runEnrichmentBatch()
+      const summary = `信息补全完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
+      if (res.failed > 0 && res.enriched === 0) {
+        toast.err(`信息补全失败：${res.failed}/${res.processed} 项失败（跳过 ${res.skipped}）`)
+      } else if (res.failed > 0) {
+        toast.show(summary, 'info', 4500)
+      } else {
+        toast.ok(summary)
+      }
+    } catch (e: any) {
+      toast.err(e?.message || '补全信息失败')
+    } finally {
+      setEnriching(false)
+    }
+  }
+
   if (loading) {
     return embedded ? <SkeletonCard /> : (
       <div>
         <div className="page-header">
           <div>
-            <h1 style={{ margin: 0 }}>刮削配置</h1>
+            <h1 style={{ margin: 0 }}>刮削设置</h1>
           </div>
         </div>
         <SkeletonCard />
@@ -134,7 +155,7 @@ export default function ScraperConfig({ embedded = false }: { embedded?: boolean
       {!embedded && (
         <div className="page-header">
           <div>
-            <h1 style={{ margin: 0 }}>刮削配置</h1>
+            <h1 style={{ margin: 0 }}>刮削设置</h1>
           </div>
         </div>
       )}
@@ -295,6 +316,9 @@ export default function ScraperConfig({ embedded = false }: { embedded?: boolean
                   {testing === 'douban' ? '测试中…' : '测试豆瓣'}
                 </span>
               </button>
+              <LoadingButton type="button" loading={enriching} loadingText="补全中…" onClick={triggerEnrichment}>
+                补全媒体信息
+              </LoadingButton>
             </div>
             <button type="submit" className="primary" disabled={saving}>
               <span className="btn-content">

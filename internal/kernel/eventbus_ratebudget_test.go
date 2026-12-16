@@ -2,7 +2,6 @@ package kernel_test
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -10,23 +9,7 @@ import (
 
 	"yijie/internal/db"
 	"yijie/internal/kernel"
-
-	_ "modernc.org/sqlite"
 )
-
-// openEmptyForMigrationTest opens a SQLite DB with the exact pragmas of internal/db without running migrations yet.
-func openEmptyForMigrationTest(dbPath string) (*db.DB, error) {
-	dsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)", dbPath)
-	raw, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	if err := raw.Ping(); err != nil {
-		_ = raw.Close()
-		return nil, err
-	}
-	return &db.DB{DB: raw}, nil
-}
 
 func openTestDB(t *testing.T) *db.DB {
 	t.Helper()

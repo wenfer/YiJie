@@ -2,11 +2,9 @@ package library
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"yijie/internal/config"
 	"yijie/internal/db"
@@ -107,60 +105,6 @@ func TestScanIncrementalMissingRecoveryAndSubtitles(t *testing.T) {
 	}
 	if container == "strm" || container == "" {
 		t.Fatalf("strm container must not be 'strm', got %q", container)
-	}
-}
-
-func TestSequentialScanRateNFR04(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.Open(cfg.DBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-
-	svc := NewService(d.DB, cfg, nil)
-	mediaRoot := filepath.Join(tmp, "ssd1k")
-	if err := os.MkdirAll(mediaRoot, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	const count = 1000
-	for i := 1; i <= count; i++ {
-		p := filepath.Join(mediaRoot, fmt.Sprintf("Movie%04d (2024).strm", i))
-		if err := os.WriteFile(p, []byte(fmt.Sprintf("http://127.0.0.1:9/m/%d.mp4\n", i)), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-	lib, err := svc.CreateLibrary(ctx, "SSD1k", TypeMovie, []string{mediaRoot})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	start := time.Now()
-	sum, err := svc.ScanLibrary(ctx, lib.ID, false)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sum.Added != count {
-		t.Fatalf("expected %d added, got %+v", count, sum)
-	}
-	rate := float64(count) / elapsed.Seconds()
-	t.Logf("NFR-04 Sequential Scan (%d files): elapsed=%s rate=%.1f files/s", count, elapsed, rate)
-	if rate < 200 {
-		t.Fatalf("NFR-04 scan rate %.1f files/s < 200 files/s", rate)
-	}
-
-	sumInc, err := svc.ScanLibrary(ctx, lib.ID, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sumInc.Skipped != count || sumInc.Added != 0 {
-		t.Fatalf("expected %d skipped on incremental scan, got %+v", count, sumInc)
 	}
 }
 

@@ -119,6 +119,14 @@ const NOTIFICATION_EVENTS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'source.mounted', label: '新影片入库' }
 ]
 
+const ALL_NOTIFICATION_EVENT_KEYS = NOTIFICATION_EVENTS.map((e) => e.key)
+
+function channelStatusTag(ch: NotificationChannel): { text: string; cls: string } {
+  if (!ch.enabled) return { text: '已停用', cls: 'tag warn' }
+  if (ch.last_error) return { text: '异常', cls: 'tag err' }
+  return { text: '已启用', cls: 'tag ok' }
+}
+
 function channelKindLabel(kind: string): string {
   return CHANNEL_KIND_OPTIONS.find((o) => o.value === kind)?.label || kind
 }
@@ -136,7 +144,8 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [tab, setTab] = useState<'general' | 'notifications' | 'backup' | 'ops'>('general')
   const [settings, setSettings] = useState<any>(null)
   const [channels, setChannels] = useState<NotificationChannel[]>([])
-  const [chModalOpen, setChModalOpen] = useState(false)
+  const [entryModalOpen, setEntryModalOpen] = useState(false)
+  const [entryMode, setEntryMode] = useState<'channel' | 'bot'>('channel')
   const [editingChannel, setEditingChannel] = useState<NotificationChannel | null>(null)
   const [chName, setChName] = useState('')
   const [chKind, setChKind] = useState<NotificationChannelKind>('webhook')
@@ -160,12 +169,15 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [bindBusy, setBindBusy] = useState(false)
   const [copiedBindCmd, setCopiedBindCmd] = useState(false)
   const [qualityProfiles, setQualityProfiles] = useState<QualityProfile[]>([])
-  const [botModalOpen, setBotModalOpen] = useState(false)
   const [editingBot, setEditingBot] = useState<IMBot | null>(null)
   const [botName, setBotName] = useState('')
   const [botPlatform, setBotPlatform] = useState<IMBotPlatform>('telegram')
   const [botTransport, setBotTransport] = useState<IMBotTransport>('long_poll')
   const [botCreds, setBotCreds] = useState<IMBotCredentials>({})
+  const [botEnableEventPush, setBotEnableEventPush] = useState(true)
+  const [botPushEvents, setBotPushEvents] = useState<string[]>(ALL_NOTIFICATION_EVENT_KEYS)
+  const [botPushTarget, setBotPushTarget] = useState('')
+  const [botEnableInteractive, setBotEnableInteractive] = useState(true)
   const [botAutoMode, setBotAutoMode] = useState<'auto' | 'manual'>('auto')
   const [botProfileID, setBotProfileID] = useState('')
   const [botProviderID, setBotProviderID] = useState('')
@@ -186,15 +198,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [logs, setLogs] = useState<string[]>([])
   const [tasksList, setTasksList] = useState<any[]>([])
-  const [backups, setBackups] = useState<any[]>([])
-  const [bundleText, setBundleText] = useState('')
   const [unifiedBase64, setUnifiedBase64] = useState('')
   const [unifiedPreflight, setUnifiedPreflight] = useState<any>(null)
   const [unifiedRestoreRep, setUnifiedRestoreRep] = useState<any>(null)
   const [validateDirs, setValidateDirs] = useState(false)
-  const [preflightRep, setPreflightRep] = useState<any>(null)
   const [refills, setRefills] = useState<Record<string, string>>({})
-  const [importRep, setImportRep] = useState<any>(null)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
   const toast = useToast()
@@ -246,11 +254,10 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   const load = async () => {
     try {
-      const [s, l, t, b, ch, imBots, imBindings, qpList, usersList] = await Promise.all([
+      const [s, l, t, ch, imBots, imBindings, qpList, usersList] = await Promise.all([
         api('/api/v1/system/settings'),
         api('/api/v1/system/logs'),
         api('/api/v1/system/tasks'),
-        api('/api/v1/system/backups'),
         listNotificationChannels().catch(() => [] as NotificationChannel[]),
         listIMBots().catch(() => [] as IMBot[]),
         listIMBindings().catch(() => [] as IMBinding[]),
@@ -275,7 +282,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       setMediaDirsText(Array.isArray(s.media_dirs) ? s.media_dirs.join('\n') : '')
       setLogs(l?.lines || [])
       setTasksList(t || [])
-      setBackups(b || [])
       setErr('')
     } catch (e: any) { setErr(e.message) }
   }
@@ -293,7 +299,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   useEffect(() => { load() }, [])
 
-  const openCreateChannelModal = () => {
+  const loadNotificationSection = async () => {
+    await Promise.all([loadChannels(), loadBotsAndBindings()])
+  }
+
+  const resetChannelForm = () => {
     setEditingChannel(null)
     setChName('')
     setChKind('webhook')
@@ -302,11 +312,37 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     setChEvents(['intent.fulfilled', 'intent.awaiting_confirm', 'intent.failed'])
     setChEnabled(true)
     setChErr('')
-    setChModalOpen(true)
+  }
+
+  const resetBotForm = () => {
+    setEditingBot(null)
+    setBotName('')
+    setBotPlatform('telegram')
+    setBotTransport('long_poll')
+    setBotCreds({})
+    setBotEnableEventPush(true)
+    setBotPushEvents(ALL_NOTIFICATION_EVENT_KEYS)
+    setBotPushTarget('')
+    setBotEnableInteractive(true)
+    setBotAutoMode('auto')
+    setBotProfileID('')
+    setBotProviderID('')
+    setBotEnabled(true)
+    setBotErr('')
+  }
+
+  const openCreateEntryModal = () => {
+    resetChannelForm()
+    resetBotForm()
+    setChKind('telegram')
+    setEntryMode('bot')
+    setEntryModalOpen(true)
   }
 
   const openEditChannelModal = (ch: NotificationChannel) => {
+    setEditingBot(null)
     setEditingChannel(ch)
+    setEntryMode('channel')
     setChName(ch.name)
     setChKind(ch.kind)
     setChEndpoint('')
@@ -314,11 +350,18 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     setChEvents(Array.isArray(ch.events) ? ch.events : [])
     setChEnabled(Boolean(ch.enabled))
     setChErr('')
-    setChModalOpen(true)
+    setEntryModalOpen(true)
   }
 
   const toggleChannelEvent = (evKey: string, checked: boolean) => {
     setChEvents((prev) => {
+      if (checked) return prev.includes(evKey) ? prev : [...prev, evKey]
+      return prev.filter((k) => k !== evKey)
+    })
+  }
+
+  const toggleBotPushEvent = (evKey: string, checked: boolean) => {
+    setBotPushEvents((prev) => {
       if (checked) return prev.includes(evKey) ? prev : [...prev, evKey]
       return prev.filter((k) => k !== evKey)
     })
@@ -352,7 +395,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
         await createNotificationChannel(payload)
         toast.ok(`通知渠道「${chName.trim()}」已创建`)
       }
-      setChModalOpen(false)
+      setEntryModalOpen(false)
       await loadChannels()
     } catch (e: any) {
       setChErr(e?.message || '保存失败')
@@ -361,32 +404,28 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     }
   }
 
-  const openCreateBotModal = () => {
-    setEditingBot(null)
-    setBotName('')
-    setBotPlatform('telegram')
-    setBotTransport('long_poll')
-    setBotCreds({})
-    setBotAutoMode('auto')
-    setBotProfileID('')
-    setBotProviderID('')
-    setBotEnabled(true)
-    setBotErr('')
-    setBotModalOpen(true)
-  }
-
   const openEditBotModal = (b: IMBot) => {
+    setEditingChannel(null)
     setEditingBot(b)
+    setEntryMode('bot')
     setBotName(b.name)
     setBotPlatform(b.platform)
     setBotTransport(b.transport)
     setBotCreds({})
+    setBotEnableEventPush(b.settings?.enable_event_push !== false)
+    setBotPushEvents(
+      Array.isArray(b.settings?.push_events) && b.settings.push_events.length > 0
+        ? b.settings.push_events
+        : ALL_NOTIFICATION_EVENT_KEYS
+    )
+    setBotPushTarget(b.settings?.push_target || '')
+    setBotEnableInteractive(b.settings?.enable_interactive !== false)
     setBotAutoMode(b.settings?.default_autonomy_mode === 'manual' ? 'manual' : 'auto')
     setBotProfileID(b.settings?.default_quality_profile_id || '')
     setBotProviderID(b.settings?.default_target_provider_id || '')
     setBotEnabled(Boolean(b.enabled))
     setBotErr('')
-    setBotModalOpen(true)
+    setEntryModalOpen(true)
   }
 
   const changeBotPlatform = (next: IMBotPlatform) => {
@@ -396,10 +435,29 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     setBotCreds({})
   }
 
+  const handleModalPlatformChange = (next: NotificationChannelKind) => {
+    setChErr('')
+    setBotErr('')
+    if (next === 'webhook') {
+      setChKind('webhook')
+      setEntryMode('channel')
+      return
+    }
+    setChKind(next)
+    changeBotPlatform(next)
+    if (next === 'telegram') {
+      setEntryMode('bot')
+    }
+  }
+
   const saveBot = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!botName.trim()) {
-      setBotErr('请填写机器人名称')
+      setBotErr('请填写渠道名称')
+      return
+    }
+    if (!botEnableEventPush && !botEnableInteractive) {
+      setBotErr('请至少开启「事件推送」或「消息机器人」中的一项')
       return
     }
     setBotSaving(true)
@@ -411,6 +469,10 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
         transport: botTransport,
         credentials: botCreds,
         settings: {
+          enable_event_push: botEnableEventPush,
+          push_events: botEnableEventPush ? botPushEvents : [],
+          push_target: botPushTarget.trim() || undefined,
+          enable_interactive: botEnableInteractive,
           default_autonomy_mode: botAutoMode,
           default_quality_profile_id: botProfileID || undefined,
           default_target_provider_id: botProviderID.trim() || undefined
@@ -419,12 +481,12 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       }
       if (editingBot) {
         await updateIMBot(editingBot.id, payload)
-        toast.ok(`机器人「${botName.trim()}」已更新`)
+        toast.ok(`通知渠道「${botName.trim()}」已更新`)
       } else {
         await createIMBot(payload)
-        toast.ok(`机器人「${botName.trim()}」已创建`)
+        toast.ok(`通知渠道「${botName.trim()}」已创建`)
       }
-      setBotModalOpen(false)
+      setEntryModalOpen(false)
       await loadBotsAndBindings()
     } catch (e: any) {
       setBotErr(e?.message || '保存失败')
@@ -572,45 +634,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     finally { setSaving(false) }
   }
 
-  const triggerBackup = async () => {
-    try {
-      const r = await api('/api/v1/system/backup', { method: 'POST' })
-      toast.ok(`数据库快照已创建：${r.backup_path}`)
-      const b = await api('/api/v1/system/backups')
-      setBackups(b || [])
-    } catch (e: any) { toast.err(e.message) }
-  }
-
-  const verifyRestoreBackup = async (name: string) => {
-    try {
-      const r = await api('/api/v1/system/backups/restore', {
-        method: 'POST',
-        body: JSON.stringify({ backup_name: name })
-      })
-      toast.ok(r.message)
-    } catch (e: any) { toast.err(e.message) }
-  }
-
-  const exportConfigBundle = async () => {
-    setImportRep(null)
-    try {
-      const b = await api('/api/v1/system/config-bundle/export')
-      const txt = JSON.stringify(b, null, 2)
-      setBundleText(txt)
-      setPreflightRep(null)
-      try {
-        const blob = new Blob([txt], { type: 'application/json' })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = 'yijie-config-bundle.json'
-        a.click()
-        URL.revokeObjectURL(url)
-      } catch {}
-      toast.ok('已导出配置包（yijie-config-bundle.json）')
-    } catch (e: any) { toast.err(e.message) }
-  }
-
   const exportUnifiedBackup = async () => {
     setUnifiedRestoreRep(null)
     try {
@@ -628,8 +651,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
         URL.revokeObjectURL(url)
       } catch {}
       toast.ok('完整备份已生成')
-      const b = await api('/api/v1/system/backups').catch(() => null)
-      if (b) setBackups(b)
     } catch (e: any) { toast.err(e.message) }
   }
 
@@ -641,7 +662,6 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
         body: JSON.stringify({ archive_base64: unifiedBase64, validate_dirs: validateDirs })
       })
       setUnifiedPreflight(rep)
-      setPreflightRep(rep.config_preflight || null)
       if (!rep.valid) {
         toast.err(`校验未通过：${(rep.errors || []).join('；')}`)
       } else {
@@ -665,69 +685,23 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const loadBundleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const f = e.target.files?.[0]
     if (!f) return
-    if (f.name.endsWith('.json')) {
-      const txt = await f.text()
-      setBundleText(txt)
-      setUnifiedBase64('')
-    } else {
-      const buf = new Uint8Array(await f.arrayBuffer())
-      let b64 = ''
-      for (let i = 0; i < buf.length; i += 8192) {
-        b64 += String.fromCharCode(...buf.subarray(i, i + 8192))
-      }
-      setUnifiedBase64(btoa(b64))
+    const buf = new Uint8Array(await f.arrayBuffer())
+    let b64 = ''
+    for (let i = 0; i < buf.length; i += 8192) {
+      b64 += String.fromCharCode(...buf.subarray(i, i + 8192))
     }
-    setPreflightRep(null)
+    setUnifiedBase64(btoa(b64))
     setUnifiedPreflight(null)
-    setImportRep(null)
     setUnifiedRestoreRep(null)
-  }
-
-  const preflightBundle = async () => {
-    setImportRep(null)
-    try {
-      const bundle = JSON.parse(bundleText)
-      const rep = await api('/api/v1/system/config-bundle/preflight', {
-        method: 'POST',
-        body: JSON.stringify({ bundle, validate_dirs: validateDirs })
-      })
-      setPreflightRep(rep)
-      if (!rep.valid) {
-        toast.err(`校验未通过：${(rep.errors || []).join('；')}`)
-      } else {
-        const extraParts = [
-          typeof rep.quality_profiles_count === 'number' ? `${rep.quality_profiles_count} 个画质策略` : '',
-          typeof rep.virtual_mounts_count === 'number' ? `${rep.virtual_mounts_count} 个挂载目录` : ''
-        ].filter(Boolean)
-        toast.ok(
-          `校验通过：${rep.libraries_count} 个媒体库、${rep.watch_dirs_count} 个监控目录${extraParts.length ? `、${extraParts.join('、')}` : ''}`
-        )
-      }
-    } catch (e: any) { toast.err(e.message) }
-  }
-
-  const importBundle = async () => {
-    try {
-      const bundle = JSON.parse(bundleText)
-      const rep = await api('/api/v1/system/config-bundle/import', {
-        method: 'POST',
-        body: JSON.stringify({ bundle, validate_dirs: validateDirs, refills })
-      })
-      setImportRep(rep)
-      const extraApplied = [
-        typeof rep.quality_profiles_applied === 'number' ? `${rep.quality_profiles_applied} 个画质策略` : '',
-        typeof rep.virtual_mounts_applied === 'number' ? `${rep.virtual_mounts_applied} 个挂载目录` : ''
-      ].filter(Boolean)
-      toast.ok(
-        `导入完成：${rep.libraries_applied} 个媒体库、${rep.watch_dirs_applied} 个监控目录${extraApplied.length ? `、${extraApplied.join('、')}` : ''}`
-      )
-      load()
-    } catch (e: any) { toast.err(e.message) }
+    setRefills({})
   }
 
   if (!settings) return err ? <div className="card"><div className="alert err">{err}</div></div> : <SkeletonCard />
 
-  const pendingCreds: any[] = preflightRep?.required_credentials ?? preflightRep?.pending_credentials ?? []
+  const pendingCreds: any[] =
+    unifiedPreflight?.config_preflight?.required_credentials ??
+    unifiedPreflight?.config_preflight?.pending_credentials ??
+    []
 
   return (
     <div>
@@ -737,7 +711,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
           className="page-header-tabs"
           options={[
             { value: 'general', label: '基础设置' },
-            { value: 'notifications', label: `通知与机器人 (${channels.length + bots.length})` },
+            { value: 'notifications', label: `通知渠道 (${channels.length + bots.length})` },
             { value: 'backup', label: '备份与迁移' },
             { value: 'ops', label: '任务与日志' }
           ]}
@@ -866,269 +840,164 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       )}
 
       {tab === 'notifications' && (
-        <>
         <div className="card">
           <div className="card-header">
-            <h2>事件通知渠道</h2>
+            <h2>通知渠道</h2>
             <div className="row" style={{ gap: 8 }}>
-              <button type="button" onClick={loadChannels}>刷新</button>
-              <button type="button" className="primary" onClick={openCreateChannelModal}>
+              <button type="button" onClick={loadNotificationSection}>刷新</button>
+              <button type="button" className="primary" onClick={openCreateEntryModal}>
                 + 新建渠道
               </button>
             </div>
           </div>
 
-          {channels.length === 0 ? (
+          {channels.length === 0 && bots.length === 0 ? (
             <div className="empty-state">
               <div>暂无通知渠道</div>
             </div>
           ) : (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="事件通知渠道">
-              <table>
-                <thead>
-                  <tr>
-                    <th className="col-title">渠道名称</th>
-                    <th className="col-nowrap">类型</th>
-                    <th className="col-url">目标地址</th>
-                    <th className="col-tags">订阅事件</th>
-                    <th className="col-text">最近发送</th>
-                    <th className="col-actions">操作</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {channels.map((ch) => (
-                    <tr key={ch.id}>
-                      <td data-label="渠道名称" className="col-title">
-                        <div className="row" style={{ gap: 6 }}>
-                          <strong>{ch.name}</strong>
-                          {!ch.enabled && <span className="tag warn">已停用</span>}
-                        </div>
-                      </td>
-                      <td data-label="类型" className="col-nowrap">
-                        <span className="tag">{channelKindLabel(ch.kind)}</span>
-                      </td>
-                      <td data-label="目标地址" className="col-url">
-                        <code className="cell-ellipsis" title={ch.endpoint_masked}>
-                          {ch.endpoint_masked || '-'}
-                        </code>
-                        {ch.has_secret && (
-                          <div style={{ marginTop: 4 }}>
-                            <span className="tag ok">已配置密钥</span>
-                          </div>
-                        )}
-                      </td>
-                      <td data-label="订阅事件" className="col-tags">
-                        <div className="tag-group">
-                          {(ch.events || []).length === 0 ? (
-                            <span className="muted">全部事件</span>
-                          ) : (
-                            ch.events.map((ev) => (
-                              <span key={ev} className="tag">{eventLabel(ev)}</span>
-                            ))
-                          )}
-                        </div>
-                      </td>
-                      <td data-label="最近发送" className="col-text">
-                        <div>{formatShortDateTime(ch.last_sent_at)}</div>
-                        {ch.last_error && (
-                          <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 4 }}>
-                            {ch.last_error}
-                          </div>
-                        )}
-                      </td>
-                      <td data-label="操作" className="col-actions">
-                        <div className="table-actions">
-                          <LoadingButton
-                            type="button"
-                            className="tinted"
-                            loading={chBusyKey === `test:${ch.id}`}
-                            loadingText="发送中…"
-                            onClick={() => handleTestChannel(ch)}
-                          >
-                            发送测试
-                          </LoadingButton>
-                          <button type="button" onClick={() => openEditChannelModal(ch)}>
-                            编辑
-                          </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            disabled={chBusyKey === `del:${ch.id}`}
-                            onClick={() => handleDeleteChannel(ch)}
-                          >
-                            删除
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-
-          <Modal
-            open={chModalOpen}
-            title={editingChannel ? '编辑通知渠道' : '新建通知渠道'}
-            width="min(560px, 100%)"
-            onClose={() => setChModalOpen(false)}
-            footer={
-              <>
-                <button type="button" onClick={() => setChModalOpen(false)}>取消</button>
-                <LoadingButton type="submit" form="settings-channel-form" className="primary" loading={chSaving} loadingText="保存中…">
-                  保存渠道
-                </LoadingButton>
-              </>
-            }
-          >
-            {chErr && <div className="alert err" style={{ marginBottom: 0 }}>{chErr}</div>}
-
-            <form id="settings-channel-form" onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
-              <div className="settings-fields-2col">
-                <label>
-                  渠道名称
-                  <input
-                    value={chName}
-                    onChange={(e) => setChName(e.target.value)}
-                    placeholder="如：家庭影院通知"
-                    required
-                  />
-                </label>
-                <label>
-                  渠道类型
-                  <select
-                    value={chKind}
-                    onChange={(e) => setChKind(e.target.value as NotificationChannelKind)}
-                  >
-                    {CHANNEL_KIND_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              </div>
-
-              <label>
-                推送地址
-                <input
-                  value={chEndpoint}
-                  onChange={(e) => setChEndpoint(e.target.value)}
-                  placeholder={
-                    editingChannel
-                      ? '留空则保持不变'
-                      : CHANNEL_KIND_OPTIONS.find((o) => o.value === chKind)?.endpointPlaceholder || 'https://...'
-                  }
-                  required={!editingChannel}
-                />
-              </label>
-
-              <label>
-                签名密钥（可选）
-                <input
-                  type="password"
-                  value={chSecret}
-                  onChange={(e) => setChSecret(e.target.value)}
-                  placeholder={editingChannel ? '留空则保持不变' : '可选，用于 Webhook / 飞书 / 钉钉加签'}
-                />
-              </label>
-
-              <div>
-                <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
-                  订阅事件
-                </div>
-                <div className="settings-fields-2col" style={{ gap: 8 }}>
-                  {NOTIFICATION_EVENTS.map((ev) => (
-                    <label key={ev.key} className="row" style={{ gap: 8, margin: 0, cursor: 'pointer' }}>
-                      <input
-                        type="checkbox"
-                        checked={chEvents.includes(ev.key)}
-                        onChange={(e) => toggleChannelEvent(ev.key, e.target.checked)}
-                      />
-                      <span>{ev.label}</span>
-                    </label>
-                  ))}
-                </div>
-              </div>
-
-              <SwitchCard
-                title="启用通知渠道"
-                checked={chEnabled}
-                onChange={setChEnabled}
-              />
-
-            </form>
-          </Modal>
-        </div>
-
-        <div className="card" style={{ marginTop: 16 }}>
-          <div className="card-header">
-            <div>
-              <h2>消息机器人（私聊）</h2>
-              <div className="muted" style={{ fontSize: 12 }}>
-                仅已绑定成员可私聊使用
-              </div>
-            </div>
-            <div className="row" style={{ gap: 8 }}>
-              <button type="button" onClick={loadBotsAndBindings}>刷新</button>
-              <button type="button" className="primary" onClick={openCreateBotModal}>
-                + 新建机器人
-              </button>
-            </div>
-          </div>
-
-          {bots.length === 0 ? (
-            <div className="empty-state">
-              <div>暂无消息机器人</div>
-            </div>
-          ) : (
-            <div className="table-scroll" tabIndex={0} role="region" aria-label="消息机器人">
+            <div className="table-scroll" tabIndex={0} role="region" aria-label="通知渠道">
               <table>
                 <thead>
                   <tr>
                     <th className="col-title">名称</th>
-                    <th className="col-nowrap">平台</th>
-                    <th className="col-nowrap">连接方式</th>
-                    <th className="col-url">凭据摘要</th>
-                    <th className="col-nowrap">状态</th>
-                    <th className="col-nowrap">已绑定</th>
+                    <th className="col-nowrap">平台与能力</th>
+                    <th className="col-wide">配置</th>
+                    <th className="col-text">状态</th>
                     <th className="col-actions">操作</th>
                   </tr>
                 </thead>
                 <tbody>
+                  {channels.map((ch) => {
+                    const st = channelStatusTag(ch)
+                    return (
+                      <tr key={`ch:${ch.id}`}>
+                        <td data-label="名称" className="col-title">
+                          <strong>{ch.name}</strong>
+                        </td>
+                        <td data-label="平台与能力" className="col-nowrap">
+                          <div className="tag-group">
+                            <span className="tag">{channelKindLabel(ch.kind)}</span>
+                            <span className="tag">事件推送</span>
+                          </div>
+                        </td>
+                        <td data-label="配置" className="col-wide">
+                          <code className="cell-ellipsis" title={ch.endpoint_masked}>
+                            {ch.endpoint_masked || '-'}
+                          </code>
+                          <div className="tag-group" style={{ marginTop: 6 }}>
+                            {ch.has_secret && <span className="tag ok">已加签</span>}
+                            {(ch.events || []).length === 0 ? (
+                              <span className="muted">全部事件</span>
+                            ) : (
+                              ch.events.map((ev) => (
+                                <span key={ev} className="tag">{eventLabel(ev)}</span>
+                              ))
+                            )}
+                          </div>
+                        </td>
+                        <td data-label="状态" className="col-text">
+                          <div>
+                            <span className={st.cls}>{st.text}</span>
+                          </div>
+                          {ch.last_sent_at && (
+                            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                              {formatShortDateTime(ch.last_sent_at)}
+                            </div>
+                          )}
+                          {ch.last_error && (
+                            <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 4 }}>
+                              {ch.last_error}
+                            </div>
+                          )}
+                        </td>
+                        <td data-label="操作" className="col-actions">
+                          <div className="table-actions">
+                            <LoadingButton
+                              type="button"
+                              className="tinted"
+                              loading={chBusyKey === `test:${ch.id}`}
+                              loadingText="测试中…"
+                              onClick={() => handleTestChannel(ch)}
+                            >
+                              测试
+                            </LoadingButton>
+                            <button type="button" onClick={() => openEditChannelModal(ch)}>
+                              编辑
+                            </button>
+                            <button
+                              type="button"
+                              className="danger"
+                              disabled={chBusyKey === `del:${ch.id}`}
+                              onClick={() => handleDeleteChannel(ch)}
+                            >
+                              删除
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    )
+                  })}
                   {bots.map((b) => {
                     const st = botStatusTag(b.status, b.enabled)
+                    const pushOn = b.settings?.enable_event_push !== false
+                    const botOn = b.settings?.enable_interactive !== false
+                    const pushEvents = b.settings?.push_events || []
                     return (
-                      <tr key={b.id}>
+                      <tr key={`bot:${b.id}`}>
                         <td data-label="名称" className="col-title">
                           <strong>{b.name}</strong>
                         </td>
-                        <td data-label="平台" className="col-nowrap">
-                          <span className="tag">{botPlatformLabel(b.platform)}</span>
+                        <td data-label="平台与能力" className="col-nowrap">
+                          <div className="tag-group">
+                            <span className="tag">{botPlatformLabel(b.platform)}</span>
+                            {pushOn && <span className="tag">事件推送</span>}
+                            {botOn && <span className="tag">消息机器人</span>}
+                          </div>
                         </td>
-                        <td data-label="连接方式" className="col-nowrap">
-                          <span>{botTransportLabel(b.transport)}</span>
-                        </td>
-                        <td data-label="凭据摘要" className="col-url">
-                          <code className="cell-ellipsis" title={b.credential_summary}>
-                            {b.credential_summary || (b.has_credentials ? '已配置' : '-')}
-                          </code>
+                        <td data-label="配置" className="col-wide">
+                          <div className="row" style={{ gap: 6 }}>
+                            {botOn && <span>{botTransportLabel(b.transport)}</span>}
+                            <code className="cell-ellipsis" title={b.credential_summary}>
+                              {b.credential_summary || (b.has_credentials ? '已配置' : '-')}
+                            </code>
+                          </div>
+                          {b.settings?.push_target && (
+                            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                              接收：{b.settings.push_target}
+                            </div>
+                          )}
+                          {pushOn && (
+                            <div className="tag-group" style={{ marginTop: 6 }}>
+                              {pushEvents.length === 0 ? (
+                                <span className="muted">全部事件</span>
+                              ) : (
+                                pushEvents.map((ev) => (
+                                  <span key={ev} className="tag">{eventLabel(ev)}</span>
+                                ))
+                              )}
+                            </div>
+                          )}
                           {b.webhook_path && (
                             <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
                               回调：{b.webhook_path}
                             </div>
                           )}
+                          {(b.binding_count > 0 || botOn) && (
+                            <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>
+                              已绑定 {b.binding_count} 人
+                            </div>
+                          )}
                         </td>
-                        <td data-label="状态" className="col-nowrap">
-                          <span className={st.cls}>{st.text}</span>
+                        <td data-label="状态" className="col-text">
+                          <div>
+                            <span className={st.cls}>{st.text}</span>
+                          </div>
                           {b.last_error && (
                             <div style={{ color: 'var(--danger-text)', fontSize: 12, marginTop: 4 }}>
                               {b.last_error}
                             </div>
                           )}
-                        </td>
-                        <td data-label="已绑定" className="col-nowrap">
-                          <span>{b.binding_count} 人</span>
                         </td>
                         <td data-label="操作" className="col-actions">
                           <div className="table-actions">
@@ -1139,7 +1008,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                               loadingText="测试中…"
                               onClick={() => handleTestBot(b)}
                             >
-                              连通测试
+                              测试
                             </LoadingButton>
                             <button type="button" onClick={() => openEditBotModal(b)}>
                               编辑
@@ -1162,405 +1031,653 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             </div>
           )}
 
+          {(bindings.length > 0 || bots.some((b) => b.settings?.enable_interactive !== false || !b.settings?.push_target)) && (
+            <div style={{ borderTop: '1px solid var(--glass-hairline)', marginTop: 18, paddingTop: 16 }}>
+              <div className="card-header">
+                <h3 style={{ margin: 0, fontSize: 'var(--text-base)' }}>已绑定成员</h3>
+                <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+                  {bindUsers.length > 0 && (
+                    <select
+                      aria-label="选择成员"
+                      value={bindTargetUserId}
+                      onChange={(e) => setBindTargetUserId(e.target.value)}
+                      style={{ width: 'auto', minWidth: 132 }}
+                    >
+                      {bindUsers.map((u) => (
+                        <option key={u.id} value={u.id}>
+                          {u.username}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <LoadingButton
+                    type="button"
+                    className="primary"
+                    loading={bindBusy}
+                    loadingText="生成中…"
+                    onClick={handleGenerateBindCode}
+                  >
+                    生成绑定码
+                  </LoadingButton>
+                </div>
+              </div>
+
+              {bindCode && (
+                <div
+                  className="alert row"
+                  style={{
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 12,
+                    flexWrap: 'wrap',
+                    marginBottom: 14
+                  }}
+                >
+                  <div>
+                    <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      绑定码（5 分钟内有效）{bindCodeUserLabel ? ` · 成员 ${bindCodeUserLabel}` : ''}
+                    </div>
+                    <div className="row" style={{ gap: 10, alignItems: 'baseline', flexWrap: 'wrap' }}>
+                      <strong style={{ fontSize: 20, letterSpacing: 2 }}>{bindCode.code}</strong>
+                      <span className="muted" style={{ fontSize: 13 }}>
+                        发送 <code>/bind {bindCode.code}</code>
+                      </span>
+                    </div>
+                  </div>
+                  <button type="button" onClick={handleCopyBindCmd}>
+                    {copiedBindCmd ? '已复制' : '复制指令'}
+                  </button>
+                </div>
+              )}
+
+              {bindings.length === 0 ? (
+                <div className="empty-state">
+                  <div>暂无已绑定成员</div>
+                </div>
+              ) : (
+                <div className="table-scroll" tabIndex={0} role="region" aria-label="已绑定成员">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th className="col-title">成员账号</th>
+                        <th className="col-nowrap">平台</th>
+                        <th className="col-title">机器人</th>
+                        <th className="col-text">外部用户</th>
+                        <th className="col-nowrap">绑定时间</th>
+                        <th className="col-actions">操作</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {bindings.map((bd) => (
+                        <tr key={bd.id}>
+                          <td data-label="成员账号" className="col-title">
+                            <strong>{bd.yijie_username || bd.yijie_user_id}</strong>
+                          </td>
+                          <td data-label="平台" className="col-nowrap">
+                            <span className="tag">{botPlatformLabel(bd.platform)}</span>
+                          </td>
+                          <td data-label="机器人" className="col-title">{bd.bot_name || bd.bot_id}</td>
+                          <td data-label="外部用户" className="col-text">
+                            <span>{bd.external_name ? `${bd.external_name} (${bd.external_user_id})` : bd.external_user_id}</span>
+                          </td>
+                          <td data-label="绑定时间" className="col-nowrap">{formatShortDateTime(bd.created_at)}</td>
+                          <td data-label="操作" className="col-actions">
+                            <div className="table-actions">
+                              <button
+                                type="button"
+                                className="danger"
+                                disabled={botBusyKey === `unbind:${bd.id}`}
+                                onClick={() => handleDeleteBinding(bd)}
+                              >
+                                解绑
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+
           <Modal
-            open={botModalOpen}
-            title={editingBot ? '编辑消息机器人' : '新建消息机器人'}
+            open={entryModalOpen}
+            title={editingChannel || editingBot ? '编辑通知渠道' : '新建通知渠道'}
             width="min(560px, 100%)"
-            onClose={() => setBotModalOpen(false)}
+            onClose={() => setEntryModalOpen(false)}
             footer={
               <>
-                <button type="button" onClick={() => setBotModalOpen(false)}>取消</button>
-                <LoadingButton type="submit" form="settings-bot-form" className="primary" loading={botSaving} loadingText="保存中…">
-                  保存机器人
+                <button type="button" onClick={() => setEntryModalOpen(false)}>取消</button>
+                <LoadingButton
+                  type="submit"
+                  form={entryMode === 'channel' ? 'settings-channel-form' : 'settings-bot-form'}
+                  className="primary"
+                  loading={entryMode === 'channel' ? chSaving : botSaving}
+                  loadingText="保存中…"
+                >
+                  保存
                 </LoadingButton>
               </>
             }
           >
-            {botErr && <div className="alert err" style={{ marginBottom: 0 }}>{botErr}</div>}
+            {entryMode === 'channel' ? (
+              <>
+                {chErr && <div className="alert err" style={{ marginBottom: 0 }}>{chErr}</div>}
 
-            <form id="settings-bot-form" onSubmit={saveBot} className="config-fields" style={{ gap: 14 }}>
-              <div className="settings-fields-2col">
-                <label>
-                  机器人名称
-                  <input
-                    value={botName}
-                    onChange={(e) => setBotName(e.target.value)}
-                    placeholder="如：家庭追剧机器人"
-                    required
-                  />
-                </label>
-                <label>
-                  平台
-                  <select
-                    value={botPlatform}
-                    disabled={Boolean(editingBot)}
-                    onChange={(e) => changeBotPlatform(e.target.value as IMBotPlatform)}
-                  >
-                    {BOT_PLATFORM_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>{opt.label}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
+                <form id="settings-channel-form" onSubmit={saveChannel} className="config-fields" style={{ gap: 14 }}>
+                  <div className="settings-fields-2col">
+                    <label>
+                      名称
+                      <input
+                        value={chName}
+                        onChange={(e) => {
+                          setChName(e.target.value)
+                          if (!editingChannel && !editingBot) setBotName(e.target.value)
+                        }}
+                        placeholder="如：家庭影院通知"
+                        required
+                      />
+                    </label>
+                    <label>
+                      平台
+                      <select
+                        value={chKind}
+                        disabled={Boolean(editingChannel)}
+                        onChange={(e) => handleModalPlatformChange(e.target.value as NotificationChannelKind)}
+                      >
+                        {CHANNEL_KIND_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
 
-              <label>
-                连接方式
-                <select
-                  value={botTransport}
-                  onChange={(e) => setBotTransport(e.target.value as IMBotTransport)}
-                >
-                  {(BOT_PLATFORM_OPTIONS.find((o) => o.value === botPlatform)?.transports || []).map((t) => (
-                    <option key={t.value} value={t.value}>{t.label}</option>
-                  ))}
-                </select>
-              </label>
+                  {!editingChannel && (chKind === 'feishu' || chKind === 'dingtalk' || chKind === 'wecom') && (
+                    <SegmentedControl
+                      variant="radio"
+                      size="full"
+                      ariaLabel="接入方式"
+                      options={[
+                        { value: 'bot', label: '应用凭据' },
+                        { value: 'channel', label: 'Webhook 地址' }
+                      ]}
+                      value={entryMode}
+                      onChange={(next) => {
+                        setEntryMode(next)
+                        setChErr('')
+                        setBotErr('')
+                      }}
+                    />
+                  )}
 
-              {botPlatform === 'telegram' && (
-                <>
                   <label>
-                    Bot Token
+                    推送地址
                     <input
-                      type="password"
-                      value={botCreds.bot_token || ''}
-                      onChange={(e) => setBotCreds({ ...botCreds, bot_token: e.target.value })}
-                      placeholder={editingBot ? '留空保持不变' : '从 @BotFather 获取'}
-                      required={!editingBot}
+                      value={chEndpoint}
+                      onChange={(e) => setChEndpoint(e.target.value)}
+                      placeholder={
+                        editingChannel
+                          ? '留空则保持不变'
+                          : CHANNEL_KIND_OPTIONS.find((o) => o.value === chKind)?.endpointPlaceholder || 'https://...'
+                      }
+                      required={!editingChannel}
                     />
                   </label>
-                  {botTransport === 'webhook' && (
+
+                  {chKind !== 'wecom' && (
                     <label>
-                      Webhook Secret Token（可选）
+                      签名密钥（可选）
                       <input
                         type="password"
-                        value={botCreds.webhook_secret || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, webhook_secret: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : 'Webhook 回调校验密钥'}
+                        value={chSecret}
+                        onChange={(e) => setChSecret(e.target.value)}
+                        placeholder={editingChannel ? '留空则保持不变' : '可选，用于 Webhook / 飞书 / 钉钉加签'}
                       />
                     </label>
                   )}
-                </>
-              )}
 
-              {botPlatform === 'feishu' && (
-                <>
+                  <div>
+                    <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                      订阅事件
+                    </div>
+                    <div className="settings-fields-2col" style={{ gap: 8 }}>
+                      {NOTIFICATION_EVENTS.map((ev) => (
+                        <label key={ev.key} className="row" style={{ gap: 8, margin: 0, cursor: 'pointer' }}>
+                          <input
+                            type="checkbox"
+                            checked={chEvents.includes(ev.key)}
+                            onChange={(e) => toggleChannelEvent(ev.key, e.target.checked)}
+                          />
+                          <span>{ev.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+
+                  <SwitchCard
+                    title="启用"
+                    checked={chEnabled}
+                    onChange={setChEnabled}
+                  />
+                </form>
+              </>
+            ) : (
+              <>
+                {botErr && <div className="alert err" style={{ marginBottom: 0 }}>{botErr}</div>}
+
+                <form id="settings-bot-form" onSubmit={saveBot} className="config-fields" style={{ gap: 14 }}>
                   <div className="settings-fields-2col">
                     <label>
-                      App ID
+                      名称
                       <input
-                        value={botCreds.app_id || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, app_id: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : 'cli_...'}
-                        required={!editingBot}
+                        value={botName}
+                        onChange={(e) => {
+                          setBotName(e.target.value)
+                          if (!editingChannel && !editingBot) setChName(e.target.value)
+                        }}
+                        placeholder="如：家庭 Telegram"
+                        required
                       />
                     </label>
                     <label>
-                      App Secret
-                      <input
-                        type="password"
-                        value={botCreds.app_secret || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, app_secret: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : '应用密钥'}
-                        required={!editingBot}
-                      />
+                      平台
+                      <select
+                        value={botPlatform}
+                        disabled={Boolean(editingBot)}
+                        onChange={(e) => handleModalPlatformChange(e.target.value as NotificationChannelKind)}
+                      >
+                        {(editingBot ? BOT_PLATFORM_OPTIONS : CHANNEL_KIND_OPTIONS).map((opt) => (
+                          <option key={opt.value} value={opt.value}>{opt.label}</option>
+                        ))}
+                      </select>
                     </label>
                   </div>
-                  {botTransport === 'webhook' && (
-                    <div className="settings-fields-2col">
+
+                  {!editingBot && (botPlatform === 'feishu' || botPlatform === 'dingtalk' || botPlatform === 'wecom') && (
+                    <SegmentedControl
+                      variant="radio"
+                      size="full"
+                      ariaLabel="接入方式"
+                      options={[
+                        { value: 'bot', label: '应用凭据' },
+                        { value: 'channel', label: 'Webhook 地址' }
+                      ]}
+                      value={entryMode}
+                      onChange={(next) => {
+                        setEntryMode(next)
+                        setChErr('')
+                        setBotErr('')
+                      }}
+                    />
+                  )}
+
+                  {botPlatform === 'telegram' && (
+                    <>
                       <label>
-                        Verification Token（可选）
+                        Bot Token
                         <input
                           type="password"
-                          value={botCreds.verification_token || ''}
-                          onChange={(e) => setBotCreds({ ...botCreds, verification_token: e.target.value })}
-                          placeholder={editingBot ? '留空保持不变' : '事件回调校验 Token'}
+                          value={botCreds.bot_token || ''}
+                          onChange={(e) => setBotCreds({ ...botCreds, bot_token: e.target.value })}
+                          placeholder={editingBot ? '留空保持不变' : '从 @BotFather 获取'}
+                          required={!editingBot}
                         />
                       </label>
                       <label>
-                        Encrypt Key（可选）
+                        Chat ID（可选）
                         <input
-                          type="password"
-                          value={botCreds.encrypt_key || ''}
-                          onChange={(e) => setBotCreds({ ...botCreds, encrypt_key: e.target.value })}
-                          placeholder={editingBot ? '留空保持不变' : '事件解密密钥'}
+                          value={botPushTarget}
+                          onChange={(e) => setBotPushTarget(e.target.value)}
+                          placeholder="如：123456789 或 -100...，免绑定接收推送"
                         />
                       </label>
+                    </>
+                  )}
+
+                  {botPlatform === 'feishu' && (
+                    <>
+                      <div className="settings-fields-2col">
+                        <label>
+                          App ID
+                          <input
+                            value={botCreds.app_id || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, app_id: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : 'cli_...'}
+                            required={!editingBot}
+                          />
+                        </label>
+                        <label>
+                          App Secret
+                          <input
+                            type="password"
+                            value={botCreds.app_secret || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, app_secret: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : '应用密钥'}
+                            required={!editingBot}
+                          />
+                        </label>
+                      </div>
+                      <label>
+                        接收 ID（可选）
+                        <input
+                          value={botPushTarget}
+                          onChange={(e) => setBotPushTarget(e.target.value)}
+                          placeholder="ou_... 或群聊 oc_...，留空需绑定成员"
+                        />
+                      </label>
+                    </>
+                  )}
+
+                  {botPlatform === 'dingtalk' && (
+                    <>
+                      <div className="settings-fields-2col">
+                        <label>
+                          Client ID (AppKey)
+                          <input
+                            value={botCreds.client_id || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, client_id: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : 'ding...'}
+                            required={!editingBot}
+                          />
+                        </label>
+                        <label>
+                          Client Secret (AppSecret)
+                          <input
+                            type="password"
+                            value={botCreds.client_secret || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, client_secret: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : '应用密钥'}
+                            required={!editingBot}
+                          />
+                        </label>
+                      </div>
+                      <label>
+                        接收用户 ID（可选）
+                        <input
+                          value={botPushTarget}
+                          onChange={(e) => setBotPushTarget(e.target.value)}
+                          placeholder="staffId / unionId，留空需绑定成员"
+                        />
+                      </label>
+                    </>
+                  )}
+
+                  {botPlatform === 'wecom' && (
+                    <>
+                      <div className="settings-fields-2col">
+                        <label>
+                          企业 ID (CorpID)
+                          <input
+                            value={botCreds.corp_id || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, corp_id: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : 'ww...'}
+                            required={!editingBot}
+                          />
+                        </label>
+                        <label>
+                          应用 AgentID
+                          <input
+                            value={botCreds.agent_id || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, agent_id: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : '如：1000002'}
+                            required={!editingBot}
+                          />
+                        </label>
+                      </div>
+                      <div className="settings-fields-2col">
+                        <label>
+                          应用 Secret
+                          <input
+                            type="password"
+                            value={botCreds.corp_secret || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, corp_secret: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : '自建应用 Secret'}
+                            required={!editingBot}
+                          />
+                        </label>
+                        <label>
+                          接收成员（可选）
+                          <input
+                            value={botPushTarget}
+                            onChange={(e) => setBotPushTarget(e.target.value)}
+                            placeholder="成员 UserID 或 @all"
+                          />
+                        </label>
+                      </div>
+                    </>
+                  )}
+
+                  <SwitchCard
+                    title="事件推送"
+                    checked={botEnableEventPush}
+                    onChange={setBotEnableEventPush}
+                  />
+
+                  {botEnableEventPush && (
+                    <div>
+                      <div style={{ fontSize: 'var(--text-sm)', fontWeight: 600, color: 'var(--text-secondary)', marginBottom: 8 }}>
+                        订阅事件
+                      </div>
+                      <div className="settings-fields-2col" style={{ gap: 8 }}>
+                        {NOTIFICATION_EVENTS.map((ev) => (
+                          <label key={ev.key} className="row" style={{ gap: 8, margin: 0, cursor: 'pointer' }}>
+                            <input
+                              type="checkbox"
+                              checked={botPushEvents.includes(ev.key)}
+                              onChange={(e) => toggleBotPushEvent(ev.key, e.target.checked)}
+                            />
+                            <span>{ev.label}</span>
+                          </label>
+                        ))}
+                      </div>
                     </div>
                   )}
-                </>
-              )}
 
-              {botPlatform === 'dingtalk' && (
-                <>
-                  <div className="settings-fields-2col">
-                    <label>
-                      Client ID (AppKey)
-                      <input
-                        value={botCreds.client_id || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, client_id: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : 'ding...'}
-                        required={!editingBot}
-                      />
-                    </label>
-                    <label>
-                      Client Secret (AppSecret)
-                      <input
-                        type="password"
-                        value={botCreds.client_secret || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, client_secret: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : '应用密钥'}
-                        required={!editingBot}
-                      />
-                    </label>
-                  </div>
-                  <label>
-                    Robot Code（可选）
-                    <input
-                      value={botCreds.robot_code || ''}
-                      onChange={(e) => setBotCreds({ ...botCreds, robot_code: e.target.value })}
-                      placeholder="留空默认同 Client ID"
-                    />
-                  </label>
-                </>
-              )}
+                  <SwitchCard
+                    title="消息机器人"
+                    checked={botEnableInteractive}
+                    onChange={setBotEnableInteractive}
+                  />
 
-              {botPlatform === 'wecom' && (
-                <>
-                  <div className="settings-fields-2col">
-                    <label>
-                      企业 ID (CorpID)
-                      <input
-                        value={botCreds.corp_id || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, corp_id: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : 'ww...'}
-                        required={!editingBot}
-                      />
-                    </label>
-                    <label>
-                      应用 AgentID
-                      <input
-                        value={botCreds.agent_id || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, agent_id: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : '如：1000002'}
-                        required={!editingBot}
-                      />
-                    </label>
-                  </div>
-                  <label>
-                    应用 Secret
-                    <input
-                      type="password"
-                      value={botCreds.corp_secret || ''}
-                      onChange={(e) => setBotCreds({ ...botCreds, corp_secret: e.target.value })}
-                      placeholder={editingBot ? '留空保持不变' : '自建应用 Secret'}
-                      required={!editingBot}
-                    />
-                  </label>
-                  <div className="settings-fields-2col">
-                    <label>
-                      接收消息 Token
-                      <input
-                        type="password"
-                        value={botCreds.token || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, token: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : '回调配置 Token'}
-                        required={!editingBot}
-                      />
-                    </label>
-                    <label>
-                      EncodingAESKey（43 位）
-                      <input
-                        type="password"
-                        value={botCreds.encoding_aes_key || ''}
-                        onChange={(e) => setBotCreds({ ...botCreds, encoding_aes_key: e.target.value })}
-                        placeholder={editingBot ? '留空保持不变' : '43 位回调密钥'}
-                        required={!editingBot}
-                      />
-                    </label>
-                  </div>
-                </>
-              )}
-
-              {botTransport === 'webhook' && (
-                <div className="alert row" style={{ fontSize: 12, justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 0 }}>
-                  <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                    回调地址：
-                    <code>
-                      {editingBot?.webhook_path
-                        ? `${window.location.origin}${editingBot.webhook_path}`
-                        : `${window.location.origin}/api/v1/im/webhook/<创建后生成>`}
-                    </code>
-                  </div>
-                  {editingBot?.webhook_path && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        navigator.clipboard.writeText(`${window.location.origin}${editingBot.webhook_path}`).then(
-                          () => toast.ok('已复制回调地址'),
-                          () => toast.err('复制失败')
-                        )
-                      }}
-                    >
-                      复制
-                    </button>
+                  {botPlatform === 'wecom' && botEnableInteractive && (
+                    <>
+                      <div className="settings-fields-2col">
+                        <label>
+                          接收消息 Token
+                          <input
+                            type="password"
+                            value={botCreds.token || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, token: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : '回调配置 Token'}
+                            required={!editingBot}
+                          />
+                        </label>
+                        <label>
+                          EncodingAESKey（43 位）
+                          <input
+                            type="password"
+                            value={botCreds.encoding_aes_key || ''}
+                            onChange={(e) => setBotCreds({ ...botCreds, encoding_aes_key: e.target.value })}
+                            placeholder={editingBot ? '留空保持不变' : '43 位回调密钥'}
+                            required={!editingBot}
+                          />
+                        </label>
+                      </div>
+                      <div className="alert row" style={{ fontSize: 12, justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 0 }}>
+                        <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          回调地址：
+                          <code>
+                            {editingBot?.webhook_path
+                              ? `${window.location.origin}${editingBot.webhook_path}`
+                              : `${window.location.origin}/api/v1/im/webhook/<创建后生成>`}
+                          </code>
+                        </div>
+                        {editingBot?.webhook_path && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(`${window.location.origin}${editingBot.webhook_path}`).then(
+                                () => toast.ok('已复制回调地址'),
+                                () => toast.err('复制失败')
+                              )
+                            }}
+                          >
+                            复制
+                          </button>
+                        )}
+                      </div>
+                    </>
                   )}
-                </div>
-              )}
 
-              <div className="settings-fields-2col">
-                <label>
-                  默认入库方式
-                  <select
-                    value={botAutoMode}
-                    onChange={(e) => setBotAutoMode(e.target.value === 'manual' ? 'manual' : 'auto')}
-                  >
-                    <option value="auto">自动入库（匹配不准时确认）</option>
-                    <option value="manual">始终手动选源</option>
-                  </select>
-                </label>
-                <label>
-                  默认画质策略
-                  <select
-                    value={botProfileID}
-                    onChange={(e) => setBotProfileID(e.target.value)}
-                  >
-                    <option value="">跟随系统默认</option>
-                    {qualityProfiles.map((qp) => (
-                      <option key={qp.id} value={qp.id}>{qp.name}</option>
-                    ))}
-                  </select>
-                </label>
-              </div>
+                  {(botEnableInteractive || botPlatform === 'dingtalk') && (
+                    <details>
+                      <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
+                        高级选项
+                      </summary>
+                      <div className="config-fields" style={{ gap: 12, marginTop: 10 }}>
+                        {botEnableInteractive && botPlatform !== 'wecom' && (
+                          <>
+                            <label>
+                              连接方式
+                              <select
+                                value={botTransport}
+                                onChange={(e) => setBotTransport(e.target.value as IMBotTransport)}
+                              >
+                                {(BOT_PLATFORM_OPTIONS.find((o) => o.value === botPlatform)?.transports || []).map((t) => (
+                                  <option key={t.value} value={t.value}>{t.label}</option>
+                                ))}
+                              </select>
+                            </label>
 
-              <label>
-                默认保存位置（可选）
-                <input
-                  value={botProviderID}
-                  onChange={(e) => setBotProviderID(e.target.value)}
-                  placeholder="留空自动选择"
-                />
-              </label>
+                            {botPlatform === 'telegram' && botTransport === 'webhook' && (
+                              <label>
+                                Webhook Secret Token（可选）
+                                <input
+                                  type="password"
+                                  value={botCreds.webhook_secret || ''}
+                                  onChange={(e) => setBotCreds({ ...botCreds, webhook_secret: e.target.value })}
+                                  placeholder={editingBot ? '留空保持不变' : 'Webhook 回调校验密钥'}
+                                />
+                              </label>
+                            )}
 
-              <SwitchCard
-                title="启用机器人"
-                checked={botEnabled}
-                onChange={setBotEnabled}
-              />
+                            {botPlatform === 'feishu' && botTransport === 'webhook' && (
+                              <div className="settings-fields-2col">
+                                <label>
+                                  Verification Token（可选）
+                                  <input
+                                    type="password"
+                                    value={botCreds.verification_token || ''}
+                                    onChange={(e) => setBotCreds({ ...botCreds, verification_token: e.target.value })}
+                                    placeholder={editingBot ? '留空保持不变' : '事件回调校验 Token'}
+                                  />
+                                </label>
+                                <label>
+                                  Encrypt Key（可选）
+                                  <input
+                                    type="password"
+                                    value={botCreds.encrypt_key || ''}
+                                    onChange={(e) => setBotCreds({ ...botCreds, encrypt_key: e.target.value })}
+                                    placeholder={editingBot ? '留空保持不变' : '事件解密密钥'}
+                                  />
+                                </label>
+                              </div>
+                            )}
 
-            </form>
+                            {botTransport === 'webhook' && (
+                              <div className="alert row" style={{ fontSize: 12, justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 0 }}>
+                                <div style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  回调地址：
+                                  <code>
+                                    {editingBot?.webhook_path
+                                      ? `${window.location.origin}${editingBot.webhook_path}`
+                                      : `${window.location.origin}/api/v1/im/webhook/<创建后生成>`}
+                                  </code>
+                                </div>
+                                {editingBot?.webhook_path && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard.writeText(`${window.location.origin}${editingBot.webhook_path}`).then(
+                                        () => toast.ok('已复制回调地址'),
+                                        () => toast.err('复制失败')
+                                      )
+                                    }}
+                                  >
+                                    复制
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </>
+                        )}
+
+                        {botPlatform === 'dingtalk' && (
+                          <label>
+                            Robot Code（可选）
+                            <input
+                              value={botCreds.robot_code || ''}
+                              onChange={(e) => setBotCreds({ ...botCreds, robot_code: e.target.value })}
+                              placeholder="留空默认同 Client ID"
+                            />
+                          </label>
+                        )}
+
+                        {botEnableInteractive && (
+                          <>
+                            <div className="settings-fields-2col">
+                              <label>
+                                默认入库方式
+                                <select
+                                  value={botAutoMode}
+                                  onChange={(e) => setBotAutoMode(e.target.value === 'manual' ? 'manual' : 'auto')}
+                                >
+                                  <option value="auto">自动入库（匹配不准时确认）</option>
+                                  <option value="manual">始终手动选源</option>
+                                </select>
+                              </label>
+                              <label>
+                                默认画质策略
+                                <select
+                                  value={botProfileID}
+                                  onChange={(e) => setBotProfileID(e.target.value)}
+                                >
+                                  <option value="">跟随系统默认</option>
+                                  {qualityProfiles.map((qp) => (
+                                    <option key={qp.id} value={qp.id}>{qp.name}</option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
+
+                            <label>
+                              默认保存位置（可选）
+                              <input
+                                value={botProviderID}
+                                onChange={(e) => setBotProviderID(e.target.value)}
+                                placeholder="留空自动选择"
+                              />
+                            </label>
+                          </>
+                        )}
+                      </div>
+                    </details>
+                  )}
+
+                  <SwitchCard
+                    title="启用"
+                    checked={botEnabled}
+                    onChange={setBotEnabled}
+                  />
+                </form>
+              </>
+            )}
           </Modal>
         </div>
-
-        {(bots.length > 0 || bindings.length > 0) && (
-          <div className="card" style={{ marginTop: 16 }}>
-            <div className="card-header">
-              <h2>已绑定成员</h2>
-              <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
-                {bindUsers.length > 0 && (
-                  <select
-                    aria-label="选择成员"
-                    value={bindTargetUserId}
-                    onChange={(e) => setBindTargetUserId(e.target.value)}
-                    style={{ width: 'auto', minWidth: 132 }}
-                  >
-                    {bindUsers.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.username}
-                      </option>
-                    ))}
-                  </select>
-                )}
-                <LoadingButton
-                  type="button"
-                  className="primary"
-                  loading={bindBusy}
-                  loadingText="生成中…"
-                  onClick={handleGenerateBindCode}
-                >
-                  生成绑定码
-                </LoadingButton>
-              </div>
-            </div>
-
-            {bindCode && (
-              <div
-                className="alert row"
-                style={{
-                  justifyContent: 'space-between',
-                  alignItems: 'center',
-                  gap: 12,
-                  flexWrap: 'wrap',
-                  marginBottom: 14
-                }}
-              >
-                <div>
-                  <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-                    绑定码（5 分钟内有效）{bindCodeUserLabel ? ` · 成员 ${bindCodeUserLabel}` : ''}
-                  </div>
-                  <div className="row" style={{ gap: 10, alignItems: 'baseline', flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 20, letterSpacing: 2 }}>{bindCode.code}</strong>
-                    <span className="muted" style={{ fontSize: 13 }}>
-                      私聊发送 <code>/bind {bindCode.code}</code>
-                    </span>
-                  </div>
-                </div>
-                <button type="button" onClick={handleCopyBindCmd}>
-                  {copiedBindCmd ? '已复制' : '复制指令'}
-                </button>
-              </div>
-            )}
-
-            {bindings.length === 0 ? (
-              <div className="empty-state">
-                <div>暂无已绑定成员</div>
-              </div>
-            ) : (
-              <div className="table-scroll" tabIndex={0} role="region" aria-label="已绑定成员">
-                <table>
-                  <thead>
-                    <tr>
-                      <th className="col-title">成员账号</th>
-                      <th className="col-nowrap">平台</th>
-                      <th className="col-title">机器人</th>
-                      <th className="col-text">外部用户</th>
-                      <th className="col-nowrap">绑定时间</th>
-                      <th className="col-actions">操作</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {bindings.map((bd) => (
-                      <tr key={bd.id}>
-                        <td data-label="成员账号" className="col-title">
-                          <strong>{bd.yijie_username || bd.yijie_user_id}</strong>
-                        </td>
-                        <td data-label="平台" className="col-nowrap">
-                          <span className="tag">{botPlatformLabel(bd.platform)}</span>
-                        </td>
-                        <td data-label="机器人" className="col-title">{bd.bot_name || bd.bot_id}</td>
-                        <td data-label="外部用户" className="col-text">
-                          <span>{bd.external_name ? `${bd.external_name} (${bd.external_user_id})` : bd.external_user_id}</span>
-                        </td>
-                        <td data-label="绑定时间" className="col-nowrap">{formatShortDateTime(bd.created_at)}</td>
-                        <td data-label="操作" className="col-actions">
-                          <div className="table-actions">
-                            <button
-                              type="button"
-                              className="danger"
-                              disabled={botBusyKey === `unbind:${bd.id}`}
-                              onClick={() => handleDeleteBinding(bd)}
-                            >
-                              解绑
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
-        </>
       )}
 
       {tab === 'backup' && (
@@ -1579,7 +1696,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
           <div className="row" style={{ justifyContent: 'space-between', flexWrap: 'wrap', gap: 10 }}>
             <input
               type="file"
-              accept=".tar.gz,.tgz,.yijiebak,.json,application/json,application/gzip"
+              accept=".tar.gz,.tgz,.yijiebak,application/gzip"
               onChange={loadBundleFile}
               style={{ maxWidth: 320 }}
             />
@@ -1609,120 +1726,31 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             </div>
           )}
 
+          {pendingCreds.length > 0 && (
+            <div>
+              <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>补填密钥（可选）</div>
+              <div className="form-grid">
+                {pendingCreds.map((pc: any) => (
+                  <label key={pc.key}>
+                    {pc.label} (<code>{pc.key}</code>)
+                    <input
+                      type="password"
+                      value={refills[pc.key] || ''}
+                      onChange={(e) => setRefills({ ...refills, [pc.key]: e.target.value })}
+                      placeholder={pc.hint || '留空则不填写'}
+                    />
+                  </label>
+                ))}
+              </div>
+            </div>
+          )}
+
           {unifiedRestoreRep && (
             <div className="alert ok" style={{ marginBottom: 0 }}>
               {unifiedRestoreRep.message}
             </div>
           )}
         </div>
-
-        <details style={{ marginTop: 14 }}>
-          <summary style={{ cursor: 'pointer', fontWeight: 600, fontSize: 13 }}>
-            旧版配置包与单库备份
-          </summary>
-
-          <div className="config-fields" style={{ marginTop: 14, gap: 16 }}>
-            <section className="config-group">
-              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <h3 className="config-group-title">配置包迁移 (JSON)</h3>
-                <button type="button" onClick={exportConfigBundle}>导出配置包 (JSON)</button>
-              </div>
-              <div className="config-fields">
-                <textarea
-                  rows={4}
-                  value={bundleText}
-                  onChange={(e) => setBundleText(e.target.value)}
-                  placeholder="粘贴或上传配置文件内容"
-                  style={{ width: '100%', fontFamily: 'monospace', fontSize: 12 }}
-                />
-                <div className="row">
-                  <button type="button" disabled={!bundleText.trim()} onClick={preflightBundle}>校验配置</button>
-                  <button type="button" className="primary" disabled={!bundleText.trim()} onClick={importBundle}>确认导入</button>
-                </div>
-
-                {preflightRep && (
-                  <div className={`alert ${preflightRep.valid ? 'ok' : 'err'}`} style={{ marginBottom: 0 }}>
-                    <strong>校验：{preflightRep.valid ? '通过' : '未通过'}</strong>
-                    ｜媒体库 {preflightRep.libraries_count}｜监控 {preflightRep.watch_dirs_count}
-                    {typeof preflightRep.quality_profiles_count === 'number' ? `｜画质策略 ${preflightRep.quality_profiles_count}` : ''}
-                    {typeof preflightRep.virtual_mounts_count === 'number' ? `｜挂载目录 ${preflightRep.virtual_mounts_count}` : ''}
-                    ｜插件 {preflightRep.plugins_count}
-                    {(preflightRep.warnings || []).length > 0 && <div>警告：{(preflightRep.warnings || []).join('；')}</div>}
-                    {(preflightRep.errors || []).length > 0 && <div>错误：{(preflightRep.errors || []).join('；')}</div>}
-                  </div>
-                )}
-
-                {pendingCreds.length > 0 && (
-                  <div>
-                    <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>补填密钥（可选）</div>
-                    <div className="form-grid">
-                      {pendingCreds.map((pc: any) => (
-                        <label key={pc.key}>
-                          {pc.label} (<code>{pc.key}</code>)
-                          <input
-                            type="password"
-                            value={refills[pc.key] || ''}
-                            onChange={(e) => setRefills({ ...refills, [pc.key]: e.target.value })}
-                            placeholder={pc.hint || '留空则不填写'}
-                          />
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {importRep && (
-                  <div className="alert ok" style={{ marginBottom: 0 }}>
-                    导入完成：媒体库 {importRep.libraries_applied}｜监控 {importRep.watch_dirs_applied}
-                    {typeof importRep.quality_profiles_applied === 'number' ? `｜画质策略 ${importRep.quality_profiles_applied}` : ''}
-                    {typeof importRep.virtual_mounts_applied === 'number' ? `｜挂载目录 ${importRep.virtual_mounts_applied}` : ''}
-                    ｜补填密钥 {importRep.refilled_count ?? 0}
-                  </div>
-                )}
-              </div>
-            </section>
-
-            <section className="config-group">
-              <div className="config-group-header" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8 }}>
-                <div>
-                  <h3 className="config-group-title">数据库备份</h3>
-                  <p className="config-group-desc">目录：<code>{settings.backups_dir}</code></p>
-                </div>
-                <button type="button" onClick={triggerBackup}>立即备份</button>
-              </div>
-              {backups.length === 0 ? <div className="empty-state" style={{ padding: '16px' }}>暂无数据库备份</div> : (
-                <div className="table-scroll">
-                  <table>
-                    <thead>
-                      <tr>
-                        <th className="col-path">文件名</th>
-                        <th className="col-nowrap">大小</th>
-                        <th className="col-nowrap">完整性</th>
-                        <th className="col-nowrap">修改时间</th>
-                        <th className="col-actions">操作</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {backups.map((b: any) => (
-                        <tr key={b.name}>
-                          <td data-label="文件名" className="col-path"><code>{b.name}</code></td>
-                          <td data-label="大小" className="col-nowrap">{(b.size_bytes / 1024).toFixed(1)} KB</td>
-                          <td data-label="完整性" className="col-nowrap"><span className={`tag ${b.integrity_ok ? 'ok' : 'err tag-wrap'}`}>{b.integrity_ok ? '正常' : b.error || '异常'}</span></td>
-                          <td data-label="修改时间" className="col-nowrap">{b.modified_at}</td>
-                          <td data-label="操作" className="col-actions">
-                            <div className="table-actions">
-                              <button type="button" onClick={() => verifyRestoreBackup(b.name)}>重启时恢复</button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </section>
-          </div>
-        </details>
       </div>
       )}
 

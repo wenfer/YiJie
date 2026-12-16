@@ -151,6 +151,31 @@ func TestResolvePluginResourceLimits(t *testing.T) {
 	}
 }
 
+func setupMarketplaceTestManager(t *testing.T) (*Manager, *config.Manager) {
+	t.Helper()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatalf("NewManager config: %v", err)
+	}
+	if err := cfg.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1", "localhost"}
+		return nil
+	}); err != nil {
+		t.Fatalf("update AllowedLANHosts: %v", err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	pm := NewManager(d.DB, cfg, nil, nil)
+	pm.marketPlatform = "linux/amd64"
+	t.Cleanup(pm.ShutdownAll)
+	return pm, cfg
+}
+
 func TestInstallTaskRetryResetPruningAndMarkErrorPreservesEnabled(t *testing.T) {
 	ctx := context.Background()
 	pm, _ := setupMarketplaceTestManager(t)
@@ -207,5 +232,54 @@ func TestInstallTaskRetryResetPruningAndMarkErrorPreservesEnabled(t *testing.T) 
 	}
 	if rec.Status != "error" || !rec.Enabled || rec.LastError != "simulated crash" {
 		t.Fatalf("expected status=error with enabled=true preserved, got %+v", rec)
+	}
+}
+
+func TestPluginConfiguredState(t *testing.T) {
+	ctx := context.Background()
+	pm, _ := setupMarketplaceTestManager(t)
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+
+	insertPlugin := func(id, schemaJSON string) {
+		t.Helper()
+		_, err := pm.db.ExecContext(ctx, `
+			INSERT INTO plugins(id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, binary_path, status, enabled, risk_confirmed, installed_at, updated_at)
+			VALUES(?, ?, '1.0.0', '2.0', '["storage"]', '{}', ?, '/tmp/' || ?, 'running', 1, 1, ?, ?)
+		`, id, id, schemaJSON, id, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	insertPlugin("no-cfg", `[]`)
+	insertPlugin("req-cfg", `[{"key":"base_url","label":"URL","type":"string","required":true},{"key":"token","label":"Token","type":"secret","required":true}]`)
+	insertPlugin("qr-cfg", `[{"key":"cookie","label":"Cookie","type":"secret","required":false,"auth_method":"qrcode"}]`)
+
+	rec, err := pm.GetPlugin(ctx, "no-cfg")
+	if err != nil || !rec.Configured {
+		t.Fatalf("expected empty-schema plugin configured=true, got rec=%+v err=%v", rec, err)
+	}
+	rec, err = pm.GetPlugin(ctx, "req-cfg")
+	if err != nil || rec.Configured {
+		t.Fatalf("expected missing required fields plugin configured=false, got rec=%+v err=%v", rec, err)
+	}
+	if err := pm.SetConfig(ctx, "req-cfg", map[string]string{"base_url": "https://pan.example", "token": "abc"}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = pm.GetPlugin(ctx, "req-cfg")
+	if err != nil || !rec.Configured {
+		t.Fatalf("expected filled required fields plugin configured=true, got rec=%+v err=%v", rec, err)
+	}
+
+	rec, err = pm.GetPlugin(ctx, "qr-cfg")
+	if err != nil || rec.Configured {
+		t.Fatalf("expected qr-auth plugin before login configured=false, got rec=%+v err=%v", rec, err)
+	}
+	if err := pm.SetConfig(ctx, "qr-cfg", map[string]string{"cookie": "uid=1"}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err = pm.GetPlugin(ctx, "qr-cfg")
+	if err != nil || !rec.Configured {
+		t.Fatalf("expected qr-auth plugin after login configured=true, got rec=%+v err=%v", rec, err)
 	}
 }

@@ -14,7 +14,7 @@ build: web
 	CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "$(LDFLAGS)" -o bin/example-v2-plugin ./cmd/example-v2-plugin
 
 test:
-	go test -v -skip TestScale100kItemsAnd1000ProgressUpdates ./...
+	go test -v ./...
 
 contract-test:
 	go run ./cmd/yijie contract-test

@@ -157,7 +157,6 @@ const Favorites = lazyWithRetry(() => import('./pages/Favorites'))
 const MediaDetail = lazyWithRetry(() => import('./pages/MediaDetail'))
 const AcquisitionsPage = lazyWithRetry(() => import('./pages/AcquisitionsPage'))
 const WatchOrganize = lazyWithRetry(() => import('./pages/WatchOrganize'))
-const StrmPage = lazyWithRetry(() => import('./pages/StrmPage'))
 const LiveTVPage = lazyWithRetry(() => import('./pages/LiveTVPage'))
 const LiveTVWatchPage = lazyWithRetry(() => import('./pages/LiveTVWatchPage'))
 const PluginsPage = lazyWithRetry(() => import('./pages/PluginsPage'))
@@ -689,18 +688,8 @@ function Shell() {
                 {nav === 'dashboard' && <Dashboard onNavigate={navigate} />}
                 {nav === 'admin_libraries' && (
                   <AdminLibrariesPage
-                    currentUser={currentUser}
-                    onNavigate={navigate}
                     inspectItemId={inspectItemId}
                     onClearInspectItem={() => setInspectItemId('')}
-                    onOpenInCinema={(libId) => {
-                      librariesBrowseRef.current = {
-                        ...librariesBrowseRef.current,
-                        libFilter: libId,
-                        page: 1
-                      }
-                      navigate('libraries')
-                    }}
                   />
                 )}
                 {nav === 'acquisitions' && (
@@ -713,7 +702,6 @@ function Shell() {
                   />
                 )}
                 {nav === 'organize' && <WatchOrganize />}
-                {nav === 'strm' && <StrmPage />}
                 {nav === 'livetv' && <LiveTVPage />}
                 {nav === 'plugins' && <PluginsPage />}
                 {nav === 'playback' && <PlaybackProbe />}

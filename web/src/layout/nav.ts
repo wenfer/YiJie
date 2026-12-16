@@ -3,7 +3,6 @@ import {
   IconGauge,
   IconLibrary,
   IconOrganize,
-  IconCloud,
   IconPuzzle,
   IconPlay,
   IconUsers,
@@ -30,7 +29,6 @@ export type NavKey =
   | 'admin_libraries'
   | 'acquisitions'
   | 'organize'
-  | 'strm'
   | 'livetv'
   | 'plugins'
   | 'playback'
@@ -117,8 +115,7 @@ export const NAV_ITEMS: NavItem[] = [
   { key: 'dashboard', label: '仪表盘', title: '仪表盘', icon: IconGauge, tab: true, requiredPerm: 'admin.access', group: 'console_ops', surface: 'console' },
   { key: 'acquisitions', label: '入库任务', shortLabel: '入库', title: '入库任务', icon: IconInbox, tab: true, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
   { key: 'organize', label: '监控与整理', shortLabel: '整理', title: '监控与整理', icon: IconOrganize, requiredPerm: 'admin.organize', group: 'console_ops', surface: 'console' },
-  { key: 'admin_libraries', label: '媒体库与刮削', shortLabel: '媒体库', title: '媒体库与刮削', icon: IconLibrary, tab: true, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
-  { key: 'strm', label: '云端挂载与导出', shortLabel: '云盘挂载', title: '云端挂载与导出', icon: IconCloud, requiredPerm: 'admin.organize', group: 'console_storage', surface: 'console' },
+  { key: 'admin_libraries', label: '媒体库', shortLabel: '媒体库', title: '媒体库', icon: IconLibrary, tab: true, requiredPerm: 'admin.libraries', group: 'console_storage', surface: 'console' },
   { key: 'livetv', label: '电视直播源', title: '电视直播源', icon: IconTV, requiredPerm: 'admin.livetv', group: 'console_storage', surface: 'console' },
   { key: 'plugins', label: '插件', title: '插件管理', icon: IconPuzzle, requiredPerm: 'admin.plugins', group: 'console_storage', surface: 'console' },
   { key: 'playback', label: '转码与诊断', shortLabel: '转码', title: '转码与诊断', icon: IconPlay, tab: true, requiredPerm: 'admin.playback', group: 'console_system', surface: 'console' },

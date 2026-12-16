@@ -21,6 +21,7 @@ interface Props {
   mode?: 'setup' | 'system' | 'plugin'
   pluginId?: string
   title?: string
+  subtitle?: string
   onSelect: (path: string) => void
   onClose: () => void
 }
@@ -31,6 +32,7 @@ export default function DirPickerModal({
   mode = 'system',
   pluginId = '',
   title = '选择服务器目录',
+  subtitle,
   onSelect,
   onClose
 }: Props) {
@@ -86,7 +88,7 @@ export default function DirPickerModal({
     <Modal
       open={open}
       title={title}
-      subtitle={isPlugin ? `插件：${pluginId}` : undefined}
+      subtitle={subtitle ?? (isPlugin ? `插件：${pluginId}` : undefined)}
       onClose={onClose}
       footer={
         <>

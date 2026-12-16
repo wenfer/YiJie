@@ -172,7 +172,11 @@ func (s *Store) CreateBot(ctx context.Context, in CreateBotInput) (*BotView, err
 	if !ValidTransportForPlatform(platform, transport) {
 		return nil, errInvalid("平台 " + platform + " 不支持传输方式 " + transport)
 	}
-	if err := validateCredentials(platform, transport, in.Credentials); err != nil {
+	settings, err := normalizeSettings(in.Settings)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCredentials(platform, transport, in.Credentials, settings.InteractiveEnabled()); err != nil {
 		return nil, err
 	}
 
@@ -180,7 +184,6 @@ func (s *Store) CreateBot(ctx context.Context, in CreateBotInput) (*BotView, err
 	if err != nil {
 		return nil, err
 	}
-	settings := normalizeSettings(in.Settings)
 	settingsRaw, _ := json.Marshal(settings)
 	enabled := true
 	if in.Enabled != nil {
@@ -222,12 +225,20 @@ func (s *Store) UpdateBot(ctx context.Context, id string, in UpdateBotInput) (*B
 		return nil, errInvalid("平台 " + rec.Platform + " 不支持传输方式 " + transport)
 	}
 
+	settings := rec.Settings
+	if in.Settings != nil {
+		var sErr error
+		settings, sErr = normalizeSettings(*in.Settings)
+		if sErr != nil {
+			return nil, sErr
+		}
+	}
 	curCreds, err := s.decryptCredentials(rec.CredentialsEnc)
 	if err != nil {
 		return nil, err
 	}
 	mergedCreds := mergeCredentials(curCreds, in.Credentials)
-	if err := validateCredentials(rec.Platform, transport, mergedCreds); err != nil {
+	if err := validateCredentials(rec.Platform, transport, mergedCreds, settings.InteractiveEnabled()); err != nil {
 		return nil, err
 	}
 	enc, err := s.encryptCredentials(mergedCreds)
@@ -235,10 +246,6 @@ func (s *Store) UpdateBot(ctx context.Context, id string, in UpdateBotInput) (*B
 		return nil, err
 	}
 
-	settings := rec.Settings
-	if in.Settings != nil {
-		settings = normalizeSettings(*in.Settings)
-	}
 	settingsRaw, _ := json.Marshal(settings)
 	enabled := rec.Enabled
 	if in.Enabled != nil {
@@ -367,9 +374,13 @@ func scanBotRow(sc rowScanner) (botRecord, error) {
 	r.Enabled = en != 0
 	var st BotSettings
 	if json.Unmarshal([]byte(settingsJSON), &st) == nil {
-		r.Settings = normalizeSettings(st)
+		if norm, nErr := normalizeSettings(st); nErr == nil {
+			r.Settings = norm
+		} else {
+			r.Settings = st
+		}
 	} else {
-		r.Settings = normalizeSettings(BotSettings{})
+		r.Settings, _ = normalizeSettings(BotSettings{})
 	}
 	return r, nil
 }
@@ -396,7 +407,7 @@ func (s *Store) recordToView(ctx context.Context, r botRecord) *BotView {
 		CreatedAt:         r.CreatedAt,
 		UpdatedAt:         r.UpdatedAt,
 	}
-	if r.Transport == TransportWebhook {
+	if r.Transport == TransportWebhook && r.Settings.InteractiveEnabled() {
 		v.WebhookPath = "/api/v1/im/webhook/" + r.ID
 	}
 	return v
@@ -506,6 +517,10 @@ func (s *Store) FindBinding(ctx context.Context, botID, extUserID string) (*Bind
 
 func (s *Store) ListBindingsByUser(ctx context.Context, yijieUserID string) ([]BindingView, error) {
 	return s.queryBindings(ctx, `WHERE b.yijie_user_id = ?`, yijieUserID)
+}
+
+func (s *Store) ListBindingsByBot(ctx context.Context, botID string) ([]BindingView, error) {
+	return s.queryBindings(ctx, `WHERE b.bot_id = ?`, botID)
 }
 
 func (s *Store) ListAllBindings(ctx context.Context) ([]BindingView, error) {

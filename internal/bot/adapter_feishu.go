@@ -430,16 +430,23 @@ func (a *feishuAdapter) parseFeishuEventJSON(raw []byte) (IncomingEvent, bool) {
 	return IncomingEvent{}, false
 }
 
-func (a *feishuAdapter) Send(ctx context.Context, _ string, userID string, msg ReplyMessage) error {
+func (a *feishuAdapter) Send(ctx context.Context, chatID string, userID string, msg ReplyMessage) error {
 	dest := strings.TrimSpace(userID)
 	if dest == "" {
-		return errors.New("feishu: missing open_id")
+		dest = strings.TrimSpace(chatID)
+	}
+	if dest == "" {
+		return errors.New("feishu: missing receive_id")
 	}
 	tok, err := a.getTenantToken(ctx)
 	if err != nil {
 		return err
 	}
-	target := a.apiBase() + "/open-apis/im/v1/messages?receive_id_type=open_id"
+	recvType := "open_id"
+	if strings.HasPrefix(dest, "oc_") {
+		recvType = "chat_id"
+	}
+	target := a.apiBase() + "/open-apis/im/v1/messages?receive_id_type=" + recvType
 	if err := a.guard.ValidateHTTPURL(target); err != nil {
 		return fmt.Errorf("%w: %s", ErrSSRFBlocked, scrubSecretValues(err.Error(), a.creds))
 	}

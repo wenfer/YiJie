@@ -669,6 +669,10 @@ export interface IMBotCredentials {
 }
 
 export interface IMBotSettings {
+  enable_event_push?: boolean
+  push_events?: string[]
+  push_target?: string
+  enable_interactive?: boolean
   default_autonomy_mode?: 'auto' | 'manual'
   default_quality_profile_id?: string
   default_target_provider_id?: string

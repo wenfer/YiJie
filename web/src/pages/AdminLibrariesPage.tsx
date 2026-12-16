@@ -4,13 +4,11 @@ import {
   createVirtualMount,
   deleteVirtualMount,
   listVirtualMounts,
-  runEnrichmentBatch,
   type VirtualMount
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import { mediaTypeLabel, scrapeStatusLabel, scanStatusLabel } from '../lib/labels'
-import { hasUserPerm, type AdminUserInfo, type NavKey } from '../layout/nav'
 import Modal from '../components/Modal'
 import DirPickerModal from '../components/DirPickerModal'
 import LoadingButton from '../components/LoadingButton'
@@ -22,9 +20,6 @@ import { SkeletonCard } from '../components/Skeleton'
 import { IconCloud, IconLibrary } from '../components/icons'
 
 interface Props {
-  currentUser?: AdminUserInfo | null
-  onNavigate?: (key: NavKey) => void
-  onOpenInCinema?: (libraryId: string) => void
   inspectItemId?: string
   onClearInspectItem?: () => void
 }
@@ -43,6 +38,13 @@ interface BgTask {
 interface PendingCloudMount {
   plugin_id: string
   remote_path: string
+}
+
+interface StoragePluginInfo {
+  id: string
+  name: string
+  status: string
+  configured: boolean
 }
 
 function libraryCoverUrl(lib: any): string {
@@ -77,24 +79,17 @@ function formatDateTime(iso?: string): string {
 }
 
 export default function AdminLibrariesPage({
-  currentUser,
-  onNavigate,
-  onOpenInCinema,
   inspectItemId,
   onClearInspectItem
 }: Props) {
-  const canManageOrganize = hasUserPerm(currentUser, 'admin.organize')
-
   const [tab, setTab] = useState<'libraries' | 'items' | 'scraper'>('libraries')
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
   const [tasks, setTasks] = useState<BgTask[]>([])
-  const [needsConfirmCount, setNeedsConfirmCount] = useState(0)
   const [boundDirs, setBoundDirs] = useState<string[]>([])
   const [virtualMounts, setVirtualMounts] = useState<VirtualMount[]>([])
-  const [storagePlugins, setStoragePlugins] = useState<Array<{ id: string; name: string }>>([])
+  const [storagePlugins, setStoragePlugins] = useState<StoragePluginInfo[]>([])
   const [scanningAll, setScanningAll] = useState(false)
-  const [enriching, setEnriching] = useState(false)
 
   // Item catalog tab state (Console item operations)
   const [items, setItems] = useState<any[]>([])
@@ -113,13 +108,11 @@ export default function AdminLibrariesPage({
   const [libName, setLibName] = useState('')
   const [libType, setLibType] = useState('movie')
   const [scanIntervalMins, setScanIntervalMins] = useState(0)
+  const [storageSource, setStorageSource] = useState('local')
+  const [dirDraft, setDirDraft] = useState('')
   const [libPaths, setLibPaths] = useState<string[]>([])
-  const [pathDraft, setPathDraft] = useState('')
   const [pendingCloudMounts, setPendingCloudMounts] = useState<PendingCloudMount[]>([])
   const [removedMountIds, setRemovedMountIds] = useState<string[]>([])
-  const [mountPluginIdDraft, setMountPluginIdDraft] = useState('')
-  const [mountPathDraft, setMountPathDraft] = useState('')
-  const [remotePickerOpen, setRemotePickerOpen] = useState(false)
   const [coverFile, setCoverFile] = useState<File | null>(null)
   const [coverObjectUrl, setCoverObjectUrl] = useState('')
   const [removeCover, setRemoveCover] = useState(false)
@@ -150,23 +143,24 @@ export default function AdminLibrariesPage({
   }, [coverFile])
 
   const loadAuxMeta = useCallback(async () => {
-    const [nc, dirsRes, mountList, pluginList] = await Promise.all([
-      canManageOrganize ? api('/api/v1/organize/tasks?status=needs_confirm').catch(() => null) : Promise.resolve(null),
+    const [dirsRes, mountList, pluginList] = await Promise.all([
       api('/api/v1/system/media-dirs').catch(() => null),
       listVirtualMounts().catch(() => [] as VirtualMount[]),
       api<any[]>('/api/v1/plugins').catch(() => [] as any[])
     ])
-    if (Array.isArray(nc)) setNeedsConfirmCount(nc.length)
     if (Array.isArray(dirsRes?.media_dirs)) setBoundDirs(dirsRes.media_dirs)
     setVirtualMounts(Array.isArray(mountList) ? mountList : [])
     const rawPlugins = Array.isArray(pluginList) ? pluginList : []
-    const storageList = rawPlugins
+    const storageList: StoragePluginInfo[] = rawPlugins
       .filter((p) => Array.isArray(p?.capabilities) && p.capabilities.some((c: unknown) => String(c || '').toLowerCase() === 'storage'))
-      .sort((a, b) => Number(b?.status === 'running') - Number(a?.status === 'running'))
-      .map((p) => ({ id: String(p.id), name: String(p.name || p.id) }))
+      .map((p) => ({
+        id: String(p.id),
+        name: String(p.name || p.id),
+        status: String(p.status || ''),
+        configured: p.configured !== false
+      }))
     setStoragePlugins(storageList)
-    setMountPluginIdDraft((prev) => prev || storageList[0]?.id || '')
-  }, [canManageOrganize])
+  }, [])
 
   const loadItems = useCallback(async () => {
     setItemsLoading(true)
@@ -323,6 +317,38 @@ export default function AdminLibrariesPage({
     return m
   }, [libs])
 
+  const pluginNameMap = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const p of storagePlugins) {
+      map.set(p.id, p.name || p.id)
+    }
+    return map
+  }, [storagePlugins])
+
+  const configuredStoragePlugins = useMemo(
+    () => storagePlugins.filter((p) => p.status === 'running' && p.configured),
+    [storagePlugins]
+  )
+
+  useEffect(() => {
+    if (storageSource !== 'local' && !configuredStoragePlugins.some((p) => p.id === storageSource)) {
+      setStorageSource('local')
+      setDirDraft('')
+    }
+  }, [storageSource, configuredStoragePlugins])
+
+  const pluginOptionLabels = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const p of configuredStoragePlugins) {
+      counts.set(p.name, (counts.get(p.name) || 0) + 1)
+    }
+    const labels = new Map<string, string>()
+    for (const p of configuredStoragePlugins) {
+      labels.set(p.id, (counts.get(p.name) || 0) > 1 ? `${p.name} (${p.id})` : p.name)
+    }
+    return labels
+  }, [configuredStoragePlugins])
+
   const mountsByLibraryId = useMemo(() => {
     const map = new Map<string, VirtualMount[]>()
     for (const m of virtualMounts) {
@@ -363,13 +389,10 @@ export default function AdminLibrariesPage({
     if (coverInputRef.current) coverInputRef.current.value = ''
   }
 
-  const addPendingCloudMount = () => {
-    const pluginId = mountPluginIdDraft.trim()
-    const cleanPath = mountPathDraft.trim() || '/'
-    if (!pluginId) {
-      setModalErr('请先启用存储插件（如 115 / WebDAV / OpenList）')
-      return
-    }
+  const addPendingCloudMount = (pluginIdRaw: string, rawPath: string) => {
+    const pluginId = pluginIdRaw.trim()
+    const cleanPath = rawPath.trim() || '/'
+    if (!pluginId || pluginId === 'local') return
     const existing = editingLib ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id)) : []
     if (
       existing.some((m) => m.plugin_id === pluginId && m.remote_path === cleanPath) ||
@@ -379,36 +402,46 @@ export default function AdminLibrariesPage({
     }
     setModalErr('')
     setPendingCloudMounts((prev) => [...prev, { plugin_id: pluginId, remote_path: cleanPath }])
-    setMountPathDraft('')
+  }
+
+  const commitDirDraft = () => {
+    if (storageSource === 'local') {
+      if (!dirDraft.trim()) return
+      addPath(dirDraft)
+      setDirDraft('')
+      return
+    }
+    addPendingCloudMount(storageSource, dirDraft)
+    setDirDraft('')
   }
 
   const openCreateModal = () => {
+    void loadAuxMeta()
     setEditingLib(null)
     setLibName('')
     setLibType('movie')
     setScanIntervalMins(0)
+    setStorageSource('local')
+    setDirDraft('')
     setLibPaths([])
-    setPathDraft('')
     setPendingCloudMounts([])
     setRemovedMountIds([])
-    setMountPluginIdDraft(storagePlugins[0]?.id || '')
-    setMountPathDraft('')
     resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
   }
 
   const openEditModal = (lib: any) => {
+    void loadAuxMeta()
     setEditingLib(lib)
     setLibName(lib.name || '')
     setLibType(lib.type || 'movie')
     setScanIntervalMins(Number(lib.scan_interval_mins || 0))
+    setStorageSource('local')
+    setDirDraft('')
     setLibPaths(Array.isArray(lib.paths) ? [...lib.paths] : [])
-    setPathDraft('')
     setPendingCloudMounts([])
     setRemovedMountIds([])
-    setMountPluginIdDraft(storagePlugins[0]?.id || '')
-    setMountPathDraft('')
     resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
@@ -460,27 +493,28 @@ export default function AdminLibrariesPage({
 
   const saveLib = async (e: React.FormEvent) => {
     e.preventDefault()
-    const pendingDraft = pathDraft.trim()
+    const pendingDraft = dirDraft.trim()
     const paths =
-      pendingDraft && !libPaths.includes(pendingDraft) ? [...libPaths, pendingDraft] : libPaths
+      storageSource === 'local' && pendingDraft && !libPaths.includes(pendingDraft)
+        ? [...libPaths, pendingDraft]
+        : libPaths
     const keptExistingMounts = editingLib
       ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id))
       : []
 
-    let mountsToCreate = [...pendingCloudMounts]
-    const draftMountPath = mountPathDraft.trim()
-    if (draftMountPath && mountPluginIdDraft.trim()) {
-      const pid = mountPluginIdDraft.trim()
+    const mountsToCreate = [...pendingCloudMounts]
+    if (storageSource !== 'local' && pendingDraft) {
+      const pid = storageSource
       const alreadyExists =
-        keptExistingMounts.some((m) => m.plugin_id === pid && m.remote_path === draftMountPath) ||
-        mountsToCreate.some((m) => m.plugin_id === pid && m.remote_path === draftMountPath)
+        keptExistingMounts.some((m) => m.plugin_id === pid && m.remote_path === pendingDraft) ||
+        mountsToCreate.some((m) => m.plugin_id === pid && m.remote_path === pendingDraft)
       if (!alreadyExists) {
-        mountsToCreate.push({ plugin_id: pid, remote_path: draftMountPath })
+        mountsToCreate.push({ plugin_id: pid, remote_path: pendingDraft })
       }
     }
 
     if (paths.length === 0 && keptExistingMounts.length === 0 && mountsToCreate.length === 0) {
-      setModalErr('请至少添加一个本地目录或网盘目录')
+      setModalErr('请至少添加一个目录')
       return
     }
     setSaving(true)
@@ -531,7 +565,7 @@ export default function AdminLibrariesPage({
           remainingMounts.shift()
           setPendingCloudMounts([...remainingMounts])
         }
-        setMountPathDraft('')
+        setDirDraft('')
       }
 
       if (targetId && coverFile) {
@@ -639,26 +673,6 @@ export default function AdminLibrariesPage({
     }
   }
 
-  const handleTriggerEnrichment = async () => {
-    setEnriching(true)
-    try {
-      const res = await runEnrichmentBatch()
-      const summary = `信息补全完成：成功 ${res.enriched}/${res.processed}（跳过 ${res.skipped}，失败 ${res.failed}）`
-      if (res.failed > 0 && res.enriched === 0) {
-        toast.err(`信息补全失败：${res.failed}/${res.processed} 项失败（跳过 ${res.skipped}）`)
-      } else if (res.failed > 0) {
-        toast.show(summary, 'info', 4500)
-      } else {
-        toast.ok(summary)
-      }
-      loadLibraries(true)
-    } catch (e: any) {
-      toast.err(e?.message || '补全信息失败')
-    } finally {
-      setEnriching(false)
-    }
-  }
-
   const deleteLib = async (l: any) => {
     const ok = await confirm({
       title: `删除媒体库「${l.name}」`,
@@ -668,6 +682,7 @@ export default function AdminLibrariesPage({
     if (!ok) return
     try {
       await api(`/api/v1/libraries/${l.id}`, { method: 'DELETE' })
+      if (editingLib?.id === l.id) setModalOpen(false)
       toast.ok(`已删除媒体库「${l.name}」`)
       await Promise.all([loadLibraries(true), loadAuxMeta()])
     } catch (e: any) {
@@ -682,7 +697,7 @@ export default function AdminLibrariesPage({
     <div>
       <div className="page-header has-tabs">
         <div>
-          <h1 style={{ margin: 0 }}>媒体库与刮削</h1>
+          <h1 style={{ margin: 0 }}>媒体库</h1>
           <p className="muted" style={{ margin: '4px 0 0' }}>
             共 {libs.length} 个媒体库 · {totalItems} 条媒体
           </p>
@@ -691,49 +706,25 @@ export default function AdminLibrariesPage({
           className="page-header-tabs"
           options={[
             { value: 'libraries', label: `媒体库 (${libs.length})` },
-            { value: 'items', label: '条目管理' },
-            { value: 'scraper', label: '刮削配置' }
+            { value: 'items', label: '媒体列表' },
+            { value: 'scraper', label: '刮削设置' }
           ]}
           value={tab}
           onChange={setTab}
-          ariaLabel="媒体库与刮削模块"
+          ariaLabel="媒体库功能切换"
         />
         <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
           {tab === 'libraries' && (
             <>
-              {canManageOrganize && needsConfirmCount > 0 && onNavigate && (
-                <button type="button" onClick={() => onNavigate('organize')}>
-                  {needsConfirmCount} 条待确认整理
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => {
-                  loadLibraries()
-                  loadTasks()
-                }}
-              >
-                刷新
-              </button>
               {libs.length > 0 && (
-                <>
-                  <LoadingButton
-                    type="button"
-                    loading={enriching}
-                    loadingText="补全中…"
-                    onClick={handleTriggerEnrichment}
-                  >
-                    补全媒体信息
-                  </LoadingButton>
-                  <LoadingButton
-                    type="button"
-                    loading={scanningAll}
-                    loadingText="扫描中…"
-                    onClick={scanAllLibs}
-                  >
-                    全部扫描
-                  </LoadingButton>
-                </>
+                <LoadingButton
+                  type="button"
+                  loading={scanningAll}
+                  loadingText="扫描中…"
+                  onClick={scanAllLibs}
+                >
+                  全部扫描
+                </LoadingButton>
               )}
               <button type="button" className="primary" onClick={openCreateModal}>
                 + 新建媒体库
@@ -748,7 +739,7 @@ export default function AdminLibrariesPage({
       {tab === 'items' && (
         <div className="card">
           <div className="card-header" style={{ flexWrap: 'wrap', gap: 10 }}>
-            <h2 style={{ margin: 0 }}>条目管理</h2>
+            <h2 style={{ margin: 0 }}>媒体列表</h2>
             <form
               className="row"
               style={{ flexWrap: 'wrap', gap: 8 }}
@@ -926,9 +917,15 @@ export default function AdminLibrariesPage({
                     <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                       {libMounts.map((m) => (
                         <div key={m.id} className="muted" style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                          <span className="tag" style={{ marginRight: 6 }}>{m.plugin_id}</span>
+                          <span className="tag" style={{ marginRight: 6 }}>{pluginNameMap.get(m.plugin_id) || m.plugin_id}</span>
                           <code>{m.remote_path}</code>
                           {typeof m.mounted_count === 'number' && <span> · {m.mounted_count} 项</span>}
+                          {!m.enabled && <span className="tag warn" style={{ marginLeft: 6 }}>已停用</span>}
+                          {(m.last_status === 'error' || m.last_status === 'failed' || m.last_error) && (
+                            <div style={{ color: 'var(--danger-text)', marginTop: 2 }}>
+                              {m.last_error || '同步失败'}
+                            </div>
+                          )}
                         </div>
                       ))}
                     </div>
@@ -953,17 +950,6 @@ export default function AdminLibrariesPage({
                     </button>
                     <button type="button" onClick={() => openEditModal(l)}>
                       编辑
-                    </button>
-                    <button type="button" onClick={() => cleanupMissing(l)}>
-                      清理缺失
-                    </button>
-                    {onOpenInCinema && (
-                      <button type="button" onClick={() => onOpenInCinema(l.id)}>
-                        前台浏览
-                      </button>
-                    )}
-                    <button type="button" className="danger" onClick={() => deleteLib(l)}>
-                      删除
                     </button>
                   </div>
                 </div>
@@ -1045,10 +1031,29 @@ export default function AdminLibrariesPage({
         open={modalOpen}
         title={editingLib ? '编辑媒体库' : '新建媒体库'}
         width="min(600px, 100%)"
-        dismissOnBackdrop={libName.trim() === '' && libPaths.length === 0 && !coverFile && !removeCover && !editingLib}
+        dismissOnBackdrop={
+          libName.trim() === '' &&
+          libPaths.length === 0 &&
+          pendingCloudMounts.length === 0 &&
+          dirDraft.trim() === '' &&
+          !coverFile &&
+          !removeCover &&
+          !editingLib
+        }
         onClose={() => setModalOpen(false)}
         footer={
           <>
+            {editingLib && (
+              <>
+                <button type="button" onClick={() => cleanupMissing(editingLib)}>
+                  清理缺失
+                </button>
+                <button type="button" className="danger" onClick={() => deleteLib(editingLib)}>
+                  删除
+                </button>
+                <div style={{ flex: 1 }} />
+              </>
+            )}
             <button type="button" onClick={() => setModalOpen(false)}>取消</button>
             <button type="submit" form="admin-lib-form" className="primary" disabled={saving}>
               {saving ? '保存中…' : editingLib ? '保存修改' : '创建媒体库'}
@@ -1160,40 +1165,52 @@ export default function AdminLibrariesPage({
             </select>
           </label>
 
+          <label>
+            存储源
+            <select
+              aria-label="存储源"
+              value={storageSource}
+              onChange={(e) => {
+                setStorageSource(e.target.value)
+                setDirDraft('')
+              }}
+            >
+              <option value="local">本地</option>
+              {configuredStoragePlugins.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {pluginOptionLabels.get(p.id) || p.name}
+                </option>
+              ))}
+            </select>
+          </label>
+
           <div>
             <label>
-              本地目录
+              目录
               <div className="input-action-row">
                 <input
-                  value={pathDraft}
-                  onChange={(e) => setPathDraft(e.target.value)}
+                  value={dirDraft}
+                  onChange={(e) => setDirDraft(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === 'Enter') {
                       e.preventDefault()
                       if (e.nativeEvent.isComposing || e.keyCode === 229) return
-                      addPath(pathDraft)
-                      setPathDraft('')
+                      commitDirDraft()
                     }
                   }}
-                  placeholder="/media/movies"
+                  placeholder={storageSource === 'local' ? '/media/movies' : '/'}
                 />
-                <button
-                  type="button"
-                  onClick={() => {
-                    addPath(pathDraft)
-                    setPathDraft('')
-                  }}
-                >
-                  添加
-                </button>
                 <button type="button" onClick={() => setPickerOpen(true)}>
                   浏览目录
+                </button>
+                <button type="button" onClick={commitDirDraft}>
+                  添加
                 </button>
               </div>
             </label>
           </div>
 
-          {boundDirs.length > 0 && (
+          {storageSource === 'local' && boundDirs.length > 0 && (
             <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
               <span className="muted" style={{ fontSize: 12 }}>常用目录：</span>
               {boundDirs.map((dir) => {
@@ -1220,108 +1237,72 @@ export default function AdminLibrariesPage({
           )}
 
           <div>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                已选本地目录
-              </span>
-              <span className="muted" style={{ fontSize: 12 }}>
-                {libPaths.length} 个
-              </span>
-            </div>
-            {libPaths.length === 0 ? (
-              <div className="path-list-empty">未添加</div>
-            ) : (
-              <ul className="path-list" style={{ maxHeight: 160, overflowY: 'auto' }}>
-                {libPaths.map((p) => (
-                  <li key={p} className="path-list-item">
-                    <div className="path-list-main">
-                      <IconLibrary size={14} />
-                      <code>{p}</code>
-                    </div>
-                    <button type="button" className="path-remove-btn" onClick={() => removePath(p)}>
-                      移除
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-
-          <div>
-            <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
-                网盘目录
-              </span>
-              <span className="muted" style={{ fontSize: 12 }}>
-                {(editingLib ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id)).length : 0) + pendingCloudMounts.length} 个
-              </span>
-            </div>
-            <div className="input-action-row" style={{ marginBottom: 8 }}>
-              <select
-                aria-label="选择存储插件"
-                value={mountPluginIdDraft}
-                onChange={(e) => setMountPluginIdDraft(e.target.value)}
-                style={{ width: 150, flex: '0 0 auto' }}
-              >
-                {storagePlugins.length === 0 && <option value="">无可用存储插件</option>}
-                {storagePlugins.map((p) => (
-                  <option key={p.id} value={p.id}>{p.name} ({p.id})</option>
-                ))}
-              </select>
-              <input
-                value={mountPathDraft}
-                onChange={(e) => setMountPathDraft(e.target.value)}
-                placeholder="/"
-              />
-              <button type="button" disabled={!mountPluginIdDraft} onClick={() => setRemotePickerOpen(true)}>
-                浏览网盘
-              </button>
-              <button type="button" disabled={!mountPluginIdDraft} onClick={addPendingCloudMount}>
-                添加
-              </button>
-            </div>
             {(() => {
-              const existingList = editingLib
+              const existingMounts = editingLib
                 ? (mountsByLibraryId.get(editingLib.id) || []).filter((m) => !removedMountIds.includes(m.id))
                 : []
-              if (existingList.length === 0 && pendingCloudMounts.length === 0) {
-                return <div className="path-list-empty">未添加</div>
-              }
+              const totalCount = libPaths.length + existingMounts.length + pendingCloudMounts.length
               return (
-                <ul className="path-list" style={{ maxHeight: 160, overflowY: 'auto' }}>
-                  {existingList.map((m) => (
-                    <li key={m.id} className="path-list-item">
-                      <div className="path-list-main">
-                        <IconCloud size={14} />
-                        <span className="tag">{m.plugin_id}</span>
-                        <code>{m.remote_path}</code>
-                      </div>
-                      <button
-                        type="button"
-                        className="path-remove-btn"
-                        onClick={() => setRemovedMountIds((prev) => [...prev, m.id])}
-                      >
-                        移除
-                      </button>
-                    </li>
-                  ))}
-                  {pendingCloudMounts.map((pm, idx) => (
-                    <li key={`${pm.plugin_id}:${pm.remote_path}:${idx}`} className="path-list-item">
-                      <div className="path-list-main">
-                        <IconCloud size={14} />
-                        <span className="tag ok">{pm.plugin_id} · 待保存</span>
-                        <code>{pm.remote_path}</code>
-                      </div>
-                      <button
-                        type="button"
-                        className="path-remove-btn"
-                        onClick={() => setPendingCloudMounts((prev) => prev.filter((_, i) => i !== idx))}
-                      >
-                        移除
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  <div className="row" style={{ justifyContent: 'space-between', marginBottom: 6 }}>
+                    <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>
+                      已选目录
+                    </span>
+                    <span className="muted" style={{ fontSize: 12 }}>
+                      {totalCount} 个
+                    </span>
+                  </div>
+                  {totalCount === 0 ? (
+                    <div className="path-list-empty">未添加</div>
+                  ) : (
+                    <ul className="path-list" style={{ maxHeight: 180, overflowY: 'auto' }}>
+                      {libPaths.map((p) => (
+                        <li key={`local:${p}`} className="path-list-item">
+                          <div className="path-list-main">
+                            <IconLibrary size={14} />
+                            <span className="tag">本地</span>
+                            <code>{p}</code>
+                          </div>
+                          <button type="button" className="path-remove-btn" onClick={() => removePath(p)}>
+                            移除
+                          </button>
+                        </li>
+                      ))}
+                      {existingMounts.map((m) => (
+                        <li key={`mount:${m.id}`} className="path-list-item">
+                          <div className="path-list-main">
+                            <IconCloud size={14} />
+                            <span className="tag ok">{pluginNameMap.get(m.plugin_id) || m.plugin_id}</span>
+                            <code>{m.remote_path}</code>
+                          </div>
+                          <button
+                            type="button"
+                            className="path-remove-btn"
+                            onClick={() => setRemovedMountIds((prev) => [...prev, m.id])}
+                          >
+                            移除
+                          </button>
+                        </li>
+                      ))}
+                      {pendingCloudMounts.map((pm, idx) => (
+                        <li key={`pending:${pm.plugin_id}:${pm.remote_path}:${idx}`} className="path-list-item">
+                          <div className="path-list-main">
+                            <IconCloud size={14} />
+                            <span className="tag ok">{pluginNameMap.get(pm.plugin_id) || pm.plugin_id}</span>
+                            <code>{pm.remote_path}</code>
+                          </div>
+                          <button
+                            type="button"
+                            className="path-remove-btn"
+                            onClick={() => setPendingCloudMounts((prev) => prev.filter((_, i) => i !== idx))}
+                          >
+                            移除
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </>
               )
             })()}
           </div>
@@ -1331,21 +1312,32 @@ export default function AdminLibrariesPage({
 
       <DirPickerModal
         open={pickerOpen}
-        initialPath={libPaths[libPaths.length - 1] || boundDirs[0] || ''}
-        mode="system"
-        title="选择本地目录"
-        onSelect={(dir) => addPath(dir)}
+        mode={storageSource === 'local' ? 'system' : 'plugin'}
+        pluginId={storageSource === 'local' ? '' : storageSource}
+        title={
+          storageSource === 'local'
+            ? '选择本地目录'
+            : `选择${pluginNameMap.get(storageSource) || storageSource}目录`
+        }
+        subtitle={
+          storageSource === 'local'
+            ? undefined
+            : `存储源：${pluginNameMap.get(storageSource) || storageSource}`
+        }
+        initialPath={
+          storageSource === 'local'
+            ? (dirDraft.trim() || libPaths[libPaths.length - 1] || boundDirs[0] || '')
+            : (dirDraft.trim() || '/')
+        }
+        onSelect={(dir) => {
+          if (storageSource === 'local') {
+            addPath(dir)
+          } else {
+            addPendingCloudMount(storageSource, dir)
+            setDirDraft('')
+          }
+        }}
         onClose={() => setPickerOpen(false)}
-      />
-
-      <DirPickerModal
-        open={remotePickerOpen}
-        pluginId={mountPluginIdDraft}
-        initialPath={mountPathDraft || '/'}
-        mode="plugin"
-        title="选择网盘目录"
-        onSelect={(dir) => setMountPathDraft(dir)}
-        onClose={() => setRemotePickerOpen(false)}
       />
     </div>
   )

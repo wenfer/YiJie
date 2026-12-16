@@ -198,6 +198,41 @@ func (m *Manager) TestBot(ctx context.Context, id string) error {
 		m.store.UpdateBotStatus(ctx, rec.ID, StatusError, err.Error())
 		return err
 	}
+	if rec.Settings.EventPushEnabled() {
+		type sendTarget struct {
+			chatID string
+			userID string
+		}
+		seen := make(map[string]bool)
+		var targets []sendTarget
+		if pt := strings.TrimSpace(rec.Settings.PushTarget); pt != "" {
+			seen[pt] = true
+			targets = append(targets, sendTarget{chatID: pt, userID: pt})
+		}
+		if bindings, bErr := m.store.ListBindingsByBot(ctx, rec.ID); bErr == nil {
+			for _, b := range bindings {
+				key := strings.TrimSpace(b.ExternalChatID)
+				if key == "" {
+					key = strings.TrimSpace(b.ExternalUserID)
+				}
+				if key == "" || seen[key] {
+					continue
+				}
+				seen[key] = true
+				targets = append(targets, sendTarget{chatID: b.ExternalChatID, userID: b.ExternalUserID})
+			}
+		}
+		testMsg := ReplyMessage{
+			Title: "YiJie 通知测试",
+			Body:  "这是一条来自 YiJie（亦界）的渠道连通性与事件推送测试消息。",
+		}
+		for _, tgt := range targets {
+			if err := adapter.Send(ctx, tgt.chatID, tgt.userID, testMsg); err != nil {
+				m.store.UpdateBotStatus(ctx, rec.ID, StatusError, err.Error())
+				return err
+			}
+		}
+	}
 	m.store.UpdateBotStatus(ctx, rec.ID, StatusConnected, "")
 	return nil
 }
@@ -231,6 +266,10 @@ func (m *Manager) HandleWebhook(w http.ResponseWriter, r *http.Request, botID st
 	}
 	if !rec.Enabled {
 		http.Error(w, "bot disabled", http.StatusServiceUnavailable)
+		return
+	}
+	if !rec.Settings.InteractiveEnabled() && strings.TrimSpace(rec.Settings.PushTarget) != "" {
+		http.Error(w, "bot interactive mode disabled", http.StatusServiceUnavailable)
 		return
 	}
 
@@ -310,7 +349,7 @@ func (m *Manager) startBotRecord(parentCtx context.Context, rec botRecord) error
 		return err
 	}
 
-	if rec.Transport == TransportWebhook {
+	if rec.Transport == TransportWebhook || (!rec.Settings.InteractiveEnabled() && strings.TrimSpace(rec.Settings.PushTarget) != "") {
 		m.mu.Lock()
 		m.running[rec.ID] = &runningBot{
 			rec:     rec,
@@ -376,17 +415,34 @@ func (m *Manager) processEvent(rec botRecord, adapter Adapter, ctx context.Conte
 	}
 }
 
-// StartEventListener subscribes to kernel EventBus TopicIntentChanged and sends interactive private
-// notifications (awaiting_confirm candidate cards, fulfilled notices, and failed retry prompts) to bound users.
+// StartEventListener subscribes to kernel EventBus TopicIntentChanged and TopicSourceMounted
+// and dispatches notifications across unified channels to subscribed targets and bound users.
 func (m *Manager) StartEventListener(ctx context.Context) func() {
 	if m.deps.EventBus == nil {
 		return func() {}
 	}
 	listenCtx, cancel := context.WithCancel(ctx)
-	ch, unsub := m.deps.EventBus.Subscribe(kernel.TopicIntentChanged, 64)
+	intentCh, unsubIntent := m.deps.EventBus.Subscribe(kernel.TopicIntentChanged, 64)
+	sourceCh, unsubSource := m.deps.EventBus.Subscribe(kernel.TopicSourceMounted, 64)
 	sem := make(chan struct{}, 4)
 
 	var wg sync.WaitGroup
+	runAsync := func(fn func(context.Context)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-listenCtx.Done():
+				return
+			}
+			dCtx, dCancel := context.WithTimeout(listenCtx, 15*time.Second)
+			defer dCancel()
+			fn(dCtx)
+		}()
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -394,7 +450,7 @@ func (m *Manager) StartEventListener(ctx context.Context) func() {
 			select {
 			case <-listenCtx.Done():
 				return
-			case evt, ok := <-ch:
+			case evt, ok := <-intentCh:
 				if !ok {
 					return
 				}
@@ -407,85 +463,210 @@ func (m *Manager) StartEventListener(ctx context.Context) func() {
 				default:
 					continue
 				}
-				wg.Add(1)
-				go func(ev kernel.IntentChangedEvent) {
-					defer wg.Done()
-					select {
-					case sem <- struct{}{}:
-						defer func() { <-sem }()
-					case <-listenCtx.Done():
-						return
-					}
-					dCtx, dCancel := context.WithTimeout(listenCtx, 15*time.Second)
-					defer dCancel()
-					m.pushIntentUpdateToUser(dCtx, ev)
-				}(ic)
+				runAsync(func(dCtx context.Context) {
+					m.pushIntentUpdate(dCtx, ic)
+				})
+			case evt, ok := <-sourceCh:
+				if !ok {
+					return
+				}
+				sm, ok := evt.Payload.(kernel.SourceMountedEvent)
+				if !ok {
+					continue
+				}
+				runAsync(func(dCtx context.Context) {
+					m.pushSourceMounted(dCtx, sm)
+				})
 			}
 		}
 	}()
 
 	return func() {
 		cancel()
-		unsub()
+		unsubIntent()
+		unsubSource()
 		wg.Wait()
 	}
 }
 
-func (m *Manager) pushIntentUpdateToUser(ctx context.Context, ic kernel.IntentChangedEvent) {
-	if m.deps.Reconciler == nil {
+func (m *Manager) pushIntentUpdate(ctx context.Context, ic kernel.IntentChangedEvent) {
+	var eventName string
+	switch ic.State {
+	case kernel.IntentStateAwaitingConfirm:
+		eventName = EventIntentAwaitingConfirm
+	case kernel.IntentStateFulfilled:
+		eventName = EventIntentFulfilled
+	case kernel.IntentStateFailed:
+		eventName = EventIntentFailed
+	default:
 		return
 	}
-	intent, err := m.deps.Reconciler.GetIntent(ctx, ic.IntentID)
-	if err != nil || intent.UserID == "" {
-		return
-	}
-	bindings, err := m.store.ListBindingsByUser(ctx, intent.UserID)
-	if err != nil || len(bindings) == 0 {
-		return
-	}
-	workTitle := m.router.lookupWorkTitle(ctx, intent.WorkID)
 
-	for _, b := range bindings {
-		if m.store.IsIntentPushSuppressed(b.BotID, ic.IntentID) {
-			continue
+	var intent *kernel.WorkIntent
+	if m.deps.Reconciler != nil && strings.TrimSpace(ic.IntentID) != "" {
+		if got, err := m.deps.Reconciler.GetIntent(ctx, ic.IntentID); err == nil {
+			intent = got
 		}
-		rec, rErr := m.store.getBotRecord(ctx, b.BotID)
-		if rErr != nil || !rec.Enabled {
-			continue
+	}
+	userID := strings.TrimSpace(ic.UserID)
+	workID := strings.TrimSpace(ic.WorkID)
+	if intent != nil {
+		if userID == "" {
+			userID = strings.TrimSpace(intent.UserID)
 		}
-		adapter := m.activeOrBuildAdapter(*rec)
-		if adapter == nil {
-			continue
+		if workID == "" {
+			workID = strings.TrimSpace(intent.WorkID)
 		}
+	}
+	if ic.State == kernel.IntentStateAwaitingConfirm && (intent == nil || len(intent.Candidates) == 0) {
+		return
+	}
 
-		var msg *ReplyMessage
+	recs, err := m.store.listEnabledBotRecords(ctx)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	workTitle := m.router.lookupWorkTitle(ctx, workID)
+	if workTitle == "" {
+		workTitle = workID
+	}
+
+	var userBindings []BindingView
+	if userID != "" {
+		userBindings, _ = m.store.ListBindingsByUser(ctx, userID)
+	}
+
+	buildPlainMsg := func() *ReplyMessage {
 		switch ic.State {
 		case kernel.IntentStateAwaitingConfirm:
-			if len(intent.Candidates) == 0 {
-				continue
+			cnt := 0
+			if intent != nil {
+				cnt = len(intent.Candidates)
 			}
-			msg = m.router.BuildConfirmReply(b.BotID, b.ExternalUserID, workTitle, *intent)
+			return &ReplyMessage{
+				Title: fmt.Sprintf("待人工确认选源：《%s》", workTitle),
+				Body:  fmt.Sprintf("已找到 %d 个候选资源，请前往运维台确认入库。", cnt),
+			}
 		case kernel.IntentStateFulfilled:
-			msg = &ReplyMessage{
+			return &ReplyMessage{
 				Title: fmt.Sprintf("《%s》已入库可播", workTitle),
 				Body:  emptyFallback(ic.Reason, "媒体源已成功挂载至片库，可直接前往观看。"),
 			}
 		case kernel.IntentStateFailed:
-			tok := m.store.PutAction(ActionPayload{
-				Kind:        ActionRetryIntent,
-				OwnerUserID: intent.UserID,
-				IntentID:    intent.ID,
-			})
-			m.store.SetPromptActions(b.BotID, b.ExternalUserID, []string{tok})
-			msg = &ReplyMessage{
-				Title:        fmt.Sprintf("入库失败：《%s》", workTitle),
-				Body:         emptyFallback(ic.Reason, "执行过程中出现异常，可点击重试或发送 /list 查看详情。"),
-				Buttons:      [][]ActionButton{{{Label: "重试匹配", Token: tok}}},
-				NumberedHint: "回复 1 重试匹配",
+			return &ReplyMessage{
+				Title: fmt.Sprintf("入库失败：《%s》", workTitle),
+				Body:  emptyFallback(ic.Reason, "执行过程中出现异常，请前往运维台查看详情。"),
+			}
+		default:
+			return nil
+		}
+	}
+
+	for _, rec := range recs {
+		if !rec.Settings.SubscribedTo(eventName) {
+			continue
+		}
+		if ic.IntentID != "" && m.store.IsIntentPushSuppressed(rec.ID, ic.IntentID) {
+			continue
+		}
+		adapter := m.activeOrBuildAdapter(rec)
+		if adapter == nil {
+			continue
+		}
+
+		sentTargets := make(map[string]bool)
+		for _, b := range userBindings {
+			if b.BotID != rec.ID {
+				continue
+			}
+			var msg *ReplyMessage
+			if rec.Settings.InteractiveEnabled() {
+				switch ic.State {
+				case kernel.IntentStateAwaitingConfirm:
+					msg = m.router.BuildConfirmReply(b.BotID, b.ExternalUserID, workTitle, *intent)
+				case kernel.IntentStateFulfilled:
+					msg = buildPlainMsg()
+				case kernel.IntentStateFailed:
+					tok := m.store.PutAction(ActionPayload{
+						Kind:        ActionRetryIntent,
+						OwnerUserID: userID,
+						IntentID:    ic.IntentID,
+					})
+					m.store.SetPromptActions(b.BotID, b.ExternalUserID, []string{tok})
+					msg = &ReplyMessage{
+						Title:        fmt.Sprintf("入库失败：《%s》", workTitle),
+						Body:         emptyFallback(ic.Reason, "执行过程中出现异常，可点击重试或发送 /list 查看详情。"),
+						Buttons:      [][]ActionButton{{{Label: "重试匹配", Token: tok}}},
+						NumberedHint: "回复 1 重试匹配",
+					}
+				}
+			} else {
+				msg = buildPlainMsg()
+			}
+			if msg != nil {
+				_ = adapter.Send(ctx, b.ExternalChatID, b.ExternalUserID, *msg)
+				if cid := strings.TrimSpace(b.ExternalChatID); cid != "" {
+					sentTargets[cid] = true
+				}
+				if uid := strings.TrimSpace(b.ExternalUserID); uid != "" {
+					sentTargets[uid] = true
+				}
 			}
 		}
-		if msg != nil {
-			_ = adapter.Send(ctx, b.ExternalChatID, b.ExternalUserID, *msg)
+
+		if pt := strings.TrimSpace(rec.Settings.PushTarget); pt != "" && !sentTargets[pt] {
+			if msg := buildPlainMsg(); msg != nil {
+				_ = adapter.Send(ctx, pt, pt, *msg)
+			}
+		}
+	}
+}
+
+func (m *Manager) pushSourceMounted(ctx context.Context, sm kernel.SourceMountedEvent) {
+	recs, err := m.store.listEnabledBotRecords(ctx)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	workTitle := m.router.lookupWorkTitle(ctx, sm.WorkID)
+	if workTitle == "" {
+		workTitle = sm.WorkID
+	}
+	msg := ReplyMessage{
+		Title: fmt.Sprintf("新片源已挂载：%s", workTitle),
+		Body:  fmt.Sprintf("已为《%s》挂载 %s 片源（提供方：%s）。", workTitle, string(sm.SourceKind), sm.ProviderID),
+	}
+
+	for _, rec := range recs {
+		if !rec.Settings.SubscribedTo(EventSourceMounted) {
+			continue
+		}
+		adapter := m.activeOrBuildAdapter(rec)
+		if adapter == nil {
+			continue
+		}
+		sentTargets := make(map[string]bool)
+		if bindings, bErr := m.store.ListBindingsByBot(ctx, rec.ID); bErr == nil {
+			for _, b := range bindings {
+				if m.deps.Auth != nil {
+					user, uErr := m.deps.Auth.GetUser(ctx, b.YijieUserID)
+					if uErr != nil || user == nil || user.Disabled {
+						continue
+					}
+					if sm.LibraryID != "" && !user.CanAccessLibrary(sm.LibraryID) {
+						continue
+					}
+				}
+				_ = adapter.Send(ctx, b.ExternalChatID, b.ExternalUserID, msg)
+				if cid := strings.TrimSpace(b.ExternalChatID); cid != "" {
+					sentTargets[cid] = true
+				}
+				if uid := strings.TrimSpace(b.ExternalUserID); uid != "" {
+					sentTargets[uid] = true
+				}
+			}
+		}
+		if pt := strings.TrimSpace(rec.Settings.PushTarget); pt != "" && !sentTargets[pt] {
+			_ = adapter.Send(ctx, pt, pt, msg)
 		}
 	}
 }

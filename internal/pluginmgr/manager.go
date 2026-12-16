@@ -54,6 +54,7 @@ type PluginRecord struct {
 	BinaryPath      string                 `json:"binary_path"`
 	Status          string                 `json:"status"` // installed, running, stopped, error, disabled, uninstalled
 	Enabled         bool                   `json:"enabled"`
+	Configured      bool                   `json:"configured"`
 	RiskConfirmed   bool                   `json:"risk_confirmed"`
 	LastError       string                 `json:"last_error,omitempty"`
 	InstalledAt     string                 `json:"installed_at"`
@@ -1296,31 +1297,86 @@ func validateHandshakeResponse(rec *PluginRecord, resp *pluginv2.HandshakeRespon
 	return nil
 }
 
-func (m *Manager) GetPlugin(ctx context.Context, id string) (*PluginRecord, error) {
+func (m *Manager) isPluginConfigured(schema []pluginv2.ConfigField, encCfg string) bool {
+	if len(schema) == 0 {
+		return true
+	}
+	var cfgMap map[string]string
+	if strings.TrimSpace(encCfg) != "" && m.cfg != nil {
+		if plain, err := crypto.DecryptAESGCM(m.cfg.MasterKey(), encCfg); err == nil {
+			_ = json.Unmarshal(plain, &cfgMap)
+		}
+	}
+	hasRequired := false
+	hasAuthMethod := false
+	for _, f := range schema {
+		if f.Required {
+			hasRequired = true
+		}
+		if strings.TrimSpace(f.AuthMethod) != "" {
+			hasAuthMethod = true
+		}
+	}
+	if hasRequired {
+		for _, f := range schema {
+			if !f.Required {
+				continue
+			}
+			val := strings.TrimSpace(cfgMap[f.Key])
+			if val == "" {
+				val = strings.TrimSpace(f.Default)
+			}
+			if val == "" {
+				return false
+			}
+		}
+		return true
+	}
+	if hasAuthMethod {
+		for _, v := range cfgMap {
+			if strings.TrimSpace(v) != "" {
+				return true
+			}
+		}
+		return false
+	}
+	return true
+}
+
+func (m *Manager) scanPluginRecord(scanner interface{ Scan(dest ...any) error }) (PluginRecord, error) {
 	var (
 		p                                      PluginRecord
-		capsRaw, permsRaw, schemaRaw           string
+		capsRaw, permsRaw, schemaRaw, encCfg   string
 		enabled, riskConfirmed                 int
 	)
-	err := m.db.QueryRowContext(ctx, `
-		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, binary_path, status, enabled, risk_confirmed, last_error, installed_at, updated_at
-		FROM plugins WHERE id = ?
-	`, id).Scan(&p.ID, &p.Name, &p.Version, &p.ContractVersion, &capsRaw, &permsRaw, &schemaRaw, &p.BinaryPath, &p.Status, &enabled, &riskConfirmed, &p.LastError, &p.InstalledAt, &p.UpdatedAt)
-	if err != nil {
-		return nil, err
+	if err := scanner.Scan(&p.ID, &p.Name, &p.Version, &p.ContractVersion, &capsRaw, &permsRaw, &schemaRaw, &encCfg, &p.BinaryPath, &p.Status, &enabled, &riskConfirmed, &p.LastError, &p.InstalledAt, &p.UpdatedAt); err != nil {
+		return PluginRecord{}, err
 	}
 	_ = json.Unmarshal([]byte(capsRaw), &p.Capabilities)
 	_ = json.Unmarshal([]byte(permsRaw), &p.Permissions)
 	_ = json.Unmarshal([]byte(schemaRaw), &p.ConfigSchema)
 	p.Enabled = enabled != 0
+	p.Configured = m.isPluginConfigured(p.ConfigSchema, encCfg)
 	p.RiskConfirmed = riskConfirmed != 0
 	p.TransferSchemes = loadPluginTransferSchemes(filepath.Dir(p.BinaryPath))
+	return p, nil
+}
+
+func (m *Manager) GetPlugin(ctx context.Context, id string) (*PluginRecord, error) {
+	row := m.db.QueryRowContext(ctx, `
+		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, encrypted_config, binary_path, status, enabled, risk_confirmed, last_error, installed_at, updated_at
+		FROM plugins WHERE id = ?
+	`, id)
+	p, err := m.scanPluginRecord(row)
+	if err != nil {
+		return nil, err
+	}
 	return &p, nil
 }
 
 func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 	rows, err := m.db.QueryContext(ctx, `
-		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, binary_path, status, enabled, risk_confirmed, last_error, installed_at, updated_at
+		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, encrypted_config, binary_path, status, enabled, risk_confirmed, last_error, installed_at, updated_at
 		FROM plugins WHERE status != 'uninstalled' ORDER BY installed_at ASC
 	`)
 	if err != nil {
@@ -1329,18 +1385,7 @@ func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 	defer rows.Close()
 	var out []PluginRecord
 	for rows.Next() {
-		var (
-			p                            PluginRecord
-			capsRaw, permsRaw, schemaRaw string
-			enabled, riskConfirmed       int
-		)
-		if err := rows.Scan(&p.ID, &p.Name, &p.Version, &p.ContractVersion, &capsRaw, &permsRaw, &schemaRaw, &p.BinaryPath, &p.Status, &enabled, &riskConfirmed, &p.LastError, &p.InstalledAt, &p.UpdatedAt); err == nil {
-			_ = json.Unmarshal([]byte(capsRaw), &p.Capabilities)
-			_ = json.Unmarshal([]byte(permsRaw), &p.Permissions)
-			_ = json.Unmarshal([]byte(schemaRaw), &p.ConfigSchema)
-			p.Enabled = enabled != 0
-			p.RiskConfirmed = riskConfirmed != 0
-			p.TransferSchemes = loadPluginTransferSchemes(filepath.Dir(p.BinaryPath))
+		if p, err := m.scanPluginRecord(rows); err == nil {
 			out = append(out, p)
 		}
 	}

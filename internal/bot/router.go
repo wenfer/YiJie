@@ -106,8 +106,18 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 		cmd, arg := splitCommand(text)
 		switch cmd {
 		case "/start", "/help", "帮助":
+			if !bot.Settings.InteractiveEnabled() {
+				return &ReplyMessage{
+					Title: "YiJie 通知绑定",
+					Body: strings.Join([]string{
+						"当前渠道已开启事件推送，绑定后可接收个人权限内的入库通知：",
+						"• /bind <绑定码> — 绑定网页端账号",
+						"• /whoami — 查看当前绑定账号",
+					}, "\n"),
+				}
+			}
 			return &ReplyMessage{
-				Title: "YiJie 影音助手（私聊）",
+				Title: "YiJie 影音助手",
 				Body: strings.Join([]string{
 					"直接发送片名即可搜索并一键订阅，常用指令：",
 					"• /bind <绑定码> — 绑定网页端账号",
@@ -142,6 +152,26 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 		return &ReplyMessage{
 			Title:      "账号状态不可用",
 			Body:       err.Error(),
+			CallbackID: ev.CallbackID,
+		}
+	}
+
+	if !bot.Settings.InteractiveEnabled() {
+		if ev.ActionToken == "" {
+			if cmd, _ := splitCommand(text); cmd == "/whoami" || cmd == "我是谁" {
+				roleLabel := user.RoleName
+				if roleLabel == "" {
+					roleLabel = string(user.Role)
+				}
+				return &ReplyMessage{
+					Title: "当前绑定账号",
+					Body:  fmt.Sprintf("用户名：%s\n角色：%s", user.Username, roleLabel),
+				}
+			}
+		}
+		return &ReplyMessage{
+			Title:      "未开启消息机器人",
+			Body:       "当前渠道仅用于事件推送，如需对话搜片请在系统设置中开启消息机器人。",
 			CallbackID: ev.CallbackID,
 		}
 	}
@@ -491,7 +521,7 @@ func (r *CommandRouter) executeSubscribe(ctx context.Context, bot botRecord, use
 	case kernel.IntentStateAcquiring:
 		return &ReplyMessage{
 			Title: fmt.Sprintf("已开始入库《%s》", work.Title),
-			Body:  "已提交插件执行转存/下载，完成后会私聊通知您。",
+			Body:  "已提交插件执行转存/下载，完成后将通知您。",
 		}
 	case kernel.IntentStateFailed:
 		reason := intent.LastReason
@@ -592,7 +622,7 @@ func (r *CommandRouter) executeConfirmCandidate(ctx context.Context, botID strin
 	}
 	return &ReplyMessage{
 		Title: fmt.Sprintf("已确认入库：《%s》", title),
-		Body:  fmt.Sprintf("已提交插件执行转存/下载（任务 %s），完成后将私聊通知您。", task.ID),
+		Body:  fmt.Sprintf("已提交插件执行转存/下载（任务 %s），完成后将通知您。", task.ID),
 	}
 }
 
