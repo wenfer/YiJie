@@ -24,6 +24,7 @@ const (
 	EventIntentAwaitingConfirm = "intent.awaiting_confirm"
 	EventIntentFailed          = "intent.failed"
 	EventSourceMounted         = "source.mounted"
+	EventProviderRateLimited   = "provider.rate_limited"
 )
 
 // Common errors returned by the notification service.
@@ -91,7 +92,7 @@ func ValidKind(kind string) bool {
 // ValidEvent reports whether ev is a supported notification event filter.
 func ValidEvent(ev string) bool {
 	switch strings.TrimSpace(ev) {
-	case EventIntentFulfilled, EventIntentAwaitingConfirm, EventIntentFailed, EventSourceMounted:
+	case EventIntentFulfilled, EventIntentAwaitingConfirm, EventIntentFailed, EventSourceMounted, EventProviderRateLimited:
 		return true
 	default:
 		return false
@@ -105,6 +106,7 @@ func AllEvents() []string {
 		EventIntentAwaitingConfirm,
 		EventIntentFailed,
 		EventSourceMounted,
+		EventProviderRateLimited,
 	}
 }
 

@@ -132,11 +132,13 @@ func TestPluginV2LifecycleVirtualMountRedirectProxyAnd403Refresh(t *testing.T) {
 	strmSvc.SetWorkGraph(wg)
 
 	vm, err := strmSvc.CreateVirtualMount(ctx, VirtualMount{
-		Name:            "示例虚拟挂载",
-		PluginID:        "example-v2",
-		RemotePath:      "/",
-		TargetLibraryID: lib.ID,
-		Enabled:         true,
+		Name:             "示例虚拟挂载",
+		PluginID:         "example-v2",
+		RemotePath:       "/",
+		TargetLibraryID:  lib.ID,
+		SyncMode:         SyncModeVirtual,
+		SyncIntervalMins: 1,
+		Enabled:          true,
 	})
 	if err != nil {
 		t.Fatalf("CreateVirtualMount failed: %v", err)
@@ -151,8 +153,8 @@ func TestPluginV2LifecycleVirtualMountRedirectProxyAnd403Refresh(t *testing.T) {
 		t.Fatalf("expected zero .strm disk files from SyncVirtualMount, found %d", len(diskEntries))
 	}
 
-	// Verify SyncDueVirtualMounts runs incremental sync cleanly via WatchChanges with zero .strm files.
-	if err := strmSvc.SyncDueVirtualMounts(ctx, time.Now().UTC()); err != nil {
+	// Verify SyncDueVirtualMounts runs incremental sync cleanly via WatchChanges with zero .strm files once interval elapses.
+	if err := strmSvc.SyncDueVirtualMounts(ctx, time.Now().UTC().Add(2*time.Minute)); err != nil {
 		t.Fatalf("SyncDueVirtualMounts failed: %v", err)
 	}
 	diskEntries2, _ := os.ReadDir(strmDir)
@@ -201,91 +203,5 @@ func TestPluginV2LifecycleVirtualMountRedirectProxyAnd403Refresh(t *testing.T) {
 	}
 	if rec2.Code != 302 || !strings.HasPrefix(rec2.Header().Get("Location"), upstream.URL) {
 		t.Fatalf("expected 302 redirect, got code=%d loc=%q", rec2.Code, rec2.Header().Get("Location"))
-	}
-}
-
-func TestStrmCronSchedulerAndValidation(t *testing.T) {
-	ctx := context.Background()
-	tmp := t.TempDir()
-	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	d, err := db.Open(cfg.DBPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer d.Close()
-
-	events := telemetry.NewEventStore(d.DB, nil)
-	libSvc := library.NewService(d.DB, cfg, events)
-	pm := pluginmgr.NewManager(d.DB, cfg, events, nil)
-	defer pm.ShutdownAll()
-
-	binPath := filepath.Join(tmp, "example-v2-plugin")
-	if out, err := exec.Command("go", "build", "-o", binPath, "../../cmd/example-v2-plugin").CombinedOutput(); err != nil {
-		t.Fatalf("build example-v2-plugin failed: %v\n%s", err, string(out))
-	}
-	manifest := pluginv2.Manifest{
-		ID:              "example-v2",
-		Name:            "example-v2",
-		Version:         "2.0.0",
-		ContractVersion: pluginv2.ContractVersion,
-		Entrypoint:      "example-v2-plugin",
-		Capabilities: []string{
-			pluginv2.CapabilityCatalog,
-			pluginv2.CapabilityStorage,
-			pluginv2.CapabilityResolver,
-			pluginv2.CapabilityTransfer,
-		},
-		Permissions: pluginv2.Permissions{NetworkDomains: []string{"127.0.0.1"}},
-	}
-	if _, err := pm.InstallFromBinary(ctx, manifest, binPath); err != nil {
-		t.Fatal(err)
-	}
-	if err := pm.Enable(ctx, "example-v2", true, true); err != nil {
-		t.Fatal(err)
-	}
-
-	strmDir := filepath.Join(tmp, "sched_strm")
-	_ = os.MkdirAll(strmDir, 0o755)
-	lib, _ := libSvc.CreateLibrary(ctx, "CloudSched", library.TypeMovie, []string{strmDir})
-	strmSvc := NewService(d.DB, cfg, pm, libSvc, events)
-
-	if _, err := strmSvc.CreateStrmTask(ctx, StrmTask{
-		Name:            "bad-cron",
-		PluginID:        "example-v2",
-		RemotePath:      "/",
-		TargetLibraryID: lib.ID,
-		TargetDir:       strmDir,
-		CronExpr:        "not a valid cron",
-	}); err == nil {
-		t.Fatalf("expected invalid cron_expr rejected")
-	}
-
-	st, err := strmSvc.CreateStrmTask(ctx, StrmTask{
-		Name:            "every-5m",
-		PluginID:        "example-v2",
-		RemotePath:      "/",
-		TargetLibraryID: lib.ID,
-		TargetDir:       strmDir,
-		CronExpr:        "*/5 * * * *",
-	})
-	if err != nil {
-		t.Fatalf("CreateStrmTask failed: %v", err)
-	}
-
-	if n := strmSvc.RunScheduledTasks(ctx, time.Date(2026, 12, 1, 12, 3, 0, 0, time.UTC)); n != 0 {
-		t.Fatalf("expected 0 triggered at :03, got %d", n)
-	}
-	if n := strmSvc.RunScheduledTasks(ctx, time.Date(2026, 12, 1, 12, 5, 10, 0, time.UTC)); n != 1 {
-		t.Fatalf("expected 1 triggered at :05:10, got %d", n)
-	}
-	if n := strmSvc.RunScheduledTasks(ctx, time.Date(2026, 12, 1, 12, 5, 40, 0, time.UTC)); n != 0 {
-		t.Fatalf("expected 0 triggered in same minute :05:40, got %d", n)
-	}
-	entries, _ := os.ReadDir(strmDir)
-	if len(entries) < 1 {
-		t.Fatalf("expected generated strm files via scheduler %s, got %d", st.ID, len(entries))
 	}
 }

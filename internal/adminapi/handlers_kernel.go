@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,7 +18,9 @@ import (
 	"yijie/internal/delivery"
 	"yijie/internal/kernel"
 	"yijie/internal/notify"
+	"yijie/internal/strm"
 	"yijie/internal/telemetry"
+	"yijie/sdk/pluginv2"
 )
 
 type workIntentView struct {
@@ -162,20 +167,28 @@ func fromQualityProfilePayload(id string, req qualityProfileView) kernel.Quality
 }
 
 type virtualMountView struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	PluginID        string `json:"plugin_id"`
-	RemotePath      string `json:"remote_path"`
-	LibraryID       string `json:"library_id"`
-	TargetLibraryID string `json:"target_library_id"`
-	Enabled         bool   `json:"enabled"`
-	SyncCursor      string `json:"sync_cursor,omitempty"`
-	LastSyncAt      string `json:"last_sync_at,omitempty"`
-	LastStatus      string `json:"last_status"`
-	LastError       string `json:"last_error,omitempty"`
-	MountedCount    int    `json:"mounted_count"`
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	PluginID             string `json:"plugin_id"`
+	RemotePath           string `json:"remote_path"`
+	LibraryID            string `json:"library_id"`
+	TargetLibraryID      string `json:"target_library_id"`
+	SyncMode             string `json:"sync_mode"`
+	LocalStrmDir         string `json:"local_strm_dir,omitempty"`
+	SyncIntervalMins     int    `json:"sync_interval_mins"`
+	Enabled              bool   `json:"enabled"`
+	SyncCursor           string `json:"sync_cursor,omitempty"`
+	LastSyncAt           string `json:"last_sync_at,omitempty"`
+	LastFullSyncAt       string `json:"last_full_sync_at,omitempty"`
+	NextRetryAt          string `json:"next_retry_at,omitempty"`
+	ConsecutiveErrors    int    `json:"consecutive_errors"`
+	HasCheckpoint        bool   `json:"has_checkpoint"`
+	InitialSyncCompleted bool   `json:"initial_sync_completed"`
+	LastStatus           string `json:"last_status"`
+	LastError            string `json:"last_error,omitempty"`
+	MountedCount         int    `json:"mounted_count"`
+	CreatedAt            string `json:"created_at"`
+	UpdatedAt            string `json:"updated_at"`
 }
 
 func (s *Server) hydrateIntentView(ctx context.Context, it kernel.WorkIntent) workIntentView {
@@ -1040,14 +1053,77 @@ func (s *Server) handleRunEnrichmentBatch(w http.ResponseWriter, r *http.Request
 
 // --- Virtual Mounts ---
 
+func toVirtualMountView(m strm.VirtualMount) virtualMountView {
+	syncMode := strings.TrimSpace(m.SyncMode)
+	if syncMode == "" {
+		syncMode = strm.SyncModeVirtual
+	}
+	return virtualMountView{
+		ID:                   m.ID,
+		Name:                 m.Name,
+		PluginID:             m.PluginID,
+		RemotePath:           m.RemotePath,
+		LibraryID:            m.TargetLibraryID,
+		TargetLibraryID:      m.TargetLibraryID,
+		SyncMode:             syncMode,
+		LocalStrmDir:         m.LocalStrmDir,
+		SyncIntervalMins:     m.SyncIntervalMins,
+		Enabled:              m.Enabled,
+		SyncCursor:           m.SyncCursor,
+		LastSyncAt:           m.LastSyncAt,
+		LastFullSyncAt:       m.LastFullSyncAt,
+		NextRetryAt:          m.NextRetryAt,
+		ConsecutiveErrors:    m.ConsecutiveErrors,
+		HasCheckpoint:        m.HasCheckpoint,
+		InitialSyncCompleted: m.InitialSyncCompleted,
+		LastStatus:           m.LastStatus,
+		LastError:            m.LastError,
+		MountedCount:         m.MountedCount,
+		CreatedAt:            m.CreatedAt,
+		UpdatedAt:            m.UpdatedAt,
+	}
+}
+
+func (s *Server) isStoragePluginRunning(ctx context.Context, pluginID string) bool {
+	if s.plugins == nil {
+		return false
+	}
+	list, err := s.plugins.ListPlugins(ctx)
+	if err != nil {
+		return false
+	}
+	for _, p := range list {
+		if p.ID == pluginID && p.Status == "running" && slices.Contains(p.Capabilities, pluginv2.CapabilityStorage) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListVirtualMounts(w http.ResponseWriter, r *http.Request) {
+	if s.strm != nil {
+		mounts, err := s.strm.ListVirtualMounts(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		out := make([]virtualMountView, 0, len(mounts))
+		for _, m := range mounts {
+			out = append(out, toVirtualMountView(m))
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": out})
+		return
+	}
 	if s.db == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"items": []virtualMountView{}})
 		return
 	}
 	rows, err := s.db.QueryContext(r.Context(), `
 		SELECT id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled,
-		       sync_cursor, COALESCE(last_sync_at, ''), last_status, last_error, mounted_count, created_at, updated_at
+		       COALESCE(sync_mode, 'virtual'), COALESCE(local_strm_dir, ''), COALESCE(sync_interval_mins, 0),
+		       sync_cursor, COALESCE(last_sync_at, ''), COALESCE(last_full_sync_at, ''), COALESCE(next_retry_at, ''),
+		       COALESCE(consecutive_errors, 0), COALESCE(sync_checkpoint_json, ''), COALESCE(initial_sync_completed, 0),
+		       last_status, last_error, mounted_count, created_at, updated_at
 		FROM virtual_mounts
 		ORDER BY created_at DESC
 	`)
@@ -1060,13 +1136,22 @@ func (s *Server) handleListVirtualMounts(w http.ResponseWriter, r *http.Request)
 	out := make([]virtualMountView, 0)
 	for rows.Next() {
 		var m virtualMountView
-		var en int
+		var en, initDone int
+		var cpRaw string
 		if err := rows.Scan(&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en,
-			&m.SyncCursor, &m.LastSyncAt, &m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			&m.SyncMode, &m.LocalStrmDir, &m.SyncIntervalMins,
+			&m.SyncCursor, &m.LastSyncAt, &m.LastFullSyncAt, &m.NextRetryAt,
+			&m.ConsecutiveErrors, &cpRaw, &initDone,
+			&m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			continue
 		}
 		m.LibraryID = m.TargetLibraryID
+		if strings.TrimSpace(m.SyncMode) == "" {
+			m.SyncMode = strm.SyncModeVirtual
+		}
 		m.Enabled = en != 0
+		m.InitialSyncCompleted = initDone != 0
+		m.HasCheckpoint = strings.TrimSpace(cpRaw) != ""
 		out = append(out, m)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": out})
@@ -1078,12 +1163,16 @@ func (s *Server) handleCreateVirtualMount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Name            string `json:"name"`
-		PluginID        string `json:"plugin_id"`
-		RemotePath      string `json:"remote_path"`
-		LibraryID       string `json:"library_id"`
-		TargetLibraryID string `json:"target_library_id"`
-		Enabled         *bool  `json:"enabled"`
+		Name             string `json:"name"`
+		PluginID         string `json:"plugin_id"`
+		RemotePath       string `json:"remote_path"`
+		LibraryID        string `json:"library_id"`
+		TargetLibraryID  string `json:"target_library_id"`
+		SyncMode         string `json:"sync_mode"`
+		LocalStrmDir     string `json:"local_strm_dir"`
+		SyncIntervalMins int    `json:"sync_interval_mins"`
+		Enabled          *bool  `json:"enabled"`
+		AutoSync         *bool  `json:"auto_sync"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体格式无效")
@@ -1104,6 +1193,15 @@ func (s *Server) handleCreateVirtualMount(w http.ResponseWriter, r *http.Request
 	if req.Enabled != nil {
 		enabled = *req.Enabled
 	}
+	syncMode, modeErr := strm.NormalizeSyncMode(req.SyncMode)
+	if modeErr != nil {
+		writeErr(w, http.StatusBadRequest, modeErr.Error())
+		return
+	}
+	syncInterval := req.SyncIntervalMins
+	if syncInterval < 0 {
+		syncInterval = 0
+	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var libArg any
@@ -1117,62 +1215,136 @@ func (s *Server) handleCreateVirtualMount(w http.ResponseWriter, r *http.Request
 		`SELECT id, COALESCE(target_library_id, '') FROM virtual_mounts WHERE plugin_id = ? AND remote_path = ? LIMIT 1`,
 		pluginID, remotePath,
 	).Scan(&existingID, &existingLibID)
+	var view virtualMountView
 	if existingID != "" {
 		if existingLibID == "" && libID != "" {
-			// Reclaim orphaned mount left by a previously deleted library.
-			if _, uErr := s.db.ExecContext(r.Context(), `
-				UPDATE virtual_mounts
-				SET name = ?, target_library_id = ?, enabled = ?, sync_cursor = '', last_status = 'idle', last_error = '', mounted_count = 0, updated_at = ?
-				WHERE id = ?
-			`, name, libArg, boolToInt(enabled), now, existingID); uErr != nil {
-				writeErr(w, http.StatusInternalServerError, uErr.Error())
-				return
+			if s.strm != nil {
+				rebound, rErr := s.strm.RebindOrphanVirtualMount(r.Context(), existingID, strm.VirtualMount{
+					Name:             name,
+					TargetLibraryID:  libID,
+					SyncMode:         syncMode,
+					LocalStrmDir:     req.LocalStrmDir,
+					SyncIntervalMins: syncInterval,
+					Enabled:          enabled,
+				})
+				if rErr != nil {
+					writeErr(w, http.StatusBadRequest, rErr.Error())
+					return
+				}
+				view = toVirtualMountView(*rebound)
+			} else {
+				if _, uErr := s.db.ExecContext(r.Context(), `
+					UPDATE virtual_mounts
+					SET name = ?, target_library_id = ?, enabled = ?, sync_mode = ?, local_strm_dir = ?, sync_interval_mins = ?,
+					    sync_cursor = '', sync_checkpoint_json = '', next_retry_at = NULL, consecutive_errors = 0,
+					    initial_sync_completed = 0, last_status = 'idle', last_error = '', mounted_count = 0, updated_at = ?
+					WHERE id = ?
+				`, name, libArg, boolToInt(enabled), syncMode, strings.TrimSpace(req.LocalStrmDir), syncInterval, now, existingID); uErr != nil {
+					writeErr(w, http.StatusInternalServerError, uErr.Error())
+					return
+				}
+				view = virtualMountView{
+					ID:               existingID,
+					Name:             name,
+					PluginID:         pluginID,
+					RemotePath:       remotePath,
+					LibraryID:        libID,
+					TargetLibraryID:  libID,
+					SyncMode:         syncMode,
+					LocalStrmDir:     strings.TrimSpace(req.LocalStrmDir),
+					SyncIntervalMins: syncInterval,
+					Enabled:          enabled,
+					LastStatus:       "idle",
+					CreatedAt:        now,
+					UpdatedAt:        now,
+				}
 			}
-			writeJSON(w, http.StatusCreated, virtualMountView{
-				ID:              existingID,
-				Name:            name,
-				PluginID:        pluginID,
-				RemotePath:      remotePath,
-				LibraryID:       libID,
-				TargetLibraryID: libID,
-				Enabled:         enabled,
-				LastStatus:      "idle",
-				CreatedAt:       now,
-				UpdatedAt:       now,
-			})
-			return
-		}
-		if existingLibID == libID && libID != "" {
+		} else if existingLibID == libID && libID != "" {
 			writeErr(w, http.StatusConflict, "该网盘目录已绑定到当前媒体库，无需重复添加")
 			return
+		} else {
+			writeErr(w, http.StatusConflict, "该网盘目录已挂载到其他媒体库，请先移除原挂载后再绑定")
+			return
 		}
-		writeErr(w, http.StatusConflict, "该网盘目录已挂载到其他媒体库，请先移除原挂载后再绑定")
-		return
+	} else if s.strm != nil {
+		created, cErr := s.strm.CreateVirtualMount(r.Context(), strm.VirtualMount{
+			Name:             name,
+			PluginID:         pluginID,
+			RemotePath:       remotePath,
+			TargetLibraryID:  libID,
+			SyncMode:         syncMode,
+			LocalStrmDir:     req.LocalStrmDir,
+			SyncIntervalMins: syncInterval,
+			Enabled:          enabled,
+		})
+		if cErr != nil {
+			writeErr(w, http.StatusBadRequest, cErr.Error())
+			return
+		}
+		view = toVirtualMountView(*created)
+	} else {
+		id := "vm_" + crypto.RandomGUID()[:16]
+		_, err := s.db.ExecContext(r.Context(), `
+			INSERT INTO virtual_mounts(
+				id, name, plugin_id, remote_path, target_library_id, enabled,
+				sync_mode, local_strm_dir, sync_interval_mins,
+				sync_cursor, last_status, last_error, mounted_count, created_at, updated_at
+			) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
+		`, id, name, pluginID, remotePath, libArg, boolToInt(enabled), syncMode, strings.TrimSpace(req.LocalStrmDir), syncInterval, now, now)
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		view = virtualMountView{
+			ID:               id,
+			Name:             name,
+			PluginID:         pluginID,
+			RemotePath:       remotePath,
+			LibraryID:        libID,
+			TargetLibraryID:  libID,
+			SyncMode:         syncMode,
+			LocalStrmDir:     strings.TrimSpace(req.LocalStrmDir),
+			SyncIntervalMins: syncInterval,
+			Enabled:          enabled,
+			LastStatus:       "idle",
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		}
 	}
 
-	id := "vm_" + crypto.RandomGUID()[:16]
-	_, err := s.db.ExecContext(r.Context(), `
-		INSERT INTO virtual_mounts(
-			id, name, plugin_id, remote_path, target_library_id, enabled,
-			sync_cursor, last_status, last_error, mounted_count, created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
-	`, id, name, pluginID, remotePath, libArg, boolToInt(enabled), now, now)
+	autoSync := req.AutoSync == nil || *req.AutoSync
+	if enabled && autoSync && s.tasks != nil && s.strm != nil && s.isStoragePluginRunning(r.Context(), pluginID) {
+		mountID := view.ID
+		_, _ = s.tasks.Start(context.Background(), "vmount:"+mountID, "cloud_sync", func(ctx context.Context, update func(string)) error {
+			update("正在执行首次网盘目录同步")
+			_, sErr := s.strm.SyncVirtualMountWithMode(ctx, mountID, "")
+			return sErr
+		})
+	}
+	writeJSON(w, http.StatusCreated, view)
+}
+
+func (s *Server) handleUpdateVirtualMount(w http.ResponseWriter, r *http.Request) {
+	if s.strm == nil {
+		writeErr(w, http.StatusServiceUnavailable, "虚拟挂载服务未启用")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	var patch strm.VirtualMountPatch
+	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体格式无效")
+		return
+	}
+	updated, err := s.strm.UpdateVirtualMount(r.Context(), id, patch)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
+			return
+		}
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, virtualMountView{
-		ID:              id,
-		Name:            name,
-		PluginID:        pluginID,
-		RemotePath:      remotePath,
-		LibraryID:       libID,
-		TargetLibraryID: libID,
-		Enabled:         enabled,
-		LastStatus:      "idle",
-		CreatedAt:       now,
-		UpdatedAt:       now,
-	})
+	writeJSON(w, http.StatusOK, toVirtualMountView(*updated))
 }
 
 func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request) {
@@ -1181,11 +1353,12 @@ func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	var pluginID, remotePath, targetLibID string
+	purgeStrm := r.URL.Query().Get("purge_strm") == "1" || strings.EqualFold(r.URL.Query().Get("purge_strm"), "true")
+	var pluginID, remotePath, targetLibID, syncMode, localStrmDir string
 	_ = s.db.QueryRowContext(r.Context(),
-		`SELECT plugin_id, remote_path, COALESCE(target_library_id, '') FROM virtual_mounts WHERE id = ?`,
+		`SELECT plugin_id, remote_path, COALESCE(target_library_id, ''), COALESCE(sync_mode, 'virtual'), COALESCE(local_strm_dir, '') FROM virtual_mounts WHERE id = ?`,
 		id,
-	).Scan(&pluginID, &remotePath, &targetLibID)
+	).Scan(&pluginID, &remotePath, &targetLibID, &syncMode, &localStrmDir)
 
 	res, err := s.db.ExecContext(r.Context(), `DELETE FROM virtual_mounts WHERE id = ?`, id)
 	if err != nil {
@@ -1198,26 +1371,47 @@ func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	// Unmount virtual sources belonging to this mount cleanly (preserving user progress on Works).
-	if s.workGraph != nil && pluginID != "" && remotePath != "" {
-		query := `SELECT id FROM media_sources WHERE provider_id = ? AND root_path = ? AND source_kind = 'virtual' AND missing = 0`
-		args := []any{pluginID, remotePath}
-		if targetLibID != "" {
-			query += ` AND library_id = ?`
-			args = append(args, targetLibID)
+	if s.strm != nil {
+		s.strm.CancelVirtualMountSync(id)
+	}
+
+	// Unmount sources belonging to this mount cleanly (preserving user progress on Works).
+	if s.workGraph != nil && pluginID != "" {
+		var query string
+		var args []any
+		if strings.EqualFold(syncMode, strm.SyncModeStrm) && localStrmDir != "" {
+			query = `SELECT id FROM media_sources WHERE provider_id = ? AND root_path = ? AND kind = 'virtual_strm' AND missing = 0`
+			args = []any{pluginID, filepath.Clean(localStrmDir)}
+		} else if remotePath != "" {
+			query = `SELECT id FROM media_sources WHERE provider_id = ? AND root_path = ? AND source_kind = 'virtual' AND missing = 0`
+			args = []any{pluginID, remotePath}
 		}
-		if rows, qErr := s.db.QueryContext(r.Context(), query, args...); qErr == nil {
-			var srcIDs []string
-			for rows.Next() {
-				var srcID string
-				if rows.Scan(&srcID) == nil && srcID != "" {
-					srcIDs = append(srcIDs, srcID)
+		if query != "" {
+			if targetLibID != "" {
+				query += ` AND library_id = ?`
+				args = append(args, targetLibID)
+			}
+			if rows, qErr := s.db.QueryContext(r.Context(), query, args...); qErr == nil {
+				var srcIDs []string
+				for rows.Next() {
+					var srcID string
+					if rows.Scan(&srcID) == nil && srcID != "" {
+						srcIDs = append(srcIDs, srcID)
+					}
+				}
+				_ = rows.Close()
+				for _, srcID := range srcIDs {
+					_ = s.workGraph.UnmountSource(r.Context(), srcID, false)
 				}
 			}
-			_ = rows.Close()
-			for _, srcID := range srcIDs {
-				_ = s.workGraph.UnmountSource(r.Context(), srcID, false)
-			}
+		}
+	}
+
+	if purgeStrm && strings.EqualFold(syncMode, strm.SyncModeStrm) && localStrmDir != "" && s.cfg != nil {
+		managedRoot := filepath.Clean(s.cfg.StrmDir())
+		target := filepath.Clean(localStrmDir)
+		if rel, rErr := filepath.Rel(managedRoot, target); rErr == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			_ = os.RemoveAll(target)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -1229,34 +1423,62 @@ func (s *Server) handleSyncVirtualMount(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "mount id 不能为空")
 		return
 	}
-	mounted, updated, removed, err := s.syncVirtualMount(r.Context(), id)
+	mode := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("mode")))
+	if mode != "" && mode != "incremental" && mode != "full" {
+		writeErr(w, http.StatusBadRequest, "mode 仅支持 incremental 或 full")
+		return
+	}
+	qAsync := strings.TrimSpace(r.URL.Query().Get("async"))
+	isAsync := qAsync == "1" || strings.EqualFold(qAsync, "true")
+
+	if isAsync && s.tasks != nil && s.strm != nil {
+		jobID, err := s.tasks.Start(context.Background(), "vmount:"+id, "cloud_sync", func(ctx context.Context, update func(string)) error {
+			update("正在同步网盘目录")
+			_, sErr := s.strm.SyncVirtualMountWithMode(ctx, id, mode)
+			return sErr
+		})
+		if err != nil {
+			writeErr(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"job_id": jobID})
+		return
+	}
+
+	if s.strm == nil {
+		writeErr(w, http.StatusBadGateway, "虚拟挂载同步器未启用")
+		return
+	}
+	res, err := s.strm.SyncVirtualMountWithMode(r.Context(), id, mode)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, kernel.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
 			return
 		}
+		if res != nil && res.RateLimited {
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{
+				"error":        err.Error(),
+				"rate_limited": true,
+				"result":       res,
+			})
+			return
+		}
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"mounted": mounted,
-		"updated": updated,
-		"removed": removed,
-	})
+	writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) syncVirtualMount(ctx context.Context, mountID string) (mounted, updated, removed int, err error) {
+func (s *Server) handleCancelVirtualMountSync(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	canceled := false
 	if s.strm != nil {
-		res, sErr := s.strm.SyncVirtualMount(ctx, mountID)
-		if sErr != nil {
-			return 0, 0, 0, sErr
-		}
-		if res != nil {
-			return res.Mounted, res.Updated, res.Removed, nil
-		}
-		return 0, 0, 0, nil
+		canceled = s.strm.CancelVirtualMountSync(id)
 	}
-	return 0, 0, 0, errors.New("虚拟挂载同步器未启用")
+	if s.tasks != nil && s.tasks.Cancel("vmount:"+id) {
+		canceled = true
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "canceled": canceled})
 }
 
 // --- Delivery Traces ---

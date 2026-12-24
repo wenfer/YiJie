@@ -5,47 +5,83 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"yijie/internal/crypto"
 	"yijie/internal/kernel"
+	"yijie/internal/library"
 	"yijie/internal/mediautil"
 	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
 )
 
-// VirtualMount represents a native cloud mount synced directly into media_works + media_sources without .strm disk files.
+const (
+	SyncModeStrm    = "strm"
+	SyncModeVirtual = "virtual"
+)
+
+// VirtualMount represents a unified cloud mount configured either as a managed local .strm mirror
+// (recommended for rate-limited drives like 115) or as a legacy native virtual mount.
 type VirtualMount struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	PluginID        string `json:"plugin_id"`
-	RemotePath      string `json:"remote_path"`
-	LibraryID       string `json:"library_id,omitempty"`
-	TargetLibraryID string `json:"target_library_id,omitempty"`
-	Enabled         bool   `json:"enabled"`
-	SyncCursor      string `json:"sync_cursor,omitempty"`
-	LastSyncAt      string `json:"last_sync_at,omitempty"`
-	LastStatus      string `json:"last_status"`
-	LastError       string `json:"last_error,omitempty"`
-	MountedCount    int    `json:"mounted_count"`
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	PluginID             string `json:"plugin_id"`
+	RemotePath           string `json:"remote_path"`
+	LibraryID            string `json:"library_id,omitempty"`
+	TargetLibraryID      string `json:"target_library_id,omitempty"`
+	SyncMode             string `json:"sync_mode"`
+	LocalStrmDir         string `json:"local_strm_dir,omitempty"`
+	SyncIntervalMins     int    `json:"sync_interval_mins"`
+	Enabled              bool   `json:"enabled"`
+	SyncCursor           string `json:"sync_cursor,omitempty"`
+	LastSyncAt           string `json:"last_sync_at,omitempty"`
+	LastFullSyncAt       string `json:"last_full_sync_at,omitempty"`
+	NextRetryAt          string `json:"next_retry_at,omitempty"`
+	ConsecutiveErrors    int    `json:"consecutive_errors"`
+	SyncCheckpointJSON   string `json:"-"`
+	HasCheckpoint        bool   `json:"has_checkpoint"`
+	InitialSyncCompleted bool   `json:"initial_sync_completed"`
+	LastStatus           string `json:"last_status"`
+	LastError            string `json:"last_error,omitempty"`
+	MountedCount         int    `json:"mounted_count"`
+	CreatedAt            string `json:"created_at"`
+	UpdatedAt            string `json:"updated_at"`
 }
 
-// VirtualMountSyncResult reports counts produced by SyncVirtualMount.
+// VirtualMountPatch updates mutable settings of an existing cloud mount.
+type VirtualMountPatch struct {
+	Name             *string `json:"name,omitempty"`
+	SyncMode         *string `json:"sync_mode,omitempty"`
+	LocalStrmDir     *string `json:"local_strm_dir,omitempty"`
+	SyncIntervalMins *int    `json:"sync_interval_mins,omitempty"`
+	Enabled          *bool   `json:"enabled,omitempty"`
+}
+
+// VirtualMountSyncResult reports counts produced by SyncVirtualMount / SyncVirtualMountWithMode.
 type VirtualMountSyncResult struct {
-	MountID    string `json:"mount_id"`
-	Mounted    int    `json:"mounted"`
-	Updated    int    `json:"updated"`
-	Removed    int    `json:"removed"`
-	SyncCursor string `json:"sync_cursor,omitempty"`
+	MountID            string `json:"mount_id"`
+	SyncMode           string `json:"sync_mode,omitempty"`
+	LocalStrmDir       string `json:"local_strm_dir,omitempty"`
+	Mounted            int    `json:"mounted"`
+	Updated            int    `json:"updated"`
+	Removed            int    `json:"removed"`
+	Generated          int    `json:"generated"`
+	Skipped            int    `json:"skipped"`
+	Deleted            int    `json:"deleted"`
+	PagesFetched       int    `json:"pages_fetched"`
+	RateLimited        bool   `json:"rate_limited,omitempty"`
+	PausedAtCheckpoint bool   `json:"paused_at_checkpoint,omitempty"`
+	SyncCursor         string `json:"sync_cursor,omitempty"`
 }
 
 var videoExtensions = map[string]bool{
 	".mkv": true, ".mp4": true, ".m4v": true, ".mov": true, ".avi": true,
-	".ts": true, ".m2ts": true, ".webm": true, ".flv": true, ".wmv": true, ".iso": true,
+	".ts": true, ".m2ts": true, ".webm": true, ".flv": true, ".wmv": true,
+	".mpg": true, ".mpeg": true, ".iso": true, ".rmvb": true,
 }
 
 func isVirtualMediaEntry(e pluginv2.StorageEntry) bool {
@@ -62,7 +98,59 @@ func isVirtualMediaEntry(e pluginv2.StorageEntry) bool {
 	return videoExtensions[ext]
 }
 
-// CreateVirtualMount registers a new native virtual cloud mount in virtual_mounts.
+// NormalizeSyncMode defaults empty sync modes to "strm".
+func NormalizeSyncMode(raw string) (string, error) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return SyncModeStrm, nil
+	}
+	switch v {
+	case SyncModeStrm, SyncModeVirtual:
+		return v, nil
+	default:
+		return "", fmt.Errorf("不支持的同步模式: %q（仅支持 strm 或 virtual）", raw)
+	}
+}
+
+func (s *Service) defaultLocalStrmDir(libID, mountID string) (string, error) {
+	if s.cfg == nil {
+		return "", errors.New("config manager unavailable for default local_strm_dir")
+	}
+	libSeg := strings.TrimSpace(libID)
+	if libSeg == "" {
+		libSeg = "default"
+	}
+	libSeg = sanitizeLocalName(libSeg)
+	if libSeg == "" {
+		libSeg = "default"
+	}
+	dir := filepath.Join(s.cfg.StrmDir(), libSeg, sanitizeLocalName(mountID))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func (s *Service) resolveLocalStrmDir(syncMode, libID, mountID, rawDir string) (string, error) {
+	if syncMode != SyncModeStrm {
+		return strings.TrimSpace(rawDir), nil
+	}
+	trimmed := strings.TrimSpace(rawDir)
+	if trimmed == "" {
+		dir, err := s.defaultLocalStrmDir(libID, mountID)
+		if err != nil {
+			return "", fmt.Errorf("创建默认 strm 目录失败: %w", err)
+		}
+		return dir, nil
+	}
+	dir := filepath.Clean(trimmed)
+	if err := library.ValidateDirAccessible(dir, true); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+// CreateVirtualMount registers a new cloud mount (defaulting to sync_mode="strm" with managed local_strm_dir).
 func (s *Service) CreateVirtualMount(ctx context.Context, m VirtualMount) (*VirtualMount, error) {
 	m.Name = strings.TrimSpace(m.Name)
 	m.PluginID = strings.TrimSpace(m.PluginID)
@@ -77,47 +165,187 @@ func (s *Service) CreateVirtualMount(ctx context.Context, m VirtualMount) (*Virt
 		return nil, errors.New("name and plugin_id required")
 	}
 
+	mode, err := NormalizeSyncMode(m.SyncMode)
+	if err != nil {
+		return nil, err
+	}
+	m.SyncMode = mode
+	if m.SyncIntervalMins < 0 {
+		m.SyncIntervalMins = 0
+	}
+
 	m.ID = crypto.StableGUID("vmount", m.PluginID+":"+m.RemotePath)
+	dir, err := s.resolveLocalStrmDir(m.SyncMode, libID, m.ID, m.LocalStrmDir)
+	if err != nil {
+		return nil, err
+	}
+	m.LocalStrmDir = dir
+
 	now := s.now().UTC().Format(time.RFC3339Nano)
 	m.LastStatus = "idle"
 	m.CreatedAt = now
 	m.UpdatedAt = now
-	en := 1
-	if !m.Enabled {
-		en = 0
+	en := 0
+	if m.Enabled {
+		en = 1
 	}
 
 	var libArg any
 	if libID != "" {
 		libArg = libID
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO virtual_mounts(id, name, plugin_id, remote_path, target_library_id, enabled, sync_cursor, last_status, last_error, mounted_count, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
-	`, m.ID, m.Name, m.PluginID, m.RemotePath, libArg, en, now, now)
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO virtual_mounts(
+			id, name, plugin_id, remote_path, target_library_id, enabled,
+			sync_mode, local_strm_dir, sync_interval_mins,
+			sync_cursor, last_status, last_error, mounted_count,
+			consecutive_errors, sync_checkpoint_json, initial_sync_completed,
+			created_at, updated_at
+		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'idle', '', 0, 0, '', 0, ?, ?)
+	`, m.ID, m.Name, m.PluginID, m.RemotePath, libArg, en, m.SyncMode, m.LocalStrmDir, m.SyncIntervalMins, now, now)
 	if err != nil {
 		return nil, err
 	}
 	return &m, nil
 }
 
-// ListVirtualMounts returns all configured native virtual mounts.
+// UpdateVirtualMount updates mutable configuration of an existing cloud mount.
+func (s *Service) UpdateVirtualMount(ctx context.Context, id string, patch VirtualMountPatch) (*VirtualMount, error) {
+	cur, err := s.GetVirtualMount(ctx, strings.TrimSpace(id))
+	if err != nil {
+		return nil, err
+	}
+	if patch.Name != nil {
+		name := strings.TrimSpace(*patch.Name)
+		if name == "" {
+			return nil, errors.New("name 不能为空")
+		}
+		cur.Name = name
+	}
+	if patch.SyncMode != nil {
+		mode, mErr := NormalizeSyncMode(*patch.SyncMode)
+		if mErr != nil {
+			return nil, mErr
+		}
+		cur.SyncMode = mode
+	}
+	if patch.LocalStrmDir != nil {
+		cur.LocalStrmDir = *patch.LocalStrmDir
+	}
+	if cur.SyncMode == SyncModeStrm {
+		dir, dErr := s.resolveLocalStrmDir(cur.SyncMode, cur.TargetLibraryID, cur.ID, cur.LocalStrmDir)
+		if dErr != nil {
+			return nil, dErr
+		}
+		cur.LocalStrmDir = dir
+	}
+	if patch.SyncIntervalMins != nil {
+		mins := *patch.SyncIntervalMins
+		if mins < 0 {
+			mins = 0
+		}
+		cur.SyncIntervalMins = mins
+	}
+	if patch.Enabled != nil {
+		cur.Enabled = *patch.Enabled
+	}
+	en := 0
+	if cur.Enabled {
+		en = 1
+	}
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE virtual_mounts
+		SET name = ?, sync_mode = ?, local_strm_dir = ?, sync_interval_mins = ?, enabled = ?, updated_at = ?
+		WHERE id = ?
+	`, cur.Name, cur.SyncMode, cur.LocalStrmDir, cur.SyncIntervalMins, en, now, cur.ID); err != nil {
+		return nil, err
+	}
+	cur.UpdatedAt = now
+	return cur, nil
+}
+
+// RebindOrphanVirtualMount reclaims an unassigned virtual_mounts row for a library,
+// resolving default local_strm_dir when sync_mode is "strm" and resetting sync state.
+func (s *Service) RebindOrphanVirtualMount(ctx context.Context, id string, m VirtualMount) (*VirtualMount, error) {
+	id = strings.TrimSpace(id)
+	libID := strings.TrimSpace(m.TargetLibraryID)
+	if libID == "" {
+		libID = strings.TrimSpace(m.LibraryID)
+	}
+	if id == "" || libID == "" {
+		return nil, errors.New("mount id and target_library_id required")
+	}
+	mode, err := NormalizeSyncMode(m.SyncMode)
+	if err != nil {
+		return nil, err
+	}
+	syncInterval := m.SyncIntervalMins
+	if syncInterval < 0 {
+		syncInterval = 0
+	}
+	dir, err := s.resolveLocalStrmDir(mode, libID, id, m.LocalStrmDir)
+	if err != nil {
+		return nil, err
+	}
+	en := 0
+	if m.Enabled {
+		en = 1
+	}
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	if _, err := s.db.ExecContext(ctx, `
+		UPDATE virtual_mounts
+		SET name = ?, target_library_id = ?, enabled = ?, sync_mode = ?, local_strm_dir = ?, sync_interval_mins = ?,
+		    sync_cursor = '', sync_checkpoint_json = '', next_retry_at = NULL, consecutive_errors = 0,
+		    initial_sync_completed = 0, last_status = 'idle', last_error = '', mounted_count = 0, updated_at = ?
+		WHERE id = ?
+	`, strings.TrimSpace(m.Name), libID, en, mode, dir, syncInterval, now, id); err != nil {
+		return nil, err
+	}
+	return s.GetVirtualMount(ctx, id)
+}
+
+const selectVirtualMountColumns = `
+	id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled,
+	COALESCE(sync_mode, 'virtual'), COALESCE(local_strm_dir, ''), COALESCE(sync_interval_mins, 0),
+	sync_cursor, COALESCE(last_sync_at, ''), COALESCE(last_full_sync_at, ''), COALESCE(next_retry_at, ''),
+	COALESCE(consecutive_errors, 0), COALESCE(sync_checkpoint_json, ''), COALESCE(initial_sync_completed, 0),
+	last_status, last_error, mounted_count, created_at, updated_at
+`
+
+func scanVirtualMountRow(row interface{ Scan(dest ...any) error }) (VirtualMount, error) {
+	var m VirtualMount
+	var en, initDone int
+	err := row.Scan(
+		&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en,
+		&m.SyncMode, &m.LocalStrmDir, &m.SyncIntervalMins,
+		&m.SyncCursor, &m.LastSyncAt, &m.LastFullSyncAt, &m.NextRetryAt,
+		&m.ConsecutiveErrors, &m.SyncCheckpointJSON, &initDone,
+		&m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt,
+	)
+	if err != nil {
+		return m, err
+	}
+	if strings.TrimSpace(m.SyncMode) == "" {
+		m.SyncMode = SyncModeVirtual
+	}
+	m.LibraryID = m.TargetLibraryID
+	m.Enabled = en != 0
+	m.InitialSyncCompleted = initDone != 0
+	m.HasCheckpoint = strings.TrimSpace(m.SyncCheckpointJSON) != ""
+	return m, nil
+}
+
+// ListVirtualMounts returns all configured cloud mounts.
 func (s *Service) ListVirtualMounts(ctx context.Context) ([]VirtualMount, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled, sync_cursor, COALESCE(last_sync_at, ''), last_status, last_error, mounted_count, created_at, updated_at
-		FROM virtual_mounts ORDER BY created_at ASC
-	`)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+selectVirtualMountColumns+` FROM virtual_mounts ORDER BY created_at ASC`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make([]VirtualMount, 0)
 	for rows.Next() {
-		var m VirtualMount
-		var en int
-		if err := rows.Scan(&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en, &m.SyncCursor, &m.LastSyncAt, &m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt); err == nil {
-			m.LibraryID = m.TargetLibraryID
-			m.Enabled = en != 0
+		if m, sErr := scanVirtualMountRow(rows); sErr == nil {
 			out = append(out, m)
 		}
 	}
@@ -126,17 +354,10 @@ func (s *Service) ListVirtualMounts(ctx context.Context) ([]VirtualMount, error)
 
 // GetVirtualMount fetches one virtual mount by ID.
 func (s *Service) GetVirtualMount(ctx context.Context, id string) (*VirtualMount, error) {
-	var m VirtualMount
-	var en int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled, sync_cursor, COALESCE(last_sync_at, ''), last_status, last_error, mounted_count, created_at, updated_at
-		FROM virtual_mounts WHERE id = ?
-	`, id).Scan(&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en, &m.SyncCursor, &m.LastSyncAt, &m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt)
+	m, err := scanVirtualMountRow(s.db.QueryRowContext(ctx, `SELECT `+selectVirtualMountColumns+` FROM virtual_mounts WHERE id = ?`, id))
 	if err != nil {
 		return nil, err
 	}
-	m.LibraryID = m.TargetLibraryID
-	m.Enabled = en != 0
 	return &m, nil
 }
 
@@ -146,48 +367,112 @@ func (s *Service) DeleteVirtualMount(ctx context.Context, id string) error {
 	return err
 }
 
-// SyncVirtualMount synchronizes a virtual_mounts entry directly into WorkGraph (media_works + media_sources)
-// via StoragePlugin.WatchChanges (incremental) or ListDir (full crawl) without writing .strm files on disk.
+// SyncVirtualMount synchronizes a cloud mount using auto mode (incremental when cursor exists and no checkpoint is pending).
 func (s *Service) SyncVirtualMount(ctx context.Context, mountID string) (*VirtualMountSyncResult, error) {
-	if s.plugins == nil {
+	return s.SyncVirtualMountWithMode(ctx, mountID, "")
+}
+
+// SyncVirtualMountWithMode synchronizes a cloud mount in "incremental", "full", or "" (auto) mode
+// while enforcing per-plugin serial locking, RateBudget throttling, risk-control circuit breaking,
+// and resumable BFS checkpoints.
+func (s *Service) SyncVirtualMountWithMode(ctx context.Context, mountID, mode string) (*VirtualMountSyncResult, error) {
+	browser := s.getStorageBrowser()
+	if browser == nil {
 		return nil, errors.New("plugin manager unavailable")
 	}
 
-	s.taskMu.Lock()
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	if mode != "" && mode != "incremental" && mode != "full" {
+		return nil, fmt.Errorf("不支持的同步方式: %q", mode)
+	}
+
 	runKey := "vmount:" + mountID
+	syncCtx, cancel := context.WithCancel(ctx)
+	s.taskMu.Lock()
 	if s.running[runKey] {
 		s.taskMu.Unlock()
+		cancel()
 		return nil, errors.New("该虚拟挂载同步任务正在运行中")
 	}
 	s.running[runKey] = true
+	if s.cancels == nil {
+		s.cancels = make(map[string]context.CancelFunc)
+	}
+	s.cancels[runKey] = cancel
 	s.taskMu.Unlock()
 	defer func() {
+		cancel()
 		s.taskMu.Lock()
 		delete(s.running, runKey)
+		delete(s.cancels, runKey)
 		s.taskMu.Unlock()
 	}()
 
-	mount, err := s.GetVirtualMount(ctx, mountID)
+	mount, err := s.GetVirtualMount(syncCtx, mountID)
 	if err != nil {
 		return nil, err
 	}
 
-	wg := s.getWorkGraph()
-	res := &VirtualMountSyncResult{MountID: mount.ID, SyncCursor: mount.SyncCursor}
+	if mount.NextRetryAt != "" {
+		if retryAt, pErr := time.Parse(time.RFC3339Nano, mount.NextRetryAt); pErr == nil {
+			if rb := s.getRateBudget(); rb != nil && s.now().UTC().Before(retryAt) {
+				rb.SetBackoffUntil(mount.PluginID, retryAt, mount.ConsecutiveErrors)
+			}
+		}
+	}
 
-	// 1. Try incremental WatchChanges when we already hold a sync cursor.
-	if strings.TrimSpace(mount.SyncCursor) != "" {
+	unlock := s.lockPlugin(mount.PluginID)
+	defer unlock()
+
+	if strings.EqualFold(mount.SyncMode, SyncModeStrm) {
+		return s.syncVirtualMountToStrm(syncCtx, browser, *mount, mode)
+	}
+	return s.syncVirtualMountNative(syncCtx, browser, *mount, mode)
+}
+
+func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBrowser, mount VirtualMount, mode string) (*VirtualMountSyncResult, error) {
+	wg := s.getWorkGraph()
+	res := &VirtualMountSyncResult{
+		MountID:    mount.ID,
+		SyncCursor: mount.SyncCursor,
+		SyncMode:   SyncModeVirtual,
+	}
+
+	// 1. Try incremental WatchChanges when we already hold a sync cursor and not forcing full.
+	if mode != "full" && strings.TrimSpace(mount.SyncCursor) != "" {
 		cursor := mount.SyncCursor
 		needFull := false
 		for {
-			wc, wErr := s.plugins.WatchChanges(ctx, mount.PluginID, pluginv2.WatchChangesRequest{
+			if wErr := s.waitBudget(ctx, mount.PluginID); wErr != nil {
+				return res, wErr
+			}
+			wc, wErr := browser.WatchChanges(ctx, mount.PluginID, pluginv2.WatchChangesRequest{
 				RootPath: mount.RemotePath,
 				Cursor:   cursor,
 				Limit:    200,
 			})
+			res.PagesFetched++
 			if wErr != nil {
+				if isRiskControlError(wErr) {
+					res.RateLimited = true
+					s.handleSyncRiskControl(ctx, mount, wErr, mount.SyncCheckpointJSON)
+					return res, wErr
+				}
+				if isUnimplementedError(wErr) && mode == "incremental" && mount.InitialSyncCompleted {
+					s.persistMountOutcome(ctx, mountOutcome{
+						mountID:     mount.ID,
+						status:      "completed",
+						errMsg:      "插件未实现增量监听，已跳过增量同步",
+						syncCursor:  mount.SyncCursor,
+						initialDone: true,
+					})
+					return res, nil
+				}
 				needFull = true
 				break
+			}
+			if rb := s.getRateBudget(); rb != nil {
+				rb.RecordSuccess(mount.PluginID)
 			}
 			if wc.ResetRequired {
 				needFull = true
@@ -204,8 +489,8 @@ func (s *Service) SyncVirtualMount(ctx context.Context, mountID string) (*Virtua
 						continue
 					}
 					existed := s.sourceExistsByProviderRef(ctx, mount.PluginID, ch.Entry.RemoteRef)
-					if err := s.mountVirtualEntry(ctx, wg, *mount, *ch.Entry); err != nil {
-						s.updateVirtualMountResult(ctx, mount.ID, "failed", err.Error(), mount.SyncCursor)
+					if err := s.mountVirtualEntry(ctx, wg, mount, *ch.Entry); err != nil {
+						s.handleSyncTransientError(ctx, mount, err, mount.SyncCheckpointJSON)
 						return res, err
 					}
 					if existed {
@@ -224,52 +509,120 @@ func (s *Service) SyncVirtualMount(ctx context.Context, mountID string) (*Virtua
 			}
 		}
 		if !needFull {
-			s.updateVirtualMountResult(ctx, mount.ID, "completed", "", res.SyncCursor)
+			s.persistMountOutcome(ctx, mountOutcome{
+				mountID:     mount.ID,
+				status:      "completed",
+				syncCursor:  res.SyncCursor,
+				initialDone: true,
+			})
 			return res, nil
 		}
 	}
 
-	// 2. Full ListDir BFS crawl directly into WorkGraph (zero .strm files written).
-	type dirItem struct {
-		remotePath string
-		depth      int
+	// 2. Full / resumable BFS crawl directly into WorkGraph (zero .strm files written).
+	var cp bfsCheckpoint
+	if mode != "full" {
+		cp, _ = decodeCheckpoint(mount.SyncCheckpointJSON)
 	}
-	const maxDepth = 16
-	queue := []dirItem{{remotePath: mount.RemotePath, depth: 0}}
-	visited := map[string]bool{mount.RemotePath: true}
-	var rootChangeCursor string
+	if len(cp.Queue) == 0 {
+		cp = bfsCheckpoint{
+			Queue:   []bfsDirNode{{RemotePath: mount.RemotePath, Depth: 0}},
+			Visited: []string{mount.RemotePath},
+		}
+	}
+	visited := make(map[string]bool, len(cp.Visited)+16)
+	for _, v := range cp.Visited {
+		visited[v] = true
+	}
+	buildCP := func(queue []bfsDirNode) string {
+		visitedList := make([]string, 0, len(visited))
+		for v := range visited {
+			visitedList = append(visitedList, v)
+		}
+		return encodeCheckpoint(bfsCheckpoint{
+			Queue:            queue,
+			Visited:          visitedList,
+			RootChangeCursor: cp.RootChangeCursor,
+		})
+	}
 
+	const maxDepth = 16
+	maxPages := s.getMaxPagesPerPass()
+	queue := cp.Queue
 	for len(queue) > 0 {
 		cur := queue[0]
-		queue = queue[1:]
+		restQueue := queue[1:]
 
-		pageCursor := ""
 		for {
-			resp, lErr := s.plugins.ListDir(ctx, mount.PluginID, pluginv2.ListDirRequest{
-				Path:     cur.remotePath,
-				Cursor:   pageCursor,
-				PageSize: 200,
+			if ctx.Err() != nil {
+				pending := append([]bfsDirNode{cur}, restQueue...)
+				s.persistMountOutcome(context.Background(), mountOutcome{
+					mountID:        mount.ID,
+					status:         "cancelled",
+					errMsg:         ctx.Err().Error(),
+					syncCursor:     mount.SyncCursor,
+					checkpointJSON: buildCP(pending),
+					initialDone:    mount.InitialSyncCompleted,
+				})
+				return res, ctx.Err()
+			}
+			if res.PagesFetched >= maxPages {
+				pending := append([]bfsDirNode{cur}, restQueue...)
+				res.PausedAtCheckpoint = true
+				s.persistMountOutcome(ctx, mountOutcome{
+					mountID:        mount.ID,
+					status:         "paused",
+					errMsg:         fmt.Sprintf("已达单次分页上限（%d 页），已保存断点", maxPages),
+					syncCursor:     mount.SyncCursor,
+					checkpointJSON: buildCP(pending),
+					initialDone:    mount.InitialSyncCompleted,
+				})
+				return res, nil
+			}
+			if wErr := s.waitBudget(ctx, mount.PluginID); wErr != nil {
+				return res, wErr
+			}
+			resp, lErr := browser.ListDir(ctx, mount.PluginID, pluginv2.ListDirRequest{
+				Path:      cur.RemotePath,
+				RemoteRef: cur.RemoteRef,
+				Cursor:    cur.PageCursor,
+				PageSize:  defaultDirPageSize,
 			})
+			res.PagesFetched++
 			if lErr != nil {
-				s.updateVirtualMountResult(ctx, mount.ID, "failed", lErr.Error(), mount.SyncCursor)
+				pending := append([]bfsDirNode{cur}, restQueue...)
+				cpRaw := buildCP(pending)
+				if isRiskControlError(lErr) {
+					res.RateLimited = true
+					s.handleSyncRiskControl(ctx, mount, lErr, cpRaw)
+					return res, lErr
+				}
+				s.handleSyncTransientError(ctx, mount, lErr, cpRaw)
 				return res, lErr
 			}
-			if cur.depth == 0 && rootChangeCursor == "" && resp.ChangeCursor != "" {
-				rootChangeCursor = resp.ChangeCursor
+			if rb := s.getRateBudget(); rb != nil {
+				rb.RecordSuccess(mount.PluginID)
+			}
+			if cur.Depth == 0 && cp.RootChangeCursor == "" && resp.ChangeCursor != "" {
+				cp.RootChangeCursor = resp.ChangeCursor
 			}
 			for _, e := range resp.Entries {
 				if e.IsDir {
-					if cur.depth >= maxDepth {
+					if cur.Depth >= maxDepth {
 						continue
 					}
 					cleanName := strings.TrimPrefix(strings.TrimSpace(e.Name), "/")
 					if cleanName == "" || cleanName == "." || cleanName == ".." {
 						continue
 					}
-					childPath := path.Join(cur.remotePath, cleanName)
+					childPath := path.Join(cur.RemotePath, cleanName)
 					if !visited[childPath] {
 						visited[childPath] = true
-						queue = append(queue, dirItem{remotePath: childPath, depth: cur.depth + 1})
+						restQueue = append(restQueue, bfsDirNode{
+							RemotePath: childPath,
+							RemoteRef:  strings.TrimSpace(e.RemoteRef),
+							Depth:      cur.Depth + 1,
+						})
 					}
 					continue
 				}
@@ -277,8 +630,8 @@ func (s *Service) SyncVirtualMount(ctx context.Context, mountID string) (*Virtua
 					continue
 				}
 				existed := s.sourceExistsByProviderRef(ctx, mount.PluginID, e.RemoteRef)
-				if err := s.mountVirtualEntry(ctx, wg, *mount, e); err != nil {
-					s.updateVirtualMountResult(ctx, mount.ID, "failed", err.Error(), mount.SyncCursor)
+				if err := s.mountVirtualEntry(ctx, wg, mount, e); err != nil {
+					s.handleSyncTransientError(ctx, mount, err, buildCP(append([]bfsDirNode{cur}, restQueue...)))
 					return res, err
 				}
 				if existed {
@@ -290,36 +643,60 @@ func (s *Service) SyncVirtualMount(ctx context.Context, mountID string) (*Virtua
 			if !resp.HasMore || resp.NextCursor == "" {
 				break
 			}
-			pageCursor = resp.NextCursor
+			cur.PageCursor = resp.NextCursor
 		}
+		queue = restQueue
 	}
 
-	res.SyncCursor = rootChangeCursor
-	s.updateVirtualMountResult(ctx, mount.ID, "completed", "", res.SyncCursor)
+	res.SyncCursor = cp.RootChangeCursor
+	nowStr := s.now().UTC().Format(time.RFC3339Nano)
+	s.persistMountOutcome(ctx, mountOutcome{
+		mountID:        mount.ID,
+		status:         "completed",
+		syncCursor:     res.SyncCursor,
+		lastFullSyncAt: nowStr,
+		checkpointJSON: "",
+		initialDone:    true,
+	})
 	return res, nil
 }
 
-// SyncDueVirtualMounts runs incremental/full virtual mount synchronization for all enabled virtual_mounts
-// without writing .strm files on disk, designed to be invoked by the unified KernelScheduler.
-func (s *Service) SyncDueVirtualMounts(ctx context.Context, _ time.Time) error {
-	if s.db == nil || s.plugins == nil {
+// SyncDueVirtualMounts runs incremental synchronization only for enabled mounts whose
+// sync_interval_mins > 0 is due and that are NOT in persistent next_retry_at or RateBudget backoff.
+func (s *Service) SyncDueVirtualMounts(ctx context.Context, now time.Time) error {
+	if s.db == nil || s.getStorageBrowser() == nil {
 		return nil
 	}
 	mounts, err := s.ListVirtualMounts(ctx)
 	if err != nil {
 		return err
 	}
+	nowUTC := now.UTC()
 	var errs []error
 	for _, m := range mounts {
 		if ctx.Err() != nil {
 			errs = append(errs, ctx.Err())
 			break
 		}
-		if !m.Enabled {
+		if !m.Enabled || m.SyncIntervalMins <= 0 {
 			continue
 		}
-		if _, sErr := s.SyncVirtualMount(ctx, m.ID); sErr != nil {
-			// Skip already-running mounts cleanly; collect real errors.
+		if m.NextRetryAt != "" {
+			if retryAt, pErr := time.Parse(time.RFC3339Nano, m.NextRetryAt); pErr == nil && nowUTC.Before(retryAt) {
+				continue
+			}
+		}
+		if rb := s.getRateBudget(); rb != nil && rb.Status(m.PluginID).InBackoff {
+			continue
+		}
+		if m.LastSyncAt != "" {
+			if lastAt, pErr := time.Parse(time.RFC3339Nano, m.LastSyncAt); pErr == nil {
+				if nowUTC.Sub(lastAt) < time.Duration(m.SyncIntervalMins)*time.Minute {
+					continue
+				}
+			}
+		}
+		if _, sErr := s.SyncVirtualMountWithMode(ctx, m.ID, "incremental"); sErr != nil {
 			if strings.Contains(sErr.Error(), "正在运行中") {
 				continue
 			}
@@ -347,9 +724,6 @@ func (s *Service) mountVirtualEntry(ctx context.Context, wg *kernel.WorkGraph, m
 	if strings.EqualFold(parsed.Type, "Episode") {
 		workKind = kernel.WorkKindEpisode
 	}
-	// If this (provider_id, remote_ref) is already mounted onto a Work (e.g. an enriched
-	// Acquisition Work with TMDB metadata), reuse that Work instead of creating a duplicate
-	// filename-parsed stub Work.
 	var workID string
 	_ = s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(work_id, '') FROM media_sources WHERE provider_id = ? AND remote_ref = ? AND work_id != '' LIMIT 1`,
@@ -439,21 +813,71 @@ func (s *Service) unmountByProviderRef(ctx context.Context, wg *kernel.WorkGraph
 	return true, nil
 }
 
-func (s *Service) updateVirtualMountResult(ctx context.Context, mountID, status, errMsg, syncCursor string) {
+type mountOutcome struct {
+	mountID           string
+	status            string
+	errMsg            string
+	syncCursor        string
+	lastFullSyncAt    string
+	nextRetryAt       string
+	consecutiveErrors int
+	checkpointJSON    string
+	initialDone       bool
+}
+
+func (s *Service) persistMountCheckpoint(ctx context.Context, mountID, checkpointJSON string) {
+	now := s.now().UTC().Format(time.RFC3339Nano)
+	_, _ = s.db.ExecContext(ctx, `UPDATE virtual_mounts SET sync_checkpoint_json = ?, updated_at = ? WHERE id = ?`,
+		checkpointJSON, now, mountID)
+}
+
+func (s *Service) persistMountOutcome(ctx context.Context, o mountOutcome) {
 	now := s.now().UTC().Format(time.RFC3339Nano)
 	var mountedCount int
-	var pluginID, remotePath string
-	if err := s.db.QueryRowContext(ctx, `SELECT plugin_id, remote_path FROM virtual_mounts WHERE id = ?`, mountID).Scan(&pluginID, &remotePath); err == nil {
-		_ = s.db.QueryRowContext(ctx,
-			`SELECT COUNT(1) FROM media_sources WHERE provider_id = ? AND root_path = ? AND source_kind = 'virtual' AND missing = 0`,
-			pluginID, remotePath,
-		).Scan(&mountedCount)
+	var pluginID, remotePath, syncMode, localDir string
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT plugin_id, remote_path, COALESCE(sync_mode,'virtual'), COALESCE(local_strm_dir,'') FROM virtual_mounts WHERE id = ?`,
+		o.mountID,
+	).Scan(&pluginID, &remotePath, &syncMode, &localDir); err == nil {
+		if strings.EqualFold(syncMode, SyncModeStrm) && localDir != "" {
+			_ = s.db.QueryRowContext(ctx,
+				`SELECT COUNT(1) FROM media_sources WHERE provider_id = ? AND root_path = ? AND kind = 'virtual_strm' AND missing = 0`,
+				pluginID, filepath.Clean(localDir),
+			).Scan(&mountedCount)
+		} else {
+			_ = s.db.QueryRowContext(ctx,
+				`SELECT COUNT(1) FROM media_sources WHERE provider_id = ? AND root_path = ? AND source_kind = 'virtual' AND missing = 0`,
+				pluginID, remotePath,
+			).Scan(&mountedCount)
+		}
+	}
+	var nextRetryArg, lastFullArg any
+	if strings.TrimSpace(o.nextRetryAt) != "" {
+		nextRetryArg = o.nextRetryAt
+	}
+	if strings.TrimSpace(o.lastFullSyncAt) != "" {
+		lastFullArg = o.lastFullSyncAt
+	}
+	initVal := 0
+	if o.initialDone {
+		initVal = 1
 	}
 	_, _ = s.db.ExecContext(ctx, `
 		UPDATE virtual_mounts
-		SET sync_cursor = ?, last_sync_at = ?, last_status = ?, last_error = ?, mounted_count = ?, updated_at = ?
+		SET sync_cursor = ?,
+		    last_sync_at = ?,
+		    last_full_sync_at = COALESCE(?, last_full_sync_at),
+		    next_retry_at = ?,
+		    consecutive_errors = ?,
+		    sync_checkpoint_json = ?,
+		    initial_sync_completed = ?,
+		    last_status = ?,
+		    last_error = ?,
+		    mounted_count = ?,
+		    updated_at = ?
 		WHERE id = ?
-	`, syncCursor, now, status, telemetry.RedactSensitive(errMsg), mountedCount, now, mountID)
+	`, o.syncCursor, now, lastFullArg, nextRetryArg, o.consecutiveErrors, o.checkpointJSON, initVal,
+		o.status, telemetry.RedactSensitive(o.errMsg), mountedCount, now, o.mountID)
 }
 
 func cleanVirtualPath(raw string) string {

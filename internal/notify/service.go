@@ -33,6 +33,13 @@ type Service struct {
 
 	clockMu sync.RWMutex
 	nowFn   func() time.Time
+
+	coalesceMu       sync.RWMutex
+	coalesceDebounce time.Duration
+	coalesceMaxWait  time.Duration
+
+	paceMu       sync.Mutex
+	chanLastSent map[string]time.Time
 }
 
 // NewService constructs a notification service reusing the canonical delivery.Guard.
@@ -58,8 +65,60 @@ func NewService(db *sql.DB, cfgMgr *config.Manager, guard *delivery.Guard, bus *
 		cfgMgr:  cfgMgr,
 		guard:   guard,
 		httpCli: guard.HTTPClient(defaultHTTPTimeout),
-		bus:     bus,
-		nowFn:   func() time.Time { return time.Now().UTC() },
+		bus:              bus,
+		nowFn:            func() time.Time { return time.Now().UTC() },
+		coalesceDebounce: DefaultCoalesceDebounce,
+		coalesceMaxWait:  DefaultCoalesceMaxWait,
+		chanLastSent:     make(map[string]time.Time),
+	}
+}
+
+// SetSourceMountCoalesceWindow overrides the sliding debounce and max-wait windows used to aggregate source.mounted events.
+func (s *Service) SetSourceMountCoalesceWindow(debounce, maxWait time.Duration) {
+	s.coalesceMu.Lock()
+	if debounce > 0 {
+		s.coalesceDebounce = debounce
+	}
+	if maxWait > 0 {
+		s.coalesceMaxWait = maxWait
+	}
+	s.coalesceMu.Unlock()
+}
+
+func (s *Service) coalesceWindow() (time.Duration, time.Duration) {
+	s.coalesceMu.RLock()
+	d, m := s.coalesceDebounce, s.coalesceMaxWait
+	s.coalesceMu.RUnlock()
+	return d, m
+}
+
+func (s *Service) paceChannel(ctx context.Context, channelID string) error {
+	const minGap = 200 * time.Millisecond
+	s.paceMu.Lock()
+	if s.chanLastSent == nil {
+		s.chanLastSent = make(map[string]time.Time)
+	}
+	last := s.chanLastSent[channelID]
+	now := time.Now()
+	var wait time.Duration
+	if !last.IsZero() {
+		if gap := now.Sub(last); gap < minGap {
+			wait = minGap - gap
+		}
+	}
+	s.chanLastSent[channelID] = now.Add(wait)
+	s.paceMu.Unlock()
+
+	if wait <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
 	}
 }
 
@@ -389,6 +448,9 @@ func (s *Service) deliverToRecord(ctx context.Context, rec channelRecord, eventN
 		return errors.New(errMsg)
 	}
 
+	if err := s.paceChannel(ctx, rec.id); err != nil {
+		return err
+	}
 	sendErr := s.sendChannelRequest(ctx, rec.kind, endpoint, secret, eventName, title, body, metadata)
 	if sendErr != nil {
 		safeErr := scrubSecrets(sendErr.Error(), endpoint, secret)
@@ -421,15 +483,17 @@ func (s *Service) recordChannelOutcome(ctx context.Context, id string, ok bool, 
 	)
 }
 
-// StartEventListener subscribes to kernel EventBus TopicIntentChanged and TopicSourceMounted
-// and dispatches matching notifications asynchronously without blocking EventBus publishers.
+// StartEventListener subscribes to kernel EventBus TopicIntentChanged, TopicSourceMounted (coalesced),
+// TopicBatchSyncFinished, and TopicProviderRateLimited and dispatches matching notifications asynchronously.
 func (s *Service) StartEventListener(ctx context.Context) func() {
 	if s.bus == nil {
 		return func() {}
 	}
 	listenCtx, cancel := context.WithCancel(ctx)
 	intentCh, unsubIntent := s.bus.Subscribe(kernel.TopicIntentChanged, 64)
-	sourceCh, unsubSource := s.bus.Subscribe(kernel.TopicSourceMounted, 64)
+	sourceCh, unsubSource := s.bus.Subscribe(kernel.TopicSourceMounted, 4096)
+	batchCh, unsubBatch := s.bus.Subscribe(kernel.TopicBatchSyncFinished, 64)
+	rlCh, unsubRL := s.bus.Subscribe(kernel.TopicProviderRateLimited, 32)
 
 	var wg sync.WaitGroup
 	// Bounded concurrency semaphore so bursts never spawn unbounded outbound goroutines.
@@ -450,6 +514,18 @@ func (s *Service) StartEventListener(ctx context.Context) func() {
 			s.DispatchEvent(dCtx, eventName, title, body, meta)
 		}()
 	}
+
+	debounce, maxWait := s.coalesceWindow()
+	coalescer := NewSourceMountCoalescer(debounce, maxWait, func(_ context.Context, batch SourceMountBatch) {
+		title, body, meta := FormatMountedBatch(batch,
+			func(workID string) string { return s.lookupWorkTitle(listenCtx, workID) },
+			func(libID string) string { return s.lookupLibraryName(listenCtx, libID) },
+		)
+		dispatchAsync(EventSourceMounted, title, body, meta)
+	})
+
+	var rlMu sync.Mutex
+	rlLastSent := make(map[string]time.Time)
 
 	wg.Add(1)
 	go func() {
@@ -504,21 +580,65 @@ func (s *Service) StartEventListener(ctx context.Context) func() {
 					return
 				}
 				sm, ok := evt.Payload.(kernel.SourceMountedEvent)
+				if !ok || sm.UpdatedOnly {
+					continue
+				}
+				coalescer.Add(listenCtx, sm)
+
+			case evt, ok := <-batchCh:
+				if !ok {
+					return
+				}
+				bf, ok := evt.Payload.(kernel.BatchSyncFinishedEvent)
 				if !ok {
 					continue
 				}
-				workTitle := s.lookupWorkTitle(listenCtx, sm.WorkID)
-				if workTitle == "" {
-					workTitle = sm.WorkID
+				// Drain already-queued source mount events before flushing so a single batch never splits across select ticks.
+				for drain := true; drain; {
+					select {
+					case sEvt, sOk := <-sourceCh:
+						if !sOk {
+							drain = false
+							break
+						}
+						if sm, isSM := sEvt.Payload.(kernel.SourceMountedEvent); isSM && !sm.UpdatedOnly {
+							coalescer.Add(listenCtx, sm)
+						}
+					default:
+						drain = false
+					}
 				}
-				title := "新片源已挂载：" + workTitle
-				body := fmt.Sprintf("已为《%s》挂载 %s 片源（提供方：%s）。", workTitle, string(sm.SourceKind), sm.ProviderID)
-				dispatchAsync(EventSourceMounted, title, body, map[string]any{
-					"source_id":   sm.SourceID,
-					"work_id":     sm.WorkID,
-					"provider_id": sm.ProviderID,
-					"source_kind": string(sm.SourceKind),
-					"item_id":     sm.ItemID,
+				coalescer.FlushMatching(listenCtx, bf.LibraryID, bf.ProviderID)
+
+			case evt, ok := <-rlCh:
+				if !ok {
+					return
+				}
+				rl, ok := evt.Payload.(kernel.ProviderRateLimitedEvent)
+				if !ok || rl.ProviderID == "" {
+					continue
+				}
+				now := s.now()
+				rlMu.Lock()
+				last := rlLastSent[rl.ProviderID]
+				if !last.IsZero() && now.Sub(last) < 10*time.Minute {
+					rlMu.Unlock()
+					continue
+				}
+				rlLastSent[rl.ProviderID] = now
+				rlMu.Unlock()
+				mountLabel := rl.MountName
+				if mountLabel == "" {
+					mountLabel = rl.ProviderID
+				}
+				title := "网盘风控暂停：" + mountLabel
+				body := fmt.Sprintf("%s 已暂停同步，冷却至 %s。原因：%s",
+					mountLabel, rl.BackoffUntil.Local().Format("2006-01-02 15:04"), rl.Reason)
+				dispatchAsync(EventProviderRateLimited, title, body, map[string]any{
+					"provider_id":        rl.ProviderID,
+					"mount_id":           rl.MountID,
+					"backoff_until":      rl.BackoffUntil.UTC().Format(time.RFC3339),
+					"consecutive_errors": rl.ConsecutiveErrors,
 				})
 			}
 		}
@@ -527,12 +647,24 @@ func (s *Service) StartEventListener(ctx context.Context) func() {
 	var stopOnce sync.Once
 	return func() {
 		stopOnce.Do(func() {
+			coalescer.Stop(listenCtx, false)
 			cancel()
 			unsubIntent()
 			unsubSource()
+			unsubBatch()
+			unsubRL()
 			wg.Wait()
 		})
 	}
+}
+
+func (s *Service) lookupLibraryName(ctx context.Context, libID string) string {
+	if s.db == nil || strings.TrimSpace(libID) == "" {
+		return ""
+	}
+	var name string
+	_ = s.db.QueryRowContext(ctx, `SELECT name FROM libraries WHERE id = ?`, libID).Scan(&name)
+	return strings.TrimSpace(name)
 }
 
 func (s *Service) lookupWorkTitle(ctx context.Context, workID string) string {

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"yijie/internal/delivery"
+	"yijie/internal/discover"
 )
 
 const (
@@ -29,12 +30,13 @@ const (
 	EventIntentAwaitingConfirm = "intent.awaiting_confirm"
 	EventIntentFailed          = "intent.failed"
 	EventSourceMounted         = "source.mounted"
+	EventProviderRateLimited   = "provider.rate_limited"
 )
 
 // ValidPushEvent reports whether ev is a supported notification event name.
 func ValidPushEvent(ev string) bool {
 	switch strings.TrimSpace(ev) {
-	case EventIntentFulfilled, EventIntentAwaitingConfirm, EventIntentFailed, EventSourceMounted:
+	case EventIntentFulfilled, EventIntentAwaitingConfirm, EventIntentFailed, EventSourceMounted, EventProviderRateLimited:
 		return true
 	default:
 		return false
@@ -48,6 +50,7 @@ func AllPushEvents() []string {
 		EventIntentAwaitingConfirm,
 		EventIntentFailed,
 		EventSourceMounted,
+		EventProviderRateLimited,
 	}
 }
 
@@ -288,6 +291,7 @@ type ActionButton struct {
 type ReplyMessage struct {
 	Title         string
 	Body          string
+	ImageURL      string
 	Buttons       [][]ActionButton
 	NumberedHint  string
 	CallbackID    string
@@ -300,31 +304,45 @@ type ActionKind string
 
 const (
 	ActionSubscribe        ActionKind = "sub"
+	ActionSearchPage       ActionKind = "search_page"
 	ActionConfirmCandidate ActionKind = "confirm"
 	ActionSelectIntent     ActionKind = "pick_intent"
 	ActionRetryIntent      ActionKind = "retry"
 	ActionDeleteIntent     ActionKind = "del"
 )
 
+// SearchSession retains multi-result search cards for in-place pagination callbacks.
+type SearchSession struct {
+	OwnerUserID string
+	Query       string
+	Season      int
+	QualityHint string
+	Items       []discover.DiscoverCard
+	SubTokens   []string
+	CreatedAt   time.Time
+}
+
 // ActionPayload stores the deferred server-side context for a short callback token.
 type ActionPayload struct {
-	Kind          ActionKind
-	OwnerUserID   string
-	Title         string
-	OriginalTitle string
-	Year          int
-	MediaType     string
-	TMDBID        string
-	DoubanID      string
-	IMDBID        string
-	BangumiID     string
-	PosterURL     string
-	Overview      string
-	TargetSeason  int
-	QualityHint   string
-	IntentID      string
-	CandidateID   string
-	CreatedAt     time.Time
+	Kind            ActionKind
+	OwnerUserID     string
+	Title           string
+	OriginalTitle   string
+	Year            int
+	MediaType       string
+	TMDBID          string
+	DoubanID        string
+	IMDBID          string
+	BangumiID       string
+	PosterURL       string
+	Overview        string
+	TargetSeason    int
+	QualityHint     string
+	IntentID        string
+	CandidateID     string
+	SearchSessionID string
+	SearchIndex     int
+	CreatedAt       time.Time
 }
 
 // Adapter encapsulates platform-specific transport and message formatting.

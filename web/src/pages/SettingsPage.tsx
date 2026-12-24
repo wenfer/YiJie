@@ -116,7 +116,8 @@ const NOTIFICATION_EVENTS: ReadonlyArray<{ key: string; label: string }> = [
   { key: 'intent.fulfilled', label: '入库完成' },
   { key: 'intent.awaiting_confirm', label: '待确认' },
   { key: 'intent.failed', label: '入库失败' },
-  { key: 'source.mounted', label: '新影片入库' }
+  { key: 'source.mounted', label: '新影片入库' },
+  { key: 'provider.rate_limited', label: '网盘风控暂停' }
 ]
 
 const ALL_NOTIFICATION_EVENT_KEYS = NOTIFICATION_EVENTS.map((e) => e.key)
@@ -154,7 +155,8 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [chEvents, setChEvents] = useState<string[]>([
     'intent.fulfilled',
     'intent.awaiting_confirm',
-    'intent.failed'
+    'intent.failed',
+    'provider.rate_limited'
   ])
   const [chEnabled, setChEnabled] = useState(true)
   const [chSaving, setChSaving] = useState(false)
@@ -309,7 +311,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     setChKind('webhook')
     setChEndpoint('')
     setChSecret('')
-    setChEvents(['intent.fulfilled', 'intent.awaiting_confirm', 'intent.failed'])
+    setChEvents(['intent.fulfilled', 'intent.awaiting_confirm', 'intent.failed', 'provider.rate_limited'])
     setChEnabled(true)
     setChErr('')
   }

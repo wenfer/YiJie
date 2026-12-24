@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -291,33 +293,186 @@ func (a *telegramAdapter) Send(ctx context.Context, chatID, userID string, msg R
 	if dest == "" {
 		return errors.New("telegram: missing chat_id")
 	}
+
 	text := formatReplyText(msg, false)
+	replyMarkup := buildInlineKeyboard(msg.Buttons)
+	imgURL := strings.TrimSpace(msg.ImageURL)
+
+	if editID, err := strconv.ParseInt(strings.TrimSpace(msg.EditMessageID), 10, 64); err == nil && editID > 0 {
+		if imgURL != "" {
+			if a.tryEditMedia(ctx, dest, editID, imgURL, truncateCaption(text, 1000), replyMarkup) == nil {
+				return nil
+			}
+		} else {
+			payload := map[string]any{
+				"chat_id":                  dest,
+				"message_id":               editID,
+				"text":                     text,
+				"disable_web_page_preview": true,
+			}
+			if replyMarkup != nil {
+				payload["reply_markup"] = replyMarkup
+			}
+			if a.postJSON(ctx, "editMessageText", payload) == nil {
+				return nil
+			}
+		}
+	}
+
+	if imgURL != "" && a.trySendPhoto(ctx, dest, imgURL, truncateCaption(text, 1000), replyMarkup) == nil {
+		return nil
+	}
+
 	payload := map[string]any{
 		"chat_id":                  dest,
 		"text":                     text,
 		"disable_web_page_preview": true,
 	}
-	if len(msg.Buttons) > 0 {
-		kb := make([][]map[string]string, 0, len(msg.Buttons))
-		for _, row := range msg.Buttons {
-			var kRow []map[string]string
-			for _, b := range row {
-				kRow = append(kRow, map[string]string{
-					"text":          b.Label,
-					"callback_data": b.Token,
-				})
-			}
-			if len(kRow) > 0 {
-				kb = append(kb, kRow)
-			}
-		}
-		if len(kb) > 0 {
-			payload["reply_markup"] = map[string]any{
-				"inline_keyboard": kb,
-			}
-		}
+	if replyMarkup != nil {
+		payload["reply_markup"] = replyMarkup
 	}
 	return a.postJSON(ctx, "sendMessage", payload)
+}
+
+func buildInlineKeyboard(buttons [][]ActionButton) map[string]any {
+	if len(buttons) == 0 {
+		return nil
+	}
+	kb := make([][]map[string]string, 0, len(buttons))
+	for _, row := range buttons {
+		var kRow []map[string]string
+		for _, b := range row {
+			kRow = append(kRow, map[string]string{
+				"text":          b.Label,
+				"callback_data": b.Token,
+			})
+		}
+		if len(kRow) > 0 {
+			kb = append(kb, kRow)
+		}
+	}
+	if len(kb) == 0 {
+		return nil
+	}
+	return map[string]any{"inline_keyboard": kb}
+}
+
+func truncateCaption(text string, maxRunes int) string {
+	rs := []rune(strings.TrimSpace(text))
+	if len(rs) <= maxRunes {
+		return string(rs)
+	}
+	return string(rs[:maxRunes-1]) + "…"
+}
+
+func (a *telegramAdapter) trySendPhoto(ctx context.Context, dest, imgURL, caption string, replyMarkup map[string]any) error {
+	if !isDoubanImageURL(imgURL) {
+		payload := map[string]any{
+			"chat_id": dest,
+			"photo":   imgURL,
+			"caption": caption,
+		}
+		if replyMarkup != nil {
+			payload["reply_markup"] = replyMarkup
+		}
+		if err := a.postJSON(ctx, "sendPhoto", payload); err == nil {
+			return nil
+		}
+	}
+
+	data, filename, err := fetchPosterBytes(ctx, a.guard, a.shortCli, imgURL)
+	if err != nil {
+		return err
+	}
+	fields := map[string]string{
+		"chat_id": dest,
+		"caption": caption,
+	}
+	if replyMarkup != nil {
+		raw, _ := json.Marshal(replyMarkup)
+		fields["reply_markup"] = string(raw)
+	}
+	return a.postMultipart(ctx, "sendPhoto", fields, "photo", filename, data)
+}
+
+func (a *telegramAdapter) tryEditMedia(ctx context.Context, dest string, messageID int64, imgURL, caption string, replyMarkup map[string]any) error {
+	if !isDoubanImageURL(imgURL) {
+		payload := map[string]any{
+			"chat_id":    dest,
+			"message_id": messageID,
+			"media": map[string]any{
+				"type":    "photo",
+				"media":   imgURL,
+				"caption": caption,
+			},
+		}
+		if replyMarkup != nil {
+			payload["reply_markup"] = replyMarkup
+		}
+		if err := a.postJSON(ctx, "editMessageMedia", payload); err == nil {
+			return nil
+		}
+	}
+
+	data, filename, err := fetchPosterBytes(ctx, a.guard, a.shortCli, imgURL)
+	if err != nil {
+		return err
+	}
+	mediaJSON, _ := json.Marshal(map[string]any{
+		"type":    "photo",
+		"media":   "attach://photo",
+		"caption": caption,
+	})
+	fields := map[string]string{
+		"chat_id":    dest,
+		"message_id": strconv.FormatInt(messageID, 10),
+		"media":      string(mediaJSON),
+	}
+	if replyMarkup != nil {
+		raw, _ := json.Marshal(replyMarkup)
+		fields["reply_markup"] = string(raw)
+	}
+	return a.postMultipart(ctx, "editMessageMedia", fields, "photo", filename, data)
+}
+
+func (a *telegramAdapter) postMultipart(ctx context.Context, method string, fields map[string]string, fileField, filename string, fileData []byte) error {
+	target := a.apiURL(method)
+	if err := a.guard.ValidateHTTPURL(target); err != nil {
+		return fmt.Errorf("%w: %s", ErrSSRFBlocked, scrubSecretValues(err.Error(), a.creds))
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			return err
+		}
+	}
+	part, err := mw.CreateFormFile(fileField, filename)
+	if err != nil {
+		return err
+	}
+	if _, err := part.Write(fileData); err != nil {
+		return err
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := a.shortCli.Do(req)
+	if err != nil {
+		return fmt.Errorf("telegram %s failed: %s", method, scrubSecretValues(err.Error(), a.creds))
+	}
+	defer resp.Body.Close()
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fmt.Errorf("telegram %s HTTP %d: %s", method, resp.StatusCode, scrubSecretValues(string(respBody), a.creds))
+	}
+	return nil
 }
 
 func (a *telegramAdapter) answerCallback(ctx context.Context, callbackID string) error {

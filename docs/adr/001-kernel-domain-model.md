@@ -1,7 +1,7 @@
 # ADR-001: M1 Clean-Slate Domain Kernel & Event-Driven Reconciler
 
 ## Status
-Accepted (M1)
+Accepted (M1; §1.8 amended by ADR-010)
 
 ## Context
 YiJie's legacy schema centered around physical file paths (`media_items` + `media_sources` keyed by `file_path` and `.strm` files) and disconnected polling loops. Under that model:
@@ -28,7 +28,7 @@ Per [CONSTITUTION.md](../CONSTITUTION.md) (Axioms 1–3, 5) and [KERNEL_ARCHITEC
 5. **`acquisition_tasks`**: Execution records binding an `intent_id` + `work_id` to a `resolver_plugin_id`, `transfer_plugin_id`, candidate metadata, progress, and resulting `bound_source_id`.
 6. **`user_work_state`**: Unified per-user playback position, played flag, play count, and favorite state keyed by `(user_id, work_id)` — completely decoupled from `media_sources` and physical file paths so user state survives source unmounting or storage migration.
 7. **`delivery_traces`**: Structured playback routing & fallback diagnostics (`work_id`, `source_id`, `client_name`, `decision`, `fallback_reason`, `upstream_status`, `latency_ms`, `created_at`).
-8. **`virtual_mounts`**: Native cloud directory mount configurations replacing `.strm` file generation.
+8. **`virtual_mounts`**: Cloud directory mount configurations (amended by [ADR-010](010-cloud-local-strm-sync-and-notify-batching.md) to support managed local `.strm` mirrors alongside direct virtual mounts).
 
 ### 2. Kernel Package (`internal/kernel`, Cross-Platform)
 - **`EventBus`**: Typed in-process pub/sub with non-blocking fan-out over topics `work.upserted`, `source.mounted`, `source.removed`, `intent.changed`, `acquisition.updated`, `delivery.traced`, `user_state.changed`. Replaces independent `time.Ticker` polling glue.

@@ -1,9 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   api,
+  cancelVirtualMountSync,
   createVirtualMount,
   deleteVirtualMount,
   listVirtualMounts,
+  syncVirtualMount,
+  updateVirtualMount,
   type VirtualMount
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
@@ -28,14 +31,20 @@ interface BgTask {
   id: string
   key: string
   kind: string
-  status: 'running' | 'completed' | 'failed'
+  status: 'running' | 'completed' | 'failed' | 'cancelled'
   message?: string
   error?: string
   started_at: string
   finished_at?: string
 }
 
-interface PendingCloudMount {
+interface CloudMountEdit {
+  sync_mode: 'strm' | 'virtual'
+  local_strm_dir: string
+  sync_interval_mins: number
+}
+
+interface PendingCloudMount extends CloudMountEdit {
   plugin_id: string
   remote_path: string
 }
@@ -62,13 +71,39 @@ function scanIntervalLabel(mins?: number): string {
 function taskStatusTag(status: BgTask['status']) {
   if (status === 'running') return <span className="tag warn">运行中</span>
   if (status === 'completed') return <span className="tag ok">已完成</span>
+  if (status === 'cancelled') return <span className="tag warn">已取消</span>
   return <span className="tag err">失败</span>
 }
 
 function taskKindLabel(kind: string): string {
   if (kind === 'library_scrape') return '批量刮削'
   if (kind === 'library_scan') return '媒体库扫描'
+  if (kind === 'cloud_sync') return '网盘同步'
+  if (kind === 'auto_scrape') return '自动刮削'
   return kind
+}
+
+function normalizeSyncModeValue(raw?: string): 'strm' | 'virtual' {
+  return raw === 'strm' ? 'strm' : 'virtual'
+}
+
+function mountSyncIntervalLabel(mins?: number): string {
+  if (!mins || mins <= 0) return '仅手动'
+  if (mins === 30) return '每 30 分钟'
+  if (mins === 60) return '每 1 小时'
+  if (mins === 360) return '每 6 小时'
+  if (mins === 1440) return '每 24 小时'
+  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
+  return `每 ${mins} 分钟`
+}
+
+function formatCooldownTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime()) || d.getTime() <= Date.now()) return ''
+  const hh = String(d.getHours()).padStart(2, '0')
+  const mm = String(d.getMinutes()).padStart(2, '0')
+  return `${hh}:${mm}`
 }
 
 function formatDateTime(iso?: string): string {
@@ -110,9 +145,15 @@ export default function AdminLibrariesPage({
   const [scanIntervalMins, setScanIntervalMins] = useState(0)
   const [storageSource, setStorageSource] = useState('local')
   const [dirDraft, setDirDraft] = useState('')
+  const [cloudSyncMode, setCloudSyncMode] = useState<'strm' | 'virtual'>('strm')
+  const [cloudLocalStrmDir, setCloudLocalStrmDir] = useState('')
+  const [cloudSyncIntervalMins, setCloudSyncIntervalMins] = useState(0)
   const [libPaths, setLibPaths] = useState<string[]>([])
   const [pendingCloudMounts, setPendingCloudMounts] = useState<PendingCloudMount[]>([])
+  const [mountEdits, setMountEdits] = useState<Record<string, CloudMountEdit>>({})
+  const [expandedMountIds, setExpandedMountIds] = useState<Record<string, boolean>>({})
   const [removedMountIds, setRemovedMountIds] = useState<string[]>([])
+  const [purgeRemovedStrm, setPurgeRemovedStrm] = useState(false)
   const [coverFile, setCoverFile] = useState<File | null>(null)
   const [coverObjectUrl, setCoverObjectUrl] = useState('')
   const [removeCover, setRemoveCover] = useState(false)
@@ -120,12 +161,15 @@ export default function AdminLibrariesPage({
   const [saving, setSaving] = useState(false)
   const [modalErr, setModalErr] = useState('')
   const coverInputRef = useRef<HTMLInputElement | null>(null)
-  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerTarget, setPickerTarget] = useState<null | 'main' | 'cloud_strm_dir' | { mountId: string }>(null)
 
   // Task polling & submission state
   const [scrapeSubmitting, setScrapeSubmitting] = useState<Record<string, boolean>>({})
   const [scrapeTasks, setScrapeTasks] = useState<Record<string, { message: string }>>({})
+  const [runningMountIds, setRunningMountIds] = useState<Set<string>>(() => new Set())
+  const [mountSubmitting, setMountSubmitting] = useState<Record<string, boolean>>({})
   const prevScrapingIdsRef = useRef<string[]>([])
+  const prevRunningMountIdsRef = useRef<string[]>([])
   const scanPollBusyRef = useRef(false)
   const libsSnapshotRef = useRef<any[]>([])
 
@@ -219,11 +263,14 @@ export default function AdminLibrariesPage({
     const list = await api('/api/v1/system/tasks').catch(() => null)
     if (!Array.isArray(list)) return
     const libTasks = (list as BgTask[])
-      .filter((t) => t && (t.kind === 'library_scrape' || t.kind === 'library_scan'))
+      .filter((t) =>
+        t && (t.kind === 'library_scrape' || t.kind === 'library_scan' || t.kind === 'cloud_sync' || t.kind === 'auto_scrape')
+      )
       .sort((a, b) => new Date(b.started_at).getTime() - new Date(a.started_at).getTime())
     setTasks(libTasks)
 
     const runningScrape: Record<string, { message: string }> = {}
+    const nextMountIds = new Set<string>()
     for (const t of libTasks) {
       if (
         t.kind === 'library_scrape' &&
@@ -233,16 +280,34 @@ export default function AdminLibrariesPage({
       ) {
         runningScrape[t.key.slice('scrape:'.length)] = { message: t.message || '刮削中…' }
       }
+      if (
+        t.kind === 'cloud_sync' &&
+        t.status === 'running' &&
+        typeof t.key === 'string' &&
+        t.key.startsWith('vmount:')
+      ) {
+        nextMountIds.add(t.key.slice('vmount:'.length))
+      }
     }
     const nextIds = Object.keys(runningScrape)
     const finished = prevScrapingIdsRef.current.some((id) => !runningScrape[id])
     prevScrapingIdsRef.current = nextIds
     setScrapeTasks(runningScrape)
+
+    const nextMountArr = Array.from(nextMountIds)
+    const mountSyncFinished = prevRunningMountIdsRef.current.some((id) => !nextMountIds.has(id))
+    prevRunningMountIdsRef.current = nextMountArr
+    setRunningMountIds(nextMountIds)
+
     if (finished) {
       loadLibraries(true)
       toast.ok('批量刮削完成')
     }
-  }, [loadLibraries, toast])
+    if (mountSyncFinished) {
+      void loadLibraries(true)
+      void loadAuxMeta()
+    }
+  }, [loadAuxMeta, loadLibraries, toast])
 
   useEffect(() => {
     loadLibraries()
@@ -251,16 +316,17 @@ export default function AdminLibrariesPage({
   }, [loadAuxMeta, loadLibraries, loadTasks])
 
   const hasRunningScrape = Object.keys(scrapeTasks).length > 0
+  const hasRunningMountSync = runningMountIds.size > 0
   const hasRunningTask = tasks.some((t) => t.status === 'running')
   const hasScanningLib = libs.some((l) => l.scan_status === 'scanning')
 
   useEffect(() => {
-    if (!hasRunningScrape && !hasRunningTask) return
+    if (!hasRunningScrape && !hasRunningTask && !hasRunningMountSync) return
     const timer = setInterval(() => {
       loadTasks()
     }, 1500)
     return () => clearInterval(timer)
-  }, [hasRunningScrape, hasRunningTask, loadTasks])
+  }, [hasRunningMountSync, hasRunningScrape, hasRunningTask, loadTasks])
 
   useEffect(() => {
     if (!hasScanningLib) return
@@ -366,9 +432,21 @@ export default function AdminLibrariesPage({
       const id = t.key.slice('scrape:'.length)
       return libNameMap.get(id) || id
     }
+    if (t.key.startsWith('autoscrape:')) {
+      const id = t.key.slice('autoscrape:'.length)
+      return libNameMap.get(id) || id
+    }
     if (t.key.startsWith('scan:')) {
       const id = t.key.slice('scan:'.length)
       return libNameMap.get(id) || id
+    }
+    if (t.key.startsWith('vmount:')) {
+      const id = t.key.slice('vmount:'.length)
+      const mount = virtualMounts.find((m) => m.id === id)
+      if (mount) {
+        return mount.name || `${pluginNameMap.get(mount.plugin_id) || mount.plugin_id}:${mount.remote_path}`
+      }
+      return id
     }
     return t.key
   }
@@ -401,7 +479,17 @@ export default function AdminLibrariesPage({
       return
     }
     setModalErr('')
-    setPendingCloudMounts((prev) => [...prev, { plugin_id: pluginId, remote_path: cleanPath }])
+    setPendingCloudMounts((prev) => [
+      ...prev,
+      {
+        plugin_id: pluginId,
+        remote_path: cleanPath,
+        sync_mode: cloudSyncMode,
+        local_strm_dir: cloudSyncMode === 'strm' ? cloudLocalStrmDir.trim() : '',
+        sync_interval_mins: cloudSyncIntervalMins
+      }
+    ])
+    setCloudLocalStrmDir('')
   }
 
   const commitDirDraft = () => {
@@ -423,9 +511,15 @@ export default function AdminLibrariesPage({
     setScanIntervalMins(0)
     setStorageSource('local')
     setDirDraft('')
+    setCloudSyncMode('strm')
+    setCloudLocalStrmDir('')
+    setCloudSyncIntervalMins(0)
     setLibPaths([])
     setPendingCloudMounts([])
+    setMountEdits({})
+    setExpandedMountIds({})
     setRemovedMountIds([])
+    setPurgeRemovedStrm(false)
     resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
@@ -439,9 +533,23 @@ export default function AdminLibrariesPage({
     setScanIntervalMins(Number(lib.scan_interval_mins || 0))
     setStorageSource('local')
     setDirDraft('')
+    setCloudSyncMode('strm')
+    setCloudLocalStrmDir('')
+    setCloudSyncIntervalMins(0)
     setLibPaths(Array.isArray(lib.paths) ? [...lib.paths] : [])
     setPendingCloudMounts([])
+    const initialEdits: Record<string, CloudMountEdit> = {}
+    for (const m of mountsByLibraryId.get(lib.id) || []) {
+      initialEdits[m.id] = {
+        sync_mode: normalizeSyncModeValue(m.sync_mode),
+        local_strm_dir: m.local_strm_dir || '',
+        sync_interval_mins: Number(m.sync_interval_mins || 0)
+      }
+    }
+    setMountEdits(initialEdits)
+    setExpandedMountIds({})
     setRemovedMountIds([])
+    setPurgeRemovedStrm(false)
     resetCoverDraft()
     setModalErr('')
     setModalOpen(true)
@@ -509,7 +617,13 @@ export default function AdminLibrariesPage({
         keptExistingMounts.some((m) => m.plugin_id === pid && m.remote_path === pendingDraft) ||
         mountsToCreate.some((m) => m.plugin_id === pid && m.remote_path === pendingDraft)
       if (!alreadyExists) {
-        mountsToCreate.push({ plugin_id: pid, remote_path: pendingDraft })
+        mountsToCreate.push({
+          plugin_id: pid,
+          remote_path: pendingDraft,
+          sync_mode: cloudSyncMode,
+          local_strm_dir: cloudSyncMode === 'strm' ? cloudLocalStrmDir.trim() : '',
+          sync_interval_mins: cloudSyncIntervalMins
+        })
       }
     }
 
@@ -546,9 +660,28 @@ export default function AdminLibrariesPage({
       if (removedMountIds.length > 0) {
         const remainingRemovals = [...removedMountIds]
         for (const rmId of removedMountIds) {
-          await deleteVirtualMount(rmId)
+          await deleteVirtualMount(rmId, { purgeStrm: purgeRemovedStrm })
           remainingRemovals.shift()
           setRemovedMountIds([...remainingRemovals])
+        }
+      }
+      for (const m of keptExistingMounts) {
+        const edited = mountEdits[m.id]
+        if (!edited) continue
+        const origMode = normalizeSyncModeValue(m.sync_mode)
+        const origDir = (m.local_strm_dir || '').trim()
+        const origInterval = Number(m.sync_interval_mins || 0)
+        const nextDir = edited.sync_mode === 'strm' ? edited.local_strm_dir.trim() : ''
+        if (
+          edited.sync_mode !== origMode ||
+          nextDir !== origDir ||
+          edited.sync_interval_mins !== origInterval
+        ) {
+          await updateVirtualMount(m.id, {
+            sync_mode: edited.sync_mode,
+            local_strm_dir: nextDir,
+            sync_interval_mins: edited.sync_interval_mins
+          })
         }
       }
       if (mountsToCreate.length > 0) {
@@ -560,12 +693,16 @@ export default function AdminLibrariesPage({
             plugin_id: pm.plugin_id,
             remote_path: pm.remote_path,
             library_id: targetId,
+            sync_mode: pm.sync_mode,
+            local_strm_dir: pm.sync_mode === 'strm' ? pm.local_strm_dir : '',
+            sync_interval_mins: pm.sync_interval_mins,
             enabled: true
           })
           remainingMounts.shift()
           setPendingCloudMounts([...remainingMounts])
         }
         setDirDraft('')
+        setCloudLocalStrmDir('')
       }
 
       if (targetId && coverFile) {
@@ -574,10 +711,6 @@ export default function AdminLibrariesPage({
         await api(`/api/v1/libraries/${targetId}/cover`, { method: 'POST', body: fd })
       } else if (editingLib && removeCover && editingLib.has_cover) {
         await api(`/api/v1/libraries/${editingLib.id}/cover`, { method: 'DELETE' })
-      }
-
-      if (targetId && mountsToCreate.length > 0) {
-        await api(`/api/v1/libraries/${targetId}/scan`, { method: 'POST' }).catch(() => null)
       }
 
       toast.ok(
@@ -599,13 +732,47 @@ export default function AdminLibrariesPage({
   const scanLib = async (id: string) => {
     try {
       await api(`/api/v1/libraries/${id}/scan`, { method: 'POST' })
-      toast.ok('已触发增量扫描')
+      toast.ok('已开始本地扫描')
       setTimeout(() => {
         loadLibraries(true)
         loadTasks()
       }, 600)
     } catch (e: any) {
       toast.err(e.message)
+    }
+  }
+
+  const triggerMountSync = async (mountId: string, mode: 'incremental' | 'full') => {
+    setMountSubmitting((prev) => ({ ...prev, [mountId]: true }))
+    try {
+      await syncVirtualMount(mountId, { mode, async: true })
+      toast.ok(mode === 'full' ? '已开始全部重扫' : '已开始同步更新')
+      await Promise.all([loadTasks(), loadAuxMeta()])
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setMountSubmitting((prev) => {
+        const next = { ...prev }
+        delete next[mountId]
+        return next
+      })
+    }
+  }
+
+  const cancelMountSync = async (mountId: string) => {
+    setMountSubmitting((prev) => ({ ...prev, [mountId]: true }))
+    try {
+      await cancelVirtualMountSync(mountId)
+      toast.ok('已发送取消请求')
+      await Promise.all([loadTasks(), loadAuxMeta()])
+    } catch (e: any) {
+      toast.err(e.message)
+    } finally {
+      setMountSubmitting((prev) => {
+        const next = { ...prev }
+        delete next[mountId]
+        return next
+      })
     }
   }
 
@@ -619,7 +786,7 @@ export default function AdminLibrariesPage({
       const okCount = results.filter((r) => r.status === 'fulfilled').length
       const failCount = results.length - okCount
       if (failCount === 0) {
-        toast.ok(`已触发全部 ${okCount} 个媒体库增量扫描`)
+        toast.ok(`已开始扫描全部 ${okCount} 个媒体库`)
       } else {
         toast.err(`已触发 ${okCount} 个，${failCount} 个扫描请求失败`)
       }
@@ -901,9 +1068,7 @@ export default function AdminLibrariesPage({
 
                   <div className="library-card-meta">
                     <span className="tag">{mediaTypeLabel(l.type)}</span>
-                    {(l.paths || []).length > 0 && <span className="tag">本地目录 {(l.paths || []).length}</span>}
-                    {libMounts.length > 0 && <span className="tag ok">网盘目录 {libMounts.length}</span>}
-                    <span className="tag">{scanIntervalLabel(l.scan_interval_mins)}</span>
+                    <span className="muted" style={{ fontSize: 12 }}>{scanIntervalLabel(l.scan_interval_mins)}</span>
                     {scraping && <span className="tag warn">刮削中</span>}
                   </div>
 
@@ -914,20 +1079,77 @@ export default function AdminLibrariesPage({
                   )}
 
                   {libMounts.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      {libMounts.map((m) => (
-                        <div key={m.id} className="muted" style={{ fontSize: 12, wordBreak: 'break-all' }}>
-                          <span className="tag" style={{ marginRight: 6 }}>{pluginNameMap.get(m.plugin_id) || m.plugin_id}</span>
-                          <code>{m.remote_path}</code>
-                          {typeof m.mounted_count === 'number' && <span> · {m.mounted_count} 项</span>}
-                          {!m.enabled && <span className="tag warn" style={{ marginLeft: 6 }}>已停用</span>}
-                          {(m.last_status === 'error' || m.last_status === 'failed' || m.last_error) && (
-                            <div style={{ color: 'var(--danger-text)', marginTop: 2 }}>
-                              {m.last_error || '同步失败'}
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                      {libMounts.map((m) => {
+                        const mode = normalizeSyncModeValue(m.sync_mode)
+                        const syncing = runningMountIds.has(m.id) || Boolean(mountSubmitting[m.id])
+                        const cooldownHHMM = formatCooldownTime(m.next_retry_at)
+                        const inCooldown = Boolean(cooldownHHMM) || m.last_status === 'rate_limited'
+                        const hasCheckpoint = m.last_status === 'paused' || Boolean(m.has_checkpoint)
+                        const showError = Boolean(
+                          m.last_error &&
+                          (m.last_status === 'failed' || m.last_status === 'error' || m.last_status === 'rate_limited' || m.last_status === 'paused')
+                        )
+                        return (
+                          <div key={m.id} className="muted" style={{ fontSize: 12, wordBreak: 'break-all', display: 'flex', flexDirection: 'column', gap: 4 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                              <span className="tag">{pluginNameMap.get(m.plugin_id) || m.plugin_id}</span>
+                              <code>{m.remote_path}</code>
+                              <span>· {mode === 'strm' ? '本地 STRM' : '在线直连'}</span>
+                              {typeof m.mounted_count === 'number' && <span>· {m.mounted_count} 项</span>}
+                              {syncing ? (
+                                <span className="tag warn">同步中</span>
+                              ) : inCooldown ? (
+                                <span className="tag err">
+                                  {cooldownHHMM ? `冷却至 ${cooldownHHMM}` : '冷却中'}
+                                </span>
+                              ) : hasCheckpoint ? (
+                                <span className="tag warn">未完成</span>
+                              ) : !m.enabled ? (
+                                <span className="tag warn">已停用</span>
+                              ) : null}
                             </div>
-                          )}
-                        </div>
-                      ))}
+                            {m.enabled && (
+                              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                                {runningMountIds.has(m.id) ? (
+                                  <button
+                                    type="button"
+                                    style={{ minHeight: 28, padding: '2px 10px', fontSize: 12 }}
+                                    disabled={Boolean(mountSubmitting[m.id])}
+                                    onClick={() => cancelMountSync(m.id)}
+                                  >
+                                    取消
+                                  </button>
+                                ) : (
+                                  <>
+                                    <button
+                                      type="button"
+                                      style={{ minHeight: 28, padding: '2px 10px', fontSize: 12 }}
+                                      disabled={syncing || inCooldown}
+                                      onClick={() => triggerMountSync(m.id, 'incremental')}
+                                    >
+                                      {hasCheckpoint ? '继续同步' : '同步更新'}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      style={{ minHeight: 28, padding: '2px 10px', fontSize: 12 }}
+                                      disabled={syncing || inCooldown}
+                                      onClick={() => triggerMountSync(m.id, 'full')}
+                                    >
+                                      全部重扫
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                            {showError && (
+                              <div style={{ color: 'var(--danger-text)' }}>
+                                {m.last_error}
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
                     </div>
                   )}
 
@@ -943,7 +1165,7 @@ export default function AdminLibrariesPage({
                       disabled={l.scan_status === 'scanning'}
                       onClick={() => scanLib(l.id)}
                     >
-                      {l.scan_status === 'scanning' ? '扫描中…' : '扫描'}
+                      {l.scan_status === 'scanning' ? '扫描中…' : '扫描本地'}
                     </button>
                     <button type="button" disabled={scraping} onClick={() => scrapeLib(l.id)}>
                       {scraping ? '刮削中…' : '刮削'}
@@ -1200,7 +1422,7 @@ export default function AdminLibrariesPage({
                   }}
                   placeholder={storageSource === 'local' ? '/media/movies' : '/'}
                 />
-                <button type="button" onClick={() => setPickerOpen(true)}>
+                <button type="button" onClick={() => setPickerTarget('main')}>
                   浏览目录
                 </button>
                 <button type="button" onClick={commitDirDraft}>
@@ -1209,6 +1431,64 @@ export default function AdminLibrariesPage({
               </div>
             </label>
           </div>
+
+          {storageSource !== 'local' && (
+            <div className="config-fields" style={{ gap: 12 }}>
+              <div className="settings-fields-2col">
+                <div>
+                  <span style={{ display: 'block', fontSize: 13, color: 'var(--text-secondary)', fontWeight: 600 }}>
+                    同步模式
+                  </span>
+                  <div className="segmented-full" role="radiogroup" aria-label="同步模式">
+                    {[
+                      { value: 'strm' as const, label: '本地 STRM' },
+                      { value: 'virtual' as const, label: '在线直连' }
+                    ].map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="radio"
+                        aria-checked={cloudSyncMode === opt.value}
+                        className={cloudSyncMode === opt.value ? 'active' : ''}
+                        onClick={() => setCloudSyncMode(opt.value)}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <label>
+                  自动同步
+                  <select
+                    value={cloudSyncIntervalMins}
+                    onChange={(e) => setCloudSyncIntervalMins(parseInt(e.target.value, 10) || 0)}
+                  >
+                    <option value={0}>仅手动</option>
+                    <option value={30}>每 30 分钟</option>
+                    <option value={60}>每 1 小时</option>
+                    <option value={360}>每 6 小时</option>
+                    <option value={1440}>每 24 小时</option>
+                  </select>
+                </label>
+              </div>
+
+              {cloudSyncMode === 'strm' && (
+                <label>
+                  本地 STRM 目录
+                  <div className="input-action-row">
+                    <input
+                      value={cloudLocalStrmDir}
+                      onChange={(e) => setCloudLocalStrmDir(e.target.value)}
+                      placeholder="留空则由系统自动管理"
+                    />
+                    <button type="button" onClick={() => setPickerTarget('cloud_strm_dir')}>
+                      浏览目录
+                    </button>
+                  </div>
+                </label>
+              )}
+            </div>
+          )}
 
           {storageSource === 'local' && boundDirs.length > 0 && (
             <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
@@ -1255,7 +1535,7 @@ export default function AdminLibrariesPage({
                   {totalCount === 0 ? (
                     <div className="path-list-empty">未添加</div>
                   ) : (
-                    <ul className="path-list" style={{ maxHeight: 180, overflowY: 'auto' }}>
+                    <ul className="path-list">
                       {libPaths.map((p) => (
                         <li key={`local:${p}`} className="path-list-item">
                           <div className="path-list-main">
@@ -1268,28 +1548,109 @@ export default function AdminLibrariesPage({
                           </button>
                         </li>
                       ))}
-                      {existingMounts.map((m) => (
-                        <li key={`mount:${m.id}`} className="path-list-item">
-                          <div className="path-list-main">
-                            <IconCloud size={14} />
-                            <span className="tag ok">{pluginNameMap.get(m.plugin_id) || m.plugin_id}</span>
-                            <code>{m.remote_path}</code>
-                          </div>
-                          <button
-                            type="button"
-                            className="path-remove-btn"
-                            onClick={() => setRemovedMountIds((prev) => [...prev, m.id])}
-                          >
-                            移除
-                          </button>
-                        </li>
-                      ))}
+                      {existingMounts.map((m) => {
+                        const edit = mountEdits[m.id] || {
+                          sync_mode: normalizeSyncModeValue(m.sync_mode),
+                          local_strm_dir: m.local_strm_dir || '',
+                          sync_interval_mins: Number(m.sync_interval_mins || 0)
+                        }
+                        const expanded = Boolean(expandedMountIds[m.id])
+                        const updateEdit = (patch: Partial<CloudMountEdit>) =>
+                          setMountEdits((prev) => ({
+                            ...prev,
+                            [m.id]: { ...edit, ...patch }
+                          }))
+                        return (
+                          <li key={`mount:${m.id}`} className="path-list-item" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                              <div className="path-list-main" style={{ flexWrap: 'wrap' }}>
+                                <IconCloud size={14} />
+                                <span className="tag">{pluginNameMap.get(m.plugin_id) || m.plugin_id}</span>
+                                <code>{m.remote_path}</code>
+                                <span className="muted" style={{ fontSize: 12 }}>
+                                  · {edit.sync_mode === 'strm' ? '本地 STRM' : '在线直连'} · {mountSyncIntervalLabel(edit.sync_interval_mins)}
+                                </span>
+                              </div>
+                              <div className="row" style={{ gap: 6, flexShrink: 0 }}>
+                                <button
+                                  type="button"
+                                  className="btn-inline"
+                                  aria-expanded={expanded}
+                                  onClick={() => setExpandedMountIds((prev) => ({ ...prev, [m.id]: !prev[m.id] }))}
+                                >
+                                  {expanded ? '收起' : '设置'}
+                                </button>
+                                <button
+                                  type="button"
+                                  className="path-remove-btn"
+                                  onClick={() => setRemovedMountIds((prev) => [...prev, m.id])}
+                                >
+                                  移除
+                                </button>
+                              </div>
+                            </div>
+                            {expanded && (
+                              <>
+                                <div className="settings-fields-2col" style={{ gap: 8 }}>
+                                  <div className="segmented-full" role="radiogroup" aria-label={`${m.remote_path} 同步模式`}>
+                                    {[
+                                      { value: 'strm' as const, label: '本地 STRM' },
+                                      { value: 'virtual' as const, label: '在线直连' }
+                                    ].map((opt) => (
+                                      <button
+                                        key={opt.value}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={edit.sync_mode === opt.value}
+                                        className={edit.sync_mode === opt.value ? 'active' : ''}
+                                        onClick={() => updateEdit({ sync_mode: opt.value })}
+                                      >
+                                        {opt.label}
+                                      </button>
+                                    ))}
+                                  </div>
+                                  <select
+                                    aria-label={`${m.remote_path} 自动同步`}
+                                    value={edit.sync_interval_mins}
+                                    onChange={(e) => updateEdit({ sync_interval_mins: parseInt(e.target.value, 10) || 0 })}
+                                  >
+                                    <option value={0}>仅手动</option>
+                                    <option value={30}>每 30 分钟</option>
+                                    <option value={60}>每 1 小时</option>
+                                    <option value={360}>每 6 小时</option>
+                                    <option value={1440}>每 24 小时</option>
+                                  </select>
+                                </div>
+                                {edit.sync_mode === 'strm' && (
+                                  <div className="input-action-row">
+                                    <input
+                                      aria-label={`${m.remote_path} 本地 STRM 目录`}
+                                      value={edit.local_strm_dir}
+                                      onChange={(e) => updateEdit({ local_strm_dir: e.target.value })}
+                                      placeholder="留空则由系统自动管理"
+                                    />
+                                    <button type="button" onClick={() => setPickerTarget({ mountId: m.id })}>
+                                      浏览目录
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </li>
+                        )
+                      })}
                       {pendingCloudMounts.map((pm, idx) => (
                         <li key={`pending:${pm.plugin_id}:${pm.remote_path}:${idx}`} className="path-list-item">
-                          <div className="path-list-main">
+                          <div className="path-list-main" style={{ flexWrap: 'wrap' }}>
                             <IconCloud size={14} />
-                            <span className="tag ok">{pluginNameMap.get(pm.plugin_id) || pm.plugin_id}</span>
+                            <span className="tag">{pluginNameMap.get(pm.plugin_id) || pm.plugin_id}</span>
                             <code>{pm.remote_path}</code>
+                            <span className="muted" style={{ fontSize: 12 }}>
+                              · {pm.sync_mode === 'strm' ? '本地 STRM' : '在线直连'} · {mountSyncIntervalLabel(pm.sync_interval_mins)}
+                            </span>
+                            {pm.sync_mode === 'strm' && pm.local_strm_dir && (
+                              <code className="muted" style={{ fontSize: 12 }}>{pm.local_strm_dir}</code>
+                            )}
                           </div>
                           <button
                             type="button"
@@ -1302,6 +1663,20 @@ export default function AdminLibrariesPage({
                       ))}
                     </ul>
                   )}
+                  {editingLib && removedMountIds.some((rmId) => {
+                    const found = (mountsByLibraryId.get(editingLib.id) || []).find((m) => m.id === rmId)
+                    return found && normalizeSyncModeValue(found.sync_mode) === 'strm'
+                  }) && (
+                    <label className="row" style={{ gap: 6, fontSize: 13, marginTop: 8 }}>
+                      <input
+                        type="checkbox"
+                        checked={purgeRemovedStrm}
+                        onChange={(e) => setPurgeRemovedStrm(e.target.checked)}
+                        style={{ width: 'auto' }}
+                      />
+                      <span>同时删除本地 STRM 文件</span>
+                    </label>
+                  )}
                 </>
               )
             })()}
@@ -1311,33 +1686,52 @@ export default function AdminLibrariesPage({
       </Modal>
 
       <DirPickerModal
-        open={pickerOpen}
-        mode={storageSource === 'local' ? 'system' : 'plugin'}
-        pluginId={storageSource === 'local' ? '' : storageSource}
+        open={pickerTarget !== null}
+        mode={pickerTarget === 'main' && storageSource !== 'local' ? 'plugin' : 'system'}
+        pluginId={pickerTarget === 'main' && storageSource !== 'local' ? storageSource : ''}
         title={
-          storageSource === 'local'
-            ? '选择本地目录'
-            : `选择${pluginNameMap.get(storageSource) || storageSource}目录`
+          pickerTarget === 'cloud_strm_dir' || (typeof pickerTarget === 'object' && pickerTarget !== null)
+            ? '选择本地 STRM 目录'
+            : storageSource === 'local'
+              ? '选择本地目录'
+              : `选择${pluginNameMap.get(storageSource) || storageSource}目录`
         }
         subtitle={
-          storageSource === 'local'
-            ? undefined
-            : `存储源：${pluginNameMap.get(storageSource) || storageSource}`
+          pickerTarget === 'main' && storageSource !== 'local'
+            ? `存储源：${pluginNameMap.get(storageSource) || storageSource}`
+            : undefined
         }
         initialPath={
-          storageSource === 'local'
-            ? (dirDraft.trim() || libPaths[libPaths.length - 1] || boundDirs[0] || '')
-            : (dirDraft.trim() || '/')
+          pickerTarget === 'cloud_strm_dir'
+            ? (cloudLocalStrmDir.trim() || boundDirs[0] || '')
+            : typeof pickerTarget === 'object' && pickerTarget !== null
+              ? (mountEdits[pickerTarget.mountId]?.local_strm_dir.trim() || boundDirs[0] || '')
+              : storageSource === 'local'
+                ? (dirDraft.trim() || libPaths[libPaths.length - 1] || boundDirs[0] || '')
+                : (dirDraft.trim() || '/')
         }
         onSelect={(dir) => {
-          if (storageSource === 'local') {
+          if (pickerTarget === 'cloud_strm_dir') {
+            setCloudLocalStrmDir(dir)
+          } else if (typeof pickerTarget === 'object' && pickerTarget !== null) {
+            const mid = pickerTarget.mountId
+            const targetMount = virtualMounts.find((m) => m.id === mid)
+            setMountEdits((prev) => ({
+              ...prev,
+              [mid]: {
+                sync_mode: prev[mid]?.sync_mode || normalizeSyncModeValue(targetMount?.sync_mode),
+                local_strm_dir: dir,
+                sync_interval_mins: prev[mid]?.sync_interval_mins ?? Number(targetMount?.sync_interval_mins || 0)
+              }
+            }))
+          } else if (storageSource === 'local') {
             addPath(dir)
           } else {
             addPendingCloudMount(storageSource, dir)
             setDirDraft('')
           }
         }}
-        onClose={() => setPickerOpen(false)}
+        onClose={() => setPickerTarget(null)}
       />
     </div>
   )

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"path/filepath"
@@ -222,36 +223,47 @@ func NewServer(d Deps) *Server {
 	return s
 }
 
-// TriggerAutoScrape launches an async auto-scrape job for newly added media items.
+// TriggerAutoScrape launches an async auto-scrape job for newly added media items,
+// grouped by library ID so concurrent library updates do not flood metadata providers.
 func (s *Server) TriggerAutoScrape(itemIDs []string) {
 	if s.scr == nil || len(itemIDs) == 0 || s.scr.IsAutoScrapeStopped() {
 		return
 	}
-	_, _ = s.tasks.Start(context.Background(), "autoscrape:"+itemIDs[0], "auto_scrape", func(ctx context.Context, update func(string)) error {
-		update("正在自动刮削新入库条目")
-		touchedLibs := make(map[string]bool)
+	byLib := make(map[string][]string)
+	if s.db != nil {
 		for _, id := range itemIDs {
-			if ctx.Err() != nil || s.scr.IsAutoScrapeStopped() {
-				break
+			var libID string
+			if s.db.QueryRow(`SELECT library_id FROM media_items WHERE id = ?`, id).Scan(&libID) == nil && libID != "" {
+				byLib[libID] = append(byLib[libID], id)
+			} else {
+				byLib["default"] = append(byLib["default"], id)
 			}
-			_ = s.scr.ScrapeItem(ctx, id, "", false, false)
-			if s.lib != nil {
-				_, _ = s.lib.SyncItemToWorkGraph(ctx, id)
-			}
-			if s.db != nil {
-				var libID string
-				if s.db.QueryRowContext(ctx, `SELECT library_id FROM media_items WHERE id = ?`, id).Scan(&libID) == nil && libID != "" {
-					touchedLibs[libID] = true
+		}
+	} else {
+		byLib["default"] = append([]string(nil), itemIDs...)
+	}
+
+	for libID, ids := range byLib {
+		libKey := libID
+		libItems := ids
+		_, _ = s.tasks.Start(context.Background(), "autoscrape:"+libKey, "auto_scrape", func(ctx context.Context, update func(string)) error {
+			update(fmt.Sprintf("正在自动刮削新入库条目（共 %d 项）", len(libItems)))
+			for i, id := range libItems {
+				if ctx.Err() != nil || s.scr.IsAutoScrapeStopped() {
+					break
+				}
+				update(fmt.Sprintf("正在自动刮削 %d / %d", i+1, len(libItems)))
+				_ = s.scr.ScrapeItem(ctx, id, "", false, false)
+				if s.lib != nil {
+					_, _ = s.lib.SyncItemMetadataToWorkGraph(ctx, id)
 				}
 			}
-		}
-		if s.lib != nil && ctx.Err() == nil {
-			for libID := range touchedLibs {
-				_, _, _ = s.lib.GenerateLibraryCover(ctx, libID, false)
+			if s.lib != nil && ctx.Err() == nil && libKey != "default" {
+				_, _, _ = s.lib.GenerateLibraryCover(ctx, libKey, false)
 			}
-		}
-		return nil
-	})
+			return nil
+		})
+	}
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -385,8 +397,10 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/enrichment/run", s.requireAnyPerm([]string{auth.PermAdminLibraries, auth.PermAdminOrganize}, s.handleRunEnrichmentBatch))
 	s.mux.HandleFunc("GET /api/v1/virtual-mounts", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleListVirtualMounts))
 	s.mux.HandleFunc("POST /api/v1/virtual-mounts", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleCreateVirtualMount))
+	s.mux.HandleFunc("PUT /api/v1/virtual-mounts/{id}", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleUpdateVirtualMount))
 	s.mux.HandleFunc("DELETE /api/v1/virtual-mounts/{id}", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleDeleteVirtualMount))
 	s.mux.HandleFunc("POST /api/v1/virtual-mounts/{id}/sync", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleSyncVirtualMount))
+	s.mux.HandleFunc("POST /api/v1/virtual-mounts/{id}/cancel", s.requireAnyPerm([]string{auth.PermAdminOrganize, auth.PermAdminLibraries}, s.handleCancelVirtualMountSync))
 	s.mux.HandleFunc("GET /api/v1/delivery/traces", s.requirePerm(auth.PermAdminPlayback, s.handleListDeliveryTraces))
 	s.mux.HandleFunc("GET /api/v1/delivery/cache", s.requirePerm(auth.PermAdminPlayback, s.handleListStrmCache))
 	s.mux.HandleFunc("DELETE /api/v1/delivery/cache", s.requirePerm(auth.PermAdminPlayback, s.handleClearStrmCache))
@@ -409,12 +423,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/organize/tasks/{id}/execute", s.requirePerm(auth.PermAdminOrganize, s.handleExecuteOrganizeTask))
 	s.mux.HandleFunc("POST /api/v1/organize/tasks/{id}/rollback", s.requirePerm(auth.PermAdminOrganize, s.handleRollbackOrganizeTask))
 
-	// Strm & DirectLink (D11/D12/D15)
-	s.mux.HandleFunc("GET /api/v1/strm/tasks", s.requirePerm(auth.PermAdminOrganize, s.handleListStrmTasks))
-	s.mux.HandleFunc("POST /api/v1/strm/tasks", s.requirePerm(auth.PermAdminOrganize, s.handleCreateStrmTask))
-	s.mux.HandleFunc("PUT /api/v1/strm/tasks/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleUpdateStrmTask))
-	s.mux.HandleFunc("DELETE /api/v1/strm/tasks/{id}", s.requirePerm(auth.PermAdminOrganize, s.handleDeleteStrmTask))
-	s.mux.HandleFunc("POST /api/v1/strm/tasks/{id}/run", s.requirePerm(auth.PermAdminOrganize, s.handleRunStrmTask))
+	// DirectLink cache (D11/D12/D15)
 	s.mux.HandleFunc("GET /api/v1/strm/cache", s.requireAnyPerm([]string{auth.PermAdminPlayback, auth.PermAdminOrganize}, s.handleListStrmCache))
 	s.mux.HandleFunc("DELETE /api/v1/strm/cache", s.requireAnyPerm([]string{auth.PermAdminPlayback, auth.PermAdminOrganize}, s.handleClearStrmCache))
 
@@ -449,6 +458,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/upgrade", s.requirePerm(auth.PermAdminPlugins, s.handleUpgradePlugin))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/enable", s.requirePerm(auth.PermAdminPlugins, s.handleEnablePlugin))
 	s.mux.HandleFunc("POST /api/v1/plugins/{id}/disable", s.requirePerm(auth.PermAdminPlugins, s.handleDisablePlugin))
+	s.mux.HandleFunc("PUT /api/v1/plugins/{id}/auto-update", s.requirePerm(auth.PermAdminPlugins, s.handleSetPluginAutoUpdate))
 	s.mux.HandleFunc("DELETE /api/v1/plugins/{id}", s.requirePerm(auth.PermAdminPlugins, s.handleUninstallPlugin))
 	s.mux.HandleFunc("GET /api/v1/plugins/{id}/config", s.requirePerm(auth.PermAdminPlugins, s.handleGetPluginConfig))
 	s.mux.HandleFunc("PUT /api/v1/plugins/{id}/config", s.requirePerm(auth.PermAdminPlugins, s.handleSetPluginConfig))

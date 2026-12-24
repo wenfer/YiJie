@@ -28,11 +28,12 @@ func errInvalid(msg string) error {
 }
 
 const (
-	bindCodeTTL      = 5 * time.Minute
-	actionTokenTTL   = 24 * time.Hour
-	sessionPromptTTL = 15 * time.Minute
-	pushSuppressTTL  = 5 * time.Second
-	maxActionEntries = 4096
+	bindCodeTTL       = 5 * time.Minute
+	actionTokenTTL    = 24 * time.Hour
+	sessionPromptTTL  = 15 * time.Minute
+	pushSuppressTTL   = 5 * time.Second
+	maxActionEntries  = 4096
+	maxSearchSessions = 512
 )
 
 type bindCodeEntry struct {
@@ -68,18 +69,22 @@ type Store struct {
 
 	suppressMu   sync.Mutex
 	pushSuppress map[string]time.Time
+
+	searchMu       sync.Mutex
+	searchSessions map[string]SearchSession
 }
 
 // NewStore creates a bot Store backed by SQLite + master-key AES-256-GCM encryption.
 func NewStore(db *sql.DB, cfgMgr *config.Manager) *Store {
 	return &Store{
-		db:           db,
-		cfgMgr:       cfgMgr,
-		nowFn:        func() time.Time { return time.Now().UTC() },
-		bindCodes:    make(map[string]bindCodeEntry),
-		actions:      make(map[string]ActionPayload),
-		prompts:      make(map[string]sessionPrompt),
-		pushSuppress: make(map[string]time.Time),
+		db:             db,
+		cfgMgr:         cfgMgr,
+		nowFn:          func() time.Time { return time.Now().UTC() },
+		bindCodes:      make(map[string]bindCodeEntry),
+		actions:        make(map[string]ActionPayload),
+		prompts:        make(map[string]sessionPrompt),
+		pushSuppress:   make(map[string]time.Time),
+		searchSessions: make(map[string]SearchSession),
 	}
 }
 
@@ -610,6 +615,54 @@ func (s *Store) PutAction(p ActionPayload) string {
 	}
 	s.actions[tok] = p
 	return tok
+}
+
+func (s *Store) PutSearchSession(sess SearchSession) string {
+	now := s.now()
+	sess.CreatedAt = now
+
+	var rnd [5]byte
+	_, _ = rand.Read(rnd[:])
+	id := "s:" + hex.EncodeToString(rnd[:])
+
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
+	if len(s.searchSessions) >= maxSearchSessions {
+		for k, v := range s.searchSessions {
+			if now.Sub(v.CreatedAt) > actionTokenTTL {
+				delete(s.searchSessions, k)
+			}
+		}
+		if len(s.searchSessions) >= maxSearchSessions {
+			for k := range s.searchSessions {
+				delete(s.searchSessions, k)
+				if len(s.searchSessions) < maxSearchSessions/2 {
+					break
+				}
+			}
+		}
+	}
+	s.searchSessions[id] = sess
+	return id
+}
+
+func (s *Store) GetSearchSession(id string) (SearchSession, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return SearchSession{}, false
+	}
+	now := s.now()
+	s.searchMu.Lock()
+	defer s.searchMu.Unlock()
+	sess, ok := s.searchSessions[id]
+	if !ok {
+		return SearchSession{}, false
+	}
+	if now.Sub(sess.CreatedAt) > actionTokenTTL {
+		delete(s.searchSessions, id)
+		return SearchSession{}, false
+	}
+	return sess, true
 }
 
 func (s *Store) GetAction(tok string) (ActionPayload, bool) {

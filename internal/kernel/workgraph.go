@@ -680,11 +680,12 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	}
 
 	var oldItemID, oldLibraryID, oldWorkID string
+	var oldMissing int
 	var exists int
 	if scanErr := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(item_id, ''), COALESCE(library_id, ''), COALESCE(work_id, '') FROM media_sources WHERE id = ?`,
+		`SELECT COALESCE(item_id, ''), COALESCE(library_id, ''), COALESCE(work_id, ''), COALESCE(missing, 0) FROM media_sources WHERE id = ?`,
 		sourceID,
-	).Scan(&oldItemID, &oldLibraryID, &oldWorkID); scanErr == nil {
+	).Scan(&oldItemID, &oldLibraryID, &oldWorkID, &oldMissing); scanErr == nil {
 		exists = 1
 	}
 
@@ -778,14 +779,20 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 		return nil, err
 	}
 	if g.bus != nil {
+		isNewOrRecovered := (exists == 0) || (oldMissing != 0) || (oldWorkID != "" && oldWorkID != in.WorkID)
 		g.bus.Publish(TopicSourceMounted, SourceMountedEvent{
-			SourceID:   src.ID,
-			WorkID:     src.WorkID,
-			ProviderID: src.ProviderID,
-			SourceKind: src.SourceKind,
-			ItemID:     src.ItemID,
-			LibraryID:  src.LibraryID,
-			Priority:   src.Priority,
+			SourceID:      src.ID,
+			WorkID:        src.WorkID,
+			ProviderID:    src.ProviderID,
+			SourceKind:    src.SourceKind,
+			ItemID:        src.ItemID,
+			LibraryID:     src.LibraryID,
+			Priority:      src.Priority,
+			UpdatedOnly:   !isNewOrRecovered,
+			WorkKind:      work.Kind,
+			Title:         work.Title,
+			SeasonNumber:  work.SeasonNumber,
+			EpisodeNumber: work.EpisodeNumber,
 		})
 	}
 	return src, nil

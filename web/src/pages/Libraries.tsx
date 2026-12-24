@@ -3,12 +3,9 @@ import {
   api,
   getCinemaResume,
   isAbortError,
-  listCollections,
-  type CinemaSpotlightItem,
-  type SmartCollection
+  type CinemaSpotlightItem
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
-import { useConfirm } from '../hooks/useConfirm'
 import { mediaTypeLabel } from '../lib/labels'
 import { navigateWithTransition, type AdminUserInfo, type NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
@@ -36,6 +33,7 @@ interface Props {
   initialBrowseState?: Partial<LibrariesBrowseState>
   onBrowseStateChange?: (state: LibrariesBrowseState) => void
   resetNonce?: number
+  resumeRefreshNonce?: number
 }
 
 const PAGE_SIZE_OPTIONS = [24, 48, 96]
@@ -67,13 +65,12 @@ export default function Libraries({
   onNavigate,
   initialBrowseState,
   onBrowseStateChange,
-  resetNonce
+  resetNonce,
+  resumeRefreshNonce
 }: Props) {
   const [libs, setLibs] = useState<any[]>([])
   const [libsLoading, setLibsLoading] = useState(true)
   const [resumeItems, setResumeItems] = useState<CinemaSpotlightItem[]>([])
-  const [collections, setCollections] = useState<SmartCollection[]>([])
-  const [activeCollectionId, setActiveCollectionId] = useState('')
 
   const [items, setItems] = useState<any[]>([])
   const [itemsLoading, setItemsLoading] = useState(true)
@@ -99,12 +96,8 @@ export default function Libraries({
     [onSelectItem]
   )
 
-  const loadAuxMeta = useCallback(async () => {
-    const [cols, resumeRes] = await Promise.all([
-      listCollections().catch(() => [] as SmartCollection[]),
-      getCinemaResume().catch(() => ({ spotlight: [], resume: [] }))
-    ])
-    setCollections(cols)
+  const loadResume = useCallback(async () => {
+    const resumeRes = await getCinemaResume().catch(() => ({ spotlight: [], resume: [] }))
     setResumeItems(resumeRes.resume)
   }, [])
 
@@ -189,9 +182,14 @@ export default function Libraries({
 
   useEffect(() => {
     loadLibraries()
-    loadAuxMeta()
+    loadResume()
     loadItems(page, pageSize, libFilter, false, searchApplied)
   }, [])
+
+  useEffect(() => {
+    if (!resumeRefreshNonce) return
+    loadResume()
+  }, [resumeRefreshNonce, loadResume])
 
   const selectLibraryFilter = (libraryId: string, scrollToWall = false) => {
     setLibFilter(libraryId)
@@ -211,17 +209,6 @@ export default function Libraries({
   const totalLibItemCount = useMemo(
     () => libs.reduce((sum, l) => sum + Number(l.item_count || 0), 0),
     [libs]
-  )
-  const nonEmptyCollections = useMemo(
-    () => collections.filter((c) => Array.isArray(c.items) && c.items.length > 0),
-    [collections]
-  )
-  const activeCollection = useMemo(
-    () =>
-      nonEmptyCollections.find((c) => c.id === activeCollectionId) ||
-      nonEmptyCollections[0] ||
-      null,
-    [nonEmptyCollections, activeCollectionId]
   )
 
   const goToPage = (targetPage: number) => {
@@ -254,35 +241,7 @@ export default function Libraries({
         </div>
       ) : (
         <div className="cinema-section-stack">
-          {/* 1. 继续观看横轨 */}
-          {resumeItems.length > 0 && !searchApplied && (
-            <CinemaRail title="继续观看">
-              {resumeItems.map((it) => {
-                const imgUrl = it.has_backdrop
-                  ? `/Items/${encodeURIComponent(it.id)}/Images/Backdrop?maxWidth=640`
-                  : it.has_poster
-                    ? `/Items/${encodeURIComponent(it.id)}/Images/Primary?maxWidth=480`
-                    : ''
-                const cardTitle = it.series_name ? `${it.series_name} · ${it.title}` : it.title
-                return (
-                  <CinemaPosterCard
-                    key={it.id}
-                    title={cardTitle}
-                    subtitle={formatResumeSubtitle(it)}
-                    imageUrl={imgUrl}
-                    variant="resume"
-                    inRail
-                    progressPct={it.progress_pct}
-                    badgeText={it.source_summary}
-                    onOpen={() => (onPlayItem ? onPlayItem(it.id) : openDetailSmooth(it.series_id || it.id))}
-                    onPlay={onPlayItem ? () => onPlayItem(it.id) : undefined}
-                  />
-                )
-              })}
-            </CinemaRail>
-          )}
-
-          {/* 2. 媒体库入口横轨 */}
+          {/* 1. 媒体库入口横轨 */}
           {libs.length > 0 && (
             <CinemaRail title="媒体库">
               <button
@@ -331,52 +290,35 @@ export default function Libraries({
             </CinemaRail>
           )}
 
-          {/* 3. 精选片单横轨 */}
-          {nonEmptyCollections.length > 0 && activeCollection && !searchApplied && (
-            <CinemaRail
-              title="精选片单"
-              belowFold
-              actions={
-                <div className="cinema-pill-row" role="tablist" aria-label="精选片单分类">
-                  {nonEmptyCollections.map((col) => {
-                    const isActive = col.id === activeCollection.id
-                    return (
-                      <button
-                        key={col.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        className={`cinema-pill${isActive ? ' is-active' : ''}`}
-                        onClick={() => setActiveCollectionId(col.id)}
-                      >
-                        {col.name} ({col.item_count || col.items.length})
-                      </button>
-                    )
-                  })}
-                </div>
-              }
-            >
-              {activeCollection.items.map((it) => {
-                const posterSrc =
-                  it.poster_url || `/Items/${encodeURIComponent(it.id)}/Images/Primary?maxWidth=360`
-                const subParts = [it.year ? String(it.year) : '', mediaTypeLabel(it.type)].filter(Boolean)
+          {/* 2. 继续播放横轨 */}
+          {resumeItems.length > 0 && !searchApplied && (
+            <CinemaRail title="继续播放">
+              {resumeItems.map((it) => {
+                const imgUrl = it.has_backdrop
+                  ? `/Items/${encodeURIComponent(it.id)}/Images/Backdrop?maxWidth=640`
+                  : it.has_poster
+                    ? `/Items/${encodeURIComponent(it.id)}/Images/Primary?maxWidth=480`
+                    : ''
+                const cardTitle = it.series_name ? `${it.series_name} · ${it.title}` : it.title
                 return (
                   <CinemaPosterCard
                     key={it.id}
-                    title={it.title}
-                    subtitle={subParts.join('  ')}
-                    imageUrl={posterSrc}
+                    title={cardTitle}
+                    subtitle={formatResumeSubtitle(it)}
+                    imageUrl={imgUrl}
+                    variant="resume"
                     inRail
-                    rating={Number(it.community_rating || 0)}
-                    onOpen={(el) => openDetailSmooth(it.id, el)}
-                    onPlay={onPlayItem && it.type !== 'Series' ? () => onPlayItem(it.id) : undefined}
+                    progressPct={it.progress_pct}
+                    badgeText={it.source_summary}
+                    onOpen={() => (onPlayItem ? onPlayItem(it.id) : openDetailSmooth(it.series_id || it.id))}
+                    onPlay={onPlayItem ? () => onPlayItem(it.id) : undefined}
                   />
                 )
               })}
             </CinemaRail>
           )}
 
-          {/* 4. 全部影片 6-7 列无边框海报墙 */}
+          {/* 3. 全部影片 6-7 列无边框海报墙 */}
           <section ref={wallRef} className="cinema-rail-section" aria-label="全部影片">
             <div className="cinema-wall-header">
               <div className="row" style={{ gap: 10 }}>

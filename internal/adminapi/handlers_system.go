@@ -406,11 +406,12 @@ func (s *Server) handleGetTranscodeSettings(w http.ResponseWriter, _ *http.Reque
 func (s *Server) handleGetPluginsSettings(w http.ResponseWriter, _ *http.Request) {
 	c := s.cfg.Get()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"plugin_registry_url":  c.PluginRegistryURL,
-		"plugin_mirror_prefix": c.PluginMirrorPrefix,
-		"plugin_timeout_sec":   c.PluginTimeoutSec,
-		"plugin_max_memory_mb": c.PluginMaxMemoryMB,
-		"sandbox_status":       s.plugins.SandboxReport(),
+		"plugin_registry_url":                c.PluginRegistryURL,
+		"plugin_mirror_prefix":               c.PluginMirrorPrefix,
+		"plugin_timeout_sec":                 c.PluginTimeoutSec,
+		"plugin_max_memory_mb":               c.PluginMaxMemoryMB,
+		"plugin_update_check_interval_hours": c.PluginUpdateCheckIntervalHours,
+		"sandbox_status":                     s.plugins.SandboxReport(),
 	})
 }
 
@@ -456,10 +457,11 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"watch_stable_seconds":     c.WatchStableSeconds,
 		"watch_min_size_mb":        c.WatchMinSizeMB,
 		"direct_link_max_ttl_sec":  c.DirectLinkMaxTTLSec,
-		"plugin_timeout_sec":       c.PluginTimeoutSec,
-		"plugin_max_memory_mb":     c.PluginMaxMemoryMB,
-		"plugin_registry_url":      c.PluginRegistryURL,
-		"plugin_mirror_prefix":     c.PluginMirrorPrefix,
+		"plugin_timeout_sec":                 c.PluginTimeoutSec,
+		"plugin_max_memory_mb":               c.PluginMaxMemoryMB,
+		"plugin_registry_url":                c.PluginRegistryURL,
+		"plugin_mirror_prefix":               c.PluginMirrorPrefix,
+		"plugin_update_check_interval_hours": c.PluginUpdateCheckIntervalHours,
 		"login_max_failures":       c.LoginMaxFailures,
 		"login_lock_minutes":       c.LoginLockMinutes,
 		"admin_session_days":       c.AdminSessionDays,
@@ -522,8 +524,9 @@ type settingsUpdateRequest struct {
 	DirectLinkMaxTTLSec          *int             `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec             *int             `json:"plugin_timeout_sec"`
 	PluginMaxMemoryMB            *int             `json:"plugin_max_memory_mb"`
-	PluginRegistryURL            *string          `json:"plugin_registry_url"`
-	PluginMirrorPrefix           *string          `json:"plugin_mirror_prefix"`
+	PluginRegistryURL              *string          `json:"plugin_registry_url"`
+	PluginMirrorPrefix             *string          `json:"plugin_mirror_prefix"`
+	PluginUpdateCheckIntervalHours *int             `json:"plugin_update_check_interval_hours"`
 	LogLevel                     *string          `json:"log_level"`
 	PlayedThresholdPct           *float64         `json:"played_threshold_pct"`
 	ResumeMinPct                 *float64         `json:"resume_min_pct"`
@@ -646,6 +649,13 @@ func (s *Server) applySettingsUpdate(w http.ResponseWriter, req settingsUpdateRe
 		}
 		if req.PluginMirrorPrefix != nil {
 			c.PluginMirrorPrefix = strings.TrimSpace(*req.PluginMirrorPrefix)
+		}
+		if req.PluginUpdateCheckIntervalHours != nil {
+			v := *req.PluginUpdateCheckIntervalHours
+			if v < 0 || v > 168 {
+				return fmt.Errorf("插件更新检查周期需为 0（关闭）或 1–168 小时")
+			}
+			c.PluginUpdateCheckIntervalHours = v
 		}
 		if req.LogLevel != nil {
 			c.LogLevel = *req.LogLevel
@@ -812,20 +822,22 @@ func (s *Server) handleUpdateTranscodeSettings(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleUpdatePluginsSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		PluginRegistryURL  *string `json:"plugin_registry_url"`
-		PluginMirrorPrefix *string `json:"plugin_mirror_prefix"`
-		PluginTimeoutSec   *int    `json:"plugin_timeout_sec"`
-		PluginMaxMemoryMB  *int    `json:"plugin_max_memory_mb"`
+		PluginRegistryURL              *string `json:"plugin_registry_url"`
+		PluginMirrorPrefix             *string `json:"plugin_mirror_prefix"`
+		PluginTimeoutSec               *int    `json:"plugin_timeout_sec"`
+		PluginMaxMemoryMB              *int    `json:"plugin_max_memory_mb"`
+		PluginUpdateCheckIntervalHours *int    `json:"plugin_update_check_interval_hours"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求格式错误")
 		return
 	}
 	s.applySettingsUpdate(w, settingsUpdateRequest{
-		PluginRegistryURL:  body.PluginRegistryURL,
-		PluginMirrorPrefix: body.PluginMirrorPrefix,
-		PluginTimeoutSec:   body.PluginTimeoutSec,
-		PluginMaxMemoryMB:  body.PluginMaxMemoryMB,
+		PluginRegistryURL:              body.PluginRegistryURL,
+		PluginMirrorPrefix:             body.PluginMirrorPrefix,
+		PluginTimeoutSec:               body.PluginTimeoutSec,
+		PluginMaxMemoryMB:              body.PluginMaxMemoryMB,
+		PluginUpdateCheckIntervalHours: body.PluginUpdateCheckIntervalHours,
 	})
 }
 

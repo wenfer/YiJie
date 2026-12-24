@@ -131,7 +131,7 @@ func main() {
 
 	eventBus := kernel.NewEventBus()
 	defer eventBus.Close()
-	rateBudget := kernel.NewRateBudget(kernel.DefaultProviderBudgetConfig())
+	rateBudget := kernel.NewRateBudget(kernel.ConservativeProviderBudgetConfig())
 	workGraph := kernel.NewWorkGraph(database.DB, eventBus)
 	collectionsSvc := kernel.NewSmartCollections(database.DB)
 	scheduler := kernel.NewKernelScheduler(eventBus)
@@ -209,6 +209,8 @@ func main() {
 	strmSvc := strm.NewService(database.DB, cfgMgr, pm, libSvc, events)
 	strmSvc.SetDeliveryEngine(deliveryEng)
 	strmSvc.SetWorkGraph(workGraph)
+	strmSvc.SetRateBudget(rateBudget)
+	strmSvc.SetEventBus(eventBus)
 	liveTVSvc := livetv.NewService(database.DB, cfgMgr, events)
 	liveTVSvc.SetDeliveryEngine(deliveryEng)
 	transcodeMgr := transcode.NewManager(database.DB, cfgMgr, events, slog)
@@ -263,6 +265,15 @@ func main() {
 		},
 		OnAuthorizeQuickConnect: jfSrv.AuthorizeQuickConnect,
 	})
+	strmSvc.SetOnLibraryScanned(func(libID string, sum *library.ScanSummary) {
+		if sum == nil {
+			return
+		}
+		if len(sum.NewItemIDs) > 0 {
+			admSrv.TriggerAutoScrape(sum.NewItemIDs)
+		}
+		jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
+	})
 
 	webHandler := web.Handler()
 
@@ -312,23 +323,60 @@ func main() {
 	stopEnrichListener := enrichmentSvc.StartEventListener(ctx)
 	defer stopEnrichListener()
 
-	sourceMountedCh, unsubSourceMounted := eventBus.Subscribe(kernel.TopicSourceMounted, 64)
+	sourceMountedCh, unsubSourceMounted := eventBus.Subscribe(kernel.TopicSourceMounted, 4096)
 	defer unsubSourceMounted()
 	go func() {
+		const jfDebounce = 3 * time.Second
+		pending := make(map[string]map[string]struct{})
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		flush := func() {
+			for libID, idSet := range pending {
+				if len(idSet) == 0 {
+					jfSrv.NotifyLibraryChanged(libID)
+					continue
+				}
+				ids := make([]string, 0, len(idSet))
+				for id := range idSet {
+					ids = append(ids, id)
+				}
+				jfSrv.NotifyLibraryChanged(libID, ids...)
+			}
+			clear(pending)
+			timer = nil
+			timerC = nil
+		}
 		for {
 			select {
 			case <-ctx.Done():
+				if timer != nil {
+					timer.Stop()
+				}
 				return
+			case <-timerC:
+				flush()
 			case evt, ok := <-sourceMountedCh:
 				if !ok {
+					if timer != nil {
+						timer.Stop()
+					}
 					return
 				}
-				if p, ok := evt.Payload.(kernel.SourceMountedEvent); ok && p.LibraryID != "" {
-					if p.ItemID != "" {
-						jfSrv.NotifyLibraryChanged(p.LibraryID, p.ItemID)
-					} else {
-						jfSrv.NotifyLibraryChanged(p.LibraryID)
-					}
+				p, ok := evt.Payload.(kernel.SourceMountedEvent)
+				if !ok || p.LibraryID == "" || p.UpdatedOnly {
+					continue
+				}
+				idSet := pending[p.LibraryID]
+				if idSet == nil {
+					idSet = make(map[string]struct{})
+					pending[p.LibraryID] = idSet
+				}
+				if p.ItemID != "" {
+					idSet[p.ItemID] = struct{}{}
+				}
+				if timer == nil {
+					timer = time.NewTimer(jfDebounce)
+					timerC = timer.C
 				}
 			}
 		}
@@ -348,12 +396,10 @@ func main() {
 	})
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
 		ID:       "strm_and_virtual_mounts",
-		Name:     "虚拟挂载与云端目录同步",
-		Interval: 15 * time.Second,
+		Name:     "云端目录定时同步",
+		Interval: 60 * time.Second,
 		Run: func(jobCtx context.Context) error {
-			now := time.Now().UTC()
-			_ = strmSvc.RunScheduledTasks(jobCtx, now)
-			return strmSvc.SyncDueVirtualMounts(jobCtx, now)
+			return strmSvc.SyncDueVirtualMounts(jobCtx, time.Now().UTC())
 		},
 	})
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
@@ -427,6 +473,15 @@ func main() {
 		Interval: 24 * time.Hour,
 		Run: func(jobCtx context.Context) error {
 			return events.PruneOld(jobCtx, cfgMgr.Get().TelemetryRetention, 100000)
+		},
+	})
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "plugin_update_check",
+		Name:     "插件更新检查",
+		Interval: 30 * time.Minute,
+		Run: func(jobCtx context.Context) error {
+			_, err := pm.CheckAndAutoUpdate(jobCtx, false)
+			return err
 		},
 	})
 	scheduler.Start(ctx)

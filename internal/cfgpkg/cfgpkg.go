@@ -54,8 +54,9 @@ type ExportSettings struct {
 	DirectLinkMaxTTLSec     int      `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec        int      `json:"plugin_timeout_sec"`
 	PluginMaxMemoryMB       int      `json:"plugin_max_memory_mb,omitempty"`
-	PluginRegistryURL       string   `json:"plugin_registry_url,omitempty"`
-	PluginMirrorPrefix      string   `json:"plugin_mirror_prefix,omitempty"`
+	PluginRegistryURL              string   `json:"plugin_registry_url,omitempty"`
+	PluginMirrorPrefix             string   `json:"plugin_mirror_prefix,omitempty"`
+	PluginUpdateCheckIntervalHours *int     `json:"plugin_update_check_interval_hours,omitempty"`
 	LoginMaxFailures        int      `json:"login_max_failures"`
 	LoginLockMinutes        int      `json:"login_lock_minutes"`
 	AdminSessionDays        int      `json:"admin_session_days"`
@@ -116,6 +117,7 @@ type ExportPlugin struct {
 	Version         string            `json:"version"`
 	ContractVersion string            `json:"contract_version"`
 	Enabled         bool              `json:"enabled"`
+	AutoUpdate      bool              `json:"auto_update,omitempty"`
 	SafeConfig      map[string]string `json:"safe_config,omitempty"`
 }
 
@@ -144,6 +146,9 @@ type ExportVirtualMount struct {
 	PluginID          string `json:"plugin_id"`
 	RemotePath        string `json:"remote_path"`
 	TargetLibraryName string `json:"target_library_name,omitempty"`
+	SyncMode          string `json:"sync_mode,omitempty"`
+	LocalStrmDir      string `json:"local_strm_dir,omitempty"`
+	SyncIntervalMins  int    `json:"sync_interval_mins,omitempty"`
 	Enabled           bool   `json:"enabled"`
 }
 
@@ -192,7 +197,7 @@ type ConfigBundle struct {
 	Settings             ExportSettings              `json:"settings"`
 	Libraries            []ExportLibrary             `json:"libraries"`
 	WatchDirs            []ExportWatchDir            `json:"watch_dirs"`
-	StrmTasks            []ExportStrmTask            `json:"strm_tasks"`
+	StrmTasks            []ExportStrmTask            `json:"strm_tasks,omitempty"`
 	Plugins              []ExportPlugin              `json:"plugins"`
 	LiveSources          []ExportLiveSource          `json:"live_sources,omitempty"`
 	QualityProfiles      []ExportQualityProfile      `json:"quality_profiles,omitempty"`
@@ -253,6 +258,7 @@ func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, eve
 // Sensitive credentials are redacted and listed in PendingCredentials so backups never leak plaintext secrets.
 func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	c := s.cfg.Get()
+	updateCheckHours := c.PluginUpdateCheckIntervalHours
 	b := &ConfigBundle{
 		Schema:        BundleSchemaName,
 		SchemaVersion: BundleSchemaVersion,
@@ -280,8 +286,9 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			DirectLinkMaxTTLSec:     c.DirectLinkMaxTTLSec,
 			PluginTimeoutSec:        c.PluginTimeoutSec,
 			PluginMaxMemoryMB:       c.PluginMaxMemoryMB,
-			PluginRegistryURL:       c.PluginRegistryURL,
-			PluginMirrorPrefix:      c.PluginMirrorPrefix,
+			PluginRegistryURL:              c.PluginRegistryURL,
+			PluginMirrorPrefix:             c.PluginMirrorPrefix,
+			PluginUpdateCheckIntervalHours: &updateCheckHours,
 			LoginMaxFailures:        c.LoginMaxFailures,
 			LoginLockMinutes:        c.LoginLockMinutes,
 			AdminSessionDays:        c.AdminSessionDays,
@@ -375,23 +382,7 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 		_ = wRows.Close()
 	}
 
-	sRows, err := s.db.QueryContext(ctx, `
-		SELECT name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled
-		FROM strm_tasks ORDER BY created_at ASC
-	`)
-	if err == nil {
-		for sRows.Next() {
-			var st ExportStrmTask
-			var lid string
-			var en int
-			if sRows.Scan(&st.Name, &st.PluginID, &st.RemotePath, &lid, &st.TargetDir, &st.CronExpr, &en) == nil {
-				st.TargetLibraryName = libNameByID[lid]
-				st.Enabled = en != 0
-				b.StrmTasks = append(b.StrmTasks, st)
-			}
-		}
-		_ = sRows.Close()
-	}
+	// Legacy strm_tasks export removed; cloud sync is unified on virtual_mounts.
 
 	if s.plugins != nil {
 		plist, pErr := s.plugins.ListPlugins(ctx)
@@ -434,6 +425,7 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 					Version:         p.Version,
 					ContractVersion: p.ContractVersion,
 					Enabled:         p.Enabled,
+					AutoUpdate:      p.AutoUpdate,
 					SafeConfig:      exportCfg,
 				})
 			}
@@ -473,7 +465,8 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 	}
 
 	vmRows, vmErr := s.db.QueryContext(ctx, `
-		SELECT name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled
+		SELECT name, plugin_id, remote_path, COALESCE(target_library_id, ''),
+		       COALESCE(sync_mode, 'virtual'), COALESCE(local_strm_dir, ''), COALESCE(sync_interval_mins, 0), enabled
 		FROM virtual_mounts ORDER BY created_at ASC
 	`)
 	if vmErr == nil {
@@ -481,7 +474,7 @@ func (s *Service) Export(ctx context.Context) (*ConfigBundle, error) {
 			var vm ExportVirtualMount
 			var lid string
 			var en int
-			if vmRows.Scan(&vm.Name, &vm.PluginID, &vm.RemotePath, &lid, &en) == nil {
+			if vmRows.Scan(&vm.Name, &vm.PluginID, &vm.RemotePath, &lid, &vm.SyncMode, &vm.LocalStrmDir, &vm.SyncIntervalMins, &en) == nil {
 				vm.TargetLibraryName = libNameByID[lid]
 				vm.Enabled = en != 0
 				b.VirtualMounts = append(b.VirtualMounts, vm)
@@ -627,7 +620,10 @@ func (s *Service) Preflight(ctx context.Context, bundle ConfigBundle, validateDi
 		checkDir("整理目标目录 "+w.Name, w.TargetRootPath)
 	}
 	for _, st := range bundle.StrmTasks {
-		checkDir("strm 目标目录 "+st.Name, st.TargetDir)
+		if strings.TrimSpace(st.TargetDir) != "" {
+			checkDir("strm 目标目录 "+st.Name, st.TargetDir)
+		}
+		rep.Warnings = append(rep.Warnings, fmt.Sprintf("历史 strm 任务 %s 将自动迁移为云端挂载（本地 STRM 模式）", st.Name))
 	}
 
 	if s.plugins != nil {
@@ -769,26 +765,45 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 	}
 
 	for _, st := range bundle.StrmTasks {
-		targetLibID := libIDByName[st.TargetLibraryName]
-		if targetLibID == "" {
-			return rep, fmt.Errorf("strm 任务 %s 关联的媒体库 %q 不存在", st.Name, st.TargetLibraryName)
+		var targetLibArg any
+		libSeg := "unassigned"
+		if strings.TrimSpace(st.TargetLibraryName) != "" {
+			targetLibID := libIDByName[st.TargetLibraryName]
+			if targetLibID == "" {
+				return rep, fmt.Errorf("strm 任务 %s 关联的媒体库 %q 不存在", st.Name, st.TargetLibraryName)
+			}
+			targetLibArg = targetLibID
+			libSeg = targetLibID
 		}
-		tid := crypto.StableGUID("strmtask", st.PluginID+":"+st.RemotePath+":"+st.TargetDir)
+		remotePath := strings.TrimSpace(st.RemotePath)
+		if remotePath == "" {
+			remotePath = "/"
+		}
+		vmID := crypto.StableGUID("vmount", strings.TrimSpace(st.PluginID)+":"+remotePath)
+		localStrmDir := strings.TrimSpace(st.TargetDir)
+		if localStrmDir == "" && s.cfg != nil {
+			localStrmDir = filepath.Join(s.cfg.StrmDir(), libSeg, vmID)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO strm_tasks(id, name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled, created_at, updated_at)
-			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET
+			INSERT INTO virtual_mounts(
+				id, name, plugin_id, remote_path, target_library_id, enabled,
+				sync_mode, local_strm_dir, sync_interval_mins,
+				sync_cursor, last_status, last_error, mounted_count, created_at, updated_at
+			)
+			VALUES(?, ?, ?, ?, ?, ?, 'strm', ?, 0, '', 'idle', '', 0, ?, ?)
+			ON CONFLICT(plugin_id, remote_path) DO UPDATE SET
 				name = excluded.name,
-				remote_path = excluded.remote_path,
 				target_library_id = excluded.target_library_id,
-				target_dir = excluded.target_dir,
-				cron_expr = excluded.cron_expr,
 				enabled = excluded.enabled,
+				sync_mode = 'strm',
+				local_strm_dir = excluded.local_strm_dir,
+				sync_interval_mins = 0,
 				updated_at = excluded.updated_at
-		`, tid, st.Name, st.PluginID, st.RemotePath, targetLibID, st.TargetDir, st.CronExpr, boolInt(st.Enabled), now, now); err != nil {
-			return rep, fmt.Errorf("导入 strm 任务 %s 失败: %w", st.Name, err)
+		`, vmID, strings.TrimSpace(st.Name), strings.TrimSpace(st.PluginID), remotePath, targetLibArg, boolInt(st.Enabled), localStrmDir, now, now); err != nil {
+			return rep, fmt.Errorf("迁移历史 strm 任务 %s 失败: %w", st.Name, err)
 		}
 		rep.StrmTasksApplied++
+		rep.VirtualMountsApplied++
 	}
 
 	for _, ls := range bundle.LiveSources {
@@ -866,16 +881,40 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		if remotePath == "" {
 			remotePath = "/"
 		}
+		syncMode := strings.ToLower(strings.TrimSpace(vm.SyncMode))
+		if syncMode != "strm" && syncMode != "virtual" {
+			syncMode = "virtual"
+		}
+		syncInterval := vm.SyncIntervalMins
+		if syncInterval < 0 {
+			syncInterval = 0
+		}
 		vmID := crypto.StableGUID("vmount", strings.TrimSpace(vm.PluginID)+":"+remotePath)
+		localStrmDir := strings.TrimSpace(vm.LocalStrmDir)
+		if syncMode == "strm" && localStrmDir == "" && s.cfg != nil {
+			libSeg := "unassigned"
+			if lid, ok := targetLibArg.(string); ok && lid != "" {
+				libSeg = lid
+			}
+			localStrmDir = filepath.Join(s.cfg.StrmDir(), libSeg, vmID)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO virtual_mounts(id, name, plugin_id, remote_path, target_library_id, enabled, sync_cursor, last_status, last_error, mounted_count, created_at, updated_at)
-			VALUES(?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
+			INSERT INTO virtual_mounts(
+				id, name, plugin_id, remote_path, target_library_id, enabled,
+				sync_mode, local_strm_dir, sync_interval_mins,
+				sync_cursor, last_status, last_error, mounted_count, created_at, updated_at
+			)
+			VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, '', 'idle', '', 0, ?, ?)
 			ON CONFLICT(plugin_id, remote_path) DO UPDATE SET
 				name = excluded.name,
 				target_library_id = excluded.target_library_id,
 				enabled = excluded.enabled,
+				sync_mode = excluded.sync_mode,
+				local_strm_dir = excluded.local_strm_dir,
+				sync_interval_mins = excluded.sync_interval_mins,
 				updated_at = excluded.updated_at
-		`, vmID, strings.TrimSpace(vm.Name), strings.TrimSpace(vm.PluginID), remotePath, targetLibArg, boolInt(vm.Enabled), now, now); err != nil {
+		`, vmID, strings.TrimSpace(vm.Name), strings.TrimSpace(vm.PluginID), remotePath, targetLibArg, boolInt(vm.Enabled),
+			syncMode, localStrmDir, syncInterval, now, now); err != nil {
 			return rep, fmt.Errorf("导入虚拟挂载 %s 失败: %w", vm.Name, err)
 		}
 		rep.VirtualMountsApplied++
@@ -947,6 +986,9 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 		if strings.TrimSpace(es.PluginMirrorPrefix) != "" {
 			c.PluginMirrorPrefix = strings.TrimSpace(es.PluginMirrorPrefix)
 		}
+		if es.PluginUpdateCheckIntervalHours != nil && *es.PluginUpdateCheckIntervalHours >= 0 && *es.PluginUpdateCheckIntervalHours <= 168 {
+			c.PluginUpdateCheckIntervalHours = *es.PluginUpdateCheckIntervalHours
+		}
 		if es.LoginMaxFailures > 0 {
 			c.LoginMaxFailures = es.LoginMaxFailures
 		}
@@ -1016,6 +1058,7 @@ func (s *Service) Import(ctx context.Context, bundle ConfigBundle, opts ImportOp
 			if _, pErr := s.plugins.GetPlugin(ctx, ep.ID); pErr != nil {
 				continue
 			}
+			_ = s.plugins.SetAutoUpdate(ctx, ep.ID, ep.AutoUpdate)
 			merged := make(map[string]string, len(ep.SafeConfig))
 			for k, v := range ep.SafeConfig {
 				merged[k] = v

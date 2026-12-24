@@ -146,3 +146,51 @@ func TestScheduleAndApplyPendingRestoreOnStartup(t *testing.T) {
 		t.Fatalf("expected pending restore marker removed, stat err=%v", err)
 	}
 }
+
+func TestMigration023CloudStrmSyncColumnsAndForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "mig023.db")
+	d, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open failed: %v", err)
+	}
+	defer d.Close()
+
+	ver, err := CurrentSchemaVersion(ctx, d.DB)
+	if err != nil || ver < 23 {
+		t.Fatalf("expected schema version >= 23, got %d err=%v", ver, err)
+	}
+	var fkViolations int
+	rows, err := d.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		fkViolations++
+	}
+	_ = rows.Close()
+	if fkViolations != 0 {
+		t.Fatalf("expected 0 foreign key violations, got %d", fkViolations)
+	}
+
+	now := "2026-12-24T00:00:00Z"
+	if _, err := d.ExecContext(ctx, `
+		INSERT INTO virtual_mounts(id, name, plugin_id, remote_path, enabled, created_at, updated_at)
+		VALUES('vm_test', 'Test', 'pan115', '/movies', 1, ?, ?)
+	`, now, now); err != nil {
+		t.Fatalf("insert default virtual_mount failed: %v", err)
+	}
+	var syncMode, localDir, cpJSON string
+	var interval, consErr, initDone int
+	if err := d.QueryRowContext(ctx, `
+		SELECT sync_mode, local_strm_dir, sync_interval_mins, consecutive_errors, sync_checkpoint_json, initial_sync_completed
+		FROM virtual_mounts WHERE id = 'vm_test'
+	`).Scan(&syncMode, &localDir, &interval, &consErr, &cpJSON, &initDone); err != nil {
+		t.Fatalf("select migration 023 columns failed: %v", err)
+	}
+	if syncMode != "virtual" || localDir != "" || interval != 0 || consErr != 0 || cpJSON != "" || initDone != 0 {
+		t.Fatalf("unexpected default migration 023 values: mode=%q dir=%q interval=%d err=%d cp=%q init=%d",
+			syncMode, localDir, interval, consErr, cpJSON, initDone)
+	}
+}

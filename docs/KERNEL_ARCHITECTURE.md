@@ -60,7 +60,7 @@ flowchart TD
 | `acquisition_tasks` | 一次具体入库执行的追踪记录 | `id`, `intent_id`, `work_id`, `resolver_plugin_id`, `transfer_plugin_id`, `candidate_json`, `target_provider_id`, `state`, `progress_pct`, `bound_source_id`, `error_detail` |
 | `user_work_state` | 跨端统一的消费与个人喜好状态 | `user_id`, `work_id`, `position_ticks`, `played`, `play_count`, `is_favorite`, `last_played_at`；完全与物理文件路径解耦 |
 | `quality_profiles` | 画质、编码、字幕与置信度评分策略 | `id`, `name`, `rules_json`, `is_default`；内置预设并与 `work_intents` 关联校验 |
-| `virtual_mounts` | 云端虚拟目录原生挂载配置 | `id`, `provider_id`, `library_id`, `remote_dir`, `change_cursor`, `enabled`；直接同步虚拟 `media_sources` |
+| `virtual_mounts` | 云端挂载配置（支持本地 `.strm` 镜像与纯虚拟直入） | `id`, `name`, `plugin_id`, `remote_path`, `target_library_id`, `sync_mode` (`strm\|virtual`), `local_strm_dir`, `sync_interval_mins`, `sync_cursor`, `next_retry_at`, `sync_checkpoint_json`, `enabled`；统一汇入 `media_sources` |
 | `delivery_traces` | 结构化取流路由与排障轨迹 | `id`, `work_id`, `source_id`, `client_name`, `decision` (`direct\|redirect_302\|proxy\|transcode`), `fallback_reason`, `upstream_status`, `latency_ms`, `created_at`；自动截断保留最新 5 条（`DefaultMaxDeliveryTraces = 5`） |
 | `notification_channels` | 加密的事件通知推送渠道 | `id`, `name`, `kind` (`webhook\|telegram\|feishu\|wecom\|dingtalk`), `endpoint_enc`, `secret_enc`, `events_json`, `enabled`, `last_sent_at`, `last_error` |
 | `im_bots` | 通讯机器人配置（仅私聊交互） | `id`, `name`, `platform` (`telegram\|feishu\|dingtalk\|wecom`), `transport` (`long_poll\|stream\|webhook`), `credentials_enc`, `settings_json`, `enabled`, `status`, `last_error` |
@@ -129,3 +129,4 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 - [ADR-004：统一调度器、剧集自动补齐与智能合集](adr/004-m2-scheduler-series-collections.md)
 - [ADR-005：渐进式富化管线、加密事件通知与发现聚合](adr/005-m3-enrichment-notifications-profiles.md)
 - [ADR-006：通讯软件通知扩展与私聊交互式机器人](adr/006-im-notifications-and-bots.md)
+- [ADR-010：云端本地 `.strm` 镜像同步、风控保护与通知聚合](adr/010-cloud-local-strm-sync-and-notify-batching.md)

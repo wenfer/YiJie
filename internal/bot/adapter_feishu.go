@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"sync"
@@ -451,10 +452,15 @@ func (a *feishuAdapter) Send(ctx context.Context, chatID string, userID string, 
 		return fmt.Errorf("%w: %s", ErrSSRFBlocked, scrubSecretValues(err.Error(), a.creds))
 	}
 
+	var imgKey string
+	if img := strings.TrimSpace(msg.ImageURL); img != "" {
+		imgKey = a.uploadImage(ctx, tok, img)
+	}
+
 	var msgType, contentJSON string
-	if len(msg.Buttons) > 0 {
+	if len(msg.Buttons) > 0 || imgKey != "" {
 		msgType = "interactive"
-		contentJSON = buildFeishuCardJSON(msg)
+		contentJSON = buildFeishuCardJSON(msg, imgKey)
 	} else {
 		msgType = "text"
 		rawText, _ := json.Marshal(map[string]string{
@@ -487,7 +493,56 @@ func (a *feishuAdapter) Send(ctx context.Context, chatID string, userID string, 
 	return nil
 }
 
-func buildFeishuCardJSON(msg ReplyMessage) string {
+func (a *feishuAdapter) uploadImage(ctx context.Context, tok, imgURL string) string {
+	data, filename, err := fetchPosterBytes(ctx, a.guard, a.httpCli, imgURL)
+	if err != nil {
+		return ""
+	}
+	target := a.apiBase() + "/open-apis/im/v1/images"
+	if err := a.guard.ValidateHTTPURL(target); err != nil {
+		return ""
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("image_type", "message"); err != nil {
+		return ""
+	}
+	part, err := mw.CreateFormFile("image", filename)
+	if err != nil {
+		return ""
+	}
+	if _, err := part.Write(data); err != nil {
+		return ""
+	}
+	if err := mw.Close(); err != nil {
+		return ""
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, &buf)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := a.httpCli.Do(req)
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	var out struct {
+		Code int `json:"code"`
+		Data struct {
+			ImageKey string `json:"image_key"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &out) == nil && out.Code == 0 {
+		return strings.TrimSpace(out.Data.ImageKey)
+	}
+	return ""
+}
+
+func buildFeishuCardJSON(msg ReplyMessage, imgKey string) string {
 	var bodyParts []string
 	if strings.TrimSpace(msg.Body) != "" {
 		bodyParts = append(bodyParts, strings.TrimSpace(msg.Body))
@@ -495,12 +550,22 @@ func buildFeishuCardJSON(msg ReplyMessage) string {
 	if strings.TrimSpace(msg.NumberedHint) != "" {
 		bodyParts = append(bodyParts, strings.TrimSpace(msg.NumberedHint))
 	}
-	elements := []any{
-		map[string]any{
-			"tag":     "markdown",
-			"content": strings.Join(bodyParts, "\n\n"),
-		},
+	var elements []any
+	if imgKey != "" {
+		elements = append(elements, map[string]any{
+			"tag":     "img",
+			"img_key": imgKey,
+			"mode":    "fit_horizontal",
+			"alt": map[string]string{
+				"tag":     "plain_text",
+				"content": "海报",
+			},
+		})
 	}
+	elements = append(elements, map[string]any{
+		"tag":     "markdown",
+		"content": strings.Join(bodyParts, "\n\n"),
+	})
 	for _, row := range msg.Buttons {
 		actions := make([]any, 0, len(row))
 		for _, b := range row {

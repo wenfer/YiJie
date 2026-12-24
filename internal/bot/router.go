@@ -188,7 +188,7 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 		if ev.ExternalName != "" && ev.ExternalName != binding.ExternalName {
 			_, _ = r.store.UpsertBinding(ctx, bot.ID, bot.Platform, ev.ExternalUserID, binding.ExternalChatID, ev.ExternalName, user.ID)
 		}
-		rep := r.handleActionToken(ctx, bot, *user, ev.ExternalUserID, ev.ActionToken)
+		rep := r.handleActionToken(ctx, bot, *user, ev.ExternalUserID, ev.ActionToken, ev.MessageID)
 		if rep != nil {
 			rep.CallbackID = ev.CallbackID
 		}
@@ -204,7 +204,7 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 	// Numeric shortcut (1..9) triggers the latest interactive prompt's N-th button.
 	if n, err := strconv.Atoi(text); err == nil && n >= 1 && n <= 9 {
 		if tok, ok := r.store.ResolvePromptNumber(bot.ID, ev.ExternalUserID, n); ok {
-			return r.handleActionToken(ctx, bot, *user, ev.ExternalUserID, tok)
+			return r.handleActionToken(ctx, bot, *user, ev.ExternalUserID, tok, "")
 		}
 	}
 
@@ -332,30 +332,8 @@ func (r *CommandRouter) handleSearch(ctx context.Context, bot botRecord, user au
 		items = items[:maxSearchItems]
 	}
 
-	var lines []string
-	var buttons [][]ActionButton
-	var row []ActionButton
-	var promptTokens []string
-
-	for i, item := range items {
-		kindLabel := "电影"
-		if item.MediaType == "tv" {
-			kindLabel = "剧集"
-		}
-		yearStr := ""
-		if item.Year > 0 {
-			yearStr = fmt.Sprintf(" (%d)", item.Year)
-		}
-		ratingStr := ""
-		if item.Rating > 0 {
-			ratingStr = fmt.Sprintf(" ★%.1f", item.Rating)
-		}
-		libBadge := ""
-		if item.InLibrary {
-			libBadge = " [已入库]"
-		}
-		lines = append(lines, fmt.Sprintf("%d. 《%s》%s · %s%s%s", i+1, item.Title, yearStr, kindLabel, ratingStr, libBadge))
-
+	promptTokens := make([]string, 0, len(items))
+	for _, item := range items {
 		tok := r.store.PutAction(ActionPayload{
 			Kind:          ActionSubscribe,
 			OwnerUserID:   user.ID,
@@ -373,39 +351,178 @@ func (r *CommandRouter) handleSearch(ctx context.Context, bot botRecord, user au
 			QualityHint:   qualityHint,
 		})
 		promptTokens = append(promptTokens, tok)
-		btnLabel := fmt.Sprintf("订阅 %d", i+1)
-		if item.InLibrary {
-			btnLabel = fmt.Sprintf("已入库 %d", i+1)
-		}
-		row = append(row, ActionButton{Label: btnLabel, Token: tok})
-		if len(row) == 2 || i == len(items)-1 {
-			buttons = append(buttons, row)
-			row = nil
-		}
 	}
 
 	r.store.SetPromptActions(bot.ID, extUserID, promptTokens)
 
-	title := fmt.Sprintf("搜索：%s", cleanQ)
-	var titleHints []string
-	if season > 0 {
-		titleHints = append(titleHints, fmt.Sprintf("第 %d 季", season))
+	sess := SearchSession{
+		OwnerUserID: user.ID,
+		Query:       cleanQ,
+		Season:      season,
+		QualityHint: qualityHint,
+		Items:       append([]discover.DiscoverCard(nil), items...),
+		SubTokens:   promptTokens,
 	}
-	if qualityHint != "" {
-		titleHints = append(titleHints, qualityHint)
+	sessID := r.store.PutSearchSession(sess)
+	return r.buildSearchReply(sessID, sess, 0, "")
+}
+
+func (r *CommandRouter) buildSearchReply(sessID string, sess SearchSession, idx int, editMsgID string) *ReplyMessage {
+	if len(sess.Items) == 0 || len(sess.SubTokens) != len(sess.Items) {
+		return &ReplyMessage{Title: "搜索结果已失效", Body: "请重新发送片名搜索。"}
+	}
+	n := len(sess.Items)
+	idx = ((idx % n) + n) % n
+	cur := sess.Items[idx]
+
+	mediaKindLabel := func(mt string) string {
+		if mt == "tv" {
+			return "剧集"
+		}
+		return "电影"
+	}
+
+	var bodyLines []string
+	head := fmt.Sprintf("《%s》", cur.Title)
+	if cur.Year > 0 {
+		head += fmt.Sprintf(" (%d)", cur.Year)
+	}
+	if orig := strings.TrimSpace(cur.OriginalTitle); orig != "" && orig != strings.TrimSpace(cur.Title) {
+		head += " / " + orig
+	}
+	if cur.InLibrary {
+		head += " [已入库]"
+	}
+	bodyLines = append(bodyLines, head)
+
+	var typeParts []string
+	typeParts = append(typeParts, mediaKindLabel(cur.MediaType))
+	if len(cur.Genres) > 0 {
+		maxG := 3
+		if len(cur.Genres) < maxG {
+			maxG = len(cur.Genres)
+		}
+		typeParts = append(typeParts, strings.Join(cur.Genres[:maxG], " / "))
+	}
+	if cur.Rating > 0 {
+		typeParts = append(typeParts, fmt.Sprintf("★%.1f", cur.Rating))
+	}
+	bodyLines = append(bodyLines, "类型："+strings.Join(typeParts, " · "))
+
+	overview := cleanInlineText(cur.Overview)
+	if overview == "" {
+		overview = "暂无简介"
+	} else {
+		overview = truncateRunes(overview, 140)
+	}
+	bodyLines = append(bodyLines, "简介："+overview)
+
+	if n > 1 {
+		bodyLines = append(bodyLines, "", "全部结果：")
+		for i, item := range sess.Items {
+			yearStr := ""
+			if item.Year > 0 {
+				yearStr = fmt.Sprintf(" (%d)", item.Year)
+			}
+			genreSuffix := ""
+			if len(item.Genres) > 0 {
+				maxG := 2
+				if len(item.Genres) < maxG {
+					maxG = len(item.Genres)
+				}
+				genreSuffix = " · " + strings.Join(item.Genres[:maxG], "/")
+			}
+			ratingStr := ""
+			if item.Rating > 0 {
+				ratingStr = fmt.Sprintf(" ★%.1f", item.Rating)
+			}
+			libBadge := ""
+			if item.InLibrary {
+				libBadge = " [已入库]"
+			}
+			curMark := ""
+			if i == idx {
+				curMark = " ◀"
+			}
+			bodyLines = append(bodyLines, fmt.Sprintf("%d. 《%s》%s · %s%s%s%s%s", i+1, item.Title, yearStr, mediaKindLabel(item.MediaType), genreSuffix, ratingStr, libBadge, curMark))
+		}
+	}
+
+	subLabel := fmt.Sprintf("订阅《%s》", truncateRunes(cur.Title, 14))
+	if cur.InLibrary {
+		subLabel = fmt.Sprintf("已入库 · %s", truncateRunes(cur.Title, 14))
+	}
+	buttons := [][]ActionButton{
+		{{Label: subLabel, Token: sess.SubTokens[idx]}},
+	}
+	if n > 1 {
+		prevIdx := (idx - 1 + n) % n
+		nextIdx := (idx + 1) % n
+		prevTok := r.store.PutAction(ActionPayload{
+			Kind:            ActionSearchPage,
+			OwnerUserID:     sess.OwnerUserID,
+			SearchSessionID: sessID,
+			SearchIndex:     prevIdx,
+		})
+		nextTok := r.store.PutAction(ActionPayload{
+			Kind:            ActionSearchPage,
+			OwnerUserID:     sess.OwnerUserID,
+			SearchSessionID: sessID,
+			SearchIndex:     nextIdx,
+		})
+		buttons = append(buttons, []ActionButton{
+			{Label: "◀ 上一条", Token: prevTok},
+			{Label: "下一条 ▶", Token: nextTok},
+		})
+	}
+
+	title := fmt.Sprintf("搜索：%s", sess.Query)
+	var titleHints []string
+	if sess.Season > 0 {
+		titleHints = append(titleHints, fmt.Sprintf("第 %d 季", sess.Season))
+	}
+	if sess.QualityHint != "" {
+		titleHints = append(titleHints, sess.QualityHint)
+	}
+	if n > 1 {
+		titleHints = append(titleHints, fmt.Sprintf("第 %d/%d 条", idx+1, n))
 	}
 	if len(titleHints) > 0 {
 		title += "（" + strings.Join(titleHints, " · ") + "）"
 	}
+
+	hint := "回复数字 1 一键订阅"
+	if n > 1 {
+		hint = fmt.Sprintf("回复数字 1-%d 一键订阅", n)
+	}
+
 	return &ReplyMessage{
-		Title:        title,
-		Body:         strings.Join(lines, "\n"),
-		Buttons:      buttons,
-		NumberedHint: fmt.Sprintf("回复数字 1-%d 一键订阅", len(items)),
+		Title:         title,
+		Body:          strings.Join(bodyLines, "\n"),
+		ImageURL:      resolvePosterURL(cur.PosterURL, r.deps.Cfg),
+		Buttons:       buttons,
+		NumberedHint:  hint,
+		EditMessageID: editMsgID,
 	}
 }
 
-func (r *CommandRouter) handleActionToken(ctx context.Context, bot botRecord, user auth.User, extUserID, tok string) *ReplyMessage {
+func cleanInlineText(s string) string {
+	fields := strings.Fields(strings.TrimSpace(s))
+	return strings.Join(fields, " ")
+}
+
+func truncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	rs := []rune(s)
+	if len(rs) <= max {
+		return s
+	}
+	return string(rs[:max]) + "…"
+}
+
+func (r *CommandRouter) handleActionToken(ctx context.Context, bot botRecord, user auth.User, extUserID, tok, messageID string) *ReplyMessage {
 	act, ok := r.store.GetAction(tok)
 	if !ok {
 		return &ReplyMessage{
@@ -423,6 +540,15 @@ func (r *CommandRouter) handleActionToken(ctx context.Context, bot botRecord, us
 	switch act.Kind {
 	case ActionSubscribe:
 		return r.executeSubscribe(ctx, bot, user, extUserID, act)
+	case ActionSearchPage:
+		sess, sOk := r.store.GetSearchSession(act.SearchSessionID)
+		if !sOk {
+			return &ReplyMessage{
+				Title: "搜索结果已过期",
+				Body:  "请重新发送片名搜索。",
+			}
+		}
+		return r.buildSearchReply(act.SearchSessionID, sess, act.SearchIndex, messageID)
 	case ActionConfirmCandidate:
 		return r.executeConfirmCandidate(ctx, bot.ID, user, act.IntentID, act.CandidateID)
 	case ActionSelectIntent:

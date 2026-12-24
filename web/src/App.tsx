@@ -561,6 +561,7 @@ function Shell() {
                       onNavigate={navigate}
                       initialBrowseState={librariesBrowseRef.current}
                       resetNonce={librariesResetNonce}
+                      resumeRefreshNonce={detailRefreshNonce}
                       onBrowseStateChange={handleBrowseStateChange}
                     />
                   </div>
@@ -605,7 +606,6 @@ function Shell() {
                     <MediaDetail
                       currentUser={currentUser}
                       itemId={detailItemId}
-                      onBack={backFromDetail}
                       onPlayItem={(id: string, opts?: { startFromZero?: boolean; sourceId?: string }) =>
                         setPlayTarget({ itemId: id, startFromZero: opts?.startFromZero, sourceId: opts?.sourceId })
                       }
@@ -615,13 +615,6 @@ function Shell() {
                         navigate('admin_libraries')
                       }}
                       refreshNonce={detailRefreshNonce}
-                      backLabel={
-                        detailOriginRef.current === 'discover'
-                          ? '← 返回发现'
-                          : detailOriginRef.current === 'favorites'
-                            ? '← 返回收藏'
-                            : '← 返回片库'
-                      }
                     />
                   </div>
                 )}

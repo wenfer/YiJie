@@ -2,12 +2,19 @@ package pluginmgr
 
 import (
 	"archive/zip"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -281,5 +288,242 @@ func TestPluginConfiguredState(t *testing.T) {
 	rec, err = pm.GetPlugin(ctx, "qr-cfg")
 	if err != nil || !rec.Configured {
 		t.Fatalf("expected qr-auth plugin after login configured=true, got rec=%+v err=%v", rec, err)
+	}
+}
+
+func TestCheckAndAutoUpdate(t *testing.T) {
+	ctx := context.Background()
+	pm, cfg := setupMarketplaceTestManager(t)
+
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	pm.WithClock(func() time.Time { return now })
+
+	// Helper to build an in-memory valid plugin zip archive with manifest.json + entrypoint.
+	buildZip := func(m pluginv2.Manifest) ([]byte, string) {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		mBytes, err := json.Marshal(m)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mw, err := zw.Create("manifest.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = mw.Write(mBytes)
+		bw, err := zw.Create(m.Entrypoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = bw.Write([]byte("#!/bin/sh\necho ok\n"))
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256(buf.Bytes())
+		return buf.Bytes(), hex.EncodeToString(sum[:])
+	}
+
+	mAutoV1 := pluginv2.Manifest{
+		ID:              "p-auto",
+		Name:            "Auto Plugin",
+		Version:         "1.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "p-auto",
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+	}
+	mManualV1 := pluginv2.Manifest{
+		ID:              "p-manual",
+		Name:            "Manual Plugin",
+		Version:         "1.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "p-manual",
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+	}
+	mIncompatV1 := pluginv2.Manifest{
+		ID:              "p-incompat",
+		Name:            "Incompatible Plugin",
+		Version:         "1.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "p-incompat",
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+	}
+
+	dummyBin := filepath.Join(t.TempDir(), "dummy-bin")
+	if err := os.WriteFile(dummyBin, []byte("#!/bin/sh\necho v1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, mf := range []pluginv2.Manifest{mAutoV1, mManualV1, mIncompatV1} {
+		if _, err := pm.InstallFromBinary(ctx, mf, dummyBin); err != nil {
+			t.Fatalf("install %s v1: %v", mf.ID, err)
+		}
+	}
+
+	// Verify per-plugin SetAutoUpdate persistence and error on missing plugin.
+	if err := pm.SetAutoUpdate(ctx, "missing-plugin", true); err == nil {
+		t.Fatalf("expected error for nonexistent plugin")
+	}
+	if err := pm.SetAutoUpdate(ctx, "p-auto", true); err != nil {
+		t.Fatalf("SetAutoUpdate p-auto failed: %v", err)
+	}
+	if err := pm.SetAutoUpdate(ctx, "p-incompat", true); err != nil {
+		t.Fatalf("SetAutoUpdate p-incompat failed: %v", err)
+	}
+	if rec, err := pm.GetPlugin(ctx, "p-auto"); err != nil || !rec.AutoUpdate {
+		t.Fatalf("expected p-auto auto_update=true, got rec=%+v err=%v", rec, err)
+	}
+	if rec, err := pm.GetPlugin(ctx, "p-manual"); err != nil || rec.AutoUpdate {
+		t.Fatalf("expected p-manual auto_update=false by default, got rec=%+v err=%v", rec, err)
+	}
+
+	mAutoV11 := mAutoV1
+	mAutoV11.Version = "1.1.0"
+	zipAuto, shaAuto := buildZip(mAutoV11)
+
+	mManualV11 := mManualV1
+	mManualV11.Version = "1.1.0"
+	zipManual, shaManual := buildZip(mManualV11)
+
+	mNewV1 := pluginv2.Manifest{
+		ID:              "p-new",
+		Name:            "Uninstalled Plugin",
+		Version:         "1.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Entrypoint:      "p-new",
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+	}
+	zipNew, shaNew := buildZip(mNewV1)
+
+	var registryHits atomic.Int32
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			registryHits.Add(1)
+			reg := Registry{
+				SchemaVersion: 1,
+				Release:       "v1.1.0",
+				Plugins: []RegistryPlugin{
+					{
+						ID:              "p-auto",
+						Name:            "Auto Plugin",
+						Version:         "1.1.0",
+						ContractVersion: pluginv2.ContractVersion,
+						Capabilities:    []string{pluginv2.CapabilityCatalog},
+						Assets: map[string]RegistryAsset{
+							"linux/amd64": {URL: srv.URL + "/p-auto.zip", SHA256: shaAuto, Size: int64(len(zipAuto))},
+						},
+					},
+					{
+						ID:              "p-manual",
+						Name:            "Manual Plugin",
+						Version:         "1.1.0",
+						ContractVersion: pluginv2.ContractVersion,
+						Capabilities:    []string{pluginv2.CapabilityCatalog},
+						Assets: map[string]RegistryAsset{
+							"linux/amd64": {URL: srv.URL + "/p-manual.zip", SHA256: shaManual, Size: int64(len(zipManual))},
+						},
+					},
+					{
+						ID:              "p-incompat",
+						Name:            "Incompatible Plugin",
+						Version:         "1.1.0",
+						ContractVersion: pluginv2.ContractVersion,
+						Capabilities:    []string{pluginv2.CapabilityCatalog},
+						Assets: map[string]RegistryAsset{
+							"darwin/arm64": {URL: srv.URL + "/p-incompat.zip", SHA256: shaAuto, Size: int64(len(zipAuto))},
+						},
+					},
+					{
+						ID:              "p-new",
+						Name:            "Uninstalled Plugin",
+						Version:         "1.0.0",
+						ContractVersion: pluginv2.ContractVersion,
+						Capabilities:    []string{pluginv2.CapabilityCatalog},
+						Assets: map[string]RegistryAsset{
+							"linux/amd64": {URL: srv.URL + "/p-new.zip", SHA256: shaNew, Size: int64(len(zipNew))},
+						},
+					},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(reg)
+		case "/p-auto.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(zipAuto)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	if err := cfg.Update(func(c *config.Config) error {
+		c.PluginRegistryURL = srv.URL + "/registry.json"
+		c.PluginUpdateCheckIntervalHours = 0
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Unified check disabled (interval = 0) -> 0 HTTP hits even though p-auto opted in.
+	sum, err := pm.CheckAndAutoUpdate(ctx, false)
+	if err != nil {
+		t.Fatalf("CheckAndAutoUpdate disabled failed: %v", err)
+	}
+	if registryHits.Load() != 0 || len(sum.Updated) != 0 || sum.Checked != 0 {
+		t.Fatalf("expected no-op when check disabled, got hits=%d sum=%+v", registryHits.Load(), sum)
+	}
+
+	// 2. Enable unified check (every 6h) -> upgrades p-auto only; skips p-manual, ignores p-incompat & p-new.
+	if err := cfg.Update(func(c *config.Config) error {
+		c.PluginUpdateCheckIntervalHours = 6
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sum, err = pm.CheckAndAutoUpdate(ctx, false)
+	if err != nil {
+		t.Fatalf("CheckAndAutoUpdate enabled failed: %v", err)
+	}
+	if len(sum.Updated) != 1 || sum.Updated[0] != "p-auto" || len(sum.Skipped) != 1 || sum.Skipped[0] != "p-manual" || len(sum.Failed) != 0 {
+		t.Fatalf("unexpected auto-update summary: %+v", sum)
+	}
+	recAuto, err := pm.GetPlugin(ctx, "p-auto")
+	if err != nil || recAuto.Version != "1.1.0" || recAuto.Enabled || !recAuto.AutoUpdate {
+		t.Fatalf("expected p-auto upgraded to 1.1.0 keeping disabled & auto_update=true, got rec=%+v err=%v", recAuto, err)
+	}
+	recManual, err := pm.GetPlugin(ctx, "p-manual")
+	if err != nil || recManual.Version != "1.0.0" {
+		t.Fatalf("expected p-manual to stay at 1.0.0 when auto_update=false, got rec=%+v err=%v", recManual, err)
+	}
+	recIncompat, err := pm.GetPlugin(ctx, "p-incompat")
+	if err != nil || recIncompat.Version != "1.0.0" {
+		t.Fatalf("expected incompatible p-incompat to stay 1.0.0, got rec=%+v err=%v", recIncompat, err)
+	}
+	if _, err := pm.GetPlugin(ctx, "p-new"); err == nil {
+		t.Fatalf("expected uninstalled plugin p-new not to be auto-installed")
+	}
+
+	hitsAfterRun := registryHits.Load()
+
+	// 3. Immediate re-check before 6h elapses -> 0 additional registry hits.
+	now = now.Add(2 * time.Hour)
+	sum, err = pm.CheckAndAutoUpdate(ctx, false)
+	if err != nil {
+		t.Fatalf("CheckAndAutoUpdate before interval failed: %v", err)
+	}
+	if registryHits.Load() != hitsAfterRun || sum.Checked != 0 {
+		t.Fatalf("expected interval throttling, hits %d -> %d sum=%+v", hitsAfterRun, registryHits.Load(), sum)
+	}
+
+	// 4. Advance clock past 6h -> hits registry again; p-auto up to date, p-manual still skipped.
+	now = now.Add(4*time.Hour + time.Minute)
+	sum, err = pm.CheckAndAutoUpdate(ctx, false)
+	if err != nil {
+		t.Fatalf("CheckAndAutoUpdate after interval failed: %v", err)
+	}
+	if registryHits.Load() != hitsAfterRun+1 || len(sum.Updated) != 0 || len(sum.Skipped) != 1 || sum.Skipped[0] != "p-manual" {
+		t.Fatalf("expected fresh registry check after interval with p-manual skipped, hits=%d sum=%+v", registryHits.Load(), sum)
 	}
 }

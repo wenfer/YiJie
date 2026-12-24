@@ -102,7 +102,7 @@ a:hover {
   }
 }
 
-/* ---- 8. 无障碍：焦点环在毛玻璃上必须可见 ---- */
+/* ---- 8. 无障碍：焦点环必须清晰可见 ---- */
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,

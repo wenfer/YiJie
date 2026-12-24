@@ -11,6 +11,7 @@ import (
 	"yijie/internal/config"
 	"yijie/internal/delivery"
 	"yijie/internal/kernel"
+	"yijie/internal/notify"
 )
 
 type runningBot struct {
@@ -28,9 +29,11 @@ type Manager struct {
 	guard   *delivery.Guard
 	baseCtx context.Context
 
-	mu      sync.RWMutex
-	running map[string]*runningBot
-	wg      sync.WaitGroup
+	mu               sync.RWMutex
+	running          map[string]*runningBot
+	coalesceDebounce time.Duration
+	coalesceMaxWait  time.Duration
+	wg               sync.WaitGroup
 }
 
 // NewManager creates a Manager sharing canonical YiJie kernel services and delivery.Guard.
@@ -56,12 +59,33 @@ func NewManager(deps Deps) *Manager {
 	store := NewStore(deps.DB, deps.Cfg)
 	router := NewCommandRouter(store, deps)
 	return &Manager{
-		store:   store,
-		router:  router,
-		deps:    deps,
-		guard:   guard,
-		running: make(map[string]*runningBot),
+		store:            store,
+		router:           router,
+		deps:             deps,
+		guard:            guard,
+		running:          make(map[string]*runningBot),
+		coalesceDebounce: notify.DefaultCoalesceDebounce,
+		coalesceMaxWait:  notify.DefaultCoalesceMaxWait,
 	}
+}
+
+// SetSourceMountCoalesceWindow overrides the sliding debounce and max-wait windows used to aggregate source.mounted events.
+func (m *Manager) SetSourceMountCoalesceWindow(debounce, maxWait time.Duration) {
+	m.mu.Lock()
+	if debounce > 0 {
+		m.coalesceDebounce = debounce
+	}
+	if maxWait > 0 {
+		m.coalesceMaxWait = maxWait
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) coalesceWindow() (time.Duration, time.Duration) {
+	m.mu.RLock()
+	d, mx := m.coalesceDebounce, m.coalesceMaxWait
+	m.mu.RUnlock()
+	return d, mx
 }
 
 func (m *Manager) SetMasterKey(key []byte) {
@@ -415,15 +439,17 @@ func (m *Manager) processEvent(rec botRecord, adapter Adapter, ctx context.Conte
 	}
 }
 
-// StartEventListener subscribes to kernel EventBus TopicIntentChanged and TopicSourceMounted
-// and dispatches notifications across unified channels to subscribed targets and bound users.
+// StartEventListener subscribes to kernel EventBus TopicIntentChanged, TopicSourceMounted (coalesced),
+// TopicBatchSyncFinished, and TopicProviderRateLimited and dispatches notifications across unified channels.
 func (m *Manager) StartEventListener(ctx context.Context) func() {
 	if m.deps.EventBus == nil {
 		return func() {}
 	}
 	listenCtx, cancel := context.WithCancel(ctx)
 	intentCh, unsubIntent := m.deps.EventBus.Subscribe(kernel.TopicIntentChanged, 64)
-	sourceCh, unsubSource := m.deps.EventBus.Subscribe(kernel.TopicSourceMounted, 64)
+	sourceCh, unsubSource := m.deps.EventBus.Subscribe(kernel.TopicSourceMounted, 4096)
+	batchCh, unsubBatch := m.deps.EventBus.Subscribe(kernel.TopicBatchSyncFinished, 64)
+	rlCh, unsubRL := m.deps.EventBus.Subscribe(kernel.TopicProviderRateLimited, 32)
 	sem := make(chan struct{}, 4)
 
 	var wg sync.WaitGroup
@@ -442,6 +468,16 @@ func (m *Manager) StartEventListener(ctx context.Context) func() {
 			fn(dCtx)
 		}()
 	}
+
+	debounce, maxWait := m.coalesceWindow()
+	coalescer := notify.NewSourceMountCoalescer(debounce, maxWait, func(_ context.Context, batch notify.SourceMountBatch) {
+		runAsync(func(dCtx context.Context) {
+			m.pushSourceMountedBatch(dCtx, batch)
+		})
+	})
+
+	var rlMu sync.Mutex
+	rlLastSent := make(map[string]time.Time)
 
 	wg.Add(1)
 	go func() {
@@ -471,20 +507,65 @@ func (m *Manager) StartEventListener(ctx context.Context) func() {
 					return
 				}
 				sm, ok := evt.Payload.(kernel.SourceMountedEvent)
+				if !ok || sm.UpdatedOnly {
+					continue
+				}
+				coalescer.Add(listenCtx, sm)
+			case evt, ok := <-batchCh:
+				if !ok {
+					return
+				}
+				bf, ok := evt.Payload.(kernel.BatchSyncFinishedEvent)
 				if !ok {
 					continue
 				}
+				// Drain already-queued source mount events before flushing so a single batch never splits across select ticks.
+				for drain := true; drain; {
+					select {
+					case sEvt, sOk := <-sourceCh:
+						if !sOk {
+							drain = false
+							break
+						}
+						if sm, isSM := sEvt.Payload.(kernel.SourceMountedEvent); isSM && !sm.UpdatedOnly {
+							coalescer.Add(listenCtx, sm)
+						}
+					default:
+						drain = false
+					}
+				}
+				coalescer.FlushMatching(listenCtx, bf.LibraryID, bf.ProviderID)
+			case evt, ok := <-rlCh:
+				if !ok {
+					return
+				}
+				rl, ok := evt.Payload.(kernel.ProviderRateLimitedEvent)
+				if !ok || rl.ProviderID == "" {
+					continue
+				}
+				now := time.Now().UTC()
+				rlMu.Lock()
+				last := rlLastSent[rl.ProviderID]
+				if !last.IsZero() && now.Sub(last) < 10*time.Minute {
+					rlMu.Unlock()
+					continue
+				}
+				rlLastSent[rl.ProviderID] = now
+				rlMu.Unlock()
 				runAsync(func(dCtx context.Context) {
-					m.pushSourceMounted(dCtx, sm)
+					m.pushRateLimited(dCtx, rl)
 				})
 			}
 		}
 	}()
 
 	return func() {
+		coalescer.Stop(listenCtx, false)
 		cancel()
 		unsubIntent()
 		unsubSource()
+		unsubBatch()
+		unsubRL()
 		wg.Wait()
 	}
 }
@@ -622,18 +703,25 @@ func (m *Manager) pushIntentUpdate(ctx context.Context, ic kernel.IntentChangedE
 	}
 }
 
-func (m *Manager) pushSourceMounted(ctx context.Context, sm kernel.SourceMountedEvent) {
+func (m *Manager) pushSourceMountedBatch(ctx context.Context, batch notify.SourceMountBatch) {
 	recs, err := m.store.listEnabledBotRecords(ctx)
 	if err != nil || len(recs) == 0 {
 		return
 	}
-	workTitle := m.router.lookupWorkTitle(ctx, sm.WorkID)
-	if workTitle == "" {
-		workTitle = sm.WorkID
-	}
+	title, body, _ := notify.FormatMountedBatch(batch,
+		func(workID string) string { return m.router.lookupWorkTitle(ctx, workID) },
+		func(libID string) string {
+			if m.deps.DB == nil || strings.TrimSpace(libID) == "" {
+				return ""
+			}
+			var name string
+			_ = m.deps.DB.QueryRowContext(ctx, `SELECT name FROM libraries WHERE id = ?`, libID).Scan(&name)
+			return strings.TrimSpace(name)
+		},
+	)
 	msg := ReplyMessage{
-		Title: fmt.Sprintf("新片源已挂载：%s", workTitle),
-		Body:  fmt.Sprintf("已为《%s》挂载 %s 片源（提供方：%s）。", workTitle, string(sm.SourceKind), sm.ProviderID),
+		Title: title,
+		Body:  body,
 	}
 
 	for _, rec := range recs {
@@ -652,7 +740,53 @@ func (m *Manager) pushSourceMounted(ctx context.Context, sm kernel.SourceMounted
 					if uErr != nil || user == nil || user.Disabled {
 						continue
 					}
-					if sm.LibraryID != "" && !user.CanAccessLibrary(sm.LibraryID) {
+					if batch.LibraryID != "" && !user.CanAccessLibrary(batch.LibraryID) {
+						continue
+					}
+				}
+				_ = adapter.Send(ctx, b.ExternalChatID, b.ExternalUserID, msg)
+				if cid := strings.TrimSpace(b.ExternalChatID); cid != "" {
+					sentTargets[cid] = true
+				}
+				if uid := strings.TrimSpace(b.ExternalUserID); uid != "" {
+					sentTargets[uid] = true
+				}
+			}
+		}
+		if pt := strings.TrimSpace(rec.Settings.PushTarget); pt != "" && !sentTargets[pt] {
+			_ = adapter.Send(ctx, pt, pt, msg)
+		}
+	}
+}
+
+func (m *Manager) pushRateLimited(ctx context.Context, rl kernel.ProviderRateLimitedEvent) {
+	recs, err := m.store.listEnabledBotRecords(ctx)
+	if err != nil || len(recs) == 0 {
+		return
+	}
+	mountLabel := rl.MountName
+	if mountLabel == "" {
+		mountLabel = rl.ProviderID
+	}
+	msg := ReplyMessage{
+		Title: "网盘风控暂停：" + mountLabel,
+		Body: fmt.Sprintf("%s 已暂停同步，冷却至 %s。原因：%s",
+			mountLabel, rl.BackoffUntil.Local().Format("2006-01-02 15:04"), rl.Reason),
+	}
+	for _, rec := range recs {
+		if !rec.Settings.SubscribedTo(EventProviderRateLimited) {
+			continue
+		}
+		adapter := m.activeOrBuildAdapter(rec)
+		if adapter == nil {
+			continue
+		}
+		sentTargets := make(map[string]bool)
+		if bindings, bErr := m.store.ListBindingsByBot(ctx, rec.ID); bErr == nil {
+			for _, b := range bindings {
+				if m.deps.Auth != nil {
+					user, uErr := m.deps.Auth.GetUser(ctx, b.YijieUserID)
+					if uErr != nil || user == nil || user.Disabled || !user.IsAdmin() {
 						continue
 					}
 				}

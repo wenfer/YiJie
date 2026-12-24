@@ -3,6 +3,7 @@ package kernel
 import (
 	"context"
 	"math"
+	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +28,18 @@ func DefaultProviderBudgetConfig() ProviderBudgetConfig {
 		InitialBackoff: 5 * time.Second,
 		MaxBackoff:     15 * time.Minute,
 		BackoffFactor:  2.0,
+	}
+}
+
+// ConservativeProviderBudgetConfig returns vendor-agnostic risk-control defaults
+// applied across cloud storage providers to avoid triggering upstream rate limits.
+func ConservativeProviderBudgetConfig() ProviderBudgetConfig {
+	return ProviderBudgetConfig{
+		RatePerSec:     0.6,
+		Burst:          1,
+		InitialBackoff: 15 * time.Minute,
+		MaxBackoff:     24 * time.Hour,
+		BackoffFactor:  4.0,
 	}
 }
 
@@ -193,6 +206,55 @@ func (rb *RateBudget) Wait(ctx context.Context, providerID string) error {
 			return ctx.Err()
 		case <-timer.C:
 		}
+	}
+}
+
+// WaitWithJitter acquires a token for providerID and adds bounded random jitter (up to ±jitterFrac of one token interval)
+// to break predictable periodic request bursts. Skips extra jitter for high-rate budgets (>= 100 req/s).
+func (rb *RateBudget) WaitWithJitter(ctx context.Context, providerID string, jitterFrac float64) error {
+	if err := rb.Wait(ctx, providerID); err != nil {
+		return err
+	}
+	if jitterFrac <= 0 {
+		return nil
+	}
+	rb.mu.Lock()
+	b := rb.getOrCreateLocked(providerID, rb.nowFn())
+	rate := b.cfg.RatePerSec
+	rb.mu.Unlock()
+	if rate <= 0 || rate >= 100 {
+		return nil
+	}
+	interval := time.Duration(float64(time.Second) / rate)
+	extraMax := float64(interval) * jitterFrac
+	if extraMax <= 0 {
+		return nil
+	}
+	extra := time.Duration(rand.Float64() * extraMax)
+	if extra <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(extra)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// SetBackoffUntil hydrates a persisted cooldown deadline into the in-memory bucket.
+func (rb *RateBudget) SetBackoffUntil(providerID string, until time.Time, consecutiveFailures int) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	now := rb.nowFn()
+	b := rb.getOrCreateLocked(providerID, now)
+	if until.After(b.backoffUntil) {
+		b.backoffUntil = until
+	}
+	if consecutiveFailures > b.consecutiveFailures {
+		b.consecutiveFailures = consecutiveFailures
 	}
 }
 

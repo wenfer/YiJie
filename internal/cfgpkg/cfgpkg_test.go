@@ -348,4 +348,48 @@ func TestConfigBundleV2PortabilityZeroSecretLeakAndV1BackwardCompat(t *testing.T
 	if dstCfg.Get().ServerName != "legacy-v1-box" {
 		t.Fatalf("expected legacy v1.0 settings applied, got %q", dstCfg.Get().ServerName)
 	}
+
+	// Verify legacy strm_tasks entries migrate cleanly into virtual_mounts(sync_mode='strm').
+	legacyStrmBundle := ConfigBundle{
+		Schema:        BundleSchemaName,
+		SchemaVersion: LegacySchemaVersion1_0,
+		AppName:       config.AppName,
+		AppVersion:    "0.3.0",
+		ExportedAtUTC: now,
+		Settings: ExportSettings{
+			ServerName: "legacy-strm-box",
+			Language:   "zh-CN",
+		},
+		Libraries: []ExportLibrary{},
+		WatchDirs: []ExportWatchDir{},
+		StrmTasks: []ExportStrmTask{
+			{
+				Name:              "旧版云盘任务",
+				PluginID:          "legacy-cloud",
+				RemotePath:        "/legacy-movies",
+				TargetLibraryName: "云端电影",
+				TargetDir:         "",
+				CronExpr:          "*/30 * * * *",
+				Enabled:           true,
+			},
+		},
+		Plugins:            []ExportPlugin{},
+		PendingCredentials: []CredentialPrompt{},
+	}
+	lsSum, err := computeBundleChecksum(legacyStrmBundle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyStrmBundle.ChecksumSHA256 = lsSum
+	lsRep, err := svcDst.Import(ctx, legacyStrmBundle, ImportOptions{ValidateDirs: false})
+	if err != nil || !lsRep.Applied {
+		t.Fatalf("expected legacy strm_tasks import to succeed, got rep=%+v err=%v", lsRep, err)
+	}
+	var migMode, migDir string
+	if err := dstDB.QueryRowContext(ctx, `SELECT sync_mode, local_strm_dir FROM virtual_mounts WHERE plugin_id = 'legacy-cloud' AND remote_path = '/legacy-movies'`).Scan(&migMode, &migDir); err != nil {
+		t.Fatalf("expected legacy strm_task migrated to virtual_mounts: %v", err)
+	}
+	if migMode != "strm" || migDir == "" {
+		t.Fatalf("expected sync_mode=strm and non-empty default local_strm_dir, got mode=%q dir=%q", migMode, migDir)
+	}
 }

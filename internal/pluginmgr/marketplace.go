@@ -519,6 +519,113 @@ func (m *Manager) GetMarketplaceInstallState(pluginID string) (MarketplaceInstal
 	return task.snapshot(), true
 }
 
+// AutoUpdateSummary reports the outcome of a plugin auto-update check cycle.
+type AutoUpdateSummary struct {
+	Checked int               `json:"checked"`
+	Updated []string          `json:"updated,omitempty"`
+	Skipped []string          `json:"skipped,omitempty"`
+	Failed  map[string]string `json:"failed,omitempty"`
+}
+
+// CheckAndAutoUpdate checks the marketplace on a unified schedule and upgrades only installed plugins with auto_update enabled.
+func (m *Manager) CheckAndAutoUpdate(ctx context.Context, force bool) (AutoUpdateSummary, error) {
+	var summary AutoUpdateSummary
+	if m == nil || m.cfg == nil {
+		return summary, nil
+	}
+	snap := m.cfg.Get()
+	intervalHours := snap.PluginUpdateCheckIntervalHours
+	if !force && intervalHours <= 0 {
+		return summary, nil
+	}
+	if intervalHours <= 0 {
+		intervalHours = 24
+	}
+	interval := time.Duration(intervalHours) * time.Hour
+
+	m.marketMu.Lock()
+	if m.autoUpdating {
+		m.marketMu.Unlock()
+		return summary, nil
+	}
+	if !force && !m.lastAutoUpdateCheck.IsZero() && m.now().Sub(m.lastAutoUpdateCheck) < interval {
+		m.marketMu.Unlock()
+		return summary, nil
+	}
+	m.autoUpdating = true
+	m.marketMu.Unlock()
+	defer func() {
+		m.marketMu.Lock()
+		m.autoUpdating = false
+		m.marketMu.Unlock()
+	}()
+
+	resp, err := m.ListMarketplace(ctx, true)
+	if err != nil {
+		return summary, err
+	}
+
+	m.marketMu.Lock()
+	m.lastAutoUpdateCheck = m.now()
+	m.marketMu.Unlock()
+
+	installed, err := m.ListPlugins(ctx)
+	if err != nil {
+		return summary, err
+	}
+	autoUpdateByID := make(map[string]bool, len(installed))
+	for _, p := range installed {
+		autoUpdateByID[p.ID] = p.AutoUpdate
+	}
+
+	for _, item := range resp.Items {
+		if item.State != "update_available" || !item.Compatible {
+			continue
+		}
+		summary.Checked++
+		if !autoUpdateByID[item.ID] {
+			summary.Skipped = append(summary.Skipped, item.ID)
+			continue
+		}
+
+		m.marketMu.Lock()
+		busy := m.marketInstalling[item.ID]
+		m.marketMu.Unlock()
+		if busy {
+			summary.Skipped = append(summary.Skipped, item.ID)
+			continue
+		}
+		if ctx.Err() != nil {
+			break
+		}
+
+		if _, err := m.InstallFromMarketplace(ctx, item.ID); err != nil {
+			if summary.Failed == nil {
+				summary.Failed = make(map[string]string)
+			}
+			summary.Failed[item.ID] = err.Error()
+			if m.logger != nil {
+				m.logger.Warn("plugin auto-update failed", "plugin_id", item.ID, "target_version", item.Version, "err", err.Error())
+			}
+			continue
+		}
+		summary.Updated = append(summary.Updated, item.ID)
+	}
+
+	if m.events != nil && (len(summary.Updated) > 0 || len(summary.Failed) > 0) {
+		m.events.RecordEvent(ctx, "plugin_auto_update", map[string]any{
+			"checked": summary.Checked,
+			"updated": summary.Updated,
+			"skipped": summary.Skipped,
+			"failed":  summary.Failed,
+		})
+	}
+	if len(summary.Failed) > 0 {
+		return summary, fmt.Errorf("部分插件自动更新失败: %d/%d", len(summary.Failed), summary.Checked)
+	}
+	return summary, nil
+}
+
 func (m *Manager) findCachedPlugin(pluginID, regURL, mirror string) (RegistryPlugin, bool) {
 	m.marketMu.Lock()
 	defer m.marketMu.Unlock()

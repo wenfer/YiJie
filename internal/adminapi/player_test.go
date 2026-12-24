@@ -21,6 +21,7 @@ import (
 	"yijie/internal/scraper"
 	"yijie/internal/telemetry"
 	"yijie/internal/thumbs"
+	"yijie/internal/transcode"
 )
 
 type stubPlayerStreamResolver func(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error)
@@ -346,23 +347,49 @@ func TestPlayerVirtualCloudSourceWithCustomHeadersAndUA(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Events: events, WorkGraph: wg, Delivery: delEng})
+	_ = cfg.Update(func(c *config.Config) error {
+		c.EnableTranscoding = true
+		return nil
+	})
+	tm := transcode.NewManager(d.DB, cfg, events, nil)
+	defer tm.ShutdownAll()
+	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Events: events, WorkGraph: wg, Delivery: delEng, Transcode: tm})
 
-	// 1. resolveSourceMediaInput succeeds via Delivery Engine loopback even when pan115 requires Cookie/UA headers.
-	inputURL, err := srv.resolveSourceMediaInput(ctx, &playerMediaSourceRow{
-		id:         vSrc.ID,
-		workID:     work.ID,
-		providerID: "pan115-storage",
-		sourceKind: "virtual",
-		remoteRef:  "pc_115_mkv",
-		kind:       "virtual_strm",
-		container:  "mkv",
-	}, "BrowserUA/1.0")
-	if err != nil || !strings.HasPrefix(inputURL, "http://127.0.0.1:") {
-		t.Fatalf("expected loopback transcode input URL for pan115 source, got url=%q err=%v", inputURL, err)
+	// 1. Player session for pan115 cloud source MUST disable transcoding and expose only "original" preset.
+	sessReq := httptest.NewRequest(http.MethodPost, "/api/v1/player/items/"+vSrc.ItemID+"/session", bytes.NewBufferString(`{"source_id":"`+vSrc.ID+`"}`))
+	sessReq.Header.Set("Content-Type", "application/json")
+	sessReq.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: adminTok})
+	sessRec := httptest.NewRecorder()
+	srv.ServeHTTP(sessRec, sessReq)
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("player session failed: code=%d body=%s", sessRec.Code, sessRec.Body.String())
+	}
+	var sessOut struct {
+		TranscodeAllowed bool                  `json:"transcode_allowed"`
+		QualityPresets   []playerQualityPreset `json:"quality_presets"`
+	}
+	if err := json.Unmarshal(sessRec.Body.Bytes(), &sessOut); err != nil {
+		t.Fatal(err)
+	}
+	if sessOut.TranscodeAllowed {
+		t.Fatalf("expected transcode_allowed=false for pan115 cloud source")
+	}
+	if len(sessOut.QualityPresets) != 1 || sessOut.QualityPresets[0].ID != "original" {
+		t.Fatalf("expected only original quality preset for cloud source, got %+v", sessOut.QualityPresets)
 	}
 
-	// 2. Direct stream endpoint delivers pan115 MKV with video/x-matroska Content-Type.
+	// 2. HLS master/main transcode endpoints MUST reject cloud sources with 400.
+	for _, ep := range []string{"master.m3u8", "main.m3u8"} {
+		tReq := httptest.NewRequest(http.MethodGet, "/api/v1/player/items/"+vSrc.ItemID+"/"+ep+"?source_id="+vSrc.ID, nil)
+		tReq.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: adminTok})
+		tRec := httptest.NewRecorder()
+		srv.ServeHTTP(tRec, tReq)
+		if tRec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for cloud %s, got code=%d body=%q", ep, tRec.Code, tRec.Body.String())
+		}
+	}
+
+	// 3. Direct stream endpoint still delivers pan115 MKV with video/x-matroska Content-Type.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/player/items/"+vSrc.ItemID+"/stream?source_id="+vSrc.ID, nil)
 	req.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: adminTok})
 	req.Header.Set("User-Agent", "BrowserUA/1.0")

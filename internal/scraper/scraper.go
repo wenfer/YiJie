@@ -954,6 +954,12 @@ func (s *Service) resolveMediaItemDir(ctx context.Context, itemID, itemType stri
 				JOIN media_items mi ON ms.item_id = mi.id
 				WHERE mi.series_id = ? AND ms.missing = 0 LIMIT 1
 			`, itemID).Scan(&epFile); eErr == nil && epFile != "" {
+				if strings.Contains(epFile, "://") {
+					if s.cfg != nil {
+						return filepath.Join(s.cfg.MetadataCacheDir(), itemID), "metadata"
+					}
+					return "", ""
+				}
 				epDir := filepath.Dir(epFile)
 				baseLower := strings.ToLower(filepath.Base(epDir))
 				if strings.HasPrefix(baseLower, "season") || (strings.HasPrefix(baseLower, "s") && len(baseLower) <= 4) {
@@ -961,6 +967,12 @@ func (s *Service) resolveMediaItemDir(ctx context.Context, itemID, itemType stri
 				}
 				return epDir, ""
 			}
+		}
+		return "", ""
+	}
+	if strings.Contains(filePath, "://") {
+		if s.cfg != nil {
+			return filepath.Join(s.cfg.MetadataCacheDir(), itemID), "metadata"
 		}
 		return "", ""
 	}
@@ -985,6 +997,9 @@ func (s *Service) persistToDisk(ctx context.Context, imgProv Provider, itemID, i
 	dir, stem := s.resolveMediaItemDir(ctx, itemID, itemType)
 	if dir == "" {
 		return nil
+	}
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		return err
 	}
 
 	nfoTarget := filepath.Join(dir, stem+".nfo")

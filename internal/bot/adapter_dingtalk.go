@@ -353,6 +353,9 @@ func (a *dingTalkAdapter) Send(ctx context.Context, _ string, userID string, msg
 		mdTitle = "YiJie 影音助手"
 	}
 	mdText := formatReplyText(msg, true)
+	if img := strings.TrimSpace(msg.ImageURL); img != "" {
+		mdText = fmt.Sprintf("![海报](%s)\n\n%s", img, mdText)
+	}
 
 	if hook := strings.TrimSpace(msg.SessionHook); hook != "" {
 		if err := a.guard.ValidateHTTPURL(hook); err == nil {

@@ -172,3 +172,20 @@ func TestRateBudgetTokenBucketAndExponentialBackoff(t *testing.T) {
 		t.Fatalf("expected reset backoff back to 5s, got %v", dReset)
 	}
 }
+
+func TestConservativeProviderBudgetConfig(t *testing.T) {
+	cfg := kernel.ConservativeProviderBudgetConfig()
+	if cfg.RatePerSec != 0.6 || cfg.Burst != 1 {
+		t.Fatalf("unexpected rate/burst: %+v", cfg)
+	}
+	if cfg.InitialBackoff != 15*time.Minute || cfg.MaxBackoff != 24*time.Hour || cfg.BackoffFactor != 4.0 {
+		t.Fatalf("unexpected backoff config: %+v", cfg)
+	}
+	rb := kernel.NewRateBudget(cfg)
+	if ok, _ := rb.Allow("any-cloud-provider"); !ok {
+		t.Fatalf("expected initial burst token allowed")
+	}
+	if ok, wait := rb.Allow("any-cloud-provider"); ok || wait <= 0 {
+		t.Fatalf("expected second immediate call throttled, got ok=%v wait=%v", ok, wait)
+	}
+}

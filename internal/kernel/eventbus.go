@@ -12,14 +12,16 @@ import (
 type EventTopic string
 
 const (
-	TopicWorkUpserted       EventTopic = "work.upserted"
-	TopicSourceMounted      EventTopic = "source.mounted"
-	TopicSourceRemoved      EventTopic = "source.removed"
-	TopicIntentChanged      EventTopic = "intent.changed"
-	TopicAcquisitionUpdated EventTopic = "acquisition.updated"
-	TopicDeliveryTraced     EventTopic = "delivery.traced"
-	TopicUserStateChanged   EventTopic = "user_state.changed"
-	TopicAll                EventTopic = "*"
+	TopicWorkUpserted        EventTopic = "work.upserted"
+	TopicSourceMounted       EventTopic = "source.mounted"
+	TopicSourceRemoved       EventTopic = "source.removed"
+	TopicBatchSyncFinished   EventTopic = "sync.batch_finished"
+	TopicProviderRateLimited EventTopic = "provider.rate_limited"
+	TopicIntentChanged       EventTopic = "intent.changed"
+	TopicAcquisitionUpdated  EventTopic = "acquisition.updated"
+	TopicDeliveryTraced      EventTopic = "delivery.traced"
+	TopicUserStateChanged    EventTopic = "user_state.changed"
+	TopicAll                 EventTopic = "*"
 )
 
 // Event is an immutable envelope emitted on the kernel EventBus.
@@ -40,13 +42,45 @@ type WorkUpsertedEvent struct {
 
 // SourceMountedEvent is published when a media source is mounted onto a work.
 type SourceMountedEvent struct {
-	SourceID   string     `json:"source_id"`
-	WorkID     string     `json:"work_id"`
-	ProviderID string     `json:"provider_id"`
-	SourceKind SourceKind `json:"source_kind"`
-	ItemID     string     `json:"item_id,omitempty"`
-	LibraryID  string     `json:"library_id,omitempty"`
-	Priority   int        `json:"priority"`
+	SourceID      string     `json:"source_id"`
+	WorkID        string     `json:"work_id"`
+	ProviderID    string     `json:"provider_id"`
+	SourceKind    SourceKind `json:"source_kind"`
+	ItemID        string     `json:"item_id,omitempty"`
+	LibraryID     string     `json:"library_id,omitempty"`
+	Priority      int        `json:"priority"`
+	UpdatedOnly   bool       `json:"updated_only,omitempty"`
+	InitialSync   bool       `json:"initial_sync,omitempty"`
+	Trigger       string     `json:"trigger,omitempty"`
+	BatchID       string     `json:"batch_id,omitempty"`
+	WorkKind      WorkKind   `json:"work_kind,omitempty"`
+	Title         string     `json:"title,omitempty"`
+	SeriesTitle   string     `json:"series_title,omitempty"`
+	SeasonNumber  int        `json:"season_number,omitempty"`
+	EpisodeNumber int        `json:"episode_number,omitempty"`
+}
+
+// BatchSyncFinishedEvent is published when a local library scan or cloud mirror sync pass completes.
+type BatchSyncFinishedEvent struct {
+	LibraryID   string `json:"library_id,omitempty"`
+	ProviderID  string `json:"provider_id,omitempty"`
+	MountID     string `json:"mount_id,omitempty"`
+	BatchID     string `json:"batch_id,omitempty"`
+	InitialSync bool   `json:"initial_sync,omitempty"`
+	Added       int    `json:"added"`
+	Updated     int    `json:"updated"`
+	Removed     int    `json:"removed"`
+}
+
+// ProviderRateLimitedEvent is published when a cloud provider triggers rate-limit/risk-control backoff.
+type ProviderRateLimitedEvent struct {
+	ProviderID        string        `json:"provider_id"`
+	MountID           string        `json:"mount_id,omitempty"`
+	MountName         string        `json:"mount_name,omitempty"`
+	Reason            string        `json:"reason,omitempty"`
+	RetryAfter        time.Duration `json:"retry_after"`
+	BackoffUntil      time.Time     `json:"backoff_until"`
+	ConsecutiveErrors int           `json:"consecutive_errors"`
 }
 
 // SourceRemovedEvent is published when a media source is unmounted or marked unavailable.

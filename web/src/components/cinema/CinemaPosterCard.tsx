@@ -55,7 +55,7 @@ export default function CinemaPosterCard({
           type="button"
           className="cinema-poster-trigger"
           onClick={() => onOpen(frameRef.current)}
-          aria-label={isResume ? `继续观看 ${title}` : `查看 ${title}`}
+          aria-label={isResume ? `继续播放 ${title}` : `查看 ${title}`}
         >
           <div ref={frameRef} className="cinema-poster-frame">
             {showImage ? (

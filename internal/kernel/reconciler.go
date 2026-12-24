@@ -281,7 +281,7 @@ func (r *Reconciler) StartEventListener(ctx context.Context) func() {
 					continue
 				}
 				payload, ok := evt.Payload.(SourceMountedEvent)
-				if !ok || payload.WorkID == "" {
+				if !ok || payload.WorkID == "" || payload.UpdatedOnly {
 					continue
 				}
 				_ = r.fulfillOpenIntentsForWork(ctx, payload.WorkID, "source mounted: "+payload.SourceID)

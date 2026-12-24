@@ -56,6 +56,7 @@ type PluginRecord struct {
 	Enabled         bool                   `json:"enabled"`
 	Configured      bool                   `json:"configured"`
 	RiskConfirmed   bool                   `json:"risk_confirmed"`
+	AutoUpdate      bool                   `json:"auto_update"`
 	LastError       string                 `json:"last_error,omitempty"`
 	InstalledAt     string                 `json:"installed_at"`
 	UpdatedAt       string                 `json:"updated_at"`
@@ -89,6 +90,8 @@ type Manager struct {
 	marketCache            *marketplaceCacheEntry
 	marketInstalling       map[string]bool
 	marketInstallTaskID    map[string]string
+	lastAutoUpdateCheck    time.Time
+	autoUpdating           bool
 	enableTaskID           map[string]string
 	enableCancel           map[string]context.CancelFunc
 	installTasks           map[string]*installTask
@@ -1347,9 +1350,9 @@ func (m *Manager) scanPluginRecord(scanner interface{ Scan(dest ...any) error })
 	var (
 		p                                      PluginRecord
 		capsRaw, permsRaw, schemaRaw, encCfg   string
-		enabled, riskConfirmed                 int
+		enabled, riskConfirmed, autoUpdate     int
 	)
-	if err := scanner.Scan(&p.ID, &p.Name, &p.Version, &p.ContractVersion, &capsRaw, &permsRaw, &schemaRaw, &encCfg, &p.BinaryPath, &p.Status, &enabled, &riskConfirmed, &p.LastError, &p.InstalledAt, &p.UpdatedAt); err != nil {
+	if err := scanner.Scan(&p.ID, &p.Name, &p.Version, &p.ContractVersion, &capsRaw, &permsRaw, &schemaRaw, &encCfg, &p.BinaryPath, &p.Status, &enabled, &riskConfirmed, &autoUpdate, &p.LastError, &p.InstalledAt, &p.UpdatedAt); err != nil {
 		return PluginRecord{}, err
 	}
 	_ = json.Unmarshal([]byte(capsRaw), &p.Capabilities)
@@ -1358,13 +1361,14 @@ func (m *Manager) scanPluginRecord(scanner interface{ Scan(dest ...any) error })
 	p.Enabled = enabled != 0
 	p.Configured = m.isPluginConfigured(p.ConfigSchema, encCfg)
 	p.RiskConfirmed = riskConfirmed != 0
+	p.AutoUpdate = autoUpdate != 0
 	p.TransferSchemes = loadPluginTransferSchemes(filepath.Dir(p.BinaryPath))
 	return p, nil
 }
 
 func (m *Manager) GetPlugin(ctx context.Context, id string) (*PluginRecord, error) {
 	row := m.db.QueryRowContext(ctx, `
-		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, encrypted_config, binary_path, status, enabled, risk_confirmed, last_error, installed_at, updated_at
+		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, encrypted_config, binary_path, status, enabled, risk_confirmed, auto_update, last_error, installed_at, updated_at
 		FROM plugins WHERE id = ?
 	`, id)
 	p, err := m.scanPluginRecord(row)
@@ -1376,7 +1380,7 @@ func (m *Manager) GetPlugin(ctx context.Context, id string) (*PluginRecord, erro
 
 func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 	rows, err := m.db.QueryContext(ctx, `
-		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, encrypted_config, binary_path, status, enabled, risk_confirmed, last_error, installed_at, updated_at
+		SELECT id, name, version, contract_version, capabilities_json, permissions_json, config_schema_json, encrypted_config, binary_path, status, enabled, risk_confirmed, auto_update, last_error, installed_at, updated_at
 		FROM plugins WHERE status != 'uninstalled' ORDER BY installed_at ASC
 	`)
 	if err != nil {
@@ -1390,6 +1394,30 @@ func (m *Manager) ListPlugins(ctx context.Context) ([]PluginRecord, error) {
 		}
 	}
 	return out, rows.Err()
+}
+
+// SetAutoUpdate updates the independent auto-update preference for one installed plugin.
+func (m *Manager) SetAutoUpdate(ctx context.Context, pluginID string, enabled bool) error {
+	targetID := strings.TrimSpace(pluginID)
+	if targetID == "" {
+		return errors.New("缺少插件 ID")
+	}
+	val := 0
+	if enabled {
+		val = 1
+	}
+	now := m.now().UTC().Format(time.RFC3339Nano)
+	res, err := m.db.ExecContext(ctx, `
+		UPDATE plugins SET auto_update = ?, updated_at = ?
+		WHERE id = ? AND status != 'uninstalled'
+	`, val, now, targetID)
+	if err != nil {
+		return err
+	}
+	if n, rErr := res.RowsAffected(); rErr == nil && n == 0 {
+		return fmt.Errorf("插件 %q 不存在", targetID)
+	}
+	return nil
 }
 
 type pluginLogWriter struct {

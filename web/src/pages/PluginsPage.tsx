@@ -97,6 +97,8 @@ export default function PluginsPage() {
   const [sourceMirrorPrefix, setSourceMirrorPrefix] = useState('')
   const [pluginTimeoutSec, setPluginTimeoutSec] = useState('10')
   const [pluginMaxMemoryMB, setPluginMaxMemoryMB] = useState('0')
+  const [pluginUpdateCheckIntervalHours, setPluginUpdateCheckIntervalHours] = useState('24')
+  const [togglingAutoUpdateId, setTogglingAutoUpdateId] = useState('')
   const [savingSource, setSavingSource] = useState(false)
   const [sourceErr, setSourceErr] = useState('')
 
@@ -234,11 +236,13 @@ export default function PluginsPage() {
       setSourceMirrorPrefix(cfg?.plugin_mirror_prefix || market?.source?.mirror_prefix || '')
       setPluginTimeoutSec(String(cfg?.plugin_timeout_sec ?? 10))
       setPluginMaxMemoryMB(String(cfg?.plugin_max_memory_mb ?? 0))
+      setPluginUpdateCheckIntervalHours(String(cfg?.plugin_update_check_interval_hours ?? 24))
     } catch {
       setSourceRegistryUrl(market?.source?.custom_registry_url || '')
       setSourceMirrorPrefix(market?.source?.mirror_prefix || '')
       setPluginTimeoutSec('10')
       setPluginMaxMemoryMB('0')
+      setPluginUpdateCheckIntervalHours('24')
     }
     setSourceOpen(true)
   }
@@ -252,6 +256,8 @@ export default function PluginsPage() {
       setSourceErr('单插件内存上限需为 0（按插件声明）或 64–2048 MB')
       return
     }
+    const parsedInterval = Number.parseInt(pluginUpdateCheckIntervalHours, 10)
+    const intervalVal = Number.isNaN(parsedInterval) ? 24 : parsedInterval
     setSavingSource(true)
     try {
       await api('/api/v1/plugins/settings', {
@@ -260,7 +266,8 @@ export default function PluginsPage() {
           plugin_registry_url: sourceRegistryUrl.trim(),
           plugin_mirror_prefix: sourceMirrorPrefix.trim(),
           plugin_timeout_sec: timeoutVal,
-          plugin_max_memory_mb: memVal
+          plugin_max_memory_mb: memVal,
+          plugin_update_check_interval_hours: intervalVal
         })
       })
       setSourceOpen(false)
@@ -651,6 +658,22 @@ export default function PluginsPage() {
     await startEnablePlugin(enableTarget, true, degradedConfirm)
   }
 
+  const togglePluginAutoUpdate = async (p: any, next: boolean) => {
+    setTogglingAutoUpdateId(p.id)
+    try {
+      await api(`/api/v1/plugins/${encodeURIComponent(p.id)}/auto-update`, {
+        method: 'PUT',
+        body: JSON.stringify({ auto_update: next })
+      })
+      setPlugins((prev) => prev.map((item) => (item.id === p.id ? { ...item, auto_update: next } : item)))
+      toast.ok(next ? `已开启 ${p.name} 自动更新` : `已关闭 ${p.name} 自动更新`)
+    } catch (e: any) {
+      toast.err(e?.message || '更新自动更新设置失败')
+    } finally {
+      setTogglingAutoUpdateId('')
+    }
+  }
+
   const isPan115Selected = Boolean(selected && String(selected.id || '').toLowerCase().includes('115'))
 
   return (
@@ -709,6 +732,7 @@ export default function PluginsPage() {
                   <th className="col-nowrap">版本</th>
                   <th className="col-tags">能力</th>
                   <th className="col-text">状态</th>
+                  <th className="col-nowrap">自动更新</th>
                   <th className="col-actions">操作</th>
                 </tr>
               </thead>
@@ -732,6 +756,18 @@ export default function PluginsPage() {
                         {p.last_error && (
                           <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>{p.last_error}</div>
                         )}
+                      </td>
+                      <td data-label="自动更新" className="col-nowrap">
+                        <input
+                          type="checkbox"
+                          role="switch"
+                          aria-checked={Boolean(p.auto_update)}
+                          aria-label={`自动更新 ${p.name}`}
+                          className="switch-input"
+                          checked={Boolean(p.auto_update)}
+                          disabled={togglingAutoUpdateId === p.id}
+                          onChange={(e) => togglePluginAutoUpdate(p, e.target.checked)}
+                        />
                       </td>
                       <td data-label="操作" className="col-actions">
                         <div className="table-actions">
@@ -970,6 +1006,25 @@ export default function PluginsPage() {
               onChange={(e) => setSourceMirrorPrefix(e.target.value)}
               placeholder="https://gh-proxy.com/"
             />
+          </label>
+          <label>
+            更新检查周期
+            <select
+              value={pluginUpdateCheckIntervalHours}
+              onChange={(e) => setPluginUpdateCheckIntervalHours(e.target.value)}
+            >
+              <option value="0">关闭</option>
+              <option value="6">每 6 小时</option>
+              <option value="12">每 12 小时</option>
+              <option value="24">每 24 小时</option>
+              <option value="168">每 7 天</option>
+              {!['0', '6', '12', '24', '168'].includes(pluginUpdateCheckIntervalHours) &&
+                Number.parseInt(pluginUpdateCheckIntervalHours, 10) > 0 && (
+                  <option value={pluginUpdateCheckIntervalHours}>
+                    每 {pluginUpdateCheckIntervalHours} 小时
+                  </option>
+                )}
+            </select>
           </label>
         </form>
       </Modal>

@@ -249,4 +249,29 @@ func TestJellyfinDeliveryEngineAndWorkGraphMirroring(t *testing.T) {
 	if pbResp.StatusCode != http.StatusOK || len(pbOut.MediaSources) != 1 || !pbOut.MediaSources[0].SupportsDirectPlay || pbOut.MediaSources[0].TranscodingUrl != "" {
 		t.Fatalf("expected remote virtual source to keep DirectPlay without passive bw transcode, got status=%d pb=%+v", pbResp.StatusCode, pbOut)
 	}
+
+	// 5. Even with transcoding enabled, cloud/virtual sources MUST never advertise or execute transcoding.
+	pbCapResp := doReq(http.MethodPost, "/Items/"+vSrc.ItemID+"/PlaybackInfo", []byte(`{"MediaSourceId":"`+vSrc.ID+`","MaxStreamingBitrate":1000000}`), map[string]string{"Content-Type": "application/json"})
+	var pbCapOut PlaybackInfoResponse
+	_ = json.NewDecoder(pbCapResp.Body).Decode(&pbCapOut)
+	pbCapResp.Body.Close()
+	if pbCapResp.StatusCode != http.StatusOK || len(pbCapOut.MediaSources) != 1 || !pbCapOut.MediaSources[0].SupportsDirectPlay || pbCapOut.MediaSources[0].SupportsTranscoding || pbCapOut.MediaSources[0].TranscodingUrl != "" {
+		t.Fatalf("expected cloud source with low MaxStreamingBitrate to stay DirectPlay with SupportsTranscoding=false, got status=%d pb=%+v", pbCapResp.StatusCode, pbCapOut)
+	}
+
+	pbNoDirectResp := doReq(http.MethodPost, "/Items/"+vSrc.ItemID+"/PlaybackInfo", []byte(`{"MediaSourceId":"`+vSrc.ID+`","EnableDirectPlay":false,"EnableDirectStream":false}`), map[string]string{"Content-Type": "application/json"})
+	var pbNoDirectOut PlaybackInfoResponse
+	_ = json.NewDecoder(pbNoDirectResp.Body).Decode(&pbNoDirectOut)
+	pbNoDirectResp.Body.Close()
+	if pbNoDirectResp.StatusCode != http.StatusBadRequest || pbNoDirectOut.ErrorCode != "NoCompatibleStream" {
+		t.Fatalf("expected 400 NoCompatibleStream when direct play disabled for cloud-only source, got status=%d pb=%+v", pbNoDirectResp.StatusCode, pbNoDirectOut)
+	}
+
+	for _, ep := range []string{"master.m3u8", "main.m3u8"} {
+		hlsResp := doReq(http.MethodGet, "/Videos/"+vSrc.ItemID+"/"+ep+"?MediaSourceId="+vSrc.ID, nil, nil)
+		hlsResp.Body.Close()
+		if hlsResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for cloud %s, got status=%d", ep, hlsResp.StatusCode)
+		}
+	}
 }

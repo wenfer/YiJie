@@ -69,13 +69,23 @@ var (
 	reStripSep       = regexp.MustCompile(`^[\s._\-–—,:：;；~]+|[\s._\-–—,:：;；~]+$`)
 )
 
+var knownVideoExtensions = map[string]bool{
+	".mkv": true, ".mp4": true, ".m4v": true, ".mov": true, ".avi": true,
+	".ts": true, ".m2ts": true, ".webm": true, ".flv": true, ".wmv": true,
+	".mpg": true, ".mpeg": true, ".iso": true, ".rmvb": true,
+}
+
+func isKnownVideoExt(ext string) bool {
+	return knownVideoExtensions[strings.ToLower(strings.TrimSpace(ext))]
+}
+
 // ParseFilename extracts title, alternate titles, year, media type, season, episode, and embedded external IDs.
 func ParseFilename(fullPath string) ParsedMedia {
 	base := filepath.Base(fullPath)
 	ext := filepath.Ext(base)
 	stem := strings.TrimSuffix(base, ext)
 	if strings.EqualFold(ext, ".strm") {
-		if innerExt := filepath.Ext(stem); innerExt != "" {
+		if innerExt := filepath.Ext(stem); isKnownVideoExt(innerExt) {
 			stem = strings.TrimSuffix(stem, innerExt)
 		}
 	}

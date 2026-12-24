@@ -373,6 +373,7 @@ func TestManagerEventBusPushesInteractiveNotificationToBoundUser(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	mgr.SetSourceMountCoalesceWindow(50*time.Millisecond, 200*time.Millisecond)
 	stop := mgr.StartEventListener(ctx)
 	defer stop()
 
@@ -500,6 +501,7 @@ func TestUnifiedChannelPushTargetEventsAndInteractiveToggle(t *testing.T) {
 		t.Fatalf("expected empty WebhookPath when interactive disabled, got %q", botView.WebhookPath)
 	}
 
+	mgr.SetSourceMountCoalesceWindow(50*time.Millisecond, 200*time.Millisecond)
 	stop := mgr.StartEventListener(ctx)
 	defer stop()
 
@@ -616,6 +618,202 @@ func TestUnifiedChannelPushTargetEventsAndInteractiveToggle(t *testing.T) {
 	})
 	if repBind == nil || !strings.Contains(repBind.Title, "绑定成功") {
 		t.Fatalf("expected /bind to work when interactive disabled, got %+v", repBind)
+	}
+}
+
+func TestSearchRichCardPosterGenresOverviewAndPagination(t *testing.T) {
+	ctx := context.Background()
+	cfgMgr, database := setupBotTestDB(t)
+	_ = cfgMgr.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		c.TMDBImageBaseURL = "https://tmdb-img.example.com/t/p/w500"
+		return nil
+	})
+
+	authSvc := auth.NewService(database.DB, cfgMgr)
+	user, _ := authSvc.CreateUser(ctx, "viewer", "ViewerPass123!", auth.RoleUser)
+	bus := kernel.NewEventBus()
+	wg := kernel.NewWorkGraph(database.DB, bus)
+	rec := kernel.NewReconciler(database.DB, wg, bus, kernel.ReconcilerConfig{
+		Resolver: &mockResolver{cands: []kernel.Candidate{
+			{CandidateID: "c1", ResolverPluginID: "res-1", Title: "天下无敌奖门人 1080p", Resolution: "1080p", Codec: "h264", Confidence: 0.7, ResourceToken: "tok-1"},
+		}},
+	})
+
+	disc := &mockDiscoverSearcher{items: []discover.DiscoverCard{
+		{
+			CanonicalKey:  "tmdb:movie:1",
+			Provider:      "tmdb",
+			MediaType:     "movie",
+			TMDBID:        "1",
+			Title:         "天下无敌",
+			OriginalTitle: "Invincible",
+			Year:          2023,
+			Genres:        []string{"动作", "喜剧"},
+			Rating:        8.5,
+			Overview:      "讲述江湖少年\n历经磨难成长的故事。",
+			PosterURL:     "/api/v1/discover/image?provider=tmdb&size=w500&path=/abc123.jpg",
+		},
+		{
+			CanonicalKey: "douban:tv:2",
+			Provider:     "douban",
+			MediaType:    "tv",
+			DoubanID:     "2",
+			Title:        "天下无敌奖门人",
+			Year:         1998,
+			Genres:       []string{"综艺"},
+			Rating:       9.2,
+			Overview:     "经典电视游戏综艺节目。",
+			PosterURL:    "/api/v1/discover/image?provider=douban&url=https://img1.doubanio.com/view/photo/s_ratio_poster/public/p123.jpg",
+		},
+	}}
+
+	store := NewStore(database.DB, cfgMgr)
+	router := NewCommandRouter(store, Deps{
+		DB:         database.DB,
+		Cfg:        cfgMgr,
+		Auth:       authSvc,
+		Discover:   disc,
+		WorkGraph:  wg,
+		Reconciler: rec,
+		EventBus:   bus,
+	})
+
+	botView, err := store.CreateBot(ctx, CreateBotInput{
+		Name:        "RichTG",
+		Platform:    PlatformTelegram,
+		Transport:   TransportWebhook,
+		Credentials: BotCredentials{BotToken: "123:RICH"},
+		Settings:    BotSettings{DefaultAutonomyMode: "manual"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	botRec, err := store.getBotRecord(ctx, botView.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.UpsertBinding(ctx, botRec.ID, PlatformTelegram, "tg-v", "tg-v", "Viewer", user.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Search returns rich card with poster, genres, rating, overview, all results, and pagination buttons.
+	rep1 := router.HandleIncoming(ctx, *botRec, IncomingEvent{
+		BotID:          botRec.ID,
+		ExternalUserID: "tg-v",
+		ExternalChatID: "tg-v",
+		Text:           "天下无敌",
+	})
+	if rep1 == nil {
+		t.Fatal("expected non-nil search reply")
+	}
+	if rep1.ImageURL != "https://tmdb-img.example.com/t/p/w500/abc123.jpg" {
+		t.Fatalf("unexpected resolved TMDB poster URL: %q", rep1.ImageURL)
+	}
+	if !strings.Contains(rep1.Title, "第 1/2 条") {
+		t.Fatalf("expected page indicator in title, got %q", rep1.Title)
+	}
+	for _, want := range []string{
+		"《天下无敌》 (2023) / Invincible",
+		"类型：电影 · 动作 / 喜剧 · ★8.5",
+		"简介：讲述江湖少年 历经磨难成长的故事。",
+		"全部结果：",
+		"1. 《天下无敌》 (2023) · 电影 · 动作/喜剧 ★8.5 ◀",
+		"2. 《天下无敌奖门人》 (1998) · 剧集 · 综艺 ★9.2",
+	} {
+		if !strings.Contains(rep1.Body, want) {
+			t.Fatalf("expected %q in search body, got:\n%s", want, rep1.Body)
+		}
+	}
+	if len(rep1.Buttons) != 2 || len(rep1.Buttons[0]) != 1 || len(rep1.Buttons[1]) != 2 {
+		t.Fatalf("unexpected button layout: %+v", rep1.Buttons)
+	}
+
+	// 2. Clicking "下一条 ▶" edits the existing message in place and shows item #2 poster & overview.
+	nextTok := rep1.Buttons[1][1].Token
+	rep2 := router.HandleIncoming(ctx, *botRec, IncomingEvent{
+		BotID:          botRec.ID,
+		ExternalUserID: "tg-v",
+		ExternalChatID: "tg-v",
+		ActionToken:    nextTok,
+		CallbackID:     "cb-next",
+		MessageID:      "42",
+	})
+	if rep2 == nil || rep2.EditMessageID != "42" || rep2.CallbackID != "cb-next" {
+		t.Fatalf("expected in-place edit reply for message 42, got %+v", rep2)
+	}
+	if !strings.Contains(rep2.Title, "第 2/2 条") {
+		t.Fatalf("expected 2/2 indicator in title, got %q", rep2.Title)
+	}
+	if rep2.ImageURL != "https://img1.doubanio.com/view/photo/s_ratio_poster/public/p123.jpg" {
+		t.Fatalf("unexpected resolved Douban poster URL: %q", rep2.ImageURL)
+	}
+	if !strings.Contains(rep2.Body, "简介：经典电视游戏综艺节目。") || !strings.Contains(rep2.Body, "2. 《天下无敌奖门人》 (1998) · 剧集 · 综艺 ★9.2 ◀") {
+		t.Fatalf("unexpected page 2 body:\n%s", rep2.Body)
+	}
+
+	// 3. Telegram adapter sends photo, edits media in place, and falls back to sendMessage if sendPhoto fails.
+	var mu sync.Mutex
+	var methods []string
+	var failPhoto bool
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/sendPhoto"):
+			methods = append(methods, "sendPhoto")
+			if failPhoto {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"ok":false,"description":"wrong file identifier"}`))
+				return
+			}
+		case strings.HasSuffix(r.URL.Path, "/editMessageMedia"):
+			methods = append(methods, "editMessageMedia")
+		case strings.HasSuffix(r.URL.Path, "/sendMessage"):
+			methods = append(methods, "sendMessage")
+		case strings.HasSuffix(r.URL.Path, "/answerCallbackQuery"):
+			methods = append(methods, "answerCallbackQuery")
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	guard := delivery.NewGuard(delivery.GuardOptions{AllowedLANHosts: func() []string { return []string{"127.0.0.1"} }})
+	adapter := newTelegramAdapter(*botRec, BotCredentials{BotToken: "123:RICH", APIBase: tgSrv.URL}, guard)
+
+	if err := adapter.Send(ctx, "tg-v", "tg-v", *rep1); err != nil {
+		t.Fatalf("Send photo card failed: %v", err)
+	}
+	rep2EditNonDouban := *rep2
+	rep2EditNonDouban.ImageURL = "https://tmdb-img.example.com/t/p/w500/p2.jpg"
+	if err := adapter.Send(ctx, "tg-v", "tg-v", rep2EditNonDouban); err != nil {
+		t.Fatalf("Send editMessageMedia failed: %v", err)
+	}
+
+	mu.Lock()
+	failPhoto = true
+	mu.Unlock()
+	if err := adapter.Send(ctx, "tg-v", "tg-v", *rep1); err != nil {
+		t.Fatalf("expected fallback to sendMessage when sendPhoto fails, got %v", err)
+	}
+
+	mu.Lock()
+	gotMethods := strings.Join(methods, ",")
+	mu.Unlock()
+	wantMethods := "sendPhoto,answerCallbackQuery,editMessageMedia,sendPhoto,sendMessage"
+	if gotMethods != wantMethods {
+		t.Fatalf("unexpected Telegram API sequence: got %q want %q", gotMethods, wantMethods)
+	}
+
+	// 4. Numeric shortcut "2" still subscribes directly to the 2nd search result.
+	repSub2 := router.HandleIncoming(ctx, *botRec, IncomingEvent{
+		BotID:          botRec.ID,
+		ExternalUserID: "tg-v",
+		ExternalChatID: "tg-v",
+		Text:           "2",
+	})
+	if repSub2 == nil || !strings.Contains(repSub2.Title, "天下无敌奖门人") {
+		t.Fatalf("expected numeric shortcut 2 to subscribe to 天下无敌奖门人, got %+v", repSub2)
 	}
 }
 

@@ -10,7 +10,7 @@
 - **单一事实来源**：作品、片源、意图、个人收藏与播放进度必须统一收敛于 `media_works`、`media_sources`、`work_intents`、`user_work_state`，严禁绕过核心模型新增平行状态表或孤立收藏体系。
 - **单一事件驱动**：禁止在入口处继续叠加互不感知的独立 `time.Ticker` 轮询胶水；异步流转与调度必须统一接入内核事件总线（Event Bus）与 Reconciler。
 - **单一交付底座**：禁止为某一种片源（如直播或某类网盘）单独实现 HTTP 代理、SSRF 防护或 302 回退逻辑；所有取流统一走 Delivery Engine 并记录 `delivery_traces`。
-- **虚拟源原生入库**：云端片源必须直接同步为内核虚拟 `MediaSource`，禁止在核心链路中强依赖落盘 `.strm` 中间文件。
+- **云端源统一入库**：云端片源统一经 `virtual_mounts` 收敛于内核 `media_works` / `media_sources`（`source_kind="virtual"`）与 Delivery Engine，支持本地 `.strm` 镜像（`sync_mode="strm"`）与在线直连（`sync_mode="virtual"`），同步须统一受 `RateBudget` 限速与熔断保护。
 
 ## 3. 插件与安全红线
 - **能力边界**：内核代码严禁内置具体资源站爬虫、BT/PT 下载逻辑或特定网盘私有适配；外部能力一律通过 `yijie.plugin.v2` 四槽契约由独立沙箱插件提供。

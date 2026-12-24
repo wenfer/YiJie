@@ -185,6 +185,17 @@ func (r mediaSourceRow) effectiveTargetURL() string {
 	return r.remoteRef
 }
 
+func (r mediaSourceRow) isCloudSource() bool {
+	if r.sourceKind == "virtual" {
+		return true
+	}
+	switch r.kind {
+	case "virtual", "virtual_strm", "http_strm":
+		return true
+	}
+	return false
+}
+
 func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID string) []MediaSourceInfo {
 	sess, _ := ctx.Value(sessionContextKey).(*auth.AuthSession)
 	allowTranscode := s.transcode != nil && s.cfg.Get().EnableTranscoding && (sess == nil || sess.User.AllowsTranscode())
@@ -331,7 +342,7 @@ func (s *Server) loadMediaSources(ctx context.Context, itemID, mediaSourceID str
 			IsRemote:             isRemote,
 			IsInfiniteStream:     isLive,
 			RunTimeTicks:         r.runtimeTicks,
-			SupportsTranscoding:  allowTranscode,
+			SupportsTranscoding:  allowTranscode && !r.isCloudSource(),
 			SupportsDirectStream: true,
 			SupportsDirectPlay:   true,
 			MediaStreams:         streams,
@@ -543,13 +554,6 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 	needTranscode := directDisabled || bitrateTooLow || resTooHigh || subBurnIn || (c.EnableAdaptiveTranscoding && adaptiveRequested)
 
 	if needTranscode {
-		if !transcodingAllowed {
-			writeJSON(w, http.StatusBadRequest, PlaybackInfoResponse{
-				MediaSources: []MediaSourceInfo{},
-				ErrorCode:    "NoCompatibleStream",
-			})
-			return
-		}
 		fmtOut := c.TranscodeFormat
 		if strings.EqualFold(req.SegmentContainer, "fmp4") || strings.EqualFold(req.SegmentContainer, "mp4") || strings.EqualFold(req.SegmentContainer, "m4s") {
 			fmtOut = "fmp4"
@@ -565,13 +569,21 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 			playlistPath = "master.m3u8"
 		}
 
+		compatible := make([]MediaSourceInfo, 0, len(sources))
 		for i := range sources {
-			if sources[i].IsRemote && s.delivery == nil && s.strm == nil {
-				writeJSON(w, http.StatusBadRequest, PlaybackInfoResponse{
-					MediaSources: []MediaSourceInfo{},
-					ErrorCode:    "NoCompatibleStream",
-				})
-				return
+			if sources[i].IsRemote {
+				sources[i].SupportsTranscoding = false
+				sources[i].TranscodingUrl = ""
+				if directDisabled {
+					continue
+				}
+				sources[i].SupportsDirectPlay = true
+				sources[i].SupportsDirectStream = true
+				compatible = append(compatible, sources[i])
+				continue
+			}
+			if !transcodingAllowed {
+				continue
 			}
 			uParams := url.Values{}
 			uParams.Set("MediaSourceId", sources[i].Id)
@@ -600,7 +612,16 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 			sources[i].TranscodingUrl = fmt.Sprintf("/Videos/%s/%s?%s", itemID, playlistPath, uParams.Encode())
 			sources[i].TranscodingSubProtocol = "hls"
 			sources[i].TranscodingContainer = fmtOut
+			compatible = append(compatible, sources[i])
 		}
+		if len(compatible) == 0 {
+			writeJSON(w, http.StatusBadRequest, PlaybackInfoResponse{
+				MediaSources: []MediaSourceInfo{},
+				ErrorCode:    "NoCompatibleStream",
+			})
+			return
+		}
+		sources = compatible
 	}
 
 	writeJSON(w, http.StatusOK, PlaybackInfoResponse{
@@ -707,6 +728,10 @@ func (s *Server) handleHLSMasterPlaylist(w http.ResponseWriter, r *http.Request,
 			http.Error(w, "forbidden: library access denied", http.StatusForbidden)
 			return
 		}
+	}
+	if src.isCloudSource() {
+		http.Error(w, "cloud/virtual media sources do not support transcoding", http.StatusBadRequest)
+		return
 	}
 
 	maxBitrate, err := strconv.ParseInt(q.Get("MaxStreamingBitrate"), 10, 64)
@@ -833,57 +858,16 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 			return
 		}
 	}
+	if src.isCloudSource() {
+		http.Error(w, "cloud/virtual media sources do not support transcoding", http.StatusBadRequest)
+		return
+	}
 
 	inputPath := src.filePath
 	switch src.kind {
 	case "local":
 		if src.strmTarget != "" {
 			inputPath = src.strmTarget
-		}
-	case "http_strm", "virtual_strm", "virtual":
-		if s.delivery != nil {
-			clientName := ""
-			if sess != nil {
-				clientName = sess.Client.ClientName
-			}
-			remoteURL := ""
-			if src.kind == "http_strm" {
-				remoteURL = src.effectiveTargetURL()
-			}
-			resolved, rErr := s.delivery.ResolveProxyTranscodeInput(r.Context(), delivery.DeliveryRequest{
-				WorkID:     src.effectiveWorkID(),
-				SourceID:   src.id,
-				ProviderID: src.effectiveProviderID(),
-				RemoteRef:  src.effectiveRemoteRef(),
-				ClientName: clientName,
-				ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
-				UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
-				Container:  src.container,
-			}, remoteURL)
-			if rErr != nil {
-				http.Error(w, "remote source not transcodable", http.StatusBadRequest)
-				return
-			}
-			inputPath = resolved
-		} else {
-			if s.strm == nil {
-				http.Error(w, "strm resolver unavailable for transcoding", http.StatusBadRequest)
-				return
-			}
-			type transcodeInputResolver interface {
-				ResolveTranscodeInput(ctx context.Context, kind, strmTarget, pluginID, fileID, clientName string) (string, error)
-			}
-			res, ok := s.strm.(transcodeInputResolver)
-			if !ok {
-				http.Error(w, "remote strm transcoding unsupported", http.StatusBadRequest)
-				return
-			}
-			resolved, rErr := res.ResolveTranscodeInput(r.Context(), src.kind, src.strmTarget, src.effectiveProviderID(), src.effectiveRemoteRef(), sess.Client.ClientName)
-			if rErr != nil {
-				http.Error(w, "remote strm source not transcodable", http.StatusBadRequest)
-				return
-			}
-			inputPath = resolved
 		}
 	default:
 		http.Error(w, "unsupported media source kind", http.StatusBadRequest)

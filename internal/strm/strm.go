@@ -3,43 +3,25 @@ package strm
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"net/http"
-	"os"
-	"path"
-	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"yijie/internal/config"
-	"yijie/internal/crypto"
 	"yijie/internal/delivery"
 	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/pluginmgr"
 	"yijie/internal/telemetry"
-	"yijie/sdk/pluginv2"
 )
 
-type StrmTask struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	PluginID           string `json:"plugin_id"`
-	RemotePath         string `json:"remote_path"`
-	TargetLibraryID    string `json:"target_library_id"`
-	TargetDir          string `json:"target_dir"`
-	CronExpr           string `json:"cron_expr,omitempty"`
-	Enabled            bool   `json:"enabled"`
-	LastRunAt          string `json:"last_run_at,omitempty"`
-	LastStatus         string `json:"last_status,omitempty"`
-	LastError          string `json:"last_error,omitempty"`
-	LastGeneratedCount int    `json:"last_generated_count"`
-	CheckpointCursor   string `json:"checkpoint_cursor,omitempty"`
-	CreatedAt          string `json:"created_at"`
-	UpdatedAt          string `json:"updated_at"`
-}
+const (
+	defaultMinVideoBytes   int64 = 10 << 20 // 10 MiB
+	defaultMaxPagesPerPass int   = 200
+	defaultDirPageSize     int32 = 500
+)
 
 type DirectLinkCacheEntry struct {
 	CacheKey  string `json:"cache_key"`
@@ -54,34 +36,44 @@ type DirectLinkCacheEntry struct {
 	UpdatedAt string `json:"updated_at"`
 }
 
-// Service manages native virtual mounts, compatibility .strm export tasks, and delegates
-// all HTTP/virtual stream delivery and SSRF checks to the Unified Delivery Engine.
+// Service manages unified cloud mounts (local .strm mirror and virtual modes)
+// and delegates all HTTP/virtual stream delivery and SSRF checks to the Unified Delivery Engine.
 type Service struct {
-	db        *sql.DB
-	cfg       *config.Manager
-	plugins   *pluginmgr.Manager
-	libSvc    *library.Service
-	events    *telemetry.EventStore
-	delivery  *delivery.Engine
-	workGraph *kernel.WorkGraph
-	now       func() time.Time
+	db              *sql.DB
+	cfg             *config.Manager
+	plugins         *pluginmgr.Manager
+	storageOverride StorageBrowser
+	libSvc          *library.Service
+	events          *telemetry.EventStore
+	delivery        *delivery.Engine
+	workGraph       *kernel.WorkGraph
+	budget          *kernel.RateBudget
+	bus             *kernel.EventBus
+	onScanned       func(libID string, sum *library.ScanSummary)
+	now             func() time.Time
+	minVideoBytes   int64
+	maxPagesPerPass int
 
-	mu        sync.RWMutex
-	taskMu    sync.Mutex
-	running   map[string]bool
-	lastFired map[string]time.Time
+	mu          sync.RWMutex
+	taskMu      sync.Mutex
+	running     map[string]bool
+	cancels     map[string]context.CancelFunc
+	pluginLocks map[string]*sync.Mutex
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, libSvc *library.Service, events *telemetry.EventStore) *Service {
 	s := &Service{
-		db:        db,
-		cfg:       cfg,
-		plugins:   plugins,
-		libSvc:    libSvc,
-		events:    events,
-		now:       func() time.Time { return time.Now().UTC() },
-		running:   make(map[string]bool),
-		lastFired: make(map[string]time.Time),
+		db:              db,
+		cfg:             cfg,
+		plugins:         plugins,
+		libSvc:          libSvc,
+		events:          events,
+		now:             func() time.Time { return time.Now().UTC() },
+		minVideoBytes:   defaultMinVideoBytes,
+		maxPagesPerPass: defaultMaxPagesPerPass,
+		running:         make(map[string]bool),
+		cancels:         make(map[string]context.CancelFunc),
+		pluginLocks:     make(map[string]*sync.Mutex),
 	}
 	s.delivery = delivery.NewEngine(delivery.Options{
 		DB:       db,
@@ -147,6 +139,142 @@ func (s *Service) SetWorkGraph(wg *kernel.WorkGraph) {
 	s.mu.Lock()
 	s.workGraph = wg
 	s.mu.Unlock()
+}
+
+// SetRateBudget attaches the shared per-provider RateBudget enforcing cloud sync throttling and backoff.
+func (s *Service) SetRateBudget(rb *kernel.RateBudget) {
+	s.mu.Lock()
+	s.budget = rb
+	s.mu.Unlock()
+}
+
+// SetEventBus attaches the kernel EventBus for rate-limit and sync events.
+func (s *Service) SetEventBus(bus *kernel.EventBus) {
+	s.mu.Lock()
+	s.bus = bus
+	s.mu.Unlock()
+}
+
+// SetOnLibraryScanned registers a callback invoked after a cloud .strm sync completes a local ScanLibrary pass.
+func (s *Service) SetOnLibraryScanned(fn func(libID string, sum *library.ScanSummary)) {
+	s.mu.Lock()
+	s.onScanned = fn
+	s.mu.Unlock()
+}
+
+// SetStorageBrowser overrides the v2 StoragePlugin RPC target (primarily for deterministic tests).
+func (s *Service) SetStorageBrowser(b StorageBrowser) {
+	s.mu.Lock()
+	s.storageOverride = b
+	s.mu.Unlock()
+}
+
+// SetMinVideoBytes configures the minimum file size threshold (in bytes) for .strm generation; 0 disables size filtering.
+func (s *Service) SetMinVideoBytes(minBytes int64) {
+	s.mu.Lock()
+	if minBytes < 0 {
+		minBytes = 0
+	}
+	s.minVideoBytes = minBytes
+	s.mu.Unlock()
+}
+
+// SetMaxPagesPerPass caps ListDir calls per BFS pass before checkpointing and yielding.
+func (s *Service) SetMaxPagesPerPass(maxPages int) {
+	s.mu.Lock()
+	if maxPages <= 0 {
+		maxPages = defaultMaxPagesPerPass
+	}
+	s.maxPagesPerPass = maxPages
+	s.mu.Unlock()
+}
+
+// CancelVirtualMountSync cancels an in-progress virtual mount sync task by mount ID.
+func (s *Service) CancelVirtualMountSync(mountID string) bool {
+	s.taskMu.Lock()
+	cancel, ok := s.cancels["vmount:"+mountID]
+	s.taskMu.Unlock()
+	if ok && cancel != nil {
+		cancel()
+		return true
+	}
+	return false
+}
+
+func (s *Service) getRateBudget() *kernel.RateBudget {
+	s.mu.RLock()
+	rb := s.budget
+	s.mu.RUnlock()
+	return rb
+}
+
+func (s *Service) getEventBus() *kernel.EventBus {
+	s.mu.RLock()
+	bus := s.bus
+	s.mu.RUnlock()
+	return bus
+}
+
+func (s *Service) getOnScanned() func(string, *library.ScanSummary) {
+	s.mu.RLock()
+	fn := s.onScanned
+	s.mu.RUnlock()
+	return fn
+}
+
+func (s *Service) getStorageBrowser() StorageBrowser {
+	s.mu.RLock()
+	ovr := s.storageOverride
+	pm := s.plugins
+	s.mu.RUnlock()
+	if ovr != nil {
+		return ovr
+	}
+	if pm != nil {
+		return pm
+	}
+	return nil
+}
+
+func (s *Service) getMinVideoBytes() int64 {
+	s.mu.RLock()
+	v := s.minVideoBytes
+	s.mu.RUnlock()
+	return v
+}
+
+func (s *Service) getMaxPagesPerPass() int {
+	s.mu.RLock()
+	v := s.maxPagesPerPass
+	s.mu.RUnlock()
+	return v
+}
+
+func (s *Service) lockPlugin(pluginID string) func() {
+	key := strings.ToLower(strings.TrimSpace(pluginID))
+	if key == "" {
+		key = "default"
+	}
+	s.taskMu.Lock()
+	if s.pluginLocks == nil {
+		s.pluginLocks = make(map[string]*sync.Mutex)
+	}
+	mu := s.pluginLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		s.pluginLocks[key] = mu
+	}
+	s.taskMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
+func (s *Service) waitBudget(ctx context.Context, pluginID string) error {
+	rb := s.getRateBudget()
+	if rb == nil {
+		return nil
+	}
+	return rb.WaitWithJitter(ctx, pluginID, 0.25)
 }
 
 func (s *Service) deliveryEngine() *delivery.Engine {
@@ -232,438 +360,6 @@ func (s *Service) ResolveTranscodeInput(ctx context.Context, kind, strmTarget, p
 
 func (s *Service) validateRemoteURL(raw string) error {
 	return s.deliveryEngine().Guard().ValidateHTTPURL(raw)
-}
-
-// --- Strm Compatibility Export Tasks (FR-31) ---
-
-func (s *Service) CreateStrmTask(ctx context.Context, t StrmTask) (*StrmTask, error) {
-	t.Name = strings.TrimSpace(t.Name)
-	t.TargetDir = filepath.Clean(strings.TrimSpace(t.TargetDir))
-	t.CronExpr = strings.TrimSpace(t.CronExpr)
-	if t.Name == "" || t.PluginID == "" {
-		return nil, errors.New("name and plugin_id required")
-	}
-	if err := ValidateCron(t.CronExpr); err != nil {
-		return nil, fmt.Errorf("无效定时表达式: %w", err)
-	}
-	if err := library.ValidateDirAccessible(t.TargetDir, true); err != nil {
-		return nil, err
-	}
-	t.ID = crypto.StableGUID("strmtask", t.PluginID+":"+t.RemotePath+":"+t.TargetDir)
-	t.Enabled = true
-	now := s.now().UTC().Format(time.RFC3339Nano)
-	t.CreatedAt = now
-	t.UpdatedAt = now
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO strm_tasks(id, name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled, created_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
-	`, t.ID, t.Name, t.PluginID, t.RemotePath, t.TargetLibraryID, t.TargetDir, t.CronExpr, now, now)
-	if err != nil {
-		return nil, err
-	}
-	return &t, nil
-}
-
-func (s *Service) ListStrmTasks(ctx context.Context) ([]StrmTask, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled, COALESCE(last_run_at,''), last_status, last_error, last_generated_count, checkpoint_cursor, created_at, updated_at
-		FROM strm_tasks ORDER BY created_at ASC
-	`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []StrmTask
-	for rows.Next() {
-		var t StrmTask
-		var en int
-		if err := rows.Scan(&t.ID, &t.Name, &t.PluginID, &t.RemotePath, &t.TargetLibraryID, &t.TargetDir, &t.CronExpr, &en, &t.LastRunAt, &t.LastStatus, &t.LastError, &t.LastGeneratedCount, &t.CheckpointCursor, &t.CreatedAt, &t.UpdatedAt); err == nil {
-			t.Enabled = en != 0
-			out = append(out, t)
-		}
-	}
-	return out, rows.Err()
-}
-
-func (s *Service) DeleteStrmTask(ctx context.Context, id string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM strm_tasks WHERE id = ?`, id)
-	return err
-}
-
-func (s *Service) UpdateStrmTask(ctx context.Context, id string, t StrmTask) (*StrmTask, error) {
-	t.Name = strings.TrimSpace(t.Name)
-	t.TargetDir = filepath.Clean(strings.TrimSpace(t.TargetDir))
-	t.CronExpr = strings.TrimSpace(t.CronExpr)
-	if t.Name == "" || t.PluginID == "" {
-		return nil, errors.New("name and plugin_id required")
-	}
-	if err := ValidateCron(t.CronExpr); err != nil {
-		return nil, fmt.Errorf("无效定时表达式: %w", err)
-	}
-	if err := library.ValidateDirAccessible(t.TargetDir, true); err != nil {
-		return nil, err
-	}
-	enVal := 0
-	if t.Enabled {
-		enVal = 1
-	}
-	now := s.now().UTC().Format(time.RFC3339Nano)
-	res, err := s.db.ExecContext(ctx, `
-		UPDATE strm_tasks
-		SET name = ?, plugin_id = ?, remote_path = ?, target_library_id = ?, target_dir = ?, cron_expr = ?, enabled = ?, updated_at = ?
-		WHERE id = ?
-	`, t.Name, t.PluginID, t.RemotePath, t.TargetLibraryID, t.TargetDir, t.CronExpr, enVal, now, id)
-	if err != nil {
-		return nil, err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, errors.New("strm 任务不存在")
-	}
-	t.ID = id
-	t.UpdatedAt = now
-	return &t, nil
-}
-
-// RunStrmTask fetches directory entries via v2 StoragePlugin.ListDir and exports compatibility .strm files without overwriting.
-func (s *Service) RunStrmTask(ctx context.Context, taskID string) (int, error) {
-	s.taskMu.Lock()
-	if s.running[taskID] {
-		s.taskMu.Unlock()
-		return 0, errors.New("该 strm 生成任务正在运行中")
-	}
-	s.running[taskID] = true
-	s.taskMu.Unlock()
-	defer func() {
-		s.taskMu.Lock()
-		delete(s.running, taskID)
-		s.taskMu.Unlock()
-	}()
-
-	var t StrmTask
-	var en int
-	err := s.db.QueryRowContext(ctx, `
-		SELECT id, name, plugin_id, remote_path, target_library_id, target_dir, cron_expr, enabled, checkpoint_cursor
-		FROM strm_tasks WHERE id = ?
-	`, taskID).Scan(&t.ID, &t.Name, &t.PluginID, &t.RemotePath, &t.TargetLibraryID, &t.TargetDir, &t.CronExpr, &en, &t.CheckpointCursor)
-	if err != nil {
-		return 0, err
-	}
-
-	generated := 0
-	type dirWork struct {
-		remotePath string
-		relLocal   string
-		depth      int
-	}
-	const maxStrmDepth = 16
-	queue := []dirWork{{remotePath: t.RemotePath, relLocal: "", depth: 0}}
-	visited := map[string]bool{t.RemotePath: true}
-
-	for len(queue) > 0 {
-		cur := queue[0]
-		queue = queue[1:]
-
-		cursor := ""
-		if cur.depth == 0 {
-			cursor = t.CheckpointCursor
-		}
-		for {
-			if ctx.Err() != nil {
-				saveCursor := ""
-				if cur.depth == 0 {
-					saveCursor = cursor
-				}
-				s.updateStrmTaskResult(context.Background(), taskID, "cancelled", ctx.Err().Error(), generated, saveCursor)
-				return generated, ctx.Err()
-			}
-			resp, err := s.plugins.ListDir(ctx, t.PluginID, pluginv2.ListDirRequest{
-				Path:     cur.remotePath,
-				Cursor:   cursor,
-				PageSize: 100,
-			})
-			if err != nil {
-				saveCursor := ""
-				if cur.depth == 0 {
-					saveCursor = cursor
-				}
-				s.updateStrmTaskResult(ctx, taskID, "failed", err.Error(), generated, saveCursor)
-				return generated, err
-			}
-
-			for _, e := range resp.Entries {
-				if e.IsDir {
-					safeDir := filepath.Base(strings.ReplaceAll(strings.TrimSpace(e.Name), "..", "_"))
-					if safeDir == "" || safeDir == "." || safeDir == string(filepath.Separator) || safeDir == "/" {
-						continue
-					}
-					if cur.depth >= maxStrmDepth {
-						continue
-					}
-					cleanName := strings.TrimPrefix(strings.TrimSpace(e.Name), "/")
-					if cleanName == "" {
-						continue
-					}
-					var childRemote string
-					if strings.TrimSpace(cur.remotePath) == "" || cur.remotePath == "/" {
-						childRemote = "/" + cleanName
-					} else {
-						childRemote = path.Join(cur.remotePath, cleanName)
-					}
-					if !visited[childRemote] {
-						visited[childRemote] = true
-						queue = append(queue, dirWork{
-							remotePath: childRemote,
-							relLocal:   filepath.Join(cur.relLocal, safeDir),
-							depth:      cur.depth + 1,
-						})
-					}
-					continue
-				}
-
-				safeName := filepath.Base(strings.ReplaceAll(e.Name, "..", "_"))
-				if safeName == "" || safeName == "." || safeName == ".." {
-					continue
-				}
-				outDir := t.TargetDir
-				if cur.relLocal != "" {
-					outDir = filepath.Join(t.TargetDir, cur.relLocal)
-				}
-				relCheck, relErr := filepath.Rel(t.TargetDir, outDir)
-				if relErr != nil || relCheck == ".." || strings.HasPrefix(relCheck, ".."+string(filepath.Separator)) {
-					continue
-				}
-				if err := os.MkdirAll(outDir, 0o755); err != nil {
-					continue
-				}
-
-				strmPath := filepath.Join(outDir, safeName+".strm")
-				if _, statErr := os.Lstat(strmPath); statErr == nil {
-					continue
-				}
-				content := fmt.Sprintf("plugin://%s/%s\n", t.PluginID, strings.TrimLeft(e.RemoteRef, "/"))
-				tmpFile, err := os.CreateTemp(outDir, ".yijie-strm-*.tmp")
-				if err != nil {
-					continue
-				}
-				tmpName := tmpFile.Name()
-				_, wErr := tmpFile.WriteString(content)
-				cErr := tmpFile.Close()
-				if wErr != nil || cErr != nil {
-					_ = os.Remove(tmpName)
-					continue
-				}
-				if err := os.Chmod(tmpName, 0o644); err != nil {
-					_ = os.Remove(tmpName)
-					continue
-				}
-				if err := os.Rename(tmpName, strmPath); err == nil {
-					generated++
-				} else {
-					_ = os.Remove(tmpName)
-				}
-			}
-
-			if !resp.HasMore || resp.NextCursor == "" {
-				break
-			}
-			cursor = resp.NextCursor
-			if cur.depth == 0 {
-				_, _ = s.db.ExecContext(ctx, `UPDATE strm_tasks SET checkpoint_cursor = ? WHERE id = ?`, cursor, taskID)
-			}
-		}
-	}
-
-	s.updateStrmTaskResult(ctx, taskID, "completed", "", generated, "")
-	if s.libSvc != nil && t.TargetLibraryID != "" {
-		_, _ = s.libSvc.ScanLibrary(ctx, t.TargetLibraryID, false)
-	}
-	return generated, nil
-}
-
-// RunScheduledTasks evaluates enabled strm_tasks with cron_expr and triggers non-overlapping runs once per matched minute.
-func (s *Service) RunScheduledTasks(ctx context.Context, now time.Time) int {
-	tasks, err := s.ListStrmTasks(ctx)
-	if err != nil {
-		return 0
-	}
-	nowUTC := now.UTC()
-	minuteBucket := nowUTC.Truncate(time.Minute)
-	triggered := 0
-
-	for _, t := range tasks {
-		if ctx.Err() != nil {
-			break
-		}
-		if !t.Enabled || strings.TrimSpace(t.CronExpr) == "" {
-			continue
-		}
-
-		s.taskMu.Lock()
-		isRunning := s.running[t.ID]
-		prevBucket, hasPrev := s.lastFired[t.ID]
-		s.taskMu.Unlock()
-		if isRunning {
-			continue
-		}
-
-		due, err := isCronDue(t.CronExpr, nowUTC, t.LastRunAt, prevBucket, hasPrev, minuteBucket)
-		if err != nil || !due {
-			continue
-		}
-
-		s.taskMu.Lock()
-		s.lastFired[t.ID] = minuteBucket
-		s.taskMu.Unlock()
-
-		triggered++
-		_, _ = s.RunStrmTask(ctx, t.ID)
-	}
-	return triggered
-}
-
-// ValidateCron validates empty (manual), @hourly/@daily/@midnight/@every <dur>, or 5-field cron expressions.
-func ValidateCron(expr string) error {
-	expr = strings.TrimSpace(expr)
-	if expr == "" {
-		return nil
-	}
-	_, err := isCronDue(expr, time.Now().UTC(), "", time.Time{}, false, time.Now().UTC().Truncate(time.Minute))
-	return err
-}
-
-func isCronDue(expr string, now time.Time, lastRunRaw string, prevBucket time.Time, hasPrev bool, minuteBucket time.Time) (bool, error) {
-	expr = strings.TrimSpace(expr)
-	lower := strings.ToLower(expr)
-	if strings.HasPrefix(lower, "@every ") {
-		durStr := strings.TrimSpace(expr[7:])
-		dur, err := time.ParseDuration(durStr)
-		if err != nil || dur < time.Minute {
-			return false, errors.New("@every 间隔必须为有效时长且不少于 1m")
-		}
-		if hasPrev && !minuteBucket.After(prevBucket) {
-			return false, nil
-		}
-		if lastRunRaw != "" {
-			if lastT, err := time.Parse(time.RFC3339Nano, lastRunRaw); err == nil {
-				return !now.Before(lastT.Add(dur)), nil
-			}
-		}
-		return true, nil
-	}
-
-	if hasPrev && !minuteBucket.After(prevBucket) {
-		return false, nil
-	}
-	if lastRunRaw != "" {
-		if lastT, err := time.Parse(time.RFC3339Nano, lastRunRaw); err == nil {
-			if !minuteBucket.After(lastT.UTC().Truncate(time.Minute)) {
-				return false, nil
-			}
-		}
-	}
-
-	switch lower {
-	case "@hourly":
-		return now.Minute() == 0, nil
-	case "@daily", "@midnight":
-		return now.Hour() == 0 && now.Minute() == 0, nil
-	}
-
-	fields := strings.Fields(expr)
-	if len(fields) != 5 {
-		return false, errors.New("cron 表达式需为 5 段格式（分 时 日 月 周）或 @hourly/@daily/@every 10m")
-	}
-	checks := []struct {
-		field string
-		val   int
-		min   int
-		max   int
-	}{
-		{fields[0], now.Minute(), 0, 59},
-		{fields[1], now.Hour(), 0, 23},
-		{fields[2], now.Day(), 1, 31},
-		{fields[3], int(now.Month()), 1, 12},
-		{fields[4], int(now.Weekday()), 0, 6},
-	}
-	for _, c := range checks {
-		ok, err := matchCronField(c.field, c.val, c.min, c.max)
-		if err != nil {
-			return false, err
-		}
-		if !ok {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-func matchCronField(field string, val, minV, maxV int) (bool, error) {
-	matched := false
-	for _, part := range strings.Split(field, ",") {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return false, fmt.Errorf("empty cron segment in %q", field)
-		}
-		step := 1
-		rangeStr := part
-		if strings.Contains(part, "/") {
-			halves := strings.SplitN(part, "/", 2)
-			rangeStr = halves[0]
-			var err error
-			step, err = parseIntStrict(halves[1])
-			if err != nil || step <= 0 {
-				return false, fmt.Errorf("invalid cron step in %q", part)
-			}
-		}
-		var lo, hi int
-		if rangeStr == "*" {
-			lo, hi = minV, maxV
-		} else if strings.Contains(rangeStr, "-") {
-			bounds := strings.SplitN(rangeStr, "-", 2)
-			var err error
-			lo, err = parseIntStrict(bounds[0])
-			if err != nil {
-				return false, fmt.Errorf("invalid cron range %q", part)
-			}
-			hi, err = parseIntStrict(bounds[1])
-			if err != nil || lo > hi || lo < minV || hi > maxV {
-				return false, fmt.Errorf("invalid cron range %q", part)
-			}
-		} else {
-			v, err := parseIntStrict(rangeStr)
-			if err != nil || v < minV || v > maxV {
-				return false, fmt.Errorf("invalid cron value %q", part)
-			}
-			lo, hi = v, v
-		}
-		if val >= lo && val <= hi && (val-lo)%step == 0 {
-			matched = true
-		}
-	}
-	return matched, nil
-}
-
-func parseIntStrict(s string) (int, error) {
-	var v int
-	if s == "" {
-		return 0, errors.New("empty")
-	}
-	for _, ch := range s {
-		if ch < '0' || ch > '9' {
-			return 0, errors.New("not int")
-		}
-		v = v*10 + int(ch-'0')
-	}
-	return v, nil
-}
-
-func (s *Service) updateStrmTaskResult(ctx context.Context, taskID, status, errMsg string, count int, cursor string) {
-	now := s.now().UTC().Format(time.RFC3339Nano)
-	_, _ = s.db.ExecContext(ctx, `
-		UPDATE strm_tasks
-		SET last_run_at = ?, last_status = ?, last_error = ?, last_generated_count = ?, checkpoint_cursor = ?, updated_at = ?
-		WHERE id = ?
-	`, now, status, telemetry.RedactSensitive(errMsg), count, cursor, now, taskID)
 }
 
 // ListDirectLinkCache returns live in-memory cached direct links from the Unified Delivery Engine.

@@ -342,6 +342,20 @@ func pickPlayerSource(sources []playerMediaSourceRow, sourceID string) (*playerM
 	return nil, false
 }
 
+func isCloudMediaSource(src *playerMediaSourceRow) bool {
+	if src == nil {
+		return false
+	}
+	if src.sourceKind == "virtual" {
+		return true
+	}
+	switch src.kind {
+	case "virtual", "virtual_strm", "http_strm":
+		return true
+	}
+	return false
+}
+
 func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSourceRow, userAgent string) (string, error) {
 	if s.delivery != nil {
 		providerID := src.providerID
@@ -592,8 +606,10 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var detailed *probe.DetailedMediaInfo
-	if inputPath, rErr := s.resolveSourceMediaInput(r.Context(), activeSrc, r.Header.Get("User-Agent")); rErr == nil && inputPath != "" {
-		detailed = s.getCachedDetailedProbe(r.Context(), activeSrc.id, inputPath)
+	if !isCloudMediaSource(activeSrc) {
+		if inputPath, rErr := s.resolveSourceMediaInput(r.Context(), activeSrc, r.Header.Get("User-Agent")); rErr == nil && inputPath != "" {
+			detailed = s.getCachedDetailedProbe(r.Context(), activeSrc.id, inputPath)
+		}
 	}
 
 	effWidth := activeSrc.width
@@ -863,7 +879,13 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	transcodeAllowed := s.transcode != nil && s.cfg.Get().EnableTranscoding && sess.User.AllowsTranscode()
+	transcodeAllowed := s.transcode != nil && s.cfg.Get().EnableTranscoding && sess.User.AllowsTranscode() && !isCloudMediaSource(activeSrc)
+	qualityPresets := []playerQualityPreset{
+		{ID: "original", Label: "原画", Width: effWidth, Height: effHeight, MaxBitrate: effBitrate},
+	}
+	if transcodeAllowed {
+		qualityPresets = buildQualityPresets(effWidth, effHeight, effBitrate)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"play_session_id":    crypto.RandomGUID(),
 		"item_id":            itemID,
@@ -892,7 +914,7 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 		"subtitle_tracks":    subtitleTracks,
 		"chapters":           chapters,
 		"thumbnails":         thumbnailsOut,
-		"quality_presets":    buildQualityPresets(effWidth, effHeight, effBitrate),
+		"quality_presets":    qualityPresets,
 		"seasons":            seasonsNav,
 		"prev_episode_id":    prevEpID,
 		"next_episode_id":    nextEpID,
@@ -1064,6 +1086,10 @@ func (s *Server) handlePlayerHLSMaster(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
+	if isCloudMediaSource(src) {
+		http.Error(w, "cloud/virtual media sources do not support transcoding", http.StatusBadRequest)
+		return
+	}
 
 	maxBitrate, _ := strconv.ParseInt(q.Get("max_bitrate"), 10, 64)
 	maxWidth, _ := strconv.Atoi(q.Get("max_width"))
@@ -1141,6 +1167,10 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 	}
 	if !sess.User.CanAccessLibrary(src.libraryID) {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	if isCloudMediaSource(src) {
+		http.Error(w, "cloud/virtual media sources do not support transcoding", http.StatusBadRequest)
 		return
 	}
 
@@ -1416,6 +1446,10 @@ func (s *Server) handlePlayerSubtitle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if isCloudMediaSource(src) {
+		http.Error(w, "网盘资源不支持提取内封字幕", http.StatusBadRequest)
+		return
+	}
 	inputPath, rErr := s.resolveSourceMediaInput(r.Context(), src, r.Header.Get("User-Agent"))
 	if rErr != nil {
 		http.Error(w, telemetry.RedactURLsInText(rErr.Error()), http.StatusBadRequest)

@@ -511,3 +511,26 @@ func TestCleanMediaTitleAndBuildSearchQueries(t *testing.T) {
 		t.Fatalf("unexpected BuildSearchQueries order: got %v, want prefix %v", queries, wantPrefixes)
 	}
 }
+
+func TestParseStrmFilenamesWithoutInnerVideoExt(t *testing.T) {
+	cases := []struct {
+		path    string
+		typ     string
+		title   string
+		year    int
+		season  int
+		episode int
+	}{
+		{path: "/tv/Show/Season 01/Show.S01E01.strm", typ: "Episode", title: "Show", season: 1, episode: 1},
+		{path: "/movies/Inception.2010.2160p.strm", typ: "Movie", title: "Inception", year: 2010},
+		{path: "/movies/Interstellar.2014.strm", typ: "Movie", title: "Interstellar", year: 2014},
+		{path: "/movies/Dune.2021.mkv.strm", typ: "Movie", title: "Dune", year: 2021},
+	}
+	for _, c := range cases {
+		got := ParseFilename(c.path)
+		if got.Type != c.typ || got.Title != c.title || got.Year != c.year || got.Season != c.season || got.Episode != c.episode {
+			t.Fatalf("ParseFilename(%q) = %+v, want typ=%s title=%q year=%d S%dE%d",
+				c.path, got, c.typ, c.title, c.year, c.season, c.episode)
+		}
+	}
+}

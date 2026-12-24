@@ -301,7 +301,7 @@ func (p *EnrichmentPipeline) StartEventListener(ctx context.Context) func() {
 				if !ok {
 					return
 				}
-				if payload, ok := evt.Payload.(SourceMountedEvent); ok {
+				if payload, ok := evt.Payload.(SourceMountedEvent); ok && !payload.UpdatedOnly {
 					enqueue(payload.WorkID)
 				}
 			case evt, ok := <-wrkCh:

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -138,6 +139,21 @@ type ScanSummary struct {
 	DurationMs  int64    `json:"duration_ms"`
 	ResumedFrom string   `json:"resumed_from,omitempty"`
 	NewItemIDs  []string `json:"new_item_ids,omitempty"`
+}
+
+// ScanOptions configures ScanLibraryWithOptions for local and managed cloud .strm mirror scans.
+type ScanOptions struct {
+	FullRescan   bool
+	Trigger      string
+	BatchID      string
+	InitialSync  bool
+	ProviderHint string
+}
+
+var knownVideoContainers = map[string]bool{
+	"mp4": true, "mkv": true, "avi": true, "mov": true, "m4v": true,
+	"ts": true, "m2ts": true, "webm": true, "flv": true, "wmv": true,
+	"mpg": true, "mpeg": true, "iso": true, "rmvb": true, "m3u8": true,
 }
 
 var videoExtensions = map[string]bool{
@@ -471,6 +487,65 @@ type scannedFile struct {
 
 // ScanLibrary performs an incremental or resumable full scan (FR-08, FR-09).
 func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan bool) (*ScanSummary, error) {
+	return s.ScanLibraryWithOptions(ctx, libraryID, ScanOptions{
+		FullRescan: fullRescan,
+		Trigger:    "library_scan",
+	})
+}
+
+// collectScanRoots returns library local paths plus any enabled virtual_mounts local_strm_dir roots
+// without mutating libraries.paths_json. Disabled mount roots are returned separately so missing-marking skips them.
+func (s *Service) collectScanRoots(ctx context.Context, lib *Library) (roots []string, disabledMountRoots map[string]bool) {
+	disabledMountRoots = make(map[string]bool)
+	seen := make(map[string]bool, len(lib.Paths))
+	for _, p := range lib.Paths {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			continue
+		}
+		cp := filepath.Clean(trimmed)
+		if !seen[cp] {
+			seen[cp] = true
+			roots = append(roots, cp)
+		}
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT COALESCE(local_strm_dir, ''), enabled
+		FROM virtual_mounts
+		WHERE target_library_id = ? AND sync_mode = 'strm' AND COALESCE(local_strm_dir, '') != ''
+	`, lib.ID)
+	if err != nil {
+		return roots, disabledMountRoots
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dir string
+		var en int
+		if err := rows.Scan(&dir, &en); err != nil {
+			continue
+		}
+		trimmed := strings.TrimSpace(dir)
+		if trimmed == "" {
+			continue
+		}
+		cp := filepath.Clean(trimmed)
+		if en == 0 {
+			if !seen[cp] {
+				disabledMountRoots[cp] = true
+			}
+			continue
+		}
+		if !seen[cp] {
+			seen[cp] = true
+			roots = append(roots, cp)
+		}
+	}
+	return roots, disabledMountRoots
+}
+
+// ScanLibraryWithOptions performs an incremental or resumable full local scan (including managed .strm mirror roots).
+func (s *Service) ScanLibraryWithOptions(ctx context.Context, libraryID string, opts ScanOptions) (*ScanSummary, error) {
+	fullRescan := opts.FullRescan
 	start := time.Now()
 	s.scanMu.Lock()
 	if s.scanning == nil {
@@ -500,9 +575,10 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 	}()
 
 	// Pre-check mount roots (FR-09: mount failure must alert and NOT wipe library items).
+	scanRoots, disabledMountRoots := s.collectScanRoots(ctx, lib)
 	var accessibleRoots []string
 	var inaccessibleRoots []string
-	for _, root := range lib.Paths {
+	for _, root := range scanRoots {
 		if err := ValidateDirAccessible(root, false); err != nil {
 			inaccessibleRoots = append(inaccessibleRoots, root)
 			if s.events != nil {
@@ -575,28 +651,30 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 
 	// Load existing local/disk sources for incremental comparison; never treat native cloud virtual sources (virtual://) as missing during local scan.
 	existing := make(map[string]struct {
-		id      string
-		itemID  string
-		size    int64
-		mtime   int64
-		missing bool
+		id       string
+		itemID   string
+		rootPath string
+		size     int64
+		mtime    int64
+		missing  bool
 	})
-	rows, err := s.db.QueryContext(ctx, `SELECT id, item_id, file_path, size_bytes, mtime_unix, missing FROM media_sources WHERE library_id = ? AND file_path NOT LIKE 'virtual://%'`, libraryID)
+	rows, err := s.db.QueryContext(ctx, `SELECT id, item_id, COALESCE(root_path,''), file_path, size_bytes, mtime_unix, missing FROM media_sources WHERE library_id = ? AND file_path NOT LIKE 'virtual://%'`, libraryID)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
-		var id, itemID, fp string
+		var id, itemID, rp, fp string
 		var sz, mt int64
 		var miss int
-		if err := rows.Scan(&id, &itemID, &fp, &sz, &mt, &miss); err == nil {
+		if err := rows.Scan(&id, &itemID, &rp, &fp, &sz, &mt, &miss); err == nil {
 			existing[fp] = struct {
-				id      string
-				itemID  string
-				size    int64
-				mtime   int64
-				missing bool
-			}{id: id, itemID: itemID, size: sz, mtime: mt, missing: miss != 0}
+				id       string
+				itemID   string
+				rootPath string
+				size     int64
+				mtime    int64
+				missing  bool
+			}{id: id, itemID: itemID, rootPath: filepath.Clean(rp), size: sz, mtime: mt, missing: miss != 0}
 		}
 	}
 	_ = rows.Close()
@@ -607,12 +685,22 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 		ResumedFrom: lib.LastScanCheckpoint,
 	}
 
+	batchID := strings.TrimSpace(opts.BatchID)
+	if batchID == "" {
+		batchID = libraryID + ":" + strconv.FormatInt(start.UTC().UnixNano(), 36)
+	}
+	trigger := strings.TrimSpace(opts.Trigger)
+	if trigger == "" {
+		trigger = "library_scan"
+	}
+
 	resumePast := !fullRescan || lib.LastScanCheckpoint == ""
 	ffprobeBin := s.cfg.Get().FFprobePath
 
 	type pendingScanFile struct {
-		file    scannedFile
-		existed bool
+		file      scannedFile
+		existed   bool
+		recovered bool
 	}
 	var toProcess []pendingScanFile
 	for _, f := range discovered {
@@ -626,12 +714,14 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 			resumePast = true
 		}
 
-		_, existed := existing[f.filePath]
-		if existed && !fullRescan && existing[f.filePath].size == f.size && existing[f.filePath].mtime == f.mtime && !existing[f.filePath].missing {
+		ex, existed := existing[f.filePath]
+		isStrm := strings.EqualFold(filepath.Ext(f.filePath), ".strm")
+		sizeMatch := ex.size == f.size || isStrm
+		if existed && !fullRescan && sizeMatch && ex.mtime == f.mtime && !ex.missing {
 			summary.Skipped++
 			continue
 		}
-		toProcess = append(toProcess, pendingScanFile{file: f, existed: existed})
+		toProcess = append(toProcess, pendingScanFile{file: f, existed: existed, recovered: existed && ex.missing})
 	}
 
 	// Probe/parse in chunks outside SQLite transactions, then write each chunk in a short batchTx (prevents SQLITE_BUSY during slow ffprobe).
@@ -676,14 +766,19 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 		}
 
 		batchHadErr := false
-		batchItemIDs := make([]string, 0, len(prepared))
-		for _, prep := range prepared {
+		type batchSyncEntry struct {
+			itemID    string
+			emitMount bool
+		}
+		batchEntries := make([]batchSyncEntry, 0, len(prepared))
+		for idx, prep := range prepared {
 			itemID, isNew, uErr := s.upsertPreparedMediaFile(ctx, exec, lib, prep, scanCtx)
 			if uErr != nil {
 				batchHadErr = true
 				continue
 			}
-			batchItemIDs = append(batchItemIDs, itemID)
+			emitMount := isNew || chunk[idx].recovered
+			batchEntries = append(batchEntries, batchSyncEntry{itemID: itemID, emitMount: emitMount})
 			if isNew {
 				summary.Added++
 				summary.NewItemIDs = append(summary.NewItemIDs, itemID)
@@ -703,12 +798,28 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 			}
 		}
 		if committed && (s.getWorkGraph() != nil || s.getEventBus() != nil) {
-			seenBatch := make(map[string]bool, len(batchItemIDs))
-			for _, id := range batchItemIDs {
-				if id != "" && !seenBatch[id] {
-					seenBatch[id] = true
-					_, _ = s.SyncItemToWorkGraph(ctx, id)
+			emitByItem := make(map[string]bool, len(batchEntries))
+			order := make([]string, 0, len(batchEntries))
+			for _, be := range batchEntries {
+				if be.itemID == "" {
+					continue
 				}
+				if _, seen := emitByItem[be.itemID]; !seen {
+					order = append(order, be.itemID)
+				}
+				if be.emitMount {
+					emitByItem[be.itemID] = true
+				} else if _, seen := emitByItem[be.itemID]; !seen {
+					emitByItem[be.itemID] = false
+				}
+			}
+			for _, id := range order {
+				_, _ = s.SyncItemToWorkGraphWithOptions(ctx, id, WorkGraphSyncOptions{
+					EmitMountEvent: emitByItem[id],
+					Trigger:        trigger,
+					BatchID:        batchID,
+					InitialSync:    opts.InitialSync,
+				})
 			}
 		}
 	}
@@ -722,6 +833,9 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 		var removed []removedSrc
 		if tx, txErr := s.db.BeginTx(ctx, nil); txErr == nil {
 			for fp, ex := range existing {
+				if disabledMountRoots[ex.rootPath] {
+					continue
+				}
 				if !seenPaths[fp] && !ex.missing {
 					var workID sql.NullString
 					_ = tx.QueryRowContext(ctx, `SELECT work_id FROM media_sources WHERE id = ?`, ex.id).Scan(&workID)
@@ -769,6 +883,17 @@ func (s *Service) ScanLibrary(ctx context.Context, libraryID string, fullRescan 
 			"duration_ms": summary.DurationMs,
 		})
 	}
+	if bus := s.getEventBus(); bus != nil && (summary.Added > 0 || summary.Updated > 0 || summary.Missing > 0) {
+		bus.Publish(kernel.TopicBatchSyncFinished, kernel.BatchSyncFinishedEvent{
+			LibraryID:   libraryID,
+			ProviderID:  opts.ProviderHint,
+			BatchID:     batchID,
+			InitialSync: opts.InitialSync,
+			Added:       summary.Added,
+			Updated:     summary.Updated,
+			Removed:     summary.Missing,
+		})
+	}
 	return summary, nil
 }
 
@@ -802,24 +927,25 @@ func (sc *scanWalkContext) findSidecarNFO(mediaPath string) string {
 }
 
 type preparedMediaFile struct {
-	file         scannedFile
-	existed      bool
-	kind         string
-	strmTarget   string
-	pluginID     string
-	pluginFileID string
-	container    string
-	videoCodec   string
-	audioCodec   string
-	width        int
-	height       int
-	bitrate      int64
-	runtimeTicks int64
-	probeStatus  string
-	probeError   string
-	parsed       mediautil.ParsedMedia
-	nfoPath      string
-	nfo          *mediautil.NFOData
+	file            scannedFile
+	existed         bool
+	kind            string
+	strmTarget      string
+	pluginID        string
+	pluginFileID    string
+	container       string
+	remoteSizeBytes int64
+	videoCodec      string
+	audioCodec      string
+	width           int
+	height          int
+	bitrate         int64
+	runtimeTicks    int64
+	probeStatus     string
+	probeError      string
+	parsed          mediautil.ParsedMedia
+	nfoPath         string
+	nfo             *mediautil.NFOData
 }
 
 func prepareMediaFile(ctx context.Context, f scannedFile, existed bool, ffprobeBin string, scanCtx *scanWalkContext) preparedMediaFile {
@@ -833,9 +959,17 @@ func prepareMediaFile(ctx context.Context, f scannedFile, existed bool, ffprobeB
 	if strings.EqualFold(filepath.Ext(f.filePath), ".strm") {
 		rawBytes, err := os.ReadFile(f.filePath)
 		if err == nil {
-			line := firstNonEmptyLine(string(rawBytes))
+			rawStr := string(rawBytes)
+			line := firstNonEmptyLine(rawStr)
 			prep.strmTarget = line
 			prep.kind, prep.pluginID, prep.pluginFileID, prep.container = classifyStrmTarget(line, f.filePath)
+			metaContainer, metaSize := parseStrmMeta(rawStr)
+			if metaContainer != "" && knownVideoContainers[metaContainer] {
+				prep.container = metaContainer
+			}
+			if metaSize > 0 {
+				prep.remoteSizeBytes = metaSize
+			}
 		}
 	}
 
@@ -955,6 +1089,10 @@ func (s *Service) upsertPreparedMediaFile(ctx context.Context, exec sqlExec, lib
 		}
 	}
 
+	sourceSizeBytes := f.size
+	if prep.remoteSizeBytes > 0 {
+		sourceSizeBytes = prep.remoteSizeBytes
+	}
 	_, err := exec.ExecContext(ctx, `
 		INSERT INTO media_sources(id, item_id, library_id, root_path, file_path, kind, strm_target, plugin_id, plugin_file_id, container, video_codec, audio_codec, width, height, bitrate, size_bytes, mtime_unix, runtime_ticks, probe_status, probe_error, missing, created_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
@@ -977,7 +1115,7 @@ func (s *Service) upsertPreparedMediaFile(ctx context.Context, exec sqlExec, lib
 			probe_error = excluded.probe_error,
 			missing = 0,
 			updated_at = excluded.updated_at
-	`, sourceID, itemID, lib.ID, f.rootPath, f.filePath, prep.kind, prep.strmTarget, prep.pluginID, prep.pluginFileID, prep.container, prep.videoCodec, prep.audioCodec, prep.width, prep.height, prep.bitrate, f.size, f.mtime, prep.runtimeTicks, prep.probeStatus, prep.probeError, now, now)
+	`, sourceID, itemID, lib.ID, f.rootPath, f.filePath, prep.kind, prep.strmTarget, prep.pluginID, prep.pluginFileID, prep.container, prep.videoCodec, prep.audioCodec, prep.width, prep.height, prep.bitrate, sourceSizeBytes, f.mtime, prep.runtimeTicks, prep.probeStatus, prep.probeError, now, now)
 	if err != nil {
 		return "", false, err
 	}
@@ -1306,15 +1444,50 @@ func classifyStrmTarget(target, strmFilePath string) (kind, pluginID, fileID, co
 	return
 }
 
-// inferContainerFromPath never outputs "strm" literal (FR-19 / PRD 10.2).
+// parseStrmMeta extracts optional container and remote byte size from `# yijie-meta: container=mkv size=123 mtime=456`.
+func parseStrmMeta(raw string) (container string, sizeBytes int64) {
+	for _, line := range strings.Split(raw, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, "#") {
+			continue
+		}
+		lower := strings.ToLower(t)
+		idx := strings.Index(lower, "yijie-meta:")
+		if idx < 0 {
+			continue
+		}
+		body := strings.TrimSpace(t[idx+len("yijie-meta:"):])
+		for _, tok := range strings.Fields(body) {
+			k, v, ok := strings.Cut(tok, "=")
+			if !ok {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "container":
+				c := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(v)), ".")
+				if knownVideoContainers[c] {
+					container = c
+				}
+			case "size":
+				if sz, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && sz > 0 {
+					sizeBytes = sz
+				}
+			}
+		}
+		break
+	}
+	return container, sizeBytes
+}
+
+// inferContainerFromPath never outputs "strm" literal or release/year tokens (FR-19 / PRD 10.2).
 func inferContainerFromPath(targetPath, strmPath string) string {
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(targetPath)), ".")
-	if ext != "" && ext != "strm" && len(ext) <= 6 {
+	if knownVideoContainers[ext] {
 		return ext
 	}
 	stem := strings.TrimSuffix(filepath.Base(strmPath), filepath.Ext(strmPath))
 	ext2 := strings.TrimPrefix(strings.ToLower(filepath.Ext(stem)), ".")
-	if ext2 != "" && ext2 != "strm" && len(ext2) <= 6 {
+	if knownVideoContainers[ext2] {
 		return ext2
 	}
 	return "mp4"

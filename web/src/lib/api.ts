@@ -268,9 +268,17 @@ export interface VirtualMount {
   remote_path: string
   library_id?: string
   target_library_id?: string
+  sync_mode?: 'strm' | 'virtual' | string
+  local_strm_dir?: string
+  sync_interval_mins?: number
   enabled: boolean
   sync_cursor?: string
   last_sync_at?: string
+  last_full_sync_at?: string
+  next_retry_at?: string
+  consecutive_errors?: number
+  has_checkpoint?: boolean
+  initial_sync_completed?: boolean
   last_status?: string
   last_error?: string
   mounted_count?: number
@@ -283,13 +291,34 @@ export interface CreateVirtualMountPayload {
   plugin_id: string
   remote_path: string
   library_id: string
+  sync_mode?: 'strm' | 'virtual'
+  local_strm_dir?: string
+  sync_interval_mins?: number
+  enabled?: boolean
+  auto_sync?: boolean
+}
+
+export interface UpdateVirtualMountPayload {
+  name?: string
+  sync_mode?: 'strm' | 'virtual'
+  local_strm_dir?: string
+  sync_interval_mins?: number
   enabled?: boolean
 }
 
 export interface SyncVirtualMountResponse {
-  mounted: number
-  updated: number
-  removed: number
+  job_id?: string
+  mounted?: number
+  updated?: number
+  removed?: number
+  generated?: number
+  skipped?: number
+  deleted?: number
+  pages_fetched?: number
+  rate_limited?: boolean
+  paused_at_checkpoint?: boolean
+  sync_mode?: string
+  local_strm_dir?: string
 }
 
 export interface CodecCapability {
@@ -435,16 +464,37 @@ export function createVirtualMount(payload: CreateVirtualMountPayload): Promise<
   })
 }
 
-export function deleteVirtualMount(id: string): Promise<{ ok: boolean }> {
-  return api<{ ok: boolean }>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}`, {
+export function updateVirtualMount(id: string, payload: UpdateVirtualMountPayload): Promise<VirtualMount> {
+  return api<VirtualMount>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    body: JSON.stringify(payload)
+  })
+}
+
+export function deleteVirtualMount(id: string, opts?: { purgeStrm?: boolean }): Promise<{ ok: boolean }> {
+  const qs = opts?.purgeStrm ? '?purge_strm=1' : ''
+  return api<{ ok: boolean }>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}${qs}`, {
     method: 'DELETE'
   })
 }
 
-export function syncVirtualMount(id: string): Promise<SyncVirtualMountResponse> {
-  return api<SyncVirtualMountResponse>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}/sync`, {
+export function syncVirtualMount(
+  id: string,
+  opts?: { mode?: 'incremental' | 'full'; async?: boolean }
+): Promise<SyncVirtualMountResponse> {
+  const params = new URLSearchParams()
+  if (opts?.mode) params.set('mode', opts.mode)
+  if (opts?.async) params.set('async', '1')
+  const qs = params.toString() ? `?${params.toString()}` : ''
+  return api<SyncVirtualMountResponse>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}/sync${qs}`, {
     method: 'POST',
     timeoutMs: 120_000
+  })
+}
+
+export function cancelVirtualMountSync(id: string): Promise<{ ok: boolean; canceled: boolean }> {
+  return api<{ ok: boolean; canceled: boolean }>(`/api/v1/virtual-mounts/${encodeURIComponent(id)}/cancel`, {
+    method: 'POST'
   })
 }
 

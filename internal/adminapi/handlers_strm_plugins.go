@@ -13,85 +13,9 @@ import (
 
 	"yijie/internal/pluginmgr"
 	"yijie/internal/sandbox"
-	"yijie/internal/strm"
 	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
 )
-
-func (s *Server) handleListStrmTasks(w http.ResponseWriter, r *http.Request) {
-	list, err := s.strm.ListStrmTasks(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, list)
-}
-
-func (s *Server) handleCreateStrmTask(w http.ResponseWriter, r *http.Request) {
-	var req strm.StrmTask
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	t, err := s.strm.CreateStrmTask(r.Context(), req)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusCreated, t)
-}
-
-func (s *Server) handleUpdateStrmTask(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Name            string `json:"name"`
-		PluginID        string `json:"plugin_id"`
-		RemotePath      string `json:"remote_path"`
-		TargetLibraryID string `json:"target_library_id"`
-		TargetDir       string `json:"target_dir"`
-		CronExpr        string `json:"cron_expr"`
-		Enabled         *bool  `json:"enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	enabled := true
-	if req.Enabled != nil {
-		enabled = *req.Enabled
-	}
-	t, err := s.strm.UpdateStrmTask(r.Context(), r.PathValue("id"), strm.StrmTask{
-		Name:            req.Name,
-		PluginID:        req.PluginID,
-		RemotePath:      req.RemotePath,
-		TargetLibraryID: req.TargetLibraryID,
-		TargetDir:       req.TargetDir,
-		CronExpr:        req.CronExpr,
-		Enabled:         enabled,
-	})
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, t)
-}
-
-func (s *Server) handleDeleteStrmTask(w http.ResponseWriter, r *http.Request) {
-	if err := s.strm.DeleteStrmTask(r.Context(), r.PathValue("id")); err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleRunStrmTask(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	count, err := s.strm.RunStrmTask(r.Context(), id)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]int{"generated": count})
-}
 
 func (s *Server) handleListStrmCache(w http.ResponseWriter, r *http.Request) {
 	if s.delivery != nil {
@@ -513,6 +437,21 @@ func (s *Server) handleDisablePlugin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleSetPluginAutoUpdate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		AutoUpdate bool `json:"auto_update"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求格式错误")
+		return
+	}
+	if err := s.plugins.SetAutoUpdate(r.Context(), r.PathValue("id"), req.AutoUpdate); err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "auto_update": req.AutoUpdate})
 }
 
 func (s *Server) handleUninstallPlugin(w http.ResponseWriter, r *http.Request) {

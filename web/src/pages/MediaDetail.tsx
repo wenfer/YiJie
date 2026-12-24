@@ -21,12 +21,10 @@ function StarIcon() {
 interface Props {
   currentUser?: AdminUserInfo | null
   itemId: string
-  onBack: (libraryId?: string) => void
   onPlayItem?: (itemId: string, opts?: { startFromZero?: boolean; sourceId?: string }) => void
   onSelectItem?: (itemId: string) => void
   onManageInConsole?: (itemId: string) => void
   refreshNonce?: number
-  backLabel?: string
 }
 
 interface NormalizedSourceOption {
@@ -104,12 +102,10 @@ function formatSourceFilament(src: NormalizedSourceOption): string {
 export default function MediaDetail({
   currentUser,
   itemId,
-  onBack,
   onPlayItem,
   onSelectItem,
   onManageInConsole,
-  refreshNonce = 0,
-  backLabel = '← 返回媒体库'
+  refreshNonce = 0
 }: Props) {
   const canManageLibraries = hasUserPerm(currentUser, 'admin.libraries')
   const [item, setItem] = useState<any>(null)
@@ -354,10 +350,6 @@ export default function MediaDetail({
           </div>
 
           <div className="cinema-detail-info">
-            <button type="button" className="cinema-back-link" onClick={() => onBack(item.library_id)}>
-              {backLabel}
-            </button>
-
             <div className="cinema-detail-top-row">
               <div style={{ minWidth: 0 }}>
                 <h1 ref={titleRef} className="cinema-hero-title" tabIndex={-1}>

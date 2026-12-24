@@ -9,10 +9,28 @@ import (
 	"yijie/internal/kernel"
 )
 
+// WorkGraphSyncOptions controls event emission metadata when projecting media_items into WorkGraph.
+type WorkGraphSyncOptions struct {
+	EmitMountEvent bool
+	Trigger        string
+	BatchID        string
+	InitialSync    bool
+}
+
 // SyncItemToWorkGraph upserts the canonical media_works entry for a scanned/scraped media_items row,
 // links media_items.work_id + media_sources.work_id (so local files automatically merge with virtual
 // cloud sources sharing the same canonical key), and emits TopicSourceMounted on the EventBus.
 func (s *Service) SyncItemToWorkGraph(ctx context.Context, itemID string) (string, error) {
+	return s.SyncItemToWorkGraphWithOptions(ctx, itemID, WorkGraphSyncOptions{EmitMountEvent: true})
+}
+
+// SyncItemMetadataToWorkGraph updates canonical Work metadata without re-emitting TopicSourceMounted.
+func (s *Service) SyncItemMetadataToWorkGraph(ctx context.Context, itemID string) (string, error) {
+	return s.SyncItemToWorkGraphWithOptions(ctx, itemID, WorkGraphSyncOptions{EmitMountEvent: false})
+}
+
+// SyncItemToWorkGraphWithOptions upserts WorkGraph entries and optionally emits enriched TopicSourceMounted events.
+func (s *Service) SyncItemToWorkGraphWithOptions(ctx context.Context, itemID string, opts WorkGraphSyncOptions) (string, error) {
 	itemID = strings.TrimSpace(itemID)
 	if s.db == nil || itemID == "" {
 		return "", nil
@@ -192,15 +210,27 @@ func (s *Service) SyncItemToWorkGraph(ctx context.Context, itemID string) (strin
 			`, workID, providerID, string(srcKind), remoteRef, string(tpJSON), priority, now, src.id)
 		}
 
-		if bus != nil && workID != "" {
+		if bus != nil && workID != "" && opts.EmitMountEvent {
+			seriesTitle := ""
+			if strings.EqualFold(itemType, "Episode") && seriesID != "" {
+				_ = s.db.QueryRowContext(ctx, `SELECT title FROM media_items WHERE id = ?`, seriesID).Scan(&seriesTitle)
+			}
 			bus.Publish(kernel.TopicSourceMounted, kernel.SourceMountedEvent{
-				SourceID:   src.id,
-				WorkID:     workID,
-				ProviderID: providerID,
-				SourceKind: srcKind,
-				ItemID:     itemID,
-				LibraryID:  libraryID,
-				Priority:   priority,
+				SourceID:      src.id,
+				WorkID:        workID,
+				ProviderID:    providerID,
+				SourceKind:    srcKind,
+				ItemID:        itemID,
+				LibraryID:     libraryID,
+				Priority:      priority,
+				InitialSync:   opts.InitialSync,
+				Trigger:       opts.Trigger,
+				BatchID:       opts.BatchID,
+				WorkKind:      mapItemTypeToWorkKind(itemType),
+				Title:         title,
+				SeriesTitle:   strings.TrimSpace(seriesTitle),
+				SeasonNumber:  seasonNum,
+				EpisodeNumber: episodeNum,
 			})
 		}
 	}

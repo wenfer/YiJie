@@ -76,8 +76,9 @@ type Config struct {
 	DirectLinkMaxTTLSec          int      `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec             int      `json:"plugin_timeout_sec"`
 	PluginMaxMemoryMB            int      `json:"plugin_max_memory_mb,omitempty"`
-	PluginRegistryURL            string   `json:"plugin_registry_url,omitempty"`
-	PluginMirrorPrefix           string   `json:"plugin_mirror_prefix,omitempty"`
+	PluginRegistryURL              string   `json:"plugin_registry_url,omitempty"`
+	PluginMirrorPrefix             string   `json:"plugin_mirror_prefix,omitempty"`
+	PluginUpdateCheckIntervalHours int      `json:"plugin_update_check_interval_hours"`
 	LoginMaxFailures             int      `json:"login_max_failures"`
 	LoginLockMinutes             int      `json:"login_lock_minutes"`
 	AdminSessionDays             int      `json:"admin_session_days"`
@@ -123,7 +124,8 @@ func DefaultConfig() Config {
 		WatchStableSeconds:      15,
 		WatchMinSizeMB:          50,
 		DirectLinkMaxTTLSec:     3600,
-		PluginTimeoutSec:        10,
+		PluginTimeoutSec:               10,
+		PluginUpdateCheckIntervalHours: 24,
 		LoginMaxFailures:        5,
 		LoginLockMinutes:        5,
 		AdminSessionDays:        7,
@@ -204,6 +206,8 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 		m.PluginsDir(),
 		m.TranscodeDir(),
 		m.ThumbnailsDir(),
+		m.StrmDir(),
+		m.MetadataCacheDir(),
 	} {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, fmt.Errorf("create dir %s: %w", dir, err)
@@ -269,6 +273,11 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 	} else {
 		cfg.LocalTransferIntakeMode = LocalTransferIntakeHardlink
 	}
+	if cfg.PluginUpdateCheckIntervalHours < 0 {
+		cfg.PluginUpdateCheckIntervalHours = 0
+	} else if cfg.PluginUpdateCheckIntervalHours > 168 {
+		cfg.PluginUpdateCheckIntervalHours = 168
+	}
 	m.cfg = cfg.clone()
 	if needSave {
 		if err := writeFileAtomic(cfgPath, m.cfg, m.masterKey); err != nil {
@@ -303,6 +312,11 @@ func (m *Manager) Update(fn func(*Config) error) error {
 			next.ServerID = crypto.RandomGUID()
 		}
 	}
+	if next.PluginUpdateCheckIntervalHours < 0 {
+		next.PluginUpdateCheckIntervalHours = 0
+	} else if next.PluginUpdateCheckIntervalHours > 168 {
+		next.PluginUpdateCheckIntervalHours = 168
+	}
 	if err := writeFileAtomic(filepath.Join(m.configDir, "config.json"), next, m.masterKey); err != nil {
 		return err
 	}
@@ -320,6 +334,8 @@ func (m *Manager) TranscodeDir() string     { return filepath.Join(m.dataDir, "t
 func (m *Manager) ThumbnailsDir() string     { return filepath.Join(m.dataDir, "thumbnails") }
 func (m *Manager) LibraryCoversDir() string  { return filepath.Join(m.dataDir, "library-covers") }
 func (m *Manager) DiscoverImagesDir() string { return filepath.Join(m.dataDir, "discover-images") }
+func (m *Manager) StrmDir() string           { return filepath.Join(m.dataDir, "strm") }
+func (m *Manager) MetadataCacheDir() string  { return filepath.Join(m.dataDir, "metadata") }
 
 func (m *Manager) MasterKey() []byte {
 	m.mu.RLock()

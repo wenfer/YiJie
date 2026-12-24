@@ -877,7 +877,7 @@ table td .tag.tag-wrap {
   background: var(--surface-elevated);
   border: 1px solid var(--glass-hairline);
   border-radius: var(--radius-xl);
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.24), 0 6px 20px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.18), 0 2px 8px rgba(0, 0, 0, 0.08);
   padding: 20px 24px;
   gap: 14px;
   overflow: hidden;
@@ -2293,9 +2293,7 @@ table td .tag.tag-wrap {
 }
 
 .media-detail-page.has-page-backdrop .card {
-  background: var(--surface-translucent);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: color-mix(in srgb, var(--surface) 94%, transparent);
 }
 
 .media-detail-page.has-page-backdrop .media-sub-item {

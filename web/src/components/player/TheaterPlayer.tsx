@@ -290,7 +290,7 @@ export default function TheaterPlayer({
         setAudioIndex(defAudio ? defAudio.index : -1)
 
         const defSub = data.subtitle_tracks.find((s) => s.is_default)
-        if (defSub) {
+        if (defSub && (!defSub.is_bitmap || data.transcode_allowed)) {
           setSelectedSubId(defSub.id)
           setSubMode(defSub.is_bitmap ? 'burn' : 'vtt')
         } else {
@@ -343,7 +343,7 @@ export default function TheaterPlayer({
   // Decide DirectPlay vs HLS Transcode
   const playbackMode: 'direct' | 'hls' = useMemo(() => {
     if (!session) return 'direct'
-    if (!session.transcode_allowed) return 'direct'
+    if (!session.transcode_allowed || isCloudSource) return 'direct'
     if (autoFallbackHls) return 'hls'
     if (subMode === 'burn') return 'hls'
     if (quality === '2160p' || quality === '1080p' || quality === '720p' || quality === '480p') return 'hls'
@@ -914,12 +914,16 @@ export default function TheaterPlayer({
             }
           }}
           onError={() => {
-            if (session && playbackMode === 'direct' && session.transcode_allowed && !autoFallbackHls) {
+            if (session && playbackMode === 'direct' && session.transcode_allowed && !isCloudSource && !autoFallbackHls) {
               desiredTimeRef.current = displayTimeRef.current
               setHlsStartTicks(Math.round(displayTimeRef.current * 10_000_000))
               setAutoFallbackHls(true)
             } else {
-              setErrorMsg('无法播放，请检查片源或转码设置')
+              setErrorMsg(
+                isCloudSource
+                  ? '当前浏览器不支持直放该网盘视频格式，建议使用 Infuse、VidHub 等专业客户端播放'
+                  : '无法播放，请检查片源或转码设置'
+              )
               setBuffering(false)
             }
           }}
@@ -935,7 +939,7 @@ export default function TheaterPlayer({
           <div className="theater-error-overlay" role="alert">
             <div className="theater-error-msg">{errorMsg}</div>
             <div className="theater-error-actions">
-              {session?.transcode_allowed && playbackMode === 'direct' && (
+              {session?.transcode_allowed && !isCloudSource && playbackMode === 'direct' && (
                 <button
                   type="button"
                   className="primary"
@@ -1337,46 +1341,59 @@ export default function TheaterPlayer({
 
               {/* 画质 */}
               <div className="theater-popover-anchor">
-                <button
-                  type="button"
-                  className="theater-btn"
-                  aria-expanded={activePopover === 'quality'}
-                  onClick={() => setActivePopover((p) => (p === 'quality' ? null : 'quality'))}
-                >
-                  <span>{session?.quality_presets.find((q) => q.id === quality)?.label || '画质'}</span>
-                </button>
-                {activePopover === 'quality' && session && (
-                  <div className="theater-popover">
-                    <div className="theater-popover-group" role="radiogroup" aria-label="画质">
-                      <div className="theater-popover-title">画质</div>
-                      {session.quality_presets
-                        .filter((q) => session.transcode_allowed || q.id === 'auto' || q.id === 'original')
-                        .map((q) => (
-                          <button
-                            key={q.id}
-                            type="button"
-                            role="radio"
-                            aria-checked={quality === q.id}
-                            className={`theater-menu-item${quality === q.id ? ' active' : ''}`}
-                            onClick={() => {
-                              const nextQ = q.id as QualityPref
-                              desiredTimeRef.current = displayTimeRef.current
-                              if (nextQ !== 'auto' && nextQ !== 'original') {
-                                setHlsStartTicks(Math.round(displayTimeRef.current * 10_000_000))
-                              }
-                              setAutoFallbackHls(false)
-                              setQuality(nextQ)
-                              updatePrefs({ quality: nextQ })
-                              setActivePopover(null)
-                            }}
-                          >
-                            <span>{q.label}</span>
-                            {quality === q.id && <IconCheck size={16} />}
-                          </button>
-                        ))}
-                    </div>
-                  </div>
-                )}
+                {(() => {
+                  const canTranscodeQuality = Boolean(session?.transcode_allowed && !isCloudSource)
+                  const activeQuality = canTranscodeQuality ? quality : 'original'
+                  const qualityOptions = canTranscodeQuality
+                    ? (session?.quality_presets || [])
+                    : (() => {
+                        const orig = session?.quality_presets.find((q) => q.id === 'original')
+                        return orig ? [orig] : [{ id: 'original', label: '原画' }]
+                      })()
+                  const activeLabel = qualityOptions.find((q) => q.id === activeQuality)?.label || '原画'
+                  return (
+                    <>
+                      <button
+                        type="button"
+                        className="theater-btn"
+                        aria-expanded={activePopover === 'quality'}
+                        onClick={() => setActivePopover((p) => (p === 'quality' ? null : 'quality'))}
+                      >
+                        <span>{activeLabel}</span>
+                      </button>
+                      {activePopover === 'quality' && session && (
+                        <div className="theater-popover">
+                          <div className="theater-popover-group" role="radiogroup" aria-label="画质">
+                            <div className="theater-popover-title">画质</div>
+                            {qualityOptions.map((q) => (
+                              <button
+                                key={q.id}
+                                type="button"
+                                role="radio"
+                                aria-checked={activeQuality === q.id}
+                                className={`theater-menu-item${activeQuality === q.id ? ' active' : ''}`}
+                                onClick={() => {
+                                  const nextQ = q.id as QualityPref
+                                  desiredTimeRef.current = displayTimeRef.current
+                                  if (canTranscodeQuality && nextQ !== 'auto' && nextQ !== 'original') {
+                                    setHlsStartTicks(Math.round(displayTimeRef.current * 10_000_000))
+                                  }
+                                  setAutoFallbackHls(false)
+                                  setQuality(nextQ)
+                                  updatePrefs({ quality: nextQ })
+                                  setActivePopover(null)
+                                }}
+                              >
+                                <span>{q.label}</span>
+                                {activeQuality === q.id && <IconCheck size={16} />}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </>
+                  )
+                })()}
               </div>
 
               {/* 音轨 */}
@@ -1471,7 +1488,7 @@ export default function TheaterPlayer({
                                 {isTextActive && <IconCheck size={16} />}
                               </button>
                             )}
-                            {(tr.is_bitmap || (tr.is_ass && session.transcode_allowed)) && (
+                            {session.transcode_allowed && !isCloudSource && (tr.is_bitmap || tr.is_ass) && (
                               <button
                                 type="button"
                                 role="radio"

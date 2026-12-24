@@ -7,7 +7,7 @@ Accepted (M3)
 With M1 and M2 in place, YiJie ingests local and virtual cloud media instantly into `media_works` and `media_sources` and orchestrates subscriptions via `KernelScheduler`. To complete the full content lifecycle without sacrificing 100k-scale ingestion speed or cloud account safety (Constitution Axiom 5):
 1. Newly mounted works should be playable immediately in `basic` state, while metadata scraping and FFprobe technical stream inspection run lazily in bounded batches that strictly respect user `locked_fields_json` and per-provider `RateBudget` cooldowns.
 2. Users need event-driven notifications (`intent.fulfilled`, `intent.awaiting_confirm`, `intent.failed`, `source.mounted`) across Webhook, Telegram, Feishu, and WeCom without duplicating SSRF protections or leaking credentials at rest or in logs (`AGENTS.md` §2–3).
-3. Operators need validated custom `QualityProfile` CRUD with safe deletion guards, and viewers need external v2 `CatalogPlugin` feeds surfaced seamlessly alongside TMDB/Douban in Discover.
+3. Operators need validated custom `QualityProfile` CRUD with safe deletion guards, and viewers need external v2 `CatalogPlugin` feeds merged alongside TMDB/Douban in Discover.
 
 ## Decision
 
