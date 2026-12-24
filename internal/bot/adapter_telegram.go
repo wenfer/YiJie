@@ -254,12 +254,15 @@ func (a *telegramAdapter) HandleWebhook(ctx context.Context, w http.ResponseWrit
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	if sec := strings.TrimSpace(a.creds.WebhookSecret); sec != "" {
-		got := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(sec)) != 1 {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
-		}
+	sec := strings.TrimSpace(a.creds.WebhookSecret)
+	if sec == "" {
+		http.Error(w, "webhook secret not configured", http.StatusUnauthorized)
+		return
+	}
+	got := r.Header.Get("X-Telegram-Bot-Api-Secret-Token")
+	if subtle.ConstantTimeCompare([]byte(got), []byte(sec)) != 1 {
+		http.Error(w, "unauthorized", http.StatusUnauthorized)
+		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 	if err != nil {

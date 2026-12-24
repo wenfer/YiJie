@@ -519,3 +519,101 @@ func TestRebindOrphanVirtualMountResolvesDefaultStrmDir(t *testing.T) {
 		t.Fatalf("expected default LocalStrmDir inside %s, got %q", cfg.StrmDir(), rebound.LocalStrmDir)
 	}
 }
+
+func TestStrmSyncScopedCleanupAndIncrementalCollision(t *testing.T) {
+	ctx := context.Background()
+	_, _, _, _, _, libSvc, strmSvc := setupStrmSyncTestEnv(t)
+
+	lib, err := libSvc.CreateLibrary(ctx, "115隔离测试", library.TypeMovie, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	remoteEmpty := false
+	watchBatch := 0
+	browser := &fakeStorageBrowser{
+		listFn: func(_ context.Context, _ string, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+			if remoteEmpty {
+				return &pluginv2.ListDirResponse{ChangeCursor: "cur-empty"}, nil
+			}
+			return &pluginv2.ListDirResponse{
+				Entries: []pluginv2.StorageEntry{
+					{Name: "Movie.mkv", IsDir: false, RemoteRef: "ref-mkv", SizeBytes: 500 << 20, ModifiedUnix: 1700000001},
+				},
+				ChangeCursor: "cur-1",
+			}, nil
+		},
+		watchFn: func(_ context.Context, _ string, req pluginv2.WatchChangesRequest) (*pluginv2.WatchChangesResponse, error) {
+			watchBatch++
+			if watchBatch == 1 {
+				return &pluginv2.WatchChangesResponse{
+					Changes: []pluginv2.StorageChange{{
+						Op: pluginv2.ChangeOpUpsert,
+						Entry: &pluginv2.StorageEntry{
+							Name: "Movie.mp4", Path: "/movies", RemoteRef: "ref-mp4", SizeBytes: 600 << 20, ModifiedUnix: 1700000002,
+						},
+					}},
+					NextCursor: "cur-2",
+				}, nil
+			}
+			return &pluginv2.WatchChangesResponse{NextCursor: req.Cursor}, nil
+		},
+	}
+	strmSvc.SetStorageBrowser(browser)
+
+	vm, err := strmSvc.CreateVirtualMount(ctx, VirtualMount{
+		Name:            "隔离测试",
+		PluginID:        "pan115",
+		RemotePath:      "/movies",
+		TargetLibraryID: lib.ID,
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Place manual http:// .strm and other-plugin .strm in the same directory.
+	manualStrm := filepath.Join(vm.LocalStrmDir, "Manual.strm")
+	otherPluginStrm := filepath.Join(vm.LocalStrmDir, "Other.strm")
+	_ = os.WriteFile(manualStrm, []byte("https://cdn.example.com/manual.mp4\n"), 0o644)
+	_ = os.WriteFile(otherPluginStrm, []byte("plugin://otherpan/fid-999\n"), 0o644)
+
+	// 1. Full sync generates Movie.strm and preserves manual & other-plugin .strm files.
+	res1, err := strmSvc.SyncVirtualMountWithMode(ctx, vm.ID, "full")
+	if err != nil || res1.Generated != 1 {
+		t.Fatalf("full sync failed: res=%+v err=%v", res1, err)
+	}
+	if _, err := os.Stat(manualStrm); err != nil {
+		t.Fatalf("manual .strm must NOT be deleted: %v", err)
+	}
+	if _, err := os.Stat(otherPluginStrm); err != nil {
+		t.Fatalf("other plugin .strm must NOT be deleted: %v", err)
+	}
+
+	// 2. Incremental sync adds Movie.mp4 -> must NOT overwrite Movie.strm (writes Movie.mp4.strm).
+	res2, err := strmSvc.SyncVirtualMountWithMode(ctx, vm.ID, "incremental")
+	if err != nil || res2.Generated != 1 {
+		t.Fatalf("incremental sync failed: res=%+v err=%v", res2, err)
+	}
+	rawMkv, err := os.ReadFile(filepath.Join(vm.LocalStrmDir, "Movie.strm"))
+	if err != nil || !strings.Contains(string(rawMkv), "ref-mkv") {
+		t.Fatalf("Movie.strm should still point to ref-mkv, got %q err=%v", string(rawMkv), err)
+	}
+	rawMp4, err := os.ReadFile(filepath.Join(vm.LocalStrmDir, "Movie.mp4.strm"))
+	if err != nil || !strings.Contains(string(rawMp4), "ref-mp4") {
+		t.Fatalf("Movie.mp4.strm should point to ref-mp4, got %q err=%v", string(rawMp4), err)
+	}
+
+	// 3. Remote directory becomes empty -> full sync deletes pan115's 2 .strm files while keeping manual/other.
+	remoteEmpty = true
+	res3, err := strmSvc.SyncVirtualMountWithMode(ctx, vm.ID, "full")
+	if err != nil || res3.Deleted != 2 {
+		t.Fatalf("expected empty remote full sync to delete 2 pan115 .strm files, got res=%+v err=%v", res3, err)
+	}
+	if _, err := os.Stat(manualStrm); err != nil {
+		t.Fatalf("manual .strm must survive empty-remote cleanup: %v", err)
+	}
+	if _, err := os.Stat(otherPluginStrm); err != nil {
+		t.Fatalf("other plugin .strm must survive empty-remote cleanup: %v", err)
+	}
+}

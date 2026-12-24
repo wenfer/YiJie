@@ -31,7 +31,7 @@ func (s *Server) handleListLiveSources(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateLiveSource(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	var req livetv.SourceInput
@@ -56,7 +56,7 @@ func (s *Server) handleCreateLiveSource(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleUpdateLiveSource(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	var req livetv.SourceInput
@@ -74,7 +74,7 @@ func (s *Server) handleUpdateLiveSource(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleDeleteLiveSource(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	if err := s.livetv.DeleteSource(r.Context(), r.PathValue("id")); err != nil {
@@ -86,7 +86,7 @@ func (s *Server) handleDeleteLiveSource(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleSyncLiveSource(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	res, err := s.livetv.SyncSource(r.Context(), r.PathValue("id"))
@@ -137,7 +137,7 @@ func (s *Server) handleListLiveChannels(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleUpdateLiveChannel(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	var patch livetv.ChannelPatch
@@ -155,7 +155,7 @@ func (s *Server) handleUpdateLiveChannel(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleDeleteLiveChannel(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	if err := s.livetv.DeleteChannel(r.Context(), r.PathValue("id")); err != nil {
@@ -167,7 +167,7 @@ func (s *Server) handleDeleteLiveChannel(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleBatchEnableLiveChannels(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	var req struct {
@@ -188,7 +188,7 @@ func (s *Server) handleBatchEnableLiveChannels(w http.ResponseWriter, r *http.Re
 
 func (s *Server) handleCheckLiveChannels(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	var req livetv.ChannelCheckRequest
@@ -213,7 +213,7 @@ func (s *Server) handleLiveChannelCheckStatus(w http.ResponseWriter, _ *http.Req
 
 func (s *Server) handleCancelLiveChannelCheck(w http.ResponseWriter, _ *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	writeJSON(w, http.StatusOK, s.livetv.CancelChannelCheck())
@@ -221,7 +221,7 @@ func (s *Server) handleCancelLiveChannelCheck(w http.ResponseWriter, _ *http.Req
 
 func (s *Server) handleExportLiveM3U(w http.ResponseWriter, r *http.Request) {
 	if s.livetv == nil {
-		writeErr(w, http.StatusNotImplemented, "直播源服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "直播源服务未启用")
 		return
 	}
 	q := r.URL.Query()

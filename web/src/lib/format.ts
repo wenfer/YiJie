@@ -32,3 +32,13 @@ export function formatAppVersion(raw?: string): string {
   if (v.startsWith('v') || v.toLowerCase() === 'dev') return v
   return `v${v}`
 }
+
+export function sortEpisodesDesc<T extends { episode_number?: number | null; title?: string | null }>(
+  episodes: readonly T[]
+): T[] {
+  return [...episodes].sort((a, b) => {
+    const diff = Number(b?.episode_number || 0) - Number(a?.episode_number || 0)
+    if (diff !== 0) return diff
+    return String(b?.title || '').localeCompare(String(a?.title || ''))
+  })
+}

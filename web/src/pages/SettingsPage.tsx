@@ -483,10 +483,10 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
       }
       if (editingBot) {
         await updateIMBot(editingBot.id, payload)
-        toast.ok(`通知渠道「${botName.trim()}」已更新`)
+        toast.ok(`消息渠道「${botName.trim()}」已更新`)
       } else {
         await createIMBot(payload)
-        toast.ok(`通知渠道「${botName.trim()}」已创建`)
+        toast.ok(`消息渠道「${botName.trim()}」已创建`)
       }
       setEntryModalOpen(false)
       await loadBotsAndBindings()
@@ -501,7 +501,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     setBotBusyKey(`test:${b.id}`)
     try {
       const res = await testIMBot(b.id)
-      toast.ok(res?.message || `机器人「${b.name}」连通性正常`)
+      toast.ok(res?.message || `消息渠道「${b.name}」连通性正常`)
       await loadBotsAndBindings()
     } catch (e: any) {
       toast.err(e?.message || '测试失败')
@@ -513,7 +513,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   const handleDeleteBot = async (b: IMBot) => {
     const ok = await confirm({
-      title: `删除机器人「${b.name}」`,
+      title: `删除消息渠道「${b.name}」`,
       confirmLabel: '删除',
       destructive: true
     })
@@ -521,7 +521,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
     setBotBusyKey(`del:${b.id}`)
     try {
       await deleteIMBot(b.id)
-      toast.ok(`已删除机器人「${b.name}」`)
+      toast.ok(`已删除消息渠道「${b.name}」`)
       await loadBotsAndBindings()
     } catch (e: any) {
       toast.err(e?.message || '删除失败')
@@ -1557,12 +1557,12 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
                             {botPlatform === 'telegram' && botTransport === 'webhook' && (
                               <label>
-                                Webhook Secret Token（可选）
+                                {botEnableInteractive ? 'Webhook Secret Token' : 'Webhook Secret Token（可选）'}
                                 <input
                                   type="password"
                                   value={botCreds.webhook_secret || ''}
                                   onChange={(e) => setBotCreds({ ...botCreds, webhook_secret: e.target.value })}
-                                  placeholder={editingBot ? '留空保持不变' : 'Webhook 回调校验密钥'}
+                                  placeholder={editingBot ? '留空保持不变' : (botEnableInteractive ? '交互模式必填，用于校验 Webhook 回调请求' : 'Webhook 回调校验密钥')}
                                 />
                               </label>
                             )}
@@ -1570,12 +1570,12 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
                             {botPlatform === 'feishu' && botTransport === 'webhook' && (
                               <div className="settings-fields-2col">
                                 <label>
-                                  Verification Token（可选）
+                                  {botEnableInteractive ? 'Verification Token' : 'Verification Token（可选）'}
                                   <input
                                     type="password"
                                     value={botCreds.verification_token || ''}
                                     onChange={(e) => setBotCreds({ ...botCreds, verification_token: e.target.value })}
-                                    placeholder={editingBot ? '留空保持不变' : '事件回调校验 Token'}
+                                    placeholder={editingBot ? '留空保持不变' : (botEnableInteractive ? '交互模式需填写此项或 Encrypt Key' : '事件回调校验 Token')}
                                   />
                                 </label>
                                 <label>

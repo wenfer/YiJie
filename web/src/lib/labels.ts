@@ -40,7 +40,7 @@ export function scrapeStatusLabel(s?: string): string {
     case 'completed':
       return '已刮削'
     case 'partial_failed':
-      return '部分刮削'
+      return '部分失败'
     case 'scraping':
       return '刮削中'
     case 'unscraped':
@@ -233,8 +233,9 @@ export function sourceKindLabel(k?: string): string {
       return '直播'
     case 'virtual':
     case 'virtual_strm':
+      return '网盘'
     case 'http_strm':
-      return '云端'
+      return '外链'
     default:
       return k || '-'
   }
@@ -289,7 +290,7 @@ export function opsTaskKindLabel(kind?: string): string {
     case 'plugin_upgrade':
       return '插件升级'
     case 'plugin_enable':
-      return '插件启动'
+      return '插件启用'
     default:
       return kind || '-'
   }

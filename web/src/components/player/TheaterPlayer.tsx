@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { api, isAbortError } from '../../lib/api'
+import { sortEpisodesDesc } from '../../lib/format'
 import type {
   PlayerSessionData,
   PlayerSource,
@@ -832,7 +833,7 @@ export default function TheaterPlayer({
   const activeSeasonEps = useMemo(() => {
     if (!session?.seasons?.length) return []
     const found = session.seasons.find((s) => s.season_number === selectedSeason)
-    return found ? found.episodes : session.seasons[0].episodes
+    return sortEpisodesDesc(found ? found.episodes : session.seasons[0].episodes)
   }, [selectedSeason, session?.seasons])
 
   const posterUrl = useMemo(() => {

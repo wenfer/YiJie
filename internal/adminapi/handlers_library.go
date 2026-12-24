@@ -177,7 +177,7 @@ func (s *Server) handleScrapeLibrary(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	force := r.URL.Query().Get("force") == "1" || r.URL.Query().Get("force") == "true"
 	if s.scr == nil {
-		writeErr(w, http.StatusNotImplemented, "刮削服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "刮削服务未启用")
 		return
 	}
 	jobID, err := s.tasks.Start(context.Background(), "scrape:"+id, "library_scrape", func(ctx context.Context, update func(string)) error {
@@ -234,15 +234,7 @@ func (s *Server) handleScanLibrary(w http.ResponseWriter, r *http.Request) {
 	full := r.URL.Query().Get("full") == "true"
 	jobID, err := s.tasks.Start(context.Background(), "scan:"+id, "library_scan", func(ctx context.Context, update func(string)) error {
 		update("正在扫描媒体库")
-		sum, err := s.lib.ScanLibrary(ctx, id, full)
-		if err == nil && sum != nil {
-			if len(sum.NewItemIDs) > 0 {
-				s.TriggerAutoScrape(sum.NewItemIDs)
-			}
-			if s.onLibraryChanged != nil {
-				s.onLibraryChanged(id, sum.NewItemIDs)
-			}
-		}
+		_, err := s.lib.ScanLibrary(ctx, id, full)
 		return err
 	})
 	if err != nil {

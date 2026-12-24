@@ -665,7 +665,7 @@ func (s *Service) ExecuteTask(ctx context.Context, taskID string) (*OrganizeTask
 		})
 	}
 	if s.libSvc != nil && targetLibID != "" {
-		if sum, sErr := s.libSvc.ScanLibrary(ctx, targetLibID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
+		if sum, sErr := s.libSvc.ScanLibraryWithOptions(ctx, targetLibID, library.ScanOptions{Trigger: "organize"}); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
 			s.onNewItems(ctx, sum.NewItemIDs)
 		}
 	}
@@ -900,7 +900,7 @@ func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTas
 		})
 	}
 	if s.libSvc != nil && targetLibID != "" {
-		if sum, sErr := s.libSvc.ScanLibrary(ctx, targetLibID, false); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
+		if sum, sErr := s.libSvc.ScanLibraryWithOptions(ctx, targetLibID, library.ScanOptions{Trigger: "organize"}); sErr == nil && len(sum.NewItemIDs) > 0 && s.onNewItems != nil {
 			s.onNewItems(ctx, sum.NewItemIDs)
 		}
 	}

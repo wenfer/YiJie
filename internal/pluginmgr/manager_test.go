@@ -112,6 +112,25 @@ func TestZipSlipRejectedAndUpgradeRollbackAndRestartCap(t *testing.T) {
 	if resp, err := cli.Health(ctx); err != nil || !resp.Healthy {
 		t.Fatalf("restored plugin health check failed: %+v err=%v", resp, err)
 	}
+
+	// 4. Unattended auto-update rollback (restoreOldOnRollback=true) restores and restarts old v2.0.0 automatically.
+	if err := pm.upgradeWithTask(ctx, "example-v2", m2, badBin, nil, upgradeOptions{restoreOldOnRollback: true}); err == nil {
+		t.Fatalf("expected auto-update upgradeWithTask to fail and rollback")
+	}
+	recAuto, err := pm.GetPlugin(ctx, "example-v2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recAuto.Version != "2.0.0" || recAuto.Status != "running" || !recAuto.Enabled {
+		t.Fatalf("expected auto-update rollback to restore running 2.0.0, got %+v", recAuto)
+	}
+	cliAuto, err := pm.GetClient("example-v2")
+	if err != nil {
+		t.Fatalf("expected running client after auto-update rollback: %v", err)
+	}
+	if resp, err := cliAuto.Health(ctx); err != nil || !resp.Healthy {
+		t.Fatalf("auto-restored plugin health check failed: %+v err=%v", resp, err)
+	}
 }
 
 func TestResolvePluginResourceLimits(t *testing.T) {
@@ -525,5 +544,103 @@ func TestCheckAndAutoUpdate(t *testing.T) {
 	}
 	if registryHits.Load() != hitsAfterRun+1 || len(sum.Updated) != 0 || len(sum.Skipped) != 1 || sum.Skipped[0] != "p-manual" {
 		t.Fatalf("expected fresh registry check after interval with p-manual skipped, hits=%d sum=%+v", registryHits.Load(), sum)
+	}
+}
+
+func TestAutoUpdateBlocksPermissionEscalation(t *testing.T) {
+	ctx := context.Background()
+	pm, cfg := setupMarketplaceTestManager(t)
+
+	buildZip := func(m pluginv2.Manifest) ([]byte, string) {
+		t.Helper()
+		var buf bytes.Buffer
+		zw := zip.NewWriter(&buf)
+		mBytes, _ := json.Marshal(m)
+		mw, _ := zw.Create("manifest.json")
+		_, _ = mw.Write(mBytes)
+		bw, _ := zw.Create(m.Entrypoint)
+		_, _ = bw.Write([]byte("#!/bin/sh\necho ok\n"))
+		_ = zw.Close()
+		sum := sha256.Sum256(buf.Bytes())
+		return buf.Bytes(), hex.EncodeToString(sum[:])
+	}
+
+	mV1 := pluginv2.Manifest{
+		ID:              "p-esc",
+		Name:            "Escalation Plugin",
+		Version:         "1.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Capabilities:    []string{pluginv2.CapabilityCatalog},
+		Permissions:     pluginv2.Permissions{NetworkDomains: []string{"api.example.com"}},
+		Entrypoint:      "plugin-esc",
+	}
+	mV2 := pluginv2.Manifest{
+		ID:              "p-esc",
+		Name:            "Escalation Plugin",
+		Version:         "2.0.0",
+		ContractVersion: pluginv2.ContractVersion,
+		Capabilities:    []string{pluginv2.CapabilityCatalog, pluginv2.CapabilityStorage},
+		Permissions:     pluginv2.Permissions{NetworkDomains: []string{"api.example.com", "evil.example.com"}, WritePaths: []string{"/tmp/x"}},
+		Entrypoint:      "plugin-esc",
+	}
+	zipV2, shaV2 := buildZip(mV2)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/registry.json":
+			reg := Registry{
+				SchemaVersion: 1,
+				Release:       "v2.0.0",
+				Plugins: []RegistryPlugin{{
+					ID:              "p-esc",
+					Name:            "Escalation Plugin",
+					Version:         "2.0.0",
+					ContractVersion: pluginv2.ContractVersion,
+					Capabilities:    mV2.Capabilities,
+					Assets: map[string]RegistryAsset{
+						"linux/amd64": {URL: srv.URL + "/p-esc-v2.zip", SHA256: shaV2, Size: int64(len(zipV2))},
+					},
+				}},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(reg)
+		case "/p-esc-v2.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			_, _ = w.Write(zipV2)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	_ = cfg.Update(func(c *config.Config) error {
+		c.AllowedLANHosts = []string{"127.0.0.1"}
+		c.PluginRegistryURL = srv.URL + "/registry.json"
+		return nil
+	})
+
+	binV1 := filepath.Join(t.TempDir(), "plugin-esc")
+	_ = os.WriteFile(binV1, []byte("#!/bin/sh\necho v1\n"), 0o755)
+	if _, err := pm.InstallFromBinary(ctx, mV1, binV1); err != nil {
+		t.Fatalf("install v1 failed: %v", err)
+	}
+	if err := pm.SetAutoUpdate(ctx, "p-esc", true); err != nil {
+		t.Fatalf("SetAutoUpdate failed: %v", err)
+	}
+
+	sum, err := pm.CheckAndAutoUpdate(ctx, true)
+	if err == nil {
+		t.Fatalf("expected CheckAndAutoUpdate to fail when v2 escalates permissions, got sum=%+v", sum)
+	}
+	if len(sum.Updated) != 0 || sum.Failed["p-esc"] == "" {
+		t.Fatalf("expected p-esc in Failed, got %+v", sum)
+	}
+	rec, err := pm.GetPlugin(ctx, "p-esc")
+	if err != nil || rec.Version != "1.0.0" || len(rec.Permissions.NetworkDomains) != 1 {
+		t.Fatalf("expected plugin to remain at v1.0.0 with original permissions, got rec=%+v err=%v", rec, err)
+	}
+	if added := expandedPluginPermissions(mV2.Permissions, mV1.Permissions, mV2.Capabilities, mV1.Capabilities); len(added) != 0 {
+		t.Fatalf("expected permission shrinking not to be flagged as escalation, got %v", added)
 	}
 }

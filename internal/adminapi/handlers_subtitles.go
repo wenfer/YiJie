@@ -12,7 +12,7 @@ import (
 
 func (s *Server) handleSearchItemSubtitles(w http.ResponseWriter, r *http.Request) {
 	if s.scr == nil {
-		writeErr(w, http.StatusNotImplemented, "字幕检索服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "字幕检索服务未启用")
 		return
 	}
 	id := r.PathValue("id")

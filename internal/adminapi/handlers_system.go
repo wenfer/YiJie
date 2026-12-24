@@ -156,7 +156,7 @@ func (s *Server) handleRevokeDevice(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAuthorizeQuickConnect(w http.ResponseWriter, r *http.Request) {
 	if s.onAuthorizeQuickConnect == nil {
-		writeErr(w, http.StatusNotImplemented, "QuickConnect 未挂载")
+		writeErr(w, http.StatusNotImplemented, "QuickConnect 未启用")
 		return
 	}
 	var req struct {
@@ -943,7 +943,7 @@ func normalizeStringSlice(in []string) []string {
 
 func (s *Server) handleRunContractTest(w http.ResponseWriter, r *http.Request) {
 	if s.contract == nil {
-		writeErr(w, http.StatusNotImplemented, "契约测试未挂载")
+		writeErr(w, http.StatusNotImplemented, "契约测试未启用")
 		return
 	}
 	rep, err := s.contract.RunReport(r.Context())
@@ -956,7 +956,7 @@ func (s *Server) handleRunContractTest(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
-		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未启用")
 		return
 	}
 	archive, man, err := s.cfgpkg.ExportUnifiedBackup(r.Context())
@@ -980,7 +980,7 @@ func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Reques
 
 func (s *Server) handlePreflightUnifiedBackup(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
-		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未启用")
 		return
 	}
 	var req struct {
@@ -1006,7 +1006,7 @@ func (s *Server) handlePreflightUnifiedBackup(w http.ResponseWriter, r *http.Req
 
 func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
-		writeErr(w, http.StatusNotImplemented, "统一备份服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "统一备份服务未启用")
 		return
 	}
 	var req struct {
@@ -1039,7 +1039,7 @@ func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleExportConfigBundle(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
-		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未启用")
 		return
 	}
 	bundle, err := s.cfgpkg.Export(r.Context())
@@ -1068,7 +1068,7 @@ func (s *Server) handleSetupConfigImport(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handlePreflightConfigBundle(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
-		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未启用")
 		return
 	}
 	var req struct {
@@ -1085,7 +1085,7 @@ func (s *Server) handlePreflightConfigBundle(w http.ResponseWriter, r *http.Requ
 
 func (s *Server) handleImportConfigBundle(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
-		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未挂载")
+		writeErr(w, http.StatusNotImplemented, "配置导入导出服务未启用")
 		return
 	}
 	var req struct {

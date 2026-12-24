@@ -291,20 +291,30 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 		return
 	}
 
+	encKey := strings.TrimSpace(a.creds.EncryptKey)
+	wantTok := strings.TrimSpace(a.creds.VerificationToken)
+	if encKey == "" && wantTok == "" {
+		http.Error(w, "webhook verification not configured", http.StatusUnauthorized)
+		return
+	}
+
 	var envelope struct {
 		Encrypt string `json:"encrypt"`
 	}
-	if json.Unmarshal(body, &envelope) == nil && envelope.Encrypt != "" {
-		if strings.TrimSpace(a.creds.EncryptKey) == "" {
+	if err := json.Unmarshal(body, &envelope); err == nil && envelope.Encrypt != "" {
+		if encKey == "" {
 			http.Error(w, "missing encrypt key", http.StatusBadRequest)
 			return
 		}
-		plain, decErr := decryptFeishuPayload(envelope.Encrypt, a.creds.EncryptKey)
+		plain, decErr := decryptFeishuPayload(envelope.Encrypt, encKey)
 		if decErr != nil {
 			http.Error(w, "decrypt failed", http.StatusBadRequest)
 			return
 		}
 		body = plain
+	} else if encKey != "" {
+		http.Error(w, "encrypted payload required", http.StatusUnauthorized)
+		return
 	}
 
 	var probe struct {
@@ -323,7 +333,7 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 	if probe.Header != nil && probe.Header.Token != "" {
 		tok = probe.Header.Token
 	}
-	if want := strings.TrimSpace(a.creds.VerificationToken); want != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(want)) != 1 {
+	if wantTok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(wantTok)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}

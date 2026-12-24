@@ -343,7 +343,7 @@ func (s *Server) handleListIntents(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateIntent(w http.ResponseWriter, r *http.Request) {
 	if s.workGraph == nil || s.reconciler == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内核意图服务未初始化")
+		writeErr(w, http.StatusServiceUnavailable, "待入库服务未启用")
 		return
 	}
 	sess := currentAdminSession(r)
@@ -463,7 +463,7 @@ func (s *Server) handleCreateIntent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleReconcileIntent(w http.ResponseWriter, r *http.Request) {
 	if s.reconciler == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内核调谐器未初始化")
+		writeErr(w, http.StatusServiceUnavailable, "待入库服务未启用")
 		return
 	}
 	sess := currentAdminSession(r)
@@ -471,14 +471,14 @@ func (s *Server) handleReconcileIntent(w http.ResponseWriter, r *http.Request) {
 	existing, err := s.reconciler.GetIntent(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, kernel.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "意图不存在")
+			writeErr(w, http.StatusNotFound, "待入库记录不存在")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !canManageAllIntents(sess) && (sess == nil || existing.UserID != sess.User.ID) {
-		writeErr(w, http.StatusForbidden, "无权操作其他用户的意图")
+		writeErr(w, http.StatusForbidden, "无权操作其他用户的待入库记录")
 		return
 	}
 	var req struct {
@@ -494,7 +494,7 @@ func (s *Server) handleReconcileIntent(w http.ResponseWriter, r *http.Request) {
 	res, err := s.reconciler.ReconcileIntent(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, kernel.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "意图不存在")
+			writeErr(w, http.StatusNotFound, "待入库记录不存在")
 			return
 		}
 		if errors.Is(err, kernel.ErrRateLimited) {
@@ -526,7 +526,7 @@ func (s *Server) handleReconcileIntent(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleConfirmIntent(w http.ResponseWriter, r *http.Request) {
 	if s.reconciler == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内核调谐器未初始化")
+		writeErr(w, http.StatusServiceUnavailable, "待入库服务未启用")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -544,7 +544,7 @@ func (s *Server) handleConfirmIntent(w http.ResponseWriter, r *http.Request) {
 	intent, err := s.reconciler.GetIntent(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, kernel.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "意图不存在")
+			writeErr(w, http.StatusNotFound, "待入库记录不存在")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -552,7 +552,7 @@ func (s *Server) handleConfirmIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	sess := currentAdminSession(r)
 	if !canManageAllIntents(sess) && (sess == nil || intent.UserID != sess.User.ID) {
-		writeErr(w, http.StatusForbidden, "无权确认其他用户的意图")
+		writeErr(w, http.StatusForbidden, "无权确认其他用户的待入库记录")
 		return
 	}
 
@@ -629,14 +629,14 @@ func (s *Server) handleDeleteIntent(w http.ResponseWriter, r *http.Request) {
 	var ownerID string
 	if err := s.db.QueryRowContext(r.Context(), `SELECT user_id FROM work_intents WHERE id = ?`, id).Scan(&ownerID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "意图不存在")
+			writeErr(w, http.StatusNotFound, "待入库记录不存在")
 			return
 		}
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	if !canManageAllIntents(sess) && ownerID != sess.User.ID {
-		writeErr(w, http.StatusForbidden, "无权删除其他用户的意图")
+		writeErr(w, http.StatusForbidden, "无权删除其他用户的待入库记录")
 		return
 	}
 	if _, err := s.db.ExecContext(r.Context(), `DELETE FROM work_intents WHERE id = ?`, id); err != nil {
@@ -746,7 +746,7 @@ func formatWorkSourceView(src kernel.MediaSource) workSourceView {
 
 func (s *Server) handleGetWork(w http.ResponseWriter, r *http.Request) {
 	if s.workGraph == nil {
-		writeErr(w, http.StatusServiceUnavailable, "WorkGraph 未初始化")
+		writeErr(w, http.StatusServiceUnavailable, "片库索引服务未启用")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -811,7 +811,7 @@ func (s *Server) handleListAcquisitions(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handlePollAcquisition(w http.ResponseWriter, r *http.Request) {
 	if s.reconciler == nil {
-		writeErr(w, http.StatusServiceUnavailable, "内核调谐器未初始化")
+		writeErr(w, http.StatusServiceUnavailable, "待入库服务未启用")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -1326,7 +1326,7 @@ func (s *Server) handleCreateVirtualMount(w http.ResponseWriter, r *http.Request
 
 func (s *Server) handleUpdateVirtualMount(w http.ResponseWriter, r *http.Request) {
 	if s.strm == nil {
-		writeErr(w, http.StatusServiceUnavailable, "虚拟挂载服务未启用")
+		writeErr(w, http.StatusServiceUnavailable, "网盘目录同步服务未启用")
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))
@@ -1338,7 +1338,7 @@ func (s *Server) handleUpdateVirtualMount(w http.ResponseWriter, r *http.Request
 	updated, err := s.strm.UpdateVirtualMount(r.Context(), id, patch)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
+			writeErr(w, http.StatusNotFound, "网盘目录不存在")
 			return
 		}
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -1367,7 +1367,7 @@ func (s *Server) handleDeleteVirtualMount(w http.ResponseWriter, r *http.Request
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
+		writeErr(w, http.StatusNotFound, "网盘目录不存在")
 		return
 	}
 
@@ -1446,13 +1446,13 @@ func (s *Server) handleSyncVirtualMount(w http.ResponseWriter, r *http.Request) 
 	}
 
 	if s.strm == nil {
-		writeErr(w, http.StatusBadGateway, "虚拟挂载同步器未启用")
+		writeErr(w, http.StatusBadGateway, "网盘目录同步服务未启用")
 		return
 	}
 	res, err := s.strm.SyncVirtualMountWithMode(r.Context(), id, mode)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, kernel.ErrNotFound) {
-			writeErr(w, http.StatusNotFound, "虚拟挂载不存在")
+			writeErr(w, http.StatusNotFound, "网盘目录不存在")
 			return
 		}
 		if res != nil && res.RateLimited {

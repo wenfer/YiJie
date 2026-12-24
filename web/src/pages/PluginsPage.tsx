@@ -27,7 +27,7 @@ interface CapabilityMeta {
 
 const V2_CAPABILITY_META: Record<string, CapabilityMeta> = {
   catalog: { label: '片单刮削', title: '提供片单推荐与元数据', className: 'tag cap-catalog' },
-  storage: { label: '网盘存储', title: '挂载云端目录并获取播放地址', className: 'tag cap-storage' },
+  storage: { label: '网盘存储', title: '连接网盘目录并获取播放地址', className: 'tag cap-storage' },
   resolver: { label: '资源搜索', title: '按影片检索可用资源', className: 'tag cap-resolver' },
   transfer: { label: '下载转存', title: '执行离线下载或转存入库', className: 'tag cap-transfer' },
   'auth.qrcode': { label: '扫码登录', title: '支持二维码授权登录', className: 'tag cap-qrauth' }
@@ -1316,7 +1316,7 @@ export default function PluginsPage() {
                                   <button
                                     type="button"
                                     disabled={selected.status !== 'running'}
-                                    title={selected.status !== 'running' ? '请先启用插件' : '浏览云端目录'}
+                                    title={selected.status !== 'running' ? '请先启用插件' : '浏览网盘目录'}
                                     onClick={() => setCfgRemoteDirKey(f.key)}
                                   >
                                     浏览目录
@@ -1459,7 +1459,7 @@ export default function PluginsPage() {
           pluginId={selected.id}
           initialPath={cfgVals[cfgRemoteDirKey] || '/'}
           mode="plugin"
-          title="选择云端目录"
+          title="选择网盘目录"
           onSelect={(dir) => {
             if (cfgRemoteDirKey) {
               setCfgVals((prev) => ({ ...prev, [cfgRemoteDirKey]: dir }))

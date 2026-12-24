@@ -172,7 +172,7 @@ export default function QuickSearchModal({
 
           {results.length === 0 && (
             <div className="muted" style={{ fontSize: 'var(--c-text-meta)', padding: '8px 2px' }}>
-              本地片库暂无匹配结果
+              片库暂无匹配结果
             </div>
           )}
 

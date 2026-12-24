@@ -823,3 +823,65 @@ func TestDeliverVirtualForwardsUserAgentAndSplitsCacheByUserAgent(t *testing.T) 
 		t.Fatalf("expected ForceProxy 200 proxied-body & resolveCalls=3, got code=%d body=%q calls=%d", recProxy.Code, recProxy.Body.String(), resolveCalls.Load())
 	}
 }
+
+func TestSSRFProxyAndTranscodeLoopbackTTL(t *testing.T) {
+	// 1. Internal hostnames & Azure/AWS metadata hosts are blocked by ValidateHTTPURL.
+	g := NewGuard(GuardOptions{})
+	for _, raw := range []string{
+		"http://sub.localhost:8080/x",
+		"http://ip6-localhost/x",
+		"http://metadata.azure.com/metadata/instance",
+		"http://169.254.170.2/v2/credentials",
+	} {
+		if err := g.ValidateHTTPURL(raw); err == nil {
+			t.Fatalf("expected %q to be blocked by SSRF guard", raw)
+		}
+	}
+
+	// 2. SOCKS5 proxy blocks cloud-metadata proxy endpoint and private DNS resolution.
+	gProxy := NewGuard(GuardOptions{
+		ProxyURL: func() string { return "socks5://169.254.169.254:1080" },
+	})
+	cli := gProxy.HTTPClient(2 * time.Second)
+	if _, err := cli.Get("https://example.com/"); err == nil {
+		t.Fatalf("expected socks5 metadata proxy endpoint to be blocked")
+	}
+
+	gSocksPriv := NewGuard(GuardOptions{
+		ProxyURL: func() string { return "socks5://8.8.8.8:1080" },
+		Resolver: func(context.Context, string) ([]net.IPAddr, error) {
+			return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+		},
+	})
+	if _, err := gSocksPriv.HTTPClient(2 * time.Second).Get("https://rebind.example.com/"); err == nil || !strings.Contains(err.Error(), "SSRF") {
+		t.Fatalf("expected socks5 resolved loopback IP to be blocked, got %v", err)
+	}
+
+	// 3. Transcode loopback token expires after transcodeLoopbackTTL.
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	eng := NewEngine(Options{
+		Now: func() time.Time { return now },
+		GuardOpts: GuardOptions{
+			AllowedLANHosts: func() []string { return []string{"127.0.0.1"} },
+		},
+	})
+	defer eng.Close()
+
+	u, err := eng.registerTranscodeLoopback(DeliveryRequest{
+		ProviderID: "pan115",
+		RemoteRef:  "f1",
+		Container:  "mp4",
+	}, "https://example.com/v.mp4")
+	if err != nil {
+		t.Fatalf("registerTranscodeLoopback failed: %v", err)
+	}
+	now = now.Add(transcodeLoopbackTTL + time.Minute)
+	resp, err := http.Get(u)
+	if err != nil {
+		t.Fatalf("GET expired loopback failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 for expired transcode loopback token, got %d", resp.StatusCode)
+	}
+}

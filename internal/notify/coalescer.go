@@ -14,6 +14,9 @@ import (
 const (
 	DefaultCoalesceDebounce = 15 * time.Second
 	DefaultCoalesceMaxWait  = 60 * time.Second
+
+	maxCoalescedSampleItems = 64
+	maxCoalescedSeenKeys    = 4096
 )
 
 // MountedItemSummary holds minimal per-item metadata needed to format batched notifications.
@@ -30,21 +33,29 @@ type MountedItemSummary struct {
 
 // SourceMountBatch groups newly mounted sources sharing a (library_id, provider_id) bucket.
 type SourceMountBatch struct {
-	LibraryID   string               `json:"library_id,omitempty"`
-	ProviderID  string               `json:"provider_id,omitempty"`
-	InitialSync bool                 `json:"initial_sync,omitempty"`
-	Items       []MountedItemSummary `json:"items"`
+	LibraryID    string               `json:"library_id,omitempty"`
+	ProviderID   string               `json:"provider_id,omitempty"`
+	InitialSync  bool                 `json:"initial_sync,omitempty"`
+	TotalCount   int                  `json:"total_count,omitempty"`
+	MovieCount   int                  `json:"movie_count,omitempty"`
+	EpisodeCount int                  `json:"episode_count,omitempty"`
+	OtherCount   int                  `json:"other_count,omitempty"`
+	Items        []MountedItemSummary `json:"items"`
 }
 
 type coalesceBucket struct {
-	key         string
-	libraryID   string
-	providerID  string
-	initialSync bool
-	firstAt     time.Time
-	items       []MountedItemSummary
-	seen        map[string]bool
-	timer       *time.Timer
+	key          string
+	libraryID    string
+	providerID   string
+	initialSync  bool
+	firstAt      time.Time
+	totalCount   int
+	movieCount   int
+	episodeCount int
+	otherCount   int
+	items        []MountedItemSummary
+	seen         map[string]bool
+	timer        *time.Timer
 }
 
 // SourceMountCoalescer batches high-volume TopicSourceMounted events per (library_id, provider_id)
@@ -110,22 +121,33 @@ func (c *SourceMountCoalescer) Add(ctx context.Context, evt kernel.SourceMounted
 	if dedupKey != "" && b.seen[dedupKey] {
 		return
 	}
-	if dedupKey != "" {
+	if dedupKey != "" && len(b.seen) < maxCoalescedSeenKeys {
 		b.seen[dedupKey] = true
 	}
 	if evt.InitialSync {
 		b.initialSync = true
 	}
-	b.items = append(b.items, MountedItemSummary{
-		SourceID:      evt.SourceID,
-		WorkID:        evt.WorkID,
-		SourceKind:    evt.SourceKind,
-		WorkKind:      evt.WorkKind,
-		Title:         strings.TrimSpace(evt.Title),
-		SeriesTitle:   strings.TrimSpace(evt.SeriesTitle),
-		SeasonNumber:  evt.SeasonNumber,
-		EpisodeNumber: evt.EpisodeNumber,
-	})
+	b.totalCount++
+	switch evt.WorkKind {
+	case kernel.WorkKindMovie:
+		b.movieCount++
+	case kernel.WorkKindEpisode:
+		b.episodeCount++
+	default:
+		b.otherCount++
+	}
+	if len(b.items) < maxCoalescedSampleItems {
+		b.items = append(b.items, MountedItemSummary{
+			SourceID:      evt.SourceID,
+			WorkID:        evt.WorkID,
+			SourceKind:    evt.SourceKind,
+			WorkKind:      evt.WorkKind,
+			Title:         strings.TrimSpace(evt.Title),
+			SeriesTitle:   strings.TrimSpace(evt.SeriesTitle),
+			SeasonNumber:  evt.SeasonNumber,
+			EpisodeNumber: evt.EpisodeNumber,
+		})
+	}
 
 	elapsed := now.Sub(b.firstAt)
 	remainingMax := c.maxWait - elapsed
@@ -145,10 +167,23 @@ func (c *SourceMountCoalescer) Add(ctx context.Context, evt kernel.SourceMounted
 	})
 }
 
+func buildSourceMountBatch(b *coalesceBucket) SourceMountBatch {
+	return SourceMountBatch{
+		LibraryID:    b.libraryID,
+		ProviderID:   b.providerID,
+		InitialSync:  b.initialSync,
+		TotalCount:   b.totalCount,
+		MovieCount:   b.movieCount,
+		EpisodeCount: b.episodeCount,
+		OtherCount:   b.otherCount,
+		Items:        append([]MountedItemSummary(nil), b.items...),
+	}
+}
+
 func (c *SourceMountCoalescer) flushKey(ctx context.Context, key string) {
 	c.mu.Lock()
 	b := c.buckets[key]
-	if b == nil || len(b.items) == 0 {
+	if b == nil || b.totalCount == 0 {
 		delete(c.buckets, key)
 		c.mu.Unlock()
 		return
@@ -157,12 +192,7 @@ func (c *SourceMountCoalescer) flushKey(ctx context.Context, key string) {
 		b.timer.Stop()
 		b.timer = nil
 	}
-	batch := SourceMountBatch{
-		LibraryID:   b.libraryID,
-		ProviderID:  b.providerID,
-		InitialSync: b.initialSync,
-		Items:       append([]MountedItemSummary(nil), b.items...),
-	}
+	batch := buildSourceMountBatch(b)
 	delete(c.buckets, key)
 	fn := c.onFlush
 	c.mu.Unlock()
@@ -190,13 +220,8 @@ func (c *SourceMountCoalescer) FlushMatching(ctx context.Context, libraryID, pro
 			b.timer.Stop()
 			b.timer = nil
 		}
-		if len(b.items) > 0 {
-			ready = append(ready, SourceMountBatch{
-				LibraryID:   b.libraryID,
-				ProviderID:  b.providerID,
-				InitialSync: b.initialSync,
-				Items:       append([]MountedItemSummary(nil), b.items...),
-			})
+		if b.totalCount > 0 {
+			ready = append(ready, buildSourceMountBatch(b))
 		}
 		delete(c.buckets, k)
 	}
@@ -223,13 +248,8 @@ func (c *SourceMountCoalescer) Stop(ctx context.Context, flush bool) {
 			b.timer.Stop()
 			b.timer = nil
 		}
-		if flush && len(b.items) > 0 {
-			ready = append(ready, SourceMountBatch{
-				LibraryID:   b.libraryID,
-				ProviderID:  b.providerID,
-				InitialSync: b.initialSync,
-				Items:       append([]MountedItemSummary(nil), b.items...),
-			})
+		if flush && b.totalCount > 0 {
+			ready = append(ready, buildSourceMountBatch(b))
 		}
 		delete(c.buckets, k)
 	}
@@ -271,6 +291,11 @@ func FormatMountedBatch(
 	lookupLibrary func(libID string) string,
 ) (title, body string, metadata map[string]any) {
 	total := len(batch.Items)
+	truncated := false
+	if batch.TotalCount > total {
+		total = batch.TotalCount
+		truncated = true
+	}
 	prov := strings.TrimSpace(batch.ProviderID)
 	if prov == "" {
 		prov = "unknown"
@@ -308,7 +333,7 @@ func FormatMountedBatch(
 	}
 
 	// Single-item non-initial mount uses concise end-user wording without internal enums.
-	if total == 1 && !batch.InitialSync {
+	if total == 1 && len(batch.Items) == 1 && !batch.InitialSync {
 		it := batch.Items[0]
 		lookups := 0
 		workTitle := resolveTitle(it, &lookups)
@@ -377,11 +402,17 @@ func FormatMountedBatch(
 		}
 	}
 
-	// 2..10 folded entries (and not initial bulk import): list entries cleanly in one message.
-	if len(folded) <= 10 && !batch.InitialSync {
+	// 2..10 folded entries (and not initial bulk import or truncated): list entries cleanly in one message.
+	if !truncated && len(folded) <= 10 && !batch.InitialSync {
 		return fmt.Sprintf("新入库 %d 项（%s）", total, scopeLabel),
 			strings.Join(folded, "\n"),
 			meta
+	}
+
+	if truncated {
+		movieCount = batch.MovieCount
+		epCount = batch.EpisodeCount
+		otherCount = batch.OtherCount
 	}
 
 	// Bulk (> 10 folded entries) or initial sync: concise digest summary with top 3 samples.

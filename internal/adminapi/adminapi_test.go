@@ -16,6 +16,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"yijie/internal/auth"
 	"yijie/internal/cfgpkg"
@@ -662,12 +663,20 @@ func TestAdminDeleteItemAndUserDeletePermission(t *testing.T) {
 
 	var libID, itemID string
 	_ = d.QueryRow(`SELECT id FROM libraries LIMIT 1`).Scan(&libID)
-	if err := d.QueryRow(`SELECT id FROM media_items WHERE library_id = ? LIMIT 1`, libID).Scan(&itemID); err != nil || itemID == "" {
-		sum, scanErr := libSvc.ScanLibrary(ctx, libID, false)
-		if scanErr != nil || len(sum.NewItemIDs) == 0 {
-			t.Fatalf("scan failed: sum=%+v err=%v", sum, scanErr)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if err := d.QueryRow(`SELECT id FROM media_items WHERE library_id = ? LIMIT 1`, libID).Scan(&itemID); err == nil && itemID != "" {
+			break
 		}
-		itemID = sum.NewItemIDs[0]
+		sum, scanErr := libSvc.ScanLibrary(ctx, libID, false)
+		if scanErr == nil && sum != nil && len(sum.NewItemIDs) > 0 {
+			itemID = sum.NewItemIDs[0]
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if itemID == "" {
+		t.Fatalf("expected scanned itemID in library %s", libID)
 	}
 
 	// Create ordinary user with can_delete=false
@@ -946,5 +955,172 @@ func TestListTranscodeSessionsCappedAtFiveAndIncludesDiagnostics(t *testing.T) {
 	}
 	if got[0].ID != "sess-6" || got[0].FFmpegCommand == "" || got[0].ExitCode == nil || *got[0].ExitCode != 2 || len(got[0].StageHistory) != 1 || got[0].StderrTail != "rkmpp error output" {
 		t.Fatalf("unexpected diagnostic session payload: %+v", got[0])
+	}
+}
+
+func TestAdminAPICookieCSRFAndTrustedSecureRequest(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	authSvc := auth.NewService(d.DB, cfg)
+	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc})
+	adm, err := authSvc.CreateUser(ctx, "csrf_adm", "pass1234", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := authSvc.Authenticate(ctx, adm.Username, "pass1234", "admin", auth.ClientInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Cross-origin Cookie POST is rejected with 403.
+	reqCross := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqCross.Host = "yijie.local:8096"
+	reqCross.Header.Set("Origin", "https://evil.example.com")
+	reqCross.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: tok})
+	recCross := httptest.NewRecorder()
+	srv.ServeHTTP(recCross, reqCross)
+	if recCross.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-origin cookie POST, got %d", recCross.Code)
+	}
+
+	// 2. Sec-Fetch-Site: cross-site Cookie POST is rejected with 403.
+	reqFetch := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqFetch.Host = "yijie.local:8096"
+	reqFetch.Header.Set("Sec-Fetch-Site", "cross-site")
+	reqFetch.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: tok})
+	recFetch := httptest.NewRecorder()
+	srv.ServeHTTP(recFetch, reqFetch)
+	if recFetch.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site cookie POST, got %d", recFetch.Code)
+	}
+
+	// 3. Same-origin Cookie POST succeeds.
+	reqSame := httptest.NewRequest(http.MethodPost, "/api/v1/auth/logout", nil)
+	reqSame.Host = "yijie.local:8096"
+	reqSame.Header.Set("Origin", "http://yijie.local:8096")
+	reqSame.AddCookie(&http.Cookie{Name: "yijie_admin_token", Value: tok})
+	recSame := httptest.NewRecorder()
+	srv.ServeHTTP(recSame, reqSame)
+	if recSame.Code != http.StatusOK {
+		t.Fatalf("expected 200 for same-origin cookie POST, got %d: %s", recSame.Code, recSame.Body.String())
+	}
+
+	// 4. isSecureRequest ignores X-Forwarded-Proto from untrusted public IP, trusts loopback.
+	reqUntrusted := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqUntrusted.RemoteAddr = "203.0.113.10:12345"
+	reqUntrusted.Header.Set("X-Forwarded-Proto", "https")
+	if srv.isSecureRequest(reqUntrusted) {
+		t.Fatalf("expected X-Forwarded-Proto from untrusted IP to be ignored")
+	}
+	reqLoop := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqLoop.RemoteAddr = "127.0.0.1:12345"
+	reqLoop.Header.Set("X-Forwarded-Proto", "https")
+	if !srv.isSecureRequest(reqLoop) {
+		t.Fatalf("expected X-Forwarded-Proto from loopback proxy to be trusted")
+	}
+}
+
+type stubAutoScrapeProvider struct {
+	hits atomic.Int32
+}
+
+func (p *stubAutoScrapeProvider) Name() string { return "tmdb" }
+func (p *stubAutoScrapeProvider) Search(_ context.Context, _ string, _ int, mediaType, _ string) ([]scraper.SearchCandidate, error) {
+	p.hits.Add(1)
+	return []scraper.SearchCandidate{{ExternalID: "42", Provider: "tmdb", MediaType: mediaType, Title: "Stub Movie", Year: 2024}}, nil
+}
+func (p *stubAutoScrapeProvider) FetchDetail(_ context.Context, externalID, _ string, _, _ int, _ string) (*scraper.MetadataDetail, error) {
+	return &scraper.MetadataDetail{ExternalID: externalID, Provider: "tmdb", Title: "Stub Movie", Year: 2024}, nil
+}
+func (p *stubAutoScrapeProvider) DownloadImage(_ context.Context, _ string) ([]byte, error) {
+	return nil, fmt.Errorf("no image")
+}
+
+func TestUnifiedScanHooksTriggerAutoScrapeAcrossEntryPoints(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	libSvc := library.NewService(d.DB, cfg, events)
+	prov := &stubAutoScrapeProvider{}
+	scrSvc := scraper.NewService(d.DB, cfg, events, prov)
+	tm := tasks.NewManager()
+
+	var libChangedCalls atomic.Int32
+	srv := NewServer(Deps{
+		DB: d.DB, Cfg: cfg, Auth: authSvc, Lib: libSvc, Scr: scrSvc, Tasks: tm, Events: events,
+		OnLibraryChanged: func(_ string, _ []string) {
+			libChangedCalls.Add(1)
+		},
+	})
+
+	adm, err := authSvc.CreateUser(ctx, "scan_adm", "pass1234", auth.RoleAdmin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := authSvc.Authenticate(ctx, adm.Username, "pass1234", "admin", auth.ClientInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mediaDir := filepath.Join(tmp, "movies")
+	_ = os.MkdirAll(mediaDir, 0o755)
+	_ = os.WriteFile(filepath.Join(mediaDir, "MovieOne.2024.mkv"), []byte("m1"), 0o644)
+
+	lib, err := libSvc.CreateLibrary(ctx, "统一扫库", library.TypeMovie, []string{mediaDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := libSvc.SetScanInterval(ctx, lib.ID, 15); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Scheduled scan triggers unified auto-scrape & single OnLibraryChanged callback.
+	if ran := libSvc.RunScheduledScans(ctx, time.Now().UTC()); ran != 1 {
+		t.Fatalf("expected 1 scheduled scan run, got %d", ran)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && prov.hits.Load() < 1 {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if prov.hits.Load() != 1 || libChangedCalls.Load() != 1 {
+		t.Fatalf("expected 1 auto-scrape hit and 1 OnLibraryChanged call after scheduled scan, got hits=%d changed=%d", prov.hits.Load(), libChangedCalls.Load())
+	}
+
+	// 2. Manual scan API triggers unified auto-scrape & single OnLibraryChanged callback (not duplicated).
+	_ = os.WriteFile(filepath.Join(mediaDir, "MovieTwo.2024.mkv"), []byte("m2"), 0o644)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/libraries/"+lib.ID+"/scan", nil)
+	req.Header.Set("Authorization", "Bearer "+tok)
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 from manual scan, got %d: %s", rec.Code, rec.Body.String())
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && (prov.hits.Load() < 2 || libChangedCalls.Load() < 2) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if prov.hits.Load() != 2 || libChangedCalls.Load() != 2 {
+		t.Fatalf("expected total 2 auto-scrape hits and 2 OnLibraryChanged calls after manual scan, got hits=%d changed=%d", prov.hits.Load(), libChangedCalls.Load())
 	}
 }

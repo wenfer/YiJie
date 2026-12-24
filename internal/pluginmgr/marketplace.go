@@ -152,7 +152,7 @@ func (m *Manager) marketplaceDownloadClient(guard *delivery.Guard, mirrorPrefix 
 				return err
 			}
 		} else if len(via) >= 8 {
-			return errors.New("too many redirects")
+			return errors.New("重定向次数过多")
 		}
 		if err := guard.ValidateHTTPURL(req.URL.String()); err != nil {
 			return err
@@ -357,10 +357,10 @@ func (m *Manager) ListMarketplace(ctx context.Context, forceRefresh bool) (*Mark
 
 // InstallFromMarketplace downloads, verifies SHA256, and installs or upgrades a plugin from the marketplace.
 func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (*PluginRecord, error) {
-	return m.installFromMarketplaceWithTask(ctx, pluginID, nil)
+	return m.installFromMarketplaceWithTask(ctx, pluginID, nil, false)
 }
 
-func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID string, task *installTask) (*PluginRecord, error) {
+func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID string, task *installTask, autoUpdate bool) (*PluginRecord, error) {
 	targetID := strings.TrimSpace(pluginID)
 	if targetID == "" {
 		return nil, errors.New("缺少插件 ID")
@@ -435,7 +435,10 @@ func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID s
 	defer os.Remove(tmpPath)
 
 	if isUpgrade {
-		if err := m.upgradeFromArchiveWithTask(ctx, targetID, tmpPath, task); err != nil {
+		if err := m.upgradeFromArchiveWithTask(ctx, targetID, tmpPath, task, upgradeOptions{
+			blockPermissionEscalation: autoUpdate,
+			restoreOldOnRollback:      autoUpdate,
+		}); err != nil {
 			return nil, err
 		}
 		return m.GetPlugin(ctx, targetID)
@@ -492,7 +495,7 @@ func (m *Manager) StartInstallFromMarketplaceAsync(pluginID string) (Marketplace
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), defaultMarketAsyncTimeout)
 		defer cancel()
-		rec, err := m.installFromMarketplaceWithTask(bgCtx, targetID, task)
+		rec, err := m.installFromMarketplaceWithTask(bgCtx, targetID, task, false)
 		if err != nil {
 			task.fail(err)
 			return
@@ -599,7 +602,7 @@ func (m *Manager) CheckAndAutoUpdate(ctx context.Context, force bool) (AutoUpdat
 			break
 		}
 
-		if _, err := m.InstallFromMarketplace(ctx, item.ID); err != nil {
+		if _, err := m.installFromMarketplaceWithTask(ctx, item.ID, nil, true); err != nil {
 			if summary.Failed == nil {
 				summary.Failed = make(map[string]string)
 			}

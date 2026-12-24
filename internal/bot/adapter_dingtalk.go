@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -301,8 +302,29 @@ func (a *dingTalkAdapter) HandleWebhook(ctx context.Context, w http.ResponseWrit
 }
 
 func verifyDingTalkCallbackSign(ts, secret, gotSig string) bool {
-	mac := hmac.New(sha256.New, []byte(strings.TrimSpace(secret)))
-	_, _ = mac.Write([]byte(ts + "\n" + strings.TrimSpace(secret)))
+	return verifyDingTalkCallbackSignAt(ts, secret, gotSig, time.Now())
+}
+
+func verifyDingTalkCallbackSignAt(ts, secret, gotSig string, now time.Time) bool {
+	ts = strings.TrimSpace(ts)
+	secret = strings.TrimSpace(secret)
+	gotSig = strings.TrimSpace(gotSig)
+	if ts == "" || secret == "" || gotSig == "" {
+		return false
+	}
+	tsMs, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	diffMs := now.UnixMilli() - tsMs
+	if diffMs < 0 {
+		diffMs = -diffMs
+	}
+	if diffMs > int64(time.Hour/time.Millisecond) {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(ts + "\n" + secret))
 	want := base64.StdEncoding.EncodeToString(mac.Sum(nil))
 	return subtle.ConstantTimeCompare([]byte(want), []byte(gotSig)) == 1
 }

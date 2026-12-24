@@ -23,7 +23,7 @@ func IsAutoCoverPath(p string) bool {
 // When force is false, manually uploaded covers are preserved untouched.
 func (s *Service) GenerateLibraryCover(ctx context.Context, id string, force bool) (string, bool, error) {
 	if s.cfg == nil {
-		return "", false, errors.New("config manager unavailable")
+		return "", false, errors.New("配置服务未启用")
 	}
 
 	var libType, coverPath string

@@ -49,7 +49,6 @@ type Service struct {
 	workGraph       *kernel.WorkGraph
 	budget          *kernel.RateBudget
 	bus             *kernel.EventBus
-	onScanned       func(libID string, sum *library.ScanSummary)
 	now             func() time.Time
 	minVideoBytes   int64
 	maxPagesPerPass int
@@ -155,13 +154,6 @@ func (s *Service) SetEventBus(bus *kernel.EventBus) {
 	s.mu.Unlock()
 }
 
-// SetOnLibraryScanned registers a callback invoked after a cloud .strm sync completes a local ScanLibrary pass.
-func (s *Service) SetOnLibraryScanned(fn func(libID string, sum *library.ScanSummary)) {
-	s.mu.Lock()
-	s.onScanned = fn
-	s.mu.Unlock()
-}
-
 // SetStorageBrowser overrides the v2 StoragePlugin RPC target (primarily for deterministic tests).
 func (s *Service) SetStorageBrowser(b StorageBrowser) {
 	s.mu.Lock()
@@ -213,13 +205,6 @@ func (s *Service) getEventBus() *kernel.EventBus {
 	bus := s.bus
 	s.mu.RUnlock()
 	return bus
-}
-
-func (s *Service) getOnScanned() func(string, *library.ScanSummary) {
-	s.mu.RLock()
-	fn := s.onScanned
-	s.mu.RUnlock()
-	return fn
 }
 
 func (s *Service) getStorageBrowser() StorageBrowser {

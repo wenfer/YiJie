@@ -238,13 +238,49 @@ func pruneEmptyDirs(dir, stopAt string) {
 	}
 }
 
-func safeCleanupStaleStrms(root string, seen map[string]bool) int {
-	if len(seen) == 0 {
-		return 0
+func parsePluginStrmRef(filePath, pluginID string) (string, bool) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", false
 	}
+	defer f.Close()
+	buf := make([]byte, 512)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return "", false
+	}
+	firstLine := string(buf[:n])
+	if idx := strings.IndexByte(firstLine, '\n'); idx >= 0 {
+		firstLine = firstLine[:idx]
+	}
+	firstLine = strings.TrimSpace(firstLine)
+	prefix := "plugin://" + strings.TrimSpace(pluginID) + "/"
+	if !strings.HasPrefix(firstLine, prefix) {
+		return "", false
+	}
+	return strings.TrimPrefix(firstLine, prefix), true
+}
+
+func loadExistingStrmRefsInDir(dir, pluginID string) map[string]string {
+	used := make(map[string]string)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return used
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".strm") {
+			continue
+		}
+		if ref, ok := parsePluginStrmRef(filepath.Join(dir, entry.Name()), pluginID); ok && ref != "" {
+			used[entry.Name()] = ref
+		}
+	}
+	return used
+}
+
+func safeCleanupStaleStrms(root, pluginID string, seen map[string]bool, maxEmptyWipe int) (int, bool) {
 	cleanRoot := filepath.Clean(root)
-	deleted := 0
-	var toPrune []string
+	var stalePaths []string
 	_ = filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -258,23 +294,34 @@ func safeCleanupStaleStrms(root string, seen map[string]bool) int {
 		if !strings.EqualFold(filepath.Ext(d.Name()), ".strm") {
 			return nil
 		}
+		if _, ok := parsePluginStrmRef(p, pluginID); !ok {
+			return nil
+		}
 		rel, rErr := filepath.Rel(cleanRoot, p)
 		if rErr != nil {
 			return nil
 		}
 		rel = filepath.ToSlash(rel)
 		if !seen[rel] {
-			if os.Remove(p) == nil {
-				deleted++
-				toPrune = append(toPrune, filepath.Dir(p))
-			}
+			stalePaths = append(stalePaths, p)
 		}
 		return nil
 	})
+	if len(seen) == 0 && maxEmptyWipe > 0 && len(stalePaths) > maxEmptyWipe {
+		return 0, true
+	}
+	deleted := 0
+	var toPrune []string
+	for _, p := range stalePaths {
+		if os.Remove(p) == nil {
+			deleted++
+			toPrune = append(toPrune, filepath.Dir(p))
+		}
+	}
 	for _, d := range toPrune {
 		pruneEmptyDirs(d, cleanRoot)
 	}
-	return deleted
+	return deleted, false
 }
 
 func (s *Service) handleSyncRiskControl(ctx context.Context, mount VirtualMount, err error, checkpointJSON string) (time.Duration, time.Time) {
@@ -306,7 +353,7 @@ func (s *Service) handleSyncRiskControl(ctx context.Context, mount VirtualMount,
 	})
 	if s.events != nil {
 		s.events.RecordAlert(ctx, "warning", "cloud_sync", "CLOUD_RATE_LIMITED",
-			fmt.Sprintf("网盘挂载「%s」(%s) 触发限流/风控，已暂停同步并进入冷却退避（至 %s）: %s",
+			fmt.Sprintf("网盘目录「%s」(%s) 触发限流/风控，已暂停同步并进入冷却退避（至 %s）: %s",
 				mount.Name, mount.PluginID, until.Format("2006-01-02 15:04:05 UTC"), safeErr))
 	}
 	if bus := s.getEventBus(); bus != nil {
@@ -395,6 +442,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 	if mode != "full" && strings.TrimSpace(mount.SyncCursor) != "" && strings.TrimSpace(mount.SyncCheckpointJSON) == "" {
 		cursor := mount.SyncCursor
 		needFull := false
+		usedByDir := make(map[string]map[string]string)
 		for {
 			if ctx.Err() != nil {
 				s.persistMountOutcome(context.Background(), mountOutcome{
@@ -427,7 +475,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 						s.persistMountOutcome(ctx, mountOutcome{
 							mountID:     mount.ID,
 							status:      "completed",
-							errMsg:      "插件未实现增量监听，已跳过增量同步（请手动执行全量对账或配置低频周期）",
+							errMsg:      "插件未实现增量监听，已跳过增量同步（请手动执行全部重扫或配置低频周期）",
 							syncCursor:  mount.SyncCursor,
 							initialDone: true,
 						})
@@ -447,7 +495,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					s.persistMountOutcome(ctx, mountOutcome{
 						mountID:     mount.ID,
 						status:      "completed",
-						errMsg:      "增量游标已过期，等待下次全量对账",
+						errMsg:      "增量游标已过期，等待下次全部重扫",
 						syncCursor:  "",
 						initialDone: true,
 					})
@@ -456,7 +504,6 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 				needFull = true
 				break
 			}
-			usedByDir := make(map[string]map[string]string)
 			for _, ch := range wc.Changes {
 				switch strings.ToLower(strings.TrimSpace(ch.Op)) {
 				case pluginv2.ChangeOpDelete:
@@ -475,7 +522,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					}
 					used := usedByDir[outDir]
 					if used == nil {
-						used = make(map[string]string)
+						used = loadExistingStrmRefsInDir(outDir, mount.PluginID)
 						usedByDir[outDir] = used
 					}
 					safeName := sanitizeLocalName(ch.Entry.Name)
@@ -704,10 +751,16 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 		}
 	}
 
-	// Full traversal succeeded with zero errors: safely remove stale .strm files only when non-empty.
-	if len(seenSet) > 0 {
-		res.Deleted = safeCleanupStaleStrms(mount.LocalStrmDir, seenSet)
-		res.Removed = res.Deleted
+	// Full traversal succeeded with zero errors: remove stale .strm files belonging strictly to this plugin,
+	// unless another enabled mount for the same plugin shares LocalStrmDir or mass-wipe circuit breaker triggers.
+	if !s.hasSiblingMountOnSameDir(ctx, mount) {
+		deleted, skippedMassWipe := safeCleanupStaleStrms(mount.LocalStrmDir, mount.PluginID, seenSet, 50)
+		res.Deleted = deleted
+		res.Removed = deleted
+		if skippedMassWipe && s.events != nil {
+			s.events.RecordAlert(ctx, "warn", "strm_sync", "STRM_MASS_WIPE_SKIPPED",
+				fmt.Sprintf("挂载 %s 远端返回空列表，但本地存在超过 50 个 .strm 文件，已触发防误清空保护", mount.Name))
+		}
 	}
 	res.SyncCursor = cp.RootChangeCursor
 	s.triggerLocalStrmScan(ctx, mount, res, wasInitial)
@@ -731,27 +784,37 @@ func (s *Service) triggerLocalStrmScan(ctx context.Context, mount VirtualMount, 
 	if res.Generated == 0 && res.Updated == 0 && res.Deleted == 0 && !isInitial {
 		return
 	}
-	sum, scanErr := s.libSvc.ScanLibraryWithOptions(ctx, mount.TargetLibraryID, library.ScanOptions{
+	_, _ = s.libSvc.ScanLibraryWithOptions(ctx, mount.TargetLibraryID, library.ScanOptions{
 		Trigger:      "cloud_sync",
 		BatchID:      mount.ID + ":" + s.now().UTC().Format(time.RFC3339Nano),
 		InitialSync:  isInitial,
 		ProviderHint: mount.PluginID,
 	})
-	if scanErr == nil && sum != nil {
-		if fn := s.getOnScanned(); fn != nil {
-			fn(mount.TargetLibraryID, sum)
-		}
+}
+
+func (s *Service) hasSiblingMountOnSameDir(ctx context.Context, mount VirtualMount) bool {
+	if s.db == nil || strings.TrimSpace(mount.LocalStrmDir) == "" {
+		return false
 	}
+	var cnt int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM virtual_mounts WHERE id != ? AND enabled = 1 AND sync_mode = 'strm' AND plugin_id = ? AND local_strm_dir = ?`,
+		mount.ID, mount.PluginID, mount.LocalStrmDir,
+	).Scan(&cnt)
+	return err == nil && cnt > 0
 }
 
 func (s *Service) removeStrmByRemoteRef(ctx context.Context, mount VirtualMount, remoteRef string) int {
 	if s.db == nil || strings.TrimSpace(remoteRef) == "" || strings.TrimSpace(mount.LocalStrmDir) == "" {
 		return 0
 	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT file_path FROM media_sources WHERE provider_id = ? AND remote_ref = ? AND kind = 'virtual_strm'`,
-		mount.PluginID, remoteRef,
-	)
+	query := `SELECT file_path FROM media_sources WHERE provider_id = ? AND remote_ref = ? AND kind = 'virtual_strm'`
+	args := []any{mount.PluginID, remoteRef}
+	if libID := strings.TrimSpace(mount.TargetLibraryID); libID != "" {
+		query += ` AND library_id = ?`
+		args = append(args, libID)
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return 0
 	}

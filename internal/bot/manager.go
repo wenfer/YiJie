@@ -626,7 +626,7 @@ func (m *Manager) pushIntentUpdate(ctx context.Context, ic kernel.IntentChangedE
 			}
 			return &ReplyMessage{
 				Title: fmt.Sprintf("待人工确认选源：《%s》", workTitle),
-				Body:  fmt.Sprintf("已找到 %d 个候选资源，请前往运维台确认入库。", cnt),
+				Body:  fmt.Sprintf("已找到 %d 个候选资源，请前往控制台确认入库。", cnt),
 			}
 		case kernel.IntentStateFulfilled:
 			return &ReplyMessage{
@@ -636,7 +636,7 @@ func (m *Manager) pushIntentUpdate(ctx context.Context, ic kernel.IntentChangedE
 		case kernel.IntentStateFailed:
 			return &ReplyMessage{
 				Title: fmt.Sprintf("入库失败：《%s》", workTitle),
-				Body:  emptyFallback(ic.Reason, "执行过程中出现异常，请前往运维台查看详情。"),
+				Body:  emptyFallback(ic.Reason, "执行过程中出现异常，请前往控制台查看详情。"),
 			}
 		default:
 			return nil

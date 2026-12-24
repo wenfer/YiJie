@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, getWorkDetail, isAbortError, type WorkSource } from '../lib/api'
-import { formatBytes } from '../lib/format'
+import { formatBytes, sortEpisodesDesc } from '../lib/format'
 import { hasUserPerm, type AdminUserInfo } from '../layout/nav'
 import { useToast } from '../hooks/useToast'
 import { mediaTypeLabel } from '../lib/labels'
@@ -302,10 +302,13 @@ export default function MediaDetail({
   const isPosterFallback = !item.has_backdrop && Boolean(item.has_poster)
   const genreText = Array.isArray(item.genres) ? item.genres.slice(0, 3).join(' / ') : ''
   const ratingVal = Number(item.community_rating || 0)
-  const activeSeasonEpisodes: any[] =
-    seriesSeasons.find((s: any) => s.season_number === activeSeasonNum)?.episodes ||
-    seriesSeasons[0]?.episodes ||
-    []
+  const activeSeasonEpisodes = useMemo(() => {
+    const eps =
+      seriesSeasons.find((s: any) => s.season_number === activeSeasonNum)?.episodes ||
+      seriesSeasons[0]?.episodes ||
+      []
+    return sortEpisodesDesc(eps)
+  }, [activeSeasonNum, seriesSeasons])
   const hasViewerFacts =
     (Array.isArray(item.studios) && item.studios.length > 0) ||
     Boolean(item.premiere_date) ||
@@ -382,7 +385,7 @@ export default function MediaDetail({
                           onManageInConsole(itemId)
                         }}
                       >
-                        在管理台编辑此条目
+                        在控制台编辑此条目
                       </button>
                     </div>
                   )}

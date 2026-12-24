@@ -265,15 +265,6 @@ func main() {
 		},
 		OnAuthorizeQuickConnect: jfSrv.AuthorizeQuickConnect,
 	})
-	strmSvc.SetOnLibraryScanned(func(libID string, sum *library.ScanSummary) {
-		if sum == nil {
-			return
-		}
-		if len(sum.NewItemIDs) > 0 {
-			admSrv.TriggerAutoScrape(sum.NewItemIDs)
-		}
-		jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
-	})
 
 	webHandler := web.Handler()
 
@@ -421,12 +412,7 @@ func main() {
 		Name:     "媒体库定时扫描",
 		Interval: 60 * time.Second,
 		Run: func(jobCtx context.Context) error {
-			libSvc.RunScheduledScans(jobCtx, time.Now().UTC(), func(libID string, sum *library.ScanSummary) {
-				if sum == nil {
-					return
-				}
-				jfSrv.NotifyLibraryChanged(libID, sum.NewItemIDs...)
-			})
+			libSvc.RunScheduledScans(jobCtx, time.Now().UTC())
 			return nil
 		},
 	})

@@ -139,6 +139,7 @@ type ScanSummary struct {
 	DurationMs  int64    `json:"duration_ms"`
 	ResumedFrom string   `json:"resumed_from,omitempty"`
 	NewItemIDs  []string `json:"new_item_ids,omitempty"`
+	InitialSync bool     `json:"initial_sync,omitempty"`
 }
 
 // ScanOptions configures ScanLibraryWithOptions for local and managed cloud .strm mirror scans.
@@ -173,14 +174,15 @@ var ErrScanInProgress = errors.New("媒体库正在扫描中")
 
 // Service manages media libraries, scanning, items, sources, and subtitles (D04).
 type Service struct {
-	db        *sql.DB
-	cfg       *config.Manager
-	events    *telemetry.EventStore
-	kernelMu  sync.RWMutex
-	workGraph *kernel.WorkGraph
-	eventBus  *kernel.EventBus
-	scanMu    sync.Mutex
-	scanning  map[string]bool
+	db              *sql.DB
+	cfg             *config.Manager
+	events          *telemetry.EventStore
+	kernelMu        sync.RWMutex
+	workGraph       *kernel.WorkGraph
+	eventBus        *kernel.EventBus
+	onScanCompleted func(libraryID string, sum *ScanSummary)
+	scanMu          sync.Mutex
+	scanning        map[string]bool
 }
 
 // SetWorkGraph attaches the canonical WorkGraph for local intake syncing.
@@ -209,6 +211,20 @@ func (s *Service) getEventBus() *kernel.EventBus {
 	bus := s.eventBus
 	s.kernelMu.RUnlock()
 	return bus
+}
+
+// SetOnScanCompleted registers a unified post-scan hook invoked after every completed ScanLibraryWithOptions pass.
+func (s *Service) SetOnScanCompleted(fn func(libraryID string, sum *ScanSummary)) {
+	s.kernelMu.Lock()
+	s.onScanCompleted = fn
+	s.kernelMu.Unlock()
+}
+
+func (s *Service) getOnScanCompleted() func(libraryID string, sum *ScanSummary) {
+	s.kernelMu.RLock()
+	fn := s.onScanCompleted
+	s.kernelMu.RUnlock()
+	return fn
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore) *Service {
@@ -258,10 +274,10 @@ func ValidateDirAccessible(dir string, requireWrite bool) error {
 func (s *Service) CreateLibrary(ctx context.Context, name string, typ LibraryType, paths []string) (*Library, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return nil, errors.New("library name required")
+		return nil, errors.New("媒体库名称不能为空")
 	}
 	if typ != TypeMovie && typ != TypeSeries && typ != TypeOther {
-		return nil, errors.New("library type must be movie, series, or other")
+		return nil, errors.New("媒体库类型仅支持 movie、series 或 other")
 	}
 	cleanPaths := make([]string, 0, len(paths))
 	seen := make(map[string]bool)
@@ -349,7 +365,7 @@ func (s *Service) GetLibrary(ctx context.Context, id string) (*Library, error) {
 func (s *Service) UpdateLibrary(ctx context.Context, id, name string, paths []string) error {
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return errors.New("library name is required")
+		return errors.New("媒体库名称不能为空")
 	}
 	cleanPaths := make([]string, 0, len(paths))
 	seen := make(map[string]bool)
@@ -415,7 +431,7 @@ func (s *Service) SaveLibraryCover(ctx context.Context, id string, data []byte) 
 		return "", errors.New("仅支持 JPG / PNG / WebP / GIF 格式图片")
 	}
 	if s.cfg == nil {
-		return "", errors.New("config manager unavailable")
+		return "", errors.New("配置服务未启用")
 	}
 	dir := s.cfg.LibraryCoversDir()
 	if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -693,6 +709,8 @@ func (s *Service) ScanLibraryWithOptions(ctx context.Context, libraryID string, 
 	if trigger == "" {
 		trigger = "library_scan"
 	}
+	initialSync := opts.InitialSync || (strings.TrimSpace(lib.LastScanAt) == "" && trigger != "organize")
+	summary.InitialSync = initialSync
 
 	resumePast := !fullRescan || lib.LastScanCheckpoint == ""
 	ffprobeBin := s.cfg.Get().FFprobePath
@@ -818,7 +836,7 @@ func (s *Service) ScanLibraryWithOptions(ctx context.Context, libraryID string, 
 					EmitMountEvent: emitByItem[id],
 					Trigger:        trigger,
 					BatchID:        batchID,
-					InitialSync:    opts.InitialSync,
+					InitialSync:    initialSync,
 				})
 			}
 		}
@@ -888,11 +906,17 @@ func (s *Service) ScanLibraryWithOptions(ctx context.Context, libraryID string, 
 			LibraryID:   libraryID,
 			ProviderID:  opts.ProviderHint,
 			BatchID:     batchID,
-			InitialSync: opts.InitialSync,
+			InitialSync: initialSync,
 			Added:       summary.Added,
 			Updated:     summary.Updated,
 			Removed:     summary.Missing,
 		})
+	}
+	s.scanMu.Lock()
+	delete(s.scanning, libraryID)
+	s.scanMu.Unlock()
+	if fn := s.getOnScanCompleted(); fn != nil {
+		fn(libraryID, summary)
 	}
 	return summary, nil
 }
@@ -1562,7 +1586,7 @@ func (s *Service) ReprobeItem(ctx context.Context, itemID string) (int, error) {
 }
 
 // RunScheduledScans checks libraries with scan_interval_mins > 0 and triggers incremental scans when due.
-func (s *Service) RunScheduledScans(ctx context.Context, now time.Time, onScanned func(libID string, sum *ScanSummary)) int {
+func (s *Service) RunScheduledScans(ctx context.Context, now time.Time) int {
 	libs, err := s.ListLibraries(ctx)
 	if err != nil {
 		return 0
@@ -1582,12 +1606,8 @@ func (s *Service) RunScheduledScans(ctx context.Context, now time.Time, onScanne
 				}
 			}
 		}
-		sum, sErr := s.ScanLibrary(ctx, lib.ID, false)
-		if sErr == nil {
+		if _, sErr := s.ScanLibrary(ctx, lib.ID, false); sErr == nil {
 			ran++
-			if onScanned != nil {
-				onScanned(lib.ID, sum)
-			}
 		}
 	}
 	return ran

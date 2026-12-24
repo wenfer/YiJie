@@ -2,9 +2,13 @@ package bot
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -362,8 +366,9 @@ func TestManagerEventBusPushesInteractiveNotificationToBoundUser(t *testing.T) {
 		Platform:  PlatformTelegram,
 		Transport: TransportWebhook,
 		Credentials: BotCredentials{
-			BotToken: "999:PUSH",
-			APIBase:  tgSrv.URL,
+			BotToken:      "999:PUSH",
+			WebhookSecret: "test-webhook-secret",
+			APIBase:       tgSrv.URL,
 		},
 	})
 	if err != nil {
@@ -683,7 +688,7 @@ func TestSearchRichCardPosterGenresOverviewAndPagination(t *testing.T) {
 		Name:        "RichTG",
 		Platform:    PlatformTelegram,
 		Transport:   TransportWebhook,
-		Credentials: BotCredentials{BotToken: "123:RICH"},
+		Credentials: BotCredentials{BotToken: "123:RICH", WebhookSecret: "test-webhook-secret"},
 		Settings:    BotSettings{DefaultAutonomyMode: "manual"},
 	})
 	if err != nil {
@@ -818,3 +823,84 @@ func TestSearchRichCardPosterGenresOverviewAndPagination(t *testing.T) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+func TestBotWebhookAuthAndReplayGuards(t *testing.T) {
+	ctx := context.Background()
+
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	// 1. Telegram HandleWebhook fails closed when WebhookSecret is empty or mismatched.
+	tgNoSecret := newTelegramAdapter(botRecord{ID: "b1"}, BotCredentials{BotToken: "1:A"}, guard)
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b1", strings.NewReader(`{"update_id":1}`))
+	tgNoSecret.HandleWebhook(ctx, rec, req, func(context.Context, IncomingEvent) {})
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when telegram webhook secret is empty, got %d", rec.Code)
+	}
+
+	tgWithSecret := newTelegramAdapter(botRecord{ID: "b1"}, BotCredentials{BotToken: "1:A", WebhookSecret: "sec-123"}, guard)
+	recBad := httptest.NewRecorder()
+	reqBad := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b1", strings.NewReader(`{"update_id":1}`))
+	reqBad.Header.Set("X-Telegram-Bot-Api-Secret-Token", "wrong")
+	tgWithSecret.HandleWebhook(ctx, recBad, reqBad, func(context.Context, IncomingEvent) {})
+	if recBad.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong telegram secret, got %d", recBad.Code)
+	}
+
+	recOK := httptest.NewRecorder()
+	reqOK := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b1", strings.NewReader(`{"update_id":1}`))
+	reqOK.Header.Set("X-Telegram-Bot-Api-Secret-Token", "sec-123")
+	tgWithSecret.HandleWebhook(ctx, recOK, reqOK, func(context.Context, IncomingEvent) {})
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on valid telegram secret, got %d", recOK.Code)
+	}
+
+	// 2. Feishu HandleWebhook fails closed when neither token nor encrypt key is configured,
+	//    and rejects plaintext payloads when EncryptKey is configured.
+	fsNoAuth := newFeishuAdapter(botRecord{ID: "b2"}, BotCredentials{AppID: "cli", AppSecret: "sec"}, guard)
+	fsRec1 := httptest.NewRecorder()
+	fsReq1 := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b2", strings.NewReader(`{"type":"url_verification","challenge":"c"}`))
+	fsNoAuth.HandleWebhook(ctx, fsRec1, fsReq1, func(context.Context, IncomingEvent) {})
+	if fsRec1.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when feishu verification is unconfigured, got %d", fsRec1.Code)
+	}
+
+	fsEncOnly := newFeishuAdapter(botRecord{ID: "b2"}, BotCredentials{AppID: "cli", AppSecret: "sec", EncryptKey: "my-encrypt-key", VerificationToken: "vtok"}, guard)
+	fsRec2 := httptest.NewRecorder()
+	fsReq2 := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b2", strings.NewReader(`{"token":"vtok","type":"url_verification","challenge":"c"}`))
+	fsEncOnly.HandleWebhook(ctx, fsRec2, fsReq2, func(context.Context, IncomingEvent) {})
+	if fsRec2.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when feishu EncryptKey is configured but plaintext payload sent, got %d", fsRec2.Code)
+	}
+
+	fsTokOnly := newFeishuAdapter(botRecord{ID: "b2"}, BotCredentials{AppID: "cli", AppSecret: "sec", VerificationToken: "vtok"}, guard)
+	fsRec3 := httptest.NewRecorder()
+	fsReq3 := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b2", strings.NewReader(`{"token":"bad","type":"url_verification","challenge":"c"}`))
+	fsTokOnly.HandleWebhook(ctx, fsRec3, fsReq3, func(context.Context, IncomingEvent) {})
+	if fsRec3.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on wrong feishu verification token, got %d", fsRec3.Code)
+	}
+
+	// 3. DingTalk callback signature enforces secret presence and +-1h timestamp window.
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	signFor := func(tsMs int64, secret string) (string, string) {
+		ts := strconv.FormatInt(tsMs, 10)
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(ts + "\n" + secret))
+		return ts, base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	}
+	tsNow, sigNow := signFor(now.UnixMilli(), "dt-sec")
+	if verifyDingTalkCallbackSignAt(tsNow, "", sigNow, now) {
+		t.Fatalf("expected empty secret to be rejected")
+	}
+	if !verifyDingTalkCallbackSignAt(tsNow, "dt-sec", sigNow, now) {
+		t.Fatalf("expected valid current-time signature to pass")
+	}
+	tsOld, sigOld := signFor(now.Add(-2*time.Hour).UnixMilli(), "dt-sec")
+	if verifyDingTalkCallbackSignAt(tsOld, "dt-sec", sigOld, now) {
+		t.Fatalf("expected expired timestamp (-2h) to be rejected")
+	}
+	tsFuture, sigFuture := signFor(now.Add(2*time.Hour).UnixMilli(), "dt-sec")
+	if verifyDingTalkCallbackSignAt(tsFuture, "dt-sec", sigFuture, now) {
+		t.Fatalf("expected future timestamp (+2h) to be rejected")
+	}
+}

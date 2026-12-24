@@ -824,7 +824,7 @@ func ExtractRemoteIP(r *http.Request, trustedProxies []string) string {
 	if err != nil {
 		host = r.RemoteAddr
 	}
-	if len(trustedProxies) > 0 && isTrustedProxy(host, trustedProxies) {
+	if len(trustedProxies) > 0 && IsTrustedProxy(host, trustedProxies) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
 			if len(parts) > 0 && strings.TrimSpace(parts[0]) != "" {
@@ -838,7 +838,8 @@ func ExtractRemoteIP(r *http.Request, trustedProxies []string) string {
 	return host
 }
 
-func isTrustedProxy(ip string, trusted []string) bool {
+// IsTrustedProxy reports whether ip matches any configured trusted proxy IP or CIDR.
+func IsTrustedProxy(ip string, trusted []string) bool {
 	parsed := net.ParseIP(ip)
 	for _, entry := range trusted {
 		entry = strings.TrimSpace(entry)

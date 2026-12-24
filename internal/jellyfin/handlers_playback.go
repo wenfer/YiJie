@@ -742,12 +742,16 @@ func (s *Server) handleHLSMasterPlaylist(w http.ResponseWriter, r *http.Request,
 	maxWidth, _ := strconv.Atoi(q.Get("MaxWidth"))
 	maxHeight, _ := strconv.Atoi(q.Get("MaxHeight"))
 
+	deviceID := ""
+	if sess != nil {
+		deviceID = sess.Client.DeviceID
+	}
 	remoteIP := auth.ExtractRemoteIP(r, c.TrustedProxies)
 	netSpeed := extractRequestNetworkSpeedBps(r)
 	if netSpeed > 0 {
-		s.bw.SetExplicit(sess.Client.DeviceID, remoteIP, netSpeed)
+		s.bw.SetExplicit(deviceID, remoteIP, netSpeed)
 	} else {
-		netSpeed = s.bw.Estimate(sess.Client.DeviceID, remoteIP)
+		netSpeed = s.bw.Estimate(deviceID, remoteIP)
 	}
 	safeBudget := safeBitrateBudget(netSpeed)
 
@@ -882,14 +886,18 @@ func (s *Server) handleHLSPlaylist(w http.ResponseWriter, r *http.Request, param
 	maxWidth, _ := strconv.Atoi(q.Get("MaxWidth"))
 	maxHeight, _ := strconv.Atoi(q.Get("MaxHeight"))
 	c := s.cfg.Get()
+	deviceID := ""
+	if sess != nil {
+		deviceID = sess.Client.DeviceID
+	}
 	remoteIP := auth.ExtractRemoteIP(r, c.TrustedProxies)
 	if netSpeed := extractRequestNetworkSpeedBps(r); netSpeed > 0 {
-		s.bw.SetExplicit(sess.Client.DeviceID, remoteIP, netSpeed)
+		s.bw.SetExplicit(deviceID, remoteIP, netSpeed)
 		if maxBitrate == 0 && c.EnableAdaptiveTranscoding {
 			maxBitrate = safeBitrateBudget(netSpeed)
 		}
 	} else if maxBitrate == 0 && c.EnableAdaptiveTranscoding {
-		if est := s.bw.Estimate(sess.Client.DeviceID, remoteIP); est > 0 {
+		if est := s.bw.Estimate(deviceID, remoteIP); est > 0 {
 			maxBitrate = safeBitrateBudget(est)
 		}
 	}

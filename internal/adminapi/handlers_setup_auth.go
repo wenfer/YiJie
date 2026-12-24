@@ -238,10 +238,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 			}
 			if lib, lErr := s.lib.CreateLibrary(r.Context(), libName, libType, boundDirs); lErr == nil && s.tasks != nil {
 				_, _ = s.tasks.Start(context.Background(), "scan:"+lib.ID, "library_scan", func(ctx context.Context, _ func(string)) error {
-					sum, err := s.lib.ScanLibrary(ctx, lib.ID, false)
-					if err == nil && s.onLibraryChanged != nil && sum != nil {
-						s.onLibraryChanged(lib.ID, sum.NewItemIDs)
-					}
+					_, err := s.lib.ScanLibrary(ctx, lib.ID, false)
 					return err
 				})
 			}
@@ -281,7 +278,7 @@ func (s *Server) handleSetupComplete(w http.ResponseWriter, r *http.Request) {
 			Value:    rawToken,
 			Path:     "/",
 			HttpOnly: true,
-			Secure:   isSecureRequest(r),
+			Secure:   s.isSecureRequest(r),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
@@ -335,7 +332,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    rawToken,
 		Path:     "/",
 		HttpOnly: true,
-		Secure:   isSecureRequest(r),
+		Secure:   s.isSecureRequest(r),
 		SameSite: http.SameSiteLaxMode,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -347,7 +344,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	tok := extractAdminToken(r)
 	_ = s.auth.RevokeRawToken(r.Context(), tok)
-	http.SetCookie(w, &http.Cookie{Name: "yijie_admin_token", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: isSecureRequest(r), SameSite: http.SameSiteLaxMode})
+	http.SetCookie(w, &http.Cookie{Name: "yijie_admin_token", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, Secure: s.isSecureRequest(r), SameSite: http.SameSiteLaxMode})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 

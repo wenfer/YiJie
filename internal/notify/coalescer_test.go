@@ -264,3 +264,49 @@ func TestFormatSingleItemNoInternalEnumsLeaked(t *testing.T) {
 		t.Fatalf("unexpected fallback body: %q", fallbackBody)
 	}
 }
+
+func TestSourceMountCoalescerBoundsMemoryOnLargeImport(t *testing.T) {
+	ctx := context.Background()
+	var got SourceMountBatch
+	c := NewSourceMountCoalescer(time.Second, 5*time.Second, func(_ context.Context, batch SourceMountBatch) {
+		got = batch
+	})
+	defer c.Stop(ctx, false)
+
+	for i := 1; i <= 10000; i++ {
+		c.Add(ctx, kernel.SourceMountedEvent{
+			SourceID:   fmt.Sprintf("m_%d", i),
+			WorkID:     fmt.Sprintf("wm_%d", i),
+			ProviderID: "pan115",
+			SourceKind: kernel.SourceKindVirtual,
+			LibraryID:  "lib_big",
+			WorkKind:   kernel.WorkKindMovie,
+			Title:      fmt.Sprintf("电影_%d", i),
+		})
+	}
+	for i := 1; i <= 5000; i++ {
+		c.Add(ctx, kernel.SourceMountedEvent{
+			SourceID:      fmt.Sprintf("e_%d", i),
+			WorkID:        fmt.Sprintf("we_%d", i),
+			ProviderID:    "pan115",
+			SourceKind:    kernel.SourceKindVirtual,
+			LibraryID:     "lib_big",
+			WorkKind:      kernel.WorkKindEpisode,
+			SeriesTitle:   "大剧集",
+			SeasonNumber:  1,
+			EpisodeNumber: i,
+		})
+	}
+	c.FlushMatching(ctx, "lib_big", "pan115")
+
+	if len(got.Items) > maxCoalescedSampleItems {
+		t.Fatalf("expected bounded sample items <= %d, got %d", maxCoalescedSampleItems, len(got.Items))
+	}
+	if got.TotalCount != 15000 || got.MovieCount != 10000 || got.EpisodeCount != 5000 {
+		t.Fatalf("unexpected totals: %+v", got)
+	}
+	_, body, meta := FormatMountedBatch(got, nil, func(string) string { return "网盘" })
+	if meta["count"] != 15000 || !strings.Contains(body, "15000") || !strings.Contains(body, "电影 10000") || !strings.Contains(body, "剧集 5000 集") {
+		t.Fatalf("unexpected formatted digest for bounded batch: body=%q meta=%+v", body, meta)
+	}
+}

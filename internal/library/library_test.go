@@ -8,6 +8,7 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/kernel"
 	"yijie/internal/telemetry"
 )
 
@@ -173,5 +174,112 @@ func TestCloudOnlyLibraryAndHybridScanPreservesVirtualSources(t *testing.T) {
 	}
 	if missing != 0 || health != "healthy" {
 		t.Fatalf("virtual source was corrupted by local scan: missing=%d health=%q", missing, health)
+	}
+}
+
+func TestScanLibraryInitialSyncAndOnScanCompletedHook(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	bus := kernel.NewEventBus()
+	defer bus.Close()
+	wg := kernel.NewWorkGraph(d.DB, bus)
+	svc := NewService(d.DB, cfg, nil)
+	svc.SetWorkGraph(wg)
+	svc.SetEventBus(bus)
+
+	srcCh, unsubSrc := bus.Subscribe(kernel.TopicSourceMounted, 16)
+	defer unsubSrc()
+	batchCh, unsubBatch := bus.Subscribe(kernel.TopicBatchSyncFinished, 16)
+	defer unsubBatch()
+
+	var hookCalls []*ScanSummary
+	svc.SetOnScanCompleted(func(_ string, sum *ScanSummary) {
+		hookCalls = append(hookCalls, sum)
+	})
+
+	dir1 := filepath.Join(tmp, "lib1")
+	_ = os.MkdirAll(dir1, 0o755)
+	_ = os.WriteFile(filepath.Join(dir1, "Dune.2021.mkv"), []byte("v1"), 0o644)
+
+	lib1, err := svc.CreateLibrary(ctx, "电影首扫", TypeMovie, []string{dir1})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. First scan of a local library sets InitialSync=true on summary and events.
+	sum1, err := svc.ScanLibrary(ctx, lib1.ID, false)
+	if err != nil {
+		t.Fatalf("first scan failed: %v", err)
+	}
+	if !sum1.InitialSync || sum1.Added != 1 || len(hookCalls) != 1 {
+		t.Fatalf("expected InitialSync=true, Added=1, hookCalls=1; got sum=%+v hooks=%d", sum1, len(hookCalls))
+	}
+	select {
+	case evt := <-srcCh:
+		if sm := evt.Payload.(kernel.SourceMountedEvent); !sm.InitialSync {
+			t.Fatalf("expected SourceMountedEvent.InitialSync=true on first scan")
+		}
+	default:
+		t.Fatalf("expected TopicSourceMounted event on first scan")
+	}
+	select {
+	case evt := <-batchCh:
+		if bf := evt.Payload.(kernel.BatchSyncFinishedEvent); !bf.InitialSync {
+			t.Fatalf("expected BatchSyncFinishedEvent.InitialSync=true on first scan")
+		}
+	default:
+		t.Fatalf("expected TopicBatchSyncFinished event on first scan")
+	}
+
+	// 2. Second scan sets InitialSync=false.
+	_ = os.WriteFile(filepath.Join(dir1, "Arrival.2016.mkv"), []byte("v2"), 0o644)
+	sum2, err := svc.ScanLibrary(ctx, lib1.ID, false)
+	if err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	if sum2.InitialSync || sum2.Added != 1 || len(hookCalls) != 2 {
+		t.Fatalf("expected InitialSync=false, Added=1, hookCalls=2; got sum=%+v hooks=%d", sum2, len(hookCalls))
+	}
+	select {
+	case evt := <-srcCh:
+		if sm := evt.Payload.(kernel.SourceMountedEvent); sm.InitialSync {
+			t.Fatalf("expected SourceMountedEvent.InitialSync=false on subsequent scan")
+		}
+	default:
+		t.Fatalf("expected TopicSourceMounted event on second scan")
+	}
+	select {
+	case evt := <-batchCh:
+		if bf := evt.Payload.(kernel.BatchSyncFinishedEvent); bf.InitialSync {
+			t.Fatalf("expected BatchSyncFinishedEvent.InitialSync=false on subsequent scan")
+		}
+	default:
+		t.Fatalf("expected TopicBatchSyncFinished event on second scan")
+	}
+
+	// 3. Organize trigger never sets InitialSync=true even on a brand new library.
+	dir2 := filepath.Join(tmp, "lib2")
+	_ = os.MkdirAll(dir2, 0o755)
+	_ = os.WriteFile(filepath.Join(dir2, "Heat.1995.mkv"), []byte("v3"), 0o644)
+	lib2, err := svc.CreateLibrary(ctx, "整理目标库", TypeMovie, []string{dir2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sumOrg, err := svc.ScanLibraryWithOptions(ctx, lib2.ID, ScanOptions{Trigger: "organize"})
+	if err != nil {
+		t.Fatalf("organize scan failed: %v", err)
+	}
+	if sumOrg.InitialSync {
+		t.Fatalf("expected Trigger=organize not to set InitialSync=true")
 	}
 }

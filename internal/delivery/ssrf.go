@@ -138,7 +138,7 @@ func (g *Guard) validateURLWithSchemes(rawURL string, allowedSchemes map[string]
 	if ip := net.ParseIP(host); ip != nil {
 		return CheckRemoteIP(host, ip, allowed)
 	}
-	if (host == "localhost" || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal")) && !HostInAllowlist(host, allowed) {
+	if isInternalHostname(host) && !HostInAllowlist(host, allowed) {
 		return errors.New("blocked unauthorized loopback or internal hostname (SSRF guard)")
 	}
 	return nil
@@ -252,7 +252,7 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 							if isCloudMetadataHost(normalizeHost(u.Hostname())) {
 								return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
 							}
-							host, _, splitErr := net.SplitHostPort(addr)
+							host, port, splitErr := net.SplitHostPort(addr)
 							if splitErr != nil {
 								return nil, splitErr
 							}
@@ -260,24 +260,42 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 							if isCloudMetadataHost(normHost) {
 								return nil, errors.New("blocked cloud metadata endpoint (SSRF guard)")
 							}
+							allowed := g.allowedLAN()
+							if isInternalHostname(normHost) && !HostInAllowlist(normHost, allowed) {
+								return nil, errors.New("blocked unauthorized loopback or internal hostname (SSRF guard)")
+							}
+							dialTarget := addr
 							if ip := net.ParseIP(normHost); ip != nil {
-								if err := CheckRemoteIP(normHost, ip, g.allowedLAN()); err != nil {
+								if err := CheckRemoteIP(normHost, ip, allowed); err != nil {
 									return nil, err
 								}
+							} else if sc == "socks5" {
+								ips, rErr := g.resolver(ctx, normHost)
+								if rErr != nil || len(ips) == 0 {
+									return nil, fmt.Errorf("DNS lookup failed for %s", normHost)
+								}
+								for _, ipa := range ips {
+									if err := CheckRemoteIP(normHost, ipa.IP, allowed); err != nil {
+										return nil, err
+									}
+								}
+								ordered := orderIPsV4First(ips)
+								dialTarget = net.JoinHostPort(ordered[0].IP.String(), port)
 							}
 							var auth *proxy.Auth
 							if u.User != nil {
 								pw, _ := u.User.Password()
 								auth = &proxy.Auth{User: u.User.Username(), Password: pw}
 							}
-							sd, sErr := proxy.SOCKS5("tcp", canonicalProxyAddr(u), auth, dialer)
+							proxyDialer := &guardProxyDialer{guard: g, dialer: dialer, ctx: ctx}
+							sd, sErr := proxy.SOCKS5("tcp", canonicalProxyAddr(u), auth, proxyDialer)
 							if sErr != nil {
 								return nil, sErr
 							}
 							if cd, ok := sd.(proxy.ContextDialer); ok {
-								return cd.DialContext(ctx, network, addr)
+								return cd.DialContext(ctx, network, dialTarget)
 							}
-							return sd.Dial(network, addr)
+							return sd.Dial(network, dialTarget)
 						}
 						if proxyAddr := canonicalProxyAddr(u); proxyAddr != "" && strings.EqualFold(addr, proxyAddr) {
 							return g.dialProxyWithDialer(ctx, dialer, network, addr)
@@ -471,11 +489,37 @@ func normalizeHost(host string) string {
 	return strings.TrimSuffix(h, ".")
 }
 
+func isInternalHostname(normHost string) bool {
+	return normHost == "localhost" ||
+		normHost == "ip6-localhost" ||
+		normHost == "ip6-loopback" ||
+		strings.HasSuffix(normHost, ".localhost") ||
+		strings.HasSuffix(normHost, ".local") ||
+		strings.HasSuffix(normHost, ".internal") ||
+		strings.HasSuffix(normHost, ".home.arpa")
+}
+
 func isCloudMetadataHost(normHost string) bool {
 	return normHost == "169.254.169.254" ||
+		normHost == "169.254.170.2" ||
 		normHost == "metadata.google.internal" ||
 		normHost == "metadata.goog" ||
+		normHost == "metadata.azure.com" ||
 		normHost == "fd00:ec2::254"
+}
+
+type guardProxyDialer struct {
+	guard  *Guard
+	dialer *net.Dialer
+	ctx    context.Context
+}
+
+func (d *guardProxyDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.guard.dialProxyWithDialer(d.ctx, d.dialer, network, addr)
+}
+
+func (d *guardProxyDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.guard.dialProxyWithDialer(ctx, d.dialer, network, addr)
 }
 
 func parseProxyURL(raw string) (*url.URL, error) {

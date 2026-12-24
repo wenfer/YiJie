@@ -370,9 +370,15 @@ func validateCredentials(platform, transport string, c BotCredentials, interacti
 		if strings.TrimSpace(c.BotToken) == "" {
 			return errInvalid("Telegram Bot Token 不能为空")
 		}
+		if transport == TransportWebhook && interactiveEnabled && strings.TrimSpace(c.WebhookSecret) == "" {
+			return errInvalid("Telegram Webhook 交互模式需要配置 Webhook Secret")
+		}
 	case PlatformFeishu:
 		if strings.TrimSpace(c.AppID) == "" || strings.TrimSpace(c.AppSecret) == "" {
 			return errInvalid("飞书 App ID 与 App Secret 不能为空")
+		}
+		if transport == TransportWebhook && interactiveEnabled && strings.TrimSpace(c.VerificationToken) == "" && strings.TrimSpace(c.EncryptKey) == "" {
+			return errInvalid("飞书 Webhook 交互模式需要配置 Verification Token 或 Encrypt Key")
 		}
 	case PlatformDingTalk:
 		if strings.TrimSpace(c.ClientID) == "" || strings.TrimSpace(c.ClientSecret) == "" {

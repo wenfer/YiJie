@@ -41,7 +41,7 @@ func NewStreamResolverAdapter(mgr *Manager) *StreamResolverAdapter {
 
 func (a *StreamResolverAdapter) ResolveStream(ctx context.Context, req delivery.ResolveRequest) (*delivery.ResolvedStream, error) {
 	if a == nil || a.mgr == nil {
-		return nil, errors.New("plugin manager unavailable")
+		return nil, errors.New("插件服务未启用")
 	}
 	preferredMode := ""
 	if req.Extra != nil {
@@ -82,7 +82,7 @@ func NewCandidateResolverAdapter(mgr *Manager) *CandidateResolverAdapter {
 
 func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req kernel.ResolveRequest) ([]kernel.Candidate, error) {
 	if a == nil || a.mgr == nil {
-		return nil, errors.New("plugin manager unavailable")
+		return nil, errors.New("插件服务未启用")
 	}
 	resolvers, err := a.mgr.ListRunningByCapability(ctx, pluginv2.CapabilityResolver)
 	if err != nil {
@@ -169,14 +169,14 @@ func NewTransferSubmitterAdapter(mgr *Manager) *TransferSubmitterAdapter {
 
 func (a *TransferSubmitterAdapter) SubmitTransfer(ctx context.Context, req kernel.TransferSubmitRequest) (*kernel.TransferSubmitResult, error) {
 	if a == nil || a.mgr == nil {
-		return nil, errors.New("plugin manager unavailable")
+		return nil, errors.New("插件服务未启用")
 	}
 	transferPlugins, err := a.mgr.ListRunningByCapability(ctx, pluginv2.CapabilityTransfer)
 	if err != nil {
 		return nil, err
 	}
 	if len(transferPlugins) == 0 {
-		return nil, errors.New("no running transfer-capable v2 plugin available")
+		return nil, errors.New("当前没有运行中的下载或转存插件")
 	}
 
 	tokenScheme := pluginv2.ExtractResourceTokenScheme(req.Candidate.ResourceToken)
@@ -228,7 +228,7 @@ func (a *TransferSubmitterAdapter) SubmitTransfer(ctx context.Context, req kerne
 
 func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transferPluginID, externalTaskID string) (*kernel.TransferStatusResult, error) {
 	if a == nil || a.mgr == nil {
-		return nil, errors.New("plugin manager unavailable")
+		return nil, errors.New("插件服务未启用")
 	}
 	resp, err := a.mgr.GetTransferStatus(ctx, transferPluginID, pluginv2.GetTransferStatusRequest{
 		TransferID: externalTaskID,
@@ -348,7 +348,7 @@ func normalizeStorageKind(raw string) kernel.SourceKind {
 
 func (a *TransferSubmitterAdapter) CancelTransfer(ctx context.Context, transferPluginID, externalTaskID string) error {
 	if a == nil || a.mgr == nil {
-		return errors.New("plugin manager unavailable")
+		return errors.New("插件服务未启用")
 	}
 	_, err := a.mgr.CancelTransfer(ctx, transferPluginID, pluginv2.CancelTransferRequest{
 		TransferID: externalTaskID,
@@ -527,12 +527,12 @@ func (a *CatalogProviderAdapter) resolvePluginFeedIDs(ctx context.Context, p Plu
 // GetPluginWorkDetail fetches detailed catalog metadata for a work from a specific running CatalogPlugin.
 func (a *CatalogProviderAdapter) GetPluginWorkDetail(ctx context.Context, pluginID, mediaType, externalID string) (*discover.ExternalCatalogItem, error) {
 	if a == nil || a.mgr == nil {
-		return nil, errors.New("plugin manager unavailable")
+		return nil, errors.New("插件服务未启用")
 	}
 	pluginID = strings.TrimSpace(pluginID)
 	externalID = strings.TrimSpace(externalID)
 	if pluginID == "" || externalID == "" {
-		return nil, errors.New("plugin_id and external_id required")
+		return nil, errors.New("缺少插件 ID 或外部条目 ID")
 	}
 	rec, err := a.mgr.GetPlugin(ctx, pluginID)
 	if err != nil {

@@ -126,7 +126,7 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 					"• /list — 查看待入库列表",
 					"• /tasks — 查看入库执行进度",
 					"• /confirm <编号> — 选择候选片源入库",
-					"• /retry <编号> — 重试失败或待处理意图",
+					"• /retry <编号> — 重试失败或待处理的入库项",
 					"• /cancel <编号> — 取消并移除待入库",
 					"• /lib <片名> — 查询片库已有片源",
 					"• /status — 查看插件与服务状态（管理员）",
@@ -564,7 +564,7 @@ func (r *CommandRouter) handleActionToken(ctx context.Context, bot botRecord, us
 
 func (r *CommandRouter) executeSubscribe(ctx context.Context, bot botRecord, user auth.User, extUserID string, act ActionPayload) *ReplyMessage {
 	if r.deps.WorkGraph == nil || r.deps.Reconciler == nil {
-		return &ReplyMessage{Title: "订阅失败", Body: "内核意图调谐器未初始化。"}
+		return &ReplyMessage{Title: "订阅失败", Body: "待入库服务未启用。"}
 	}
 	workKind := kernel.WorkKindMovie
 	intentType := kernel.IntentWant
@@ -725,14 +725,14 @@ func (r *CommandRouter) BuildConfirmReply(botID, extUserID, workTitle string, in
 
 func (r *CommandRouter) executeConfirmCandidate(ctx context.Context, botID string, user auth.User, intentID, candidateID string) *ReplyMessage {
 	if r.deps.Reconciler == nil {
-		return &ReplyMessage{Title: "确认失败", Body: "内核调谐器未初始化。"}
+		return &ReplyMessage{Title: "确认失败", Body: "待入库服务未启用。"}
 	}
 	intent, err := r.deps.Reconciler.GetIntent(ctx, intentID)
 	if err != nil {
 		return &ReplyMessage{Title: "确认失败", Body: "未找到对应的待入库记录。"}
 	}
 	if !canUserManageAllIntents(user) && intent.UserID != user.ID {
-		return &ReplyMessage{Title: "无权操作", Body: "仅可确认自己的待入库意图。"}
+		return &ReplyMessage{Title: "无权操作", Body: "仅可确认自己的待入库记录。"}
 	}
 	r.store.SuppressIntentPush(botID, intentID)
 	task, err := r.deps.Reconciler.ConfirmCandidate(ctx, intentID, candidateID)
@@ -754,7 +754,7 @@ func (r *CommandRouter) executeConfirmCandidate(ctx context.Context, botID strin
 
 func (r *CommandRouter) handleListIntents(ctx context.Context, bot botRecord, user auth.User, extUserID string, showAll bool) *ReplyMessage {
 	if r.deps.Reconciler == nil {
-		return &ReplyMessage{Title: "待入库不可用", Body: "内核调谐器未初始化。"}
+		return &ReplyMessage{Title: "待入库不可用", Body: "待入库服务未启用。"}
 	}
 	filter := kernel.ListIntentsFilter{Limit: maxListItems}
 	if !showAll || !canUserManageAllIntents(user) {
@@ -821,7 +821,7 @@ func (r *CommandRouter) handleListIntents(ctx context.Context, bot botRecord, us
 
 func (r *CommandRouter) handleListTasks(ctx context.Context, user auth.User) *ReplyMessage {
 	if r.deps.Reconciler == nil {
-		return &ReplyMessage{Title: "任务不可用", Body: "内核调谐器未初始化。"}
+		return &ReplyMessage{Title: "任务不可用", Body: "待入库服务未启用。"}
 	}
 	tasks, err := r.deps.Reconciler.ListAcquisitionTasks(ctx, "")
 	if err != nil {
@@ -858,11 +858,11 @@ func (r *CommandRouter) handleListTasks(ctx context.Context, user auth.User) *Re
 
 func (r *CommandRouter) handleConfirmCmd(ctx context.Context, bot botRecord, user auth.User, extUserID, arg string) *ReplyMessage {
 	if r.deps.Reconciler == nil {
-		return &ReplyMessage{Title: "不可用", Body: "内核调谐器未初始化。"}
+		return &ReplyMessage{Title: "不可用", Body: "待入库服务未启用。"}
 	}
 	intentID := r.resolveIntentArg(ctx, bot.ID, extUserID, user, arg, kernel.IntentStateAwaitingConfirm)
 	if intentID == "" {
-		return &ReplyMessage{Title: "无待确认条目", Body: "当前没有等待选源确认的意图，请先发送 /list 查看编号。"}
+		return &ReplyMessage{Title: "无待确认条目", Body: "当前没有等待选源确认的记录，请先发送 /list 查看编号。"}
 	}
 	return r.renderCandidatePrompt(ctx, bot, user, extUserID, intentID)
 }
@@ -870,13 +870,13 @@ func (r *CommandRouter) handleConfirmCmd(ctx context.Context, bot botRecord, use
 func (r *CommandRouter) renderCandidatePrompt(ctx context.Context, bot botRecord, user auth.User, extUserID, intentID string) *ReplyMessage {
 	intent, err := r.deps.Reconciler.GetIntent(ctx, intentID)
 	if err != nil {
-		return &ReplyMessage{Title: "意图不存在", Body: "请发送 /list 刷新列表。"}
+		return &ReplyMessage{Title: "待入库记录不存在", Body: "请发送 /list 刷新列表。"}
 	}
 	if !canUserManageAllIntents(user) && intent.UserID != user.ID {
-		return &ReplyMessage{Title: "无权操作", Body: "仅可操作自己的待入库意图。"}
+		return &ReplyMessage{Title: "无权操作", Body: "仅可操作自己的待入库记录。"}
 	}
 	if len(intent.Candidates) == 0 {
-		return &ReplyMessage{Title: "暂无候选资源", Body: "该意图暂无可选候选，可发送 /retry 重试解析。"}
+		return &ReplyMessage{Title: "暂无候选资源", Body: "该记录暂无可选候选，可发送 /retry 重试解析。"}
 	}
 	return r.BuildConfirmReply(bot.ID, extUserID, r.lookupWorkTitle(ctx, intent.WorkID), *intent)
 }
@@ -891,14 +891,14 @@ func (r *CommandRouter) handleRetryCmd(ctx context.Context, bot botRecord, user 
 
 func (r *CommandRouter) executeRetryIntent(ctx context.Context, bot botRecord, user auth.User, extUserID, intentID string) *ReplyMessage {
 	if r.deps.Reconciler == nil {
-		return &ReplyMessage{Title: "不可用", Body: "内核调谐器未初始化。"}
+		return &ReplyMessage{Title: "不可用", Body: "待入库服务未启用。"}
 	}
 	intent, err := r.deps.Reconciler.GetIntent(ctx, intentID)
 	if err != nil {
-		return &ReplyMessage{Title: "意图不存在", Body: "请发送 /list 刷新列表。"}
+		return &ReplyMessage{Title: "待入库记录不存在", Body: "请发送 /list 刷新列表。"}
 	}
 	if !canUserManageAllIntents(user) && intent.UserID != user.ID {
-		return &ReplyMessage{Title: "无权操作", Body: "仅可重试自己的待入库意图。"}
+		return &ReplyMessage{Title: "无权操作", Body: "仅可重试自己的待入库记录。"}
 	}
 	r.store.SuppressIntentPush(bot.ID, intentID)
 	res, err := r.deps.Reconciler.ReconcileIntent(ctx, intentID)

@@ -378,7 +378,7 @@ func (s *Service) SyncVirtualMount(ctx context.Context, mountID string) (*Virtua
 func (s *Service) SyncVirtualMountWithMode(ctx context.Context, mountID, mode string) (*VirtualMountSyncResult, error) {
 	browser := s.getStorageBrowser()
 	if browser == nil {
-		return nil, errors.New("plugin manager unavailable")
+		return nil, errors.New("插件服务未启用")
 	}
 
 	mode = strings.ToLower(strings.TrimSpace(mode))
@@ -392,7 +392,7 @@ func (s *Service) SyncVirtualMountWithMode(ctx context.Context, mountID, mode st
 	if s.running[runKey] {
 		s.taskMu.Unlock()
 		cancel()
-		return nil, errors.New("该虚拟挂载同步任务正在运行中")
+		return nil, errors.New("该网盘目录同步任务正在运行中")
 	}
 	s.running[runKey] = true
 	if s.cancels == nil {

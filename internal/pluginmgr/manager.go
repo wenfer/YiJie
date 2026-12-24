@@ -359,7 +359,7 @@ func (m *Manager) prepareEnable(ctx context.Context, pluginID string, riskConfir
 		return nil, fmt.Errorf("契约版本 %s 不受支持（仅支持 yijie.plugin.v2 契约 %s）", p.ContractVersion, pluginv2.ContractVersion)
 	}
 	if !riskConfirmed && !p.RiskConfirmed {
-		return nil, errors.New("启用第三方插件前必须先确认权限与风险声明（SEC-07）")
+		return nil, errors.New("启用第三方插件前必须先确认权限与风险声明")
 	}
 
 	sandboxMeta := loadPluginSandboxMeta(filepath.Dir(p.BinaryPath))
@@ -519,12 +519,49 @@ func (m *Manager) Disable(ctx context.Context, pluginID string) error {
 	return err
 }
 
-// UpgradeFromArchive extracts an archive safely and upgrades the installed plugin (FR-34 / DEC-05).
-func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath string) error {
-	return m.upgradeFromArchiveWithTask(ctx, pluginID, archivePath, nil)
+type upgradeOptions struct {
+	blockPermissionEscalation bool
+	restoreOldOnRollback      bool
 }
 
-func (m *Manager) upgradeFromArchiveWithTask(ctx context.Context, pluginID, archivePath string, task *installTask) error {
+func diffStringSet(prefix string, oldVals, newVals []string, norm func(string) string) []string {
+	oldSet := make(map[string]bool, len(oldVals))
+	for _, v := range oldVals {
+		if n := norm(v); n != "" {
+			oldSet[n] = true
+		}
+	}
+	var added []string
+	for _, v := range newVals {
+		if n := norm(v); n != "" && !oldSet[n] {
+			added = append(added, prefix+n)
+		}
+	}
+	return added
+}
+
+func expandedPluginPermissions(oldPerms, newPerms pluginv2.Permissions, oldCaps, newCaps []string) []string {
+	normLower := func(s string) string { return strings.ToLower(strings.TrimSpace(s)) }
+	normPath := func(s string) string {
+		if t := strings.TrimSpace(s); t != "" {
+			return filepath.Clean(t)
+		}
+		return ""
+	}
+	var added []string
+	added = append(added, diffStringSet("network_domain:", oldPerms.NetworkDomains, newPerms.NetworkDomains, normLower)...)
+	added = append(added, diffStringSet("read_path:", oldPerms.ReadPaths, newPerms.ReadPaths, normPath)...)
+	added = append(added, diffStringSet("write_path:", oldPerms.WritePaths, newPerms.WritePaths, normPath)...)
+	added = append(added, diffStringSet("capability:", oldCaps, newCaps, normLower)...)
+	return added
+}
+
+// UpgradeFromArchive extracts an archive safely and upgrades the installed plugin (FR-34 / DEC-05).
+func (m *Manager) UpgradeFromArchive(ctx context.Context, pluginID, archivePath string) error {
+	return m.upgradeFromArchiveWithTask(ctx, pluginID, archivePath, nil, upgradeOptions{})
+}
+
+func (m *Manager) upgradeFromArchiveWithTask(ctx context.Context, pluginID, archivePath string, task *installTask, opts upgradeOptions) error {
 	if err := os.MkdirAll(m.cfg.PluginsDir(), 0o750); err != nil {
 		return err
 	}
@@ -552,15 +589,15 @@ func (m *Manager) upgradeFromArchiveWithTask(ctx context.Context, pluginID, arch
 	if _, err := os.Stat(entrySrc); err != nil {
 		return fmt.Errorf("升级包入口文件不存在 %q: %w", manifest.Entrypoint, err)
 	}
-	return m.upgradeWithTask(ctx, pluginID, manifest, entrySrc, task)
+	return m.upgradeWithTask(ctx, pluginID, manifest, entrySrc, task, opts)
 }
 
 // Upgrade replaces binary/manifest and rolls back to previous binary, manifest & config and disables on failure (FR-34 / DEC-05 / V0.1-FUNC-02).
 func (m *Manager) Upgrade(ctx context.Context, pluginID string, newManifest pluginv2.Manifest, newBinPath string) error {
-	return m.upgradeWithTask(ctx, pluginID, newManifest, newBinPath, nil)
+	return m.upgradeWithTask(ctx, pluginID, newManifest, newBinPath, nil, upgradeOptions{})
 }
 
-func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManifest pluginv2.Manifest, newBinPath string, task *installTask) error {
+func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManifest pluginv2.Manifest, newBinPath string, task *installTask, opts upgradeOptions) error {
 	if newManifest.ID != pluginID {
 		return errors.New("升级包插件 ID 与目标不匹配")
 	}
@@ -570,6 +607,23 @@ func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManif
 	oldRec, err := m.GetPlugin(ctx, pluginID)
 	if err != nil {
 		return err
+	}
+	if added := expandedPluginPermissions(oldRec.Permissions, newManifest.Permissions, oldRec.Capabilities, newManifest.Capabilities); len(added) > 0 {
+		if opts.blockPermissionEscalation {
+			msg := fmt.Sprintf("插件 %s 新版本 v%s 请求了额外权限 (%s)，已阻止自动更新，请管理员核验后手动升级", pluginID, newManifest.Version, strings.Join(added, ", "))
+			if m.events != nil {
+				m.events.RecordAlert(ctx, "warn", "plugin", "PLUGIN_PERMISSION_ESCALATION", msg)
+			}
+			return errors.New(msg)
+		}
+		if m.events != nil {
+			m.events.RecordEvent(ctx, "plugin_permission_expanded", map[string]any{
+				"plugin_id": pluginID,
+				"from":      oldRec.Version,
+				"to":        newManifest.Version,
+				"added":     added,
+			})
+		}
 	}
 	task.setMeta(newManifest.ID, newManifest.Name, newManifest.Version, "upgrade")
 	task.log("info", "准备从 v%s 升级至 v%s", oldRec.Version, newManifest.Version)
@@ -632,12 +686,30 @@ func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManif
 			oldCaps, _ := json.Marshal(oldRec.Capabilities)
 			oldPerms, _ := json.Marshal(oldRec.Permissions)
 			oldSchema, _ := json.Marshal(oldRec.ConfigSchema)
-			msg := fmt.Sprintf("插件 %s 升级到 %s 启动失败，已自动恢复旧版 %s 并禁用，请管理员确认后重启: %v", pluginID, newManifest.Version, oldRec.Version, err)
 			_, _ = m.db.ExecContext(ctx, `
 				UPDATE plugins SET name=?, version=?, contract_version=?, capabilities_json=?, permissions_json=?, config_schema_json=?,
-				                   binary_path=?, encrypted_config=?, status='disabled', enabled=0, last_error=?, updated_at=?
+				                   binary_path=?, encrypted_config=?, status='stopped', enabled=1, updated_at=?
 				WHERE id=?
-			`, oldRec.Name, oldRec.Version, oldRec.ContractVersion, string(oldCaps), string(oldPerms), string(oldSchema), oldRec.BinaryPath, oldEncCfg, telemetry.RedactURLsInText(msg), m.now().UTC().Format(time.RFC3339Nano), pluginID)
+			`, oldRec.Name, oldRec.Version, oldRec.ContractVersion, string(oldCaps), string(oldPerms), string(oldSchema), oldRec.BinaryPath, oldEncCfg, m.now().UTC().Format(time.RFC3339Nano), pluginID)
+
+			if opts.restoreOldOnRollback {
+				if recErr := m.startProcess(ctx, pluginID); recErr == nil {
+					msg := fmt.Sprintf("插件 %s 升级到 %s 启动失败，已自动回滚并恢复旧版 %s 运行: %v", pluginID, newManifest.Version, oldRec.Version, err)
+					_, _ = m.db.ExecContext(ctx, `
+						UPDATE plugins SET status='running', enabled=1, last_error=?, updated_at=? WHERE id=?
+					`, telemetry.RedactURLsInText(msg), m.now().UTC().Format(time.RFC3339Nano), pluginID)
+					if m.events != nil {
+						m.events.RecordAlert(ctx, "warn", "plugin", "PLUGIN_UPGRADE_ROLLBACK", msg)
+					}
+					return fmt.Errorf("升级失败已回退并恢复旧版运行: %w", err)
+				}
+			}
+
+			msg := fmt.Sprintf("插件 %s 升级到 %s 启动失败，已自动恢复旧版 %s 并禁用，请管理员确认后重启: %v", pluginID, newManifest.Version, oldRec.Version, err)
+			_, _ = m.db.ExecContext(ctx, `
+				UPDATE plugins SET status='disabled', enabled=0, last_error=?, updated_at=?
+				WHERE id=?
+			`, telemetry.RedactURLsInText(msg), m.now().UTC().Format(time.RFC3339Nano), pluginID)
 			if m.events != nil {
 				m.events.RecordAlert(ctx, "error", "plugin", "PLUGIN_UPGRADE_ROLLBACK", msg)
 			}

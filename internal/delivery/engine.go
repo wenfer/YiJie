@@ -666,6 +666,8 @@ func (e *Engine) ResolveProxyTranscodeInput(ctx context.Context, req DeliveryReq
 	return e.registerTranscodeLoopback(proxyReq, "")
 }
 
+const transcodeLoopbackTTL = 6 * time.Hour
+
 func (e *Engine) registerTranscodeLoopback(req DeliveryRequest, remoteURL string) (string, error) {
 	baseURL, err := e.ensureTranscodeLoopback()
 	if err != nil {
@@ -676,9 +678,15 @@ func (e *Engine) registerTranscodeLoopback(req DeliveryRequest, remoteURL string
 		req.ProviderID, req.RemoteRef, req.ClientName, req.UserAgent, remoteURL, req.Container)
 	token := hex.EncodeToString(mac.Sum(nil))[:24]
 
+	now := e.now()
 	e.tcMu.Lock()
 	if e.tcEntries == nil {
 		e.tcEntries = make(map[string]*transcodeInputEntry)
+	}
+	for k, v := range e.tcEntries {
+		if now.Sub(v.createdAt) > transcodeLoopbackTTL {
+			delete(e.tcEntries, k)
+		}
 	}
 	if len(e.tcEntries) >= 256 {
 		var oldestKey string
@@ -696,7 +704,7 @@ func (e *Engine) registerTranscodeLoopback(req DeliveryRequest, remoteURL string
 	e.tcEntries[token] = &transcodeInputEntry{
 		req:       req,
 		remoteURL: remoteURL,
-		createdAt: e.now(),
+		createdAt: now,
 	}
 	e.tcMu.Unlock()
 
@@ -739,6 +747,10 @@ func (e *Engine) handleTranscodeLoopback(w http.ResponseWriter, r *http.Request)
 	}
 	e.tcMu.Lock()
 	ent := e.tcEntries[token]
+	if ent != nil && e.now().Sub(ent.createdAt) > transcodeLoopbackTTL {
+		delete(e.tcEntries, token)
+		ent = nil
+	}
 	e.tcMu.Unlock()
 	if ent == nil {
 		http.NotFound(w, r)

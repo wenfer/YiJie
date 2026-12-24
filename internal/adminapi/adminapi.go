@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -76,6 +78,9 @@ type Server struct {
 	playerCacheMu         sync.Mutex
 	probeDetailedCache    map[string]cachedDetailedProbe
 	embeddedSubVTTCache   map[string]cachedEmbeddedSubVTT
+	autoScrapeMu          sync.Mutex
+	autoScrapePending     map[string][]string
+	autoScrapeRunning     map[string]bool
 }
 
 type Deps struct {
@@ -213,10 +218,20 @@ func NewServer(d Deps) *Server {
 		mux:                   http.NewServeMux(),
 		probeDetailedCache:    make(map[string]cachedDetailedProbe),
 		embeddedSubVTTCache:   make(map[string]cachedEmbeddedSubVTT),
+		autoScrapePending:     make(map[string][]string),
+		autoScrapeRunning:     make(map[string]bool),
 	}
-	if s.org != nil && s.scr != nil {
-		s.org.SetOnNewItems(func(ctx context.Context, ids []string) {
-			s.TriggerAutoScrape(ids)
+	if s.lib != nil {
+		s.lib.SetOnScanCompleted(func(libID string, sum *library.ScanSummary) {
+			if sum == nil {
+				return
+			}
+			if len(sum.NewItemIDs) > 0 {
+				s.TriggerAutoScrape(sum.NewItemIDs)
+			}
+			if s.onLibraryChanged != nil {
+				s.onLibraryChanged(libID, sum.NewItemIDs)
+			}
 		})
 	}
 	s.registerRoutes()
@@ -224,9 +239,9 @@ func NewServer(d Deps) *Server {
 }
 
 // TriggerAutoScrape launches an async auto-scrape job for newly added media items,
-// grouped by library ID so concurrent library updates do not flood metadata providers.
+// grouped by library ID so concurrent library updates do not flood metadata providers or drop queued items.
 func (s *Server) TriggerAutoScrape(itemIDs []string) {
-	if s.scr == nil || len(itemIDs) == 0 || s.scr.IsAutoScrapeStopped() {
+	if s.scr == nil || s.tasks == nil || len(itemIDs) == 0 || s.scr.IsAutoScrapeStopped() {
 		return
 	}
 	byLib := make(map[string][]string)
@@ -245,24 +260,74 @@ func (s *Server) TriggerAutoScrape(itemIDs []string) {
 
 	for libID, ids := range byLib {
 		libKey := libID
-		libItems := ids
-		_, _ = s.tasks.Start(context.Background(), "autoscrape:"+libKey, "auto_scrape", func(ctx context.Context, update func(string)) error {
-			update(fmt.Sprintf("正在自动刮削新入库条目（共 %d 项）", len(libItems)))
-			for i, id := range libItems {
+		s.autoScrapeMu.Lock()
+		if s.autoScrapePending == nil {
+			s.autoScrapePending = make(map[string][]string)
+		}
+		if s.autoScrapeRunning == nil {
+			s.autoScrapeRunning = make(map[string]bool)
+		}
+		existing := make(map[string]bool, len(s.autoScrapePending[libKey]))
+		for _, eid := range s.autoScrapePending[libKey] {
+			existing[eid] = true
+		}
+		for _, id := range ids {
+			if id != "" && !existing[id] {
+				existing[id] = true
+				s.autoScrapePending[libKey] = append(s.autoScrapePending[libKey], id)
+			}
+		}
+		if s.autoScrapeRunning[libKey] {
+			s.autoScrapeMu.Unlock()
+			continue
+		}
+		s.autoScrapeRunning[libKey] = true
+		s.autoScrapeMu.Unlock()
+
+		if _, err := s.tasks.Start(context.Background(), "autoscrape:"+libKey, "auto_scrape", func(ctx context.Context, update func(string)) error {
+			defer func() {
+				s.autoScrapeMu.Lock()
+				delete(s.autoScrapeRunning, libKey)
+				s.autoScrapeMu.Unlock()
+			}()
+			processed := 0
+			for {
 				if ctx.Err() != nil || s.scr.IsAutoScrapeStopped() {
+					s.autoScrapeMu.Lock()
+					delete(s.autoScrapePending, libKey)
+					s.autoScrapeMu.Unlock()
 					break
 				}
-				update(fmt.Sprintf("正在自动刮削 %d / %d", i+1, len(libItems)))
-				_ = s.scr.ScrapeItem(ctx, id, "", false, false)
-				if s.lib != nil {
-					_, _ = s.lib.SyncItemMetadataToWorkGraph(ctx, id)
+				s.autoScrapeMu.Lock()
+				batch := s.autoScrapePending[libKey]
+				delete(s.autoScrapePending, libKey)
+				if len(batch) == 0 {
+					delete(s.autoScrapeRunning, libKey)
+					s.autoScrapeMu.Unlock()
+					break
+				}
+				s.autoScrapeMu.Unlock()
+				for _, id := range batch {
+					if ctx.Err() != nil || s.scr.IsAutoScrapeStopped() {
+						break
+					}
+					processed++
+					update(fmt.Sprintf("正在自动刮削新入库条目（已处理 %d 项）", processed))
+					_ = s.scr.ScrapeItem(ctx, id, "", false, false)
+					if s.lib != nil {
+						_, _ = s.lib.SyncItemMetadataToWorkGraph(ctx, id)
+					}
 				}
 			}
 			if s.lib != nil && ctx.Err() == nil && libKey != "default" {
 				_, _, _ = s.lib.GenerateLibraryCover(ctx, libKey, false)
 			}
 			return nil
-		})
+		}); err != nil {
+			s.autoScrapeMu.Lock()
+			delete(s.autoScrapeRunning, libKey)
+			s.autoScrapeMu.Unlock()
+		}
 	}
 }
 
@@ -273,8 +338,70 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.mux.ServeHTTP(w, r)
 }
 
-func isSecureRequest(r *http.Request) bool {
-	return r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+func (s *Server) isFromTrustedProxy(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	if s.cfg == nil {
+		return false
+	}
+	trusted := s.cfg.Get().TrustedProxies
+	return len(trusted) > 0 && auth.IsTrustedProxy(host, trusted)
+}
+
+func (s *Server) isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	if !s.isFromTrustedProxy(r) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func (s *Server) verifySameOriginForCookieWrite(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	// Requests using explicit Bearer tokens or lacking the session cookie are not vulnerable to cookie CSRF.
+	c, err := r.Cookie("yijie_admin_token")
+	if err != nil || c.Value == "" {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(r.Header.Get("Authorization")), "bearer ") {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		return false
+	}
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	if strings.EqualFold(origin, "null") {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	expectedHost := r.Host
+	if s.isFromTrustedProxy(r) {
+		if xfh := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); xfh != "" {
+			if first, _, ok := strings.Cut(xfh, ","); ok {
+				xfh = strings.TrimSpace(first)
+			}
+			if xfh != "" {
+				expectedHost = xfh
+			}
+		}
+	}
+	return strings.EqualFold(u.Host, expectedHost)
 }
 
 func (s *Server) registerRoutes() {
@@ -529,6 +656,10 @@ func (s *Server) requireWebSession(next http.HandlerFunc) http.HandlerFunc {
 
 func (s *Server) requireWebAnyPerm(perms []string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.verifySameOriginForCookieWrite(r) {
+			writeErr(w, http.StatusForbidden, "跨站写请求已被拒绝")
+			return
+		}
 		tok := extractAdminToken(r)
 		ip := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
 		sess, err := s.auth.ValidateToken(r.Context(), tok, ip)
@@ -584,6 +715,10 @@ func (s *Server) requirePerm(perm string, next http.HandlerFunc) http.HandlerFun
 
 func (s *Server) requireAnyPerm(perms []string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if !s.verifySameOriginForCookieWrite(r) {
+			writeErr(w, http.StatusForbidden, "跨站写请求已被拒绝")
+			return
+		}
 		tok := extractAdminToken(r)
 		ip := auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies)
 		sess, err := s.auth.ValidateToken(r.Context(), tok, ip)
@@ -593,11 +728,11 @@ func (s *Server) requireAnyPerm(perms []string, next http.HandlerFunc) http.Hand
 		}
 		if sess.TokenKind != "admin" {
 			// V0.1-FUNC-05: Jellyfin client tokens (30d) must NOT bypass admin session TTL policy (7d).
-			writeErr(w, http.StatusUnauthorized, "请使用管理端会话重新登录")
+			writeErr(w, http.StatusUnauthorized, "请使用控制台会话重新登录")
 			return
 		}
 		if !sess.User.AllowsAdminPortal() {
-			writeErr(w, http.StatusForbidden, "仅管理员可访问管理端接口")
+			writeErr(w, http.StatusForbidden, "仅管理员可访问控制台接口")
 			return
 		}
 		allowed := len(perms) == 0

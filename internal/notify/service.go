@@ -555,13 +555,13 @@ func (s *Service) StartEventListener(ctx context.Context) func() {
 				case kernel.IntentStateAwaitingConfirm:
 					eventName = EventIntentAwaitingConfirm
 					title = "待人工确认选源：" + workTitle
-					body = fmt.Sprintf("作品《%s》已找到候选资源，请前往运维台确认入库。", workTitle)
+					body = fmt.Sprintf("作品《%s》已找到候选资源，请前往控制台确认入库。", workTitle)
 				case kernel.IntentStateFailed:
 					eventName = EventIntentFailed
 					title = "入库任务失败：" + workTitle
 					reason := strings.TrimSpace(ic.Reason)
 					if reason == "" {
-						reason = "请前往运维台查看详情"
+						reason = "请前往控制台查看详情"
 					}
 					body = fmt.Sprintf("作品《%s》入库失败：%s", workTitle, reason)
 				default:
