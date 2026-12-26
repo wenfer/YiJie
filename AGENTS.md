@@ -25,8 +25,9 @@
 - 涉及核心 Schema、插件协议、沙箱安全策略或 Jellyfin 外部契约（含 `JellyfinVer` 与路由前缀策略，见 [ADR-011](docs/adr/011-jellyfin-12-baseline.md)）的改动，须先在 `docs/adr/` 新增简短 ADR 记录设计依据与影响范围。
 - 修改 Jellyfin 协议、沙箱隔离、403 自动降级、硬链/数据库回滚或插件契约时，必须同步更新并通过对应的自动化契约/不变量测试。
 - **发布通道红线**：禁止在 workflow 中以注释方式全局禁用测试门禁；镜像打包发布**仅由推送 `vYY.WW.N` 标签（如 `v26.52.3`）触发**（`main` 分支日常推送不打包镜像、不支持手动 workflow 打包，非 `vYY.WW.N` 格式 tag 直接报错拒绝），且必须先通过 `quality-gate` 调用 `ci.yml`（`go vet`、核心并发包 `go test -race`、全量功能测试、`contract-test`、交叉编译全绿）才允许构建推送镜像；镜像同时打 `YY.WW.N`（由 tag 去掉 `v` 得到，严格一致）、`vYY.WW.N` 与 `latest`。
+- **`main` 分支保护门禁**：已开启必需状态检查 `build`（即 `.github/workflows/ci.yml` 的 CI job，含 `go vet`、核心包 `-race`、全量功能测试、`contract-test` 与交叉编译）与 `enforce_admins=true`（管理员同样受限，另禁强推/删分支）。向 `main` 合入新提交须走短分支 + PR 并等 `build` 通过，不可直接 push 新提交到 `main`；`main` push 只跑 CI，不打包镜像。
 - **发版指令执行 SOP（用户说「发版」时执行）**：
-  1. 确认工作区状态与目标提交（默认当前 `HEAD`），先跑 `go build ./...` 与相关测试确认可发布；若有未提交改动需随版发布，先 commit 并 push 到 `main`。
+  1. 确认工作区状态与目标提交（默认当前 `HEAD`），先跑 `go build ./...` 与相关测试确认可发布；若有未提交改动需随版发布，走短分支 commit → push 分支 → PR 合入 `main` 并确认 `build` 检查通过（`main` 受保护不可直推新提交）。
   2. 计算版本号 `YY.WW.N`：`YY_WW` 取 `TZ=Asia/Shanghai date +%g.%V`（两位 ISO 年.两位 ISO 周）；汇总远端 git tags（`git ls-remote --tags origin`）与 GHCR 已有标签中属于本周 `${YY_WW}` 的数字 N（兼容 `vYY.WW.N` 与裸 `YY.WW.N`），取最大 N + 1（本周首个则为 1）。
   3. 打 tag 并推送远端触发打包：`git tag "v${YY_WW}.${NEXT_N}" <commit>` 后执行 `git push origin "v${YY_WW}.${NEXT_N}"`；推送后回查 tag 已上远端，并向用户报告版本号、commit 与镜像标签。
 - 每个阶段收尾须主动执行一次代码熵减清理：合并重复逻辑、移除未被核心抽象吸收的临时补丁与死代码。
