@@ -217,6 +217,12 @@ func main() {
 	defer transcodeMgr.ShutdownAll()
 	thumbSvc := thumbs.NewService(database.DB, cfgMgr, transcodeMgr, events)
 	cfgPkgSvc := cfgpkg.NewService(database.DB, cfgMgr, pm, events)
+	// Apply any deferred unified-backup config/refills once, AFTER pending DB snapshot swap completed at startup.
+	if postRep, pErr := cfgPkgSvc.ApplyPendingPostRestore(context.Background()); pErr != nil {
+		slog.Error("重启后应用统一备份延后配置失败（保留标记待下次重启重试）", "error", pErr)
+	} else if postRep != nil {
+		slog.Info("已应用统一备份重启后配置与凭据回填", "libraries", postRep.LibrariesApplied)
+	}
 	taskMgr := tasks.NewManager()
 	runner := contract.NewRunner()
 

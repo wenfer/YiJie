@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -19,6 +20,11 @@ import (
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
+
+var integrityCheckCounter atomic.Int64
+
+// IntegrityCheckCount returns how many PRAGMA integrity_check verifications have run in this process.
+func IntegrityCheckCount() int64 { return integrityCheckCounter.Load() }
 
 // DB wraps *sql.DB with SQLite WAL configuration and migration helpers.
 type DB struct {
@@ -49,6 +55,7 @@ type BackupFileInfo struct {
 	Path        string `json:"path"`
 	SizeBytes   int64  `json:"size_bytes"`
 	ModifiedAt  string `json:"modified_at"`
+	Kind        string `json:"kind,omitempty"` // "sqlite" or "unified"
 	IntegrityOK bool   `json:"integrity_ok"`
 	Error       string `json:"error,omitempty"`
 }
@@ -309,6 +316,7 @@ func (d *DB) ConsistentBackup(ctx context.Context, destPath string) error {
 
 // IntegrityCheck verifies the SQLite database passes PRAGMA integrity_check.
 func (d *DB) IntegrityCheck(ctx context.Context) error {
+	integrityCheckCounter.Add(1)
 	var res string
 	if err := d.QueryRowContext(ctx, `PRAGMA integrity_check`).Scan(&res); err != nil {
 		return err
@@ -329,6 +337,7 @@ func VerifyBackupIntegrity(ctx context.Context, backupPath string) error {
 	if info.IsDir() || info.Size() == 0 {
 		return fmt.Errorf("invalid backup file %s", clean)
 	}
+	integrityCheckCounter.Add(1)
 	sqlDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=ro", clean))
 	if err != nil {
 		return fmt.Errorf("open backup %s: %w", clean, err)
@@ -347,8 +356,14 @@ func VerifyBackupIntegrity(ctx context.Context, backupPath string) error {
 
 // RestoreFromBackup verifies backup integrity and atomically replaces targetDBPath cleanly removing stale WAL/SHM sidecars (FR-55 / DEC-07).
 func RestoreFromBackup(ctx context.Context, backupPath, targetDBPath string) error {
-	if err := VerifyBackupIntegrity(ctx, backupPath); err != nil {
-		return err
+	return restoreFromBackup(ctx, backupPath, targetDBPath, false)
+}
+
+func restoreFromBackup(ctx context.Context, backupPath, targetDBPath string, skipIntegrityCheck bool) error {
+	if !skipIntegrityCheck {
+		if err := VerifyBackupIntegrity(ctx, backupPath); err != nil {
+			return err
+		}
 	}
 	cleanBak := filepath.Clean(backupPath)
 	cleanTarget := filepath.Clean(targetDBPath)
@@ -391,6 +406,13 @@ const pendingRestoreMarker = ".pending-restore"
 
 // SchedulePendingRestore validates a backup inside backupDir and marks it for automatic atomic swap on next startup.
 func SchedulePendingRestore(backupDir, backupName string) error {
+	return SchedulePendingRestoreWithDigest(backupDir, backupName, "", false)
+}
+
+// SchedulePendingRestoreWithDigest schedules a staged .db snapshot for restart swap. When
+// skipIntegrityCheck is true (caller already ran PRAGMA integrity_check and bound result via SHA-256),
+// startup verifies the SHA-256 digest instead of re-running full integrity_check passes.
+func SchedulePendingRestoreWithDigest(backupDir, backupName, sha256Hex string, skipIntegrityCheck bool) error {
 	if strings.TrimSpace(backupDir) == "" {
 		return fmt.Errorf("备份目录未配置")
 	}
@@ -399,8 +421,26 @@ func SchedulePendingRestore(backupDir, backupName string) error {
 		return fmt.Errorf("无效的备份文件名: %q", backupName)
 	}
 	fullPath := filepath.Join(backupDir, name)
-	if err := VerifyBackupIntegrity(context.Background(), fullPath); err != nil {
+	digest := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if skipIntegrityCheck {
+		if digest == "" {
+			return fmt.Errorf("跳过完整性检查时必须提供 SHA-256 摘要")
+		}
+		got, _, err := sha256AndSize(fullPath)
+		if err != nil || got != digest {
+			return fmt.Errorf("暂存备份 SHA-256 校验失败")
+		}
+	} else if err := VerifyBackupIntegrity(context.Background(), fullPath); err != nil {
 		return fmt.Errorf("备份完整性校验失败: %w", err)
+	}
+	if digest == "" {
+		d, _, hErr := sha256AndSize(fullPath)
+		if hErr == nil {
+			digest = d
+		}
+	}
+	if digest != "" {
+		_ = writePendingRestoreVerifySidecar(backupDir, name, digest)
 	}
 	markerPath := filepath.Join(backupDir, pendingRestoreMarker)
 	tmpMarker := markerPath + ".tmp"
@@ -433,18 +473,34 @@ func ApplyPendingRestore(dbPath, backupDir string) (string, error) {
 		return "", fmt.Errorf("无效的待恢复备份文件名: %q", name)
 	}
 	stagedPath := filepath.Join(backupDir, name)
-	if err := VerifyBackupIntegrity(context.Background(), stagedPath); err != nil {
-		return "", err
+	ctx := context.Background()
+	verifiedByDigest := false
+	if expDigest := readPendingRestoreVerifyDigest(backupDir, name); expDigest != "" {
+		gotDigest, _, sErr := sha256AndSize(stagedPath)
+		if sErr == nil && strings.EqualFold(gotDigest, expDigest) {
+			verifiedByDigest = true
+		}
+	}
+	if !verifiedByDigest {
+		if err := VerifyBackupIntegrity(ctx, stagedPath); err != nil {
+			return "", err
+		}
 	}
 	if _, statErr := os.Stat(dbPath); statErr == nil {
 		ts := time.Now().UTC().Format("20060102-150405")
 		preSwapPath := filepath.Join(backupDir, "pre-swap-"+ts+".db")
 		_ = copyFileSync(dbPath, preSwapPath)
 	}
-	if err := RestoreFromBackup(context.Background(), stagedPath, dbPath); err != nil {
+	// Already verified integrity once above (or bound by SHA-256 receipt): skip second integrity_check.
+	if err := restoreFromBackup(ctx, stagedPath, dbPath, true); err != nil {
 		return "", err
 	}
+	base := strings.TrimSuffix(name, filepath.Ext(name))
+	if _, sErr := os.Stat(filepath.Join(backupDir, base+".bundle.json")); sErr == nil {
+		_ = writePostRestoreConfigMarker(backupDir, base)
+	}
 	_ = os.Remove(markerPath)
+	_ = os.Remove(filepath.Join(backupDir, pendingRestoreVerifySidecar))
 	return stagedPath, nil
 }
 
@@ -469,7 +525,7 @@ func copyFileSync(srcPath, dstPath string) error {
 	return dst.Close()
 }
 
-// ListBackups enumerates SQLite backups inside backupDir sorted newest first.
+// ListBackups enumerates SQLite (.db) and unified (.tar.gz) backups inside backupDir sorted newest first.
 func ListBackups(ctx context.Context, backupDir string, verify bool) ([]BackupFileInfo, error) {
 	entries, err := os.ReadDir(backupDir)
 	if err != nil {
@@ -480,7 +536,13 @@ func ListBackups(ctx context.Context, backupDir string, verify bool) ([]BackupFi
 	}
 	out := make([]BackupFileInfo, 0, len(entries))
 	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".db") {
+		if e.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(e.Name())
+		isDB := strings.HasSuffix(lower, ".db")
+		isTarGZ := strings.HasSuffix(lower, ".tar.gz")
+		if !isDB && !isTarGZ {
 			continue
 		}
 		info, err := e.Info()
@@ -493,8 +555,18 @@ func ListBackups(ctx context.Context, backupDir string, verify bool) ([]BackupFi
 			Path:       p,
 			SizeBytes:  info.Size(),
 			ModifiedAt: info.ModTime().UTC().Format(time.RFC3339),
+			Kind:       "sqlite",
 		}
-		if verify {
+		if isTarGZ {
+			item.Kind = "unified"
+			if verify {
+				if gzErr := checkGzipHeader(p, info.Size()); gzErr != nil {
+					item.Error = gzErr.Error()
+				} else {
+					item.IntegrityOK = true
+				}
+			}
+		} else if verify {
 			if vErr := VerifyBackupIntegrity(ctx, p); vErr != nil {
 				item.Error = vErr.Error()
 			} else {
@@ -503,6 +575,11 @@ func ListBackups(ctx context.Context, backupDir string, verify bool) ([]BackupFi
 		}
 		out = append(out, item)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ModifiedAt > out[j].ModifiedAt })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ModifiedAt != out[j].ModifiedAt {
+			return out[i].ModifiedAt > out[j].ModifiedAt
+		}
+		return out[i].Name > out[j].Name
+	})
 	return out, nil
 }
