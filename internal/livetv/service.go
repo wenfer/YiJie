@@ -950,6 +950,10 @@ func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *h
 	}
 
 	headers := buildUpstreamLiveHeaders(srcUA, hdrRaw, forceProxy || strings.EqualFold(strings.TrimSpace(effectiveMode), delivery.ModeProxy))
+	if headers != nil {
+		// Declare the playlist origin so delivery.Engine never forwards credentials cross-host (R-G02).
+		headers[delivery.CredentialOriginHeader] = streamURL
+	}
 
 	resolvedClient := strings.TrimSpace(clientName)
 	if resolvedClient == "" {
@@ -979,6 +983,9 @@ func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *h
 		}
 		targetURL = decrypted
 		skipSuccessTrace = true
+		if !delivery.SameHTTPOrigin(streamURL, targetURL) {
+			stripCrossHostLiveCredentials(headers)
+		}
 	}
 
 	eng, _, _ := s.deliveryComponents()
@@ -1013,6 +1020,17 @@ func buildUpstreamLiveHeaders(srcUA, hdrRaw string, include bool) map[string]str
 		return nil
 	}
 	return headers
+}
+
+// stripCrossHostLiveCredentials removes credential headers from a cross-host HLS segment
+// request while retaining User-Agent (and the internal origin marker for engine-level defense).
+func stripCrossHostLiveCredentials(headers map[string]string) {
+	for k := range headers {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "cookie", "authorization", "referer":
+			delete(headers, k)
+		}
+	}
 }
 
 func (s *Service) getSegmentKey() []byte {

@@ -16,25 +16,26 @@ func isBlockedPublicIP(ip net.IP) bool {
 	return delivery.CheckRemoteIP("", ip, nil) != nil
 }
 
-var proxyClientAllowedLAN = []string{
+// scrapeTargetAllowedLAN is the TARGET allowlist for scraper HTTP clients: only loopback
+// self-hosted mirrors / test mocks are permitted. Private RFC1918/ULA destination ranges are
+// NOT allowlisted here (R-G01 / O-3). Proxy ENDPOINT allowlisting is independent: delivery.Guard
+// intentionally permits RFC1918/loopback proxy addresses via isProxyIPBlocked while still
+// blocking CGNAT, link-local, multicast, unspecified, and cloud-metadata endpoints.
+var scrapeTargetAllowedLAN = []string{
 	"localhost",
 	"127.0.0.0/8",
 	"::1/128",
-	"10.0.0.0/8",
-	"172.16.0.0/12",
-	"192.168.0.0/16",
-	"fc00::/7",
 }
 
 // NewProxyHTTPClient returns an HTTP client whose transport dynamically honors
 // HTTP/HTTPS or SOCKS5 proxy URLs returned by proxyURLFn, falling back to environment proxies.
 // Delegates transport, redirect validation, cross-host sensitive header stripping, and
 // cloud-metadata / CGNAT / link-local SSRF blocking to delivery.Guard while permitting
-// loopback and RFC1918 LAN endpoints (for self-hosted mirrors and local test mocks).
+// loopback target endpoints (for self-hosted mirrors and local test mocks).
 func NewProxyHTTPClient(timeout time.Duration, proxyURLFn func() string) *http.Client {
 	opts := delivery.GuardOptions{
 		ProxyURL:        proxyURLFn,
-		AllowedLANHosts: func() []string { return proxyClientAllowedLAN },
+		AllowedLANHosts: func() []string { return scrapeTargetAllowedLAN },
 	}
 	if timeout > 0 {
 		opts.ResponseHeaderTimeout = timeout

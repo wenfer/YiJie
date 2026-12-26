@@ -315,6 +315,7 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 					return nil, err
 				}
 			}
+			var proxyURL *url.URL
 			if g.proxyURLFn != nil {
 				if raw := strings.TrimSpace(g.proxyURLFn()); raw != "" {
 					u, err := parseProxyURL(raw)
@@ -328,19 +329,26 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 					if isCloudMetadataHost(normalizeHost(u.Hostname())) {
 						return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
 					}
-					return u, nil
+					proxyURL = u
 				}
 			}
-			var proxyURL *url.URL
-			var err error
-			if req != nil && req.URL != nil {
-				proxyURL, err = httpproxy.FromEnvironment().ProxyFunc()(req.URL)
+			if proxyURL == nil && req != nil && req.URL != nil {
+				u, err := httpproxy.FromEnvironment().ProxyFunc()(req.URL)
+				if err != nil {
+					return nil, err
+				}
+				if u != nil && isCloudMetadataHost(normalizeHost(u.Hostname())) {
+					return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+				}
+				proxyURL = u
 			}
-			if err != nil {
-				return nil, err
-			}
-			if proxyURL != nil && isCloudMetadataHost(normalizeHost(proxyURL.Hostname())) {
-				return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+			// HTTP proxies resolve the target hostname themselves, bypassing safeDialWithDialer's
+			// post-resolution CheckIP. Pre-resolve locally and verify the target IPs before
+			// allowing the request through the proxy (R-G01 / CWE-918).
+			if proxyURL != nil && req != nil && req.URL != nil {
+				if err := g.validateHTTPProxyTarget(req.URL.Hostname()); err != nil {
+					return nil, err
+				}
 			}
 			return proxyURL, nil
 		},
@@ -370,6 +378,49 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 			return nil
 		},
 	}
+}
+
+// CredentialOriginHeader is an internal (never forwarded) header-map key declaring the
+// origin URL to which credential headers (Cookie/Authorization/Referer) belong.
+// proxyHTTPStream only forwards those headers when the upstream targetURL is same-origin.
+const CredentialOriginHeader = "__yijie_credential_origin"
+
+// SameHTTPOrigin reports whether two URLs share scheme and host:port (default ports normalized).
+func SameHTTPOrigin(a, b string) bool {
+	ua, errA := url.Parse(strings.TrimSpace(a))
+	ub, errB := url.Parse(strings.TrimSpace(b))
+	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+		return false
+	}
+	sa := strings.ToLower(strings.TrimSpace(ua.Scheme))
+	sb := strings.ToLower(strings.TrimSpace(ub.Scheme))
+	if sa == "" {
+		sa = "http"
+	}
+	if sb == "" {
+		sb = "http"
+	}
+	if sa != sb {
+		return false
+	}
+	return canonicalHTTPHostPort(sa, ua.Host) == canonicalHTTPHostPort(sb, ub.Host)
+}
+
+func canonicalHTTPHostPort(scheme, hostPort string) string {
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil {
+		host, port = normalizeHost(hostPort), ""
+	} else {
+		host = normalizeHost(host)
+	}
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port)
 }
 
 // StripSensitiveHeaders removes credential-bearing headers from an HTTP header map.
@@ -484,19 +535,53 @@ func RedactText(s string) string {
 	return telemetry.RedactURLsInText(s)
 }
 
+// validateHTTPProxyTarget closes the HTTP-proxy DNS blind spot: literal IPs are already
+// checked by ValidateHTTPURL, internal suffixes/single-label names are rejected there unless
+// explicitly allowlisted, and all other resolved IPs must pass CheckRemoteIP before proxying.
+func (g *Guard) validateHTTPProxyTarget(host string) error {
+	normHost := normalizeHost(host)
+	if normHost == "" || isCloudMetadataHost(normHost) || net.ParseIP(normHost) != nil {
+		return nil
+	}
+	allowed := g.allowedLAN()
+	if isInternalHostname(normHost) && HostInAllowlist(normHost, allowed) {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	ips, err := g.resolver(ctx, normHost)
+	if err != nil || len(ips) == 0 {
+		// Local DNS is best-effort for public domains; restricted internal names were
+		// already denied by ValidateHTTPURL unless explicitly allowlisted.
+		return nil
+	}
+	for _, ipa := range ips {
+		if err := CheckRemoteIP(normHost, ipa.IP, allowed); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func normalizeHost(host string) string {
 	h := strings.ToLower(strings.TrimSpace(host))
 	return strings.TrimSuffix(h, ".")
 }
 
 func isInternalHostname(normHost string) bool {
-	return normHost == "localhost" ||
+	if normHost == "localhost" ||
 		normHost == "ip6-localhost" ||
 		normHost == "ip6-loopback" ||
 		strings.HasSuffix(normHost, ".localhost") ||
 		strings.HasSuffix(normHost, ".local") ||
+		strings.HasSuffix(normHost, ".lan") ||
 		strings.HasSuffix(normHost, ".internal") ||
-		strings.HasSuffix(normHost, ".home.arpa")
+		strings.HasSuffix(normHost, ".home.arpa") {
+		return true
+	}
+	// Single-label hostnames (e.g. "nas", "router") are LAN-local names and cannot be
+	// resolved safely through an HTTP proxy; require explicit allowlisting to permit them.
+	return !strings.Contains(normHost, ".")
 }
 
 func isCloudMetadataHost(normHost string) bool {
@@ -565,7 +650,7 @@ func isProxyIPBlocked(ip net.IP) bool {
 	if awsIPv6MetadataIP != nil && ip.Equal(awsIPv6MetadataIP) {
 		return true
 	}
-	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
+	return IsCGNAT(ip) || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsMulticast() || ip.IsUnspecified()
 }
 
 func matchesEnvProxyAddr(addr string) bool {
