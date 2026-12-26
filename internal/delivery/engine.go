@@ -972,9 +972,24 @@ func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *
 		upReq.Header.Set("Range", rng)
 	}
 	// Forward ONLY allowlisted upstream request headers (prevents hop-by-hop / header injection).
+	// Credential headers (Cookie/Authorization/Referer) are only forwarded to the declared
+	// credential origin host; cross-host HLS segments must never receive channel credentials (R-G02).
+	credOrigin := ""
 	for k, v := range headers {
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "cookie", "authorization", "referer", "user-agent":
+		if strings.EqualFold(strings.TrimSpace(k), CredentialOriginHeader) {
+			credOrigin = strings.TrimSpace(v)
+			break
+		}
+	}
+	for k, v := range headers {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		switch lk {
+		case "cookie", "authorization", "referer":
+			if credOrigin != "" && !SameHTTPOrigin(credOrigin, targetURL) {
+				continue
+			}
+			upReq.Header.Set(k, v)
+		case "user-agent":
 			upReq.Header.Set(k, v)
 		}
 	}

@@ -337,15 +337,16 @@ func (m *Manager) buildAdapter(rec botRecord) (Adapter, error) {
 		return nil, err
 	}
 	guard := m.guardOrConfigChanged(m.deps.Cfg)
+	rg := m.store.ReplayGuard()
 	switch rec.Platform {
 	case PlatformTelegram:
-		return newTelegramAdapter(rec, creds, guard), nil
+		return newTelegramAdapter(rec, creds, guard, rg), nil
 	case PlatformFeishu:
-		return newFeishuAdapter(rec, creds, guard), nil
+		return newFeishuAdapter(rec, creds, guard, rg), nil
 	case PlatformDingTalk:
-		return newDingTalkAdapter(rec, creds, guard), nil
+		return newDingTalkAdapter(rec, creds, guard, rg), nil
 	case PlatformWeCom:
-		return newWeComAdapter(rec, creds, guard), nil
+		return newWeComAdapter(rec, creds, guard, rg), nil
 	default:
 		return nil, fmt.Errorf("unsupported platform %q", rec.Platform)
 	}

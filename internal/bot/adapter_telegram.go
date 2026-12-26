@@ -25,6 +25,7 @@ type telegramAdapter struct {
 	transport string
 	creds     BotCredentials
 	guard     *delivery.Guard
+	replay    *ReplayGuard
 	shortCli  *http.Client
 	pollCli   *http.Client
 
@@ -32,12 +33,17 @@ type telegramAdapter struct {
 	statusHook func(status, lastErr string)
 }
 
-func newTelegramAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard) *telegramAdapter {
+func newTelegramAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard, replay ...*ReplayGuard) *telegramAdapter {
+	rg := defaultReplayGuard
+	if len(replay) > 0 && replay[0] != nil {
+		rg = replay[0]
+	}
 	return &telegramAdapter{
 		botID:     rec.ID,
 		transport: rec.Transport,
 		creds:     creds,
 		guard:     guard,
+		replay:    rg,
 		shortCli:  guard.HTTPClient(15 * time.Second),
 		pollCli:   guard.HTTPClient(40 * time.Second),
 	}
@@ -276,6 +282,9 @@ func (a *telegramAdapter) HandleWebhook(ctx context.Context, w http.ResponseWrit
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"ok":true}`))
+	if upd.UpdateID > 0 && !a.replay.Claim(PlatformTelegram, a.botID, strconv.FormatInt(upd.UpdateID, 10)) {
+		return
+	}
 	if ev, ok := a.updateToEvent(upd); ok {
 		go func() {
 			dCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)

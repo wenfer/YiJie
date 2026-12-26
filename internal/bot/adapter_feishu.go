@@ -8,12 +8,14 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -31,6 +33,7 @@ type feishuAdapter struct {
 	transport string
 	creds     BotCredentials
 	guard     *delivery.Guard
+	replay    *ReplayGuard
 	httpCli   *http.Client
 
 	tokMu      sync.Mutex
@@ -40,12 +43,17 @@ type feishuAdapter struct {
 	statusHook func(status, lastErr string)
 }
 
-func newFeishuAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard) *feishuAdapter {
+func newFeishuAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard, replay ...*ReplayGuard) *feishuAdapter {
+	rg := defaultReplayGuard
+	if len(replay) > 0 && replay[0] != nil {
+		rg = replay[0]
+	}
 	return &feishuAdapter{
 		botID:     rec.ID,
 		transport: rec.Transport,
 		creds:     creds,
 		guard:     guard,
+		replay:    rg,
 		httpCli:   guard.HTTPClient(15 * time.Second),
 	}
 }
@@ -297,6 +305,15 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 		http.Error(w, "webhook verification not configured", http.StatusUnauthorized)
 		return
 	}
+	// Feishu event-subscription signature: SHA256(timestamp + nonce + encrypt_key + rawBody) hex,
+	// with a +-5min timestamp window. Mandatory when EncryptKey is configured, including
+	// cases where VerificationToken is left empty (R-G03).
+	if encKey != "" && !verifyFeishuSignatureAt(
+		r.Header.Get("X-Lark-Request-Timestamp"), r.Header.Get("X-Lark-Request-Nonce"),
+		encKey, r.Header.Get("X-Lark-Signature"), body, time.Now().UTC()) {
+		http.Error(w, "invalid signature", http.StatusUnauthorized)
+		return
+	}
 
 	var envelope struct {
 		Encrypt string `json:"encrypt"`
@@ -322,7 +339,8 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 		Challenge string `json:"challenge"`
 		Token     string `json:"token"`
 		Header    *struct {
-			Token string `json:"token"`
+			Token   string `json:"token"`
+			EventID string `json:"event_id"`
 		} `json:"header"`
 	}
 	if err := json.Unmarshal(body, &probe); err != nil {
@@ -338,6 +356,11 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 		return
 	}
 
+	eventID := ""
+	if probe.Header != nil {
+		eventID = strings.TrimSpace(probe.Header.EventID)
+	}
+
 	if probe.Type == "url_verification" && probe.Challenge != "" {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"challenge": probe.Challenge})
@@ -347,12 +370,45 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"code":0}`))
 	if ev, ok := a.parseFeishuEventJSON(body); ok {
+		if eventID != "" {
+			ev.MessageID = eventID
+		}
+		if !a.replay.Claim(ev.Platform, a.botID, ev.MessageID) {
+			return
+		}
 		go func() {
 			dCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
 			onEvent(dCtx, ev)
 		}()
 	}
+}
+
+func verifyFeishuSignatureAt(ts, nonce, encryptKey, gotSig string, body []byte, now time.Time) bool {
+	ts = strings.TrimSpace(ts)
+	nonce = strings.TrimSpace(nonce)
+	gotSig = strings.TrimSpace(gotSig)
+	if ts == "" || nonce == "" || gotSig == "" || encryptKey == "" {
+		return false
+	}
+	sec, err := strconv.ParseInt(ts, 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := now.Unix() - sec
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > 300 {
+		return false
+	}
+	h := sha256.New()
+	h.Write([]byte(ts))
+	h.Write([]byte(nonce))
+	h.Write([]byte(encryptKey))
+	h.Write(body)
+	want := hex.EncodeToString(h.Sum(nil))
+	return subtle.ConstantTimeCompare([]byte(want), []byte(strings.ToLower(gotSig))) == 1
 }
 
 func (a *feishuAdapter) parseFeishuEventJSON(raw []byte) (IncomingEvent, bool) {

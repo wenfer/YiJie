@@ -33,6 +33,7 @@ type wecomAdapter struct {
 	botID   string
 	creds   BotCredentials
 	guard   *delivery.Guard
+	replay  *ReplayGuard
 	httpCli *http.Client
 
 	tokMu    sync.Mutex
@@ -40,13 +41,30 @@ type wecomAdapter struct {
 	tokenExp time.Time
 }
 
-func newWeComAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard) *wecomAdapter {
+func newWeComAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard, replay ...*ReplayGuard) *wecomAdapter {
+	rg := defaultReplayGuard
+	if len(replay) > 0 && replay[0] != nil {
+		rg = replay[0]
+	}
 	return &wecomAdapter{
 		botID:   rec.ID,
 		creds:   creds,
 		guard:   guard,
+		replay:  rg,
 		httpCli: guard.HTTPClient(15 * time.Second),
 	}
+}
+
+func verifyWeComTimestampFreshnessAt(ts string, now time.Time) bool {
+	sec, err := strconv.ParseInt(strings.TrimSpace(ts), 10, 64)
+	if err != nil {
+		return false
+	}
+	diff := now.Unix() - sec
+	if diff < 0 {
+		diff = -diff
+	}
+	return diff <= 300
 }
 
 func (a *wecomAdapter) apiBase() string {
@@ -122,6 +140,10 @@ func (a *wecomAdapter) HandleWebhook(_ context.Context, w http.ResponseWriter, r
 	msgSig := strings.TrimSpace(q.Get("msg_signature"))
 	ts := strings.TrimSpace(q.Get("timestamp"))
 	nonce := strings.TrimSpace(q.Get("nonce"))
+	if !verifyWeComTimestampFreshnessAt(ts, time.Now().UTC()) {
+		http.Error(w, "stale timestamp", http.StatusUnauthorized)
+		return
+	}
 
 	switch r.Method {
 	case http.MethodGet:
@@ -210,6 +232,13 @@ func (a *wecomAdapter) HandleWebhook(_ context.Context, w http.ResponseWriter, r
 			return
 		}
 
+		eventID := strings.TrimSpace(ev.MessageID)
+		if eventID == "" && strings.TrimSpace(ev.ActionToken) != "" {
+			eventID = "event|" + ts + "|" + nonce + "|" + ev.ActionToken
+		}
+		if !a.replay.Claim(ev.Platform, a.botID, eventID) {
+			return
+		}
 		go func(event IncomingEvent) {
 			dCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()

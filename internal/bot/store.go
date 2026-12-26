@@ -684,6 +684,36 @@ func (s *Store) GetAction(tok string) (ActionPayload, bool) {
 	return p, true
 }
 
+// ConsumeAction atomically retrieves and deletes an interactive action token so a
+// write-type callback cannot be replayed by re-posting the same action (R-G03).
+func (s *Store) ConsumeAction(tok string) (ActionPayload, bool) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		return ActionPayload{}, false
+	}
+	now := s.now()
+	s.actionMu.Lock()
+	defer s.actionMu.Unlock()
+	p, ok := s.actions[tok]
+	if !ok {
+		return ActionPayload{}, false
+	}
+	delete(s.actions, tok)
+	if now.Sub(p.CreatedAt) > actionTokenTTL {
+		return ActionPayload{}, false
+	}
+	return p, true
+}
+
+func actionIsWrite(kind ActionKind) bool {
+	switch kind {
+	case ActionSubscribe, ActionConfirmCandidate, ActionRetryIntent, ActionDeleteIntent:
+		return true
+	default:
+		return false
+	}
+}
+
 func promptKey(botID, extUserID string) string {
 	return botID + "|" + extUserID
 }

@@ -140,3 +140,4 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 - [ADR-015：B1 第一批安全止血策略（插件降级、Intake 防覆盖与播放状态归属）](adr/015-b1-security-stopgap-policy.md)
 - [ADR-016：删除隔离暂存回滚与转存/多 artifact 入库原子幂等](adr/016-atomic-delete-transfer-and-artifact-intake.md)
 - [ADR-017：统一备份流式容量契约与「仅暂存-重启替换」恢复模型](adr/017-unified-backup-streaming-and-restart-only-restore.md)
+- [ADR-018：HTTP 代理 SSRF 盲区收敛、凭据头同源转发与 IM 回调防重放](adr/018-ssrf-proxy-origin-headers-and-im-replay-guard.md)

@@ -536,6 +536,18 @@ func (r *CommandRouter) handleActionToken(ctx context.Context, bot botRecord, us
 			Body:  "该操作属于其他家庭成员。",
 		}
 	}
+	// Write-type actions are consumed atomically after ownership check so a captured
+	// action token cannot be replayed (R-G03); read-only paging/prompt actions stay reusable.
+	if actionIsWrite(act.Kind) {
+		consumed, cOk := r.store.ConsumeAction(tok)
+		if !cOk {
+			return &ReplyMessage{
+				Title: "操作已过期",
+				Body:  "请重新搜索或发送 /list 查看待入库队列。",
+			}
+		}
+		act = consumed
+	}
 
 	switch act.Kind {
 	case ActionSubscribe:

@@ -30,6 +30,7 @@ type dingTalkAdapter struct {
 	transport string
 	creds     BotCredentials
 	guard     *delivery.Guard
+	replay    *ReplayGuard
 	httpCli   *http.Client
 
 	tokMu      sync.Mutex
@@ -39,12 +40,17 @@ type dingTalkAdapter struct {
 	statusHook func(status, lastErr string)
 }
 
-func newDingTalkAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard) *dingTalkAdapter {
+func newDingTalkAdapter(rec botRecord, creds BotCredentials, guard *delivery.Guard, replay ...*ReplayGuard) *dingTalkAdapter {
+	rg := defaultReplayGuard
+	if len(replay) > 0 && replay[0] != nil {
+		rg = replay[0]
+	}
 	return &dingTalkAdapter{
 		botID:     rec.ID,
 		transport: rec.Transport,
 		creds:     creds,
 		guard:     guard,
+		replay:    rg,
 		httpCli:   guard.HTTPClient(15 * time.Second),
 	}
 }
@@ -293,6 +299,9 @@ func (a *dingTalkAdapter) HandleWebhook(ctx context.Context, w http.ResponseWrit
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"msgtype":"empty"}`))
 	if ev, ok := a.parseDingTalkMessageJSON(body); ok {
+		if !a.replay.Claim(ev.Platform, a.botID, ev.MessageID) {
+			return
+		}
 		go func() {
 			dCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -320,7 +329,7 @@ func verifyDingTalkCallbackSignAt(ts, secret, gotSig string, now time.Time) bool
 	if diffMs < 0 {
 		diffMs = -diffMs
 	}
-	if diffMs > int64(time.Hour/time.Millisecond) {
+	if diffMs > int64(5*time.Minute/time.Millisecond) {
 		return false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
