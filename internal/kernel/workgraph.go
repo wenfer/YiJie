@@ -184,18 +184,20 @@ type UpsertWorkInput struct {
 // MountSourceInput specifies a source to mount onto an existing Work.
 // Higher Priority values are preferred during source selection (default 100 when omitted/0).
 type MountSourceInput struct {
-	ID          string
-	WorkID      string
-	LibraryID   string
-	ProviderID  string
-	SourceKind  SourceKind
-	RemoteRef   string
-	RootPath    string
-	FilePath    string
-	StrmTarget  string
-	TechProfile TechProfile
-	Priority    int
-	HealthState HealthState
+	ID              string
+	WorkID          string
+	PreferredItemID string // reuse an existing scanned media_items row instead of creating a bare stub
+	SuppressEvent   bool   // caller emits its own enriched TopicSourceMounted event
+	LibraryID       string
+	ProviderID      string
+	SourceKind      SourceKind
+	RemoteRef       string
+	RootPath        string
+	FilePath        string
+	StrmTarget      string
+	TechProfile     TechProfile
+	Priority        int
+	HealthState     HealthState
 }
 
 // ListWorksFilter constrains WorkGraph.ListWorks queries.
@@ -419,6 +421,27 @@ func (g *WorkGraph) UpsertWork(ctx context.Context, in UpsertWorkInput) (*Work, 
 	return g.GetWork(ctx, workID)
 }
 
+// DeriveEpisodeCanonicalKeys derives a per-episode canonical key set from its parent Series.
+// Series-level external IDs identify the show, not the episode, so they are intentionally not
+// inherited; LocalKey is derived from (seriesKey, season, episode) to prevent multi-episode
+// collapse into a single Episode Work (R-M06).
+func DeriveEpisodeCanonicalKeys(series *Work, season, episode int) CanonicalKeys {
+	base := ""
+	if series != nil {
+		base = strings.TrimSpace(series.CanonicalKeys.LocalKey)
+		if base == "" {
+			base = "series:" + normalizeWorkTitleMatch(series.OriginalTitle)
+			if base == "series:" {
+				base = "series:" + normalizeWorkTitleMatch(series.Title)
+			}
+			if series.Year > 0 {
+				base += fmt.Sprintf(":%d", series.Year)
+			}
+		}
+	}
+	return CanonicalKeys{LocalKey: fmt.Sprintf("%s:S%02dE%02d", base, season, episode)}
+}
+
 func canonicalKeysConflict(a, b CanonicalKeys) bool {
 	if a.TMDB != "" && b.TMDB != "" && a.TMDB != b.TMDB {
 		return true
@@ -450,6 +473,10 @@ func (g *WorkGraph) findExistingWorkTx(ctx context.Context, tx *sql.Tx, explicit
 		}
 	}
 
+	// An episode without an episode number is a non-season source; it must never merge into a
+	// numbered episode via series-level external IDs or parent/season lookup (R-M06).
+	noEpNum := kind == WorkKindEpisode && episode <= 0
+
 	type keyLookup struct {
 		col string
 		val string
@@ -460,24 +487,39 @@ func (g *WorkGraph) findExistingWorkTx(ctx context.Context, tx *sql.Tx, explicit
 		{"douban_id", keys.Douban},
 		{"bangumi_id", keys.Bangumi},
 	}
-	for _, lk := range lookups {
-		if lk.val == "" {
-			continue
-		}
-		q := selectWorkBaseQuery + ` WHERE kind = ? AND ` + lk.col + ` = ? AND season_number = ? AND episode_number = ? LIMIT 1`
-		w, err := scanWorkRow(tx.QueryRowContext(ctx, q, string(kind), lk.val, season, episode))
-		if err == nil {
-			return w, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
+	if !noEpNum {
+		for _, lk := range lookups {
+			if lk.val == "" {
+				continue
+			}
+			q := selectWorkBaseQuery + ` WHERE kind = ? AND ` + lk.col + ` = ? AND season_number = ? AND episode_number = ? LIMIT 1`
+			w, err := scanWorkRow(tx.QueryRowContext(ctx, q, string(kind), lk.val, season, episode))
+			if err == nil {
+				return w, nil
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return nil, err
+			}
 		}
 	}
 
 	if keys.LocalKey != "" {
-		w, err := scanWorkRow(tx.QueryRowContext(ctx,
-			selectWorkBaseQuery+` WHERE kind = ? AND local_key = ? LIMIT 1`,
-			string(kind), keys.LocalKey))
+		// LocalKey dedup must carry season/episode numbers for season and episode works so
+		// multiple episodes of the same series never collapse into one Work (R-M06).
+		var q string
+		var args []any
+		switch kind {
+		case WorkKindEpisode:
+			q = selectWorkBaseQuery + ` WHERE kind = ? AND local_key = ? AND season_number = ? AND episode_number = ? LIMIT 1`
+			args = []any{string(kind), keys.LocalKey, season, episode}
+		case WorkKindSeason:
+			q = selectWorkBaseQuery + ` WHERE kind = ? AND local_key = ? AND season_number = ? LIMIT 1`
+			args = []any{string(kind), keys.LocalKey, season}
+		default:
+			q = selectWorkBaseQuery + ` WHERE kind = ? AND local_key = ? LIMIT 1`
+			args = []any{string(kind), keys.LocalKey}
+		}
+		w, err := scanWorkRow(tx.QueryRowContext(ctx, q, args...))
 		if err == nil {
 			return w, nil
 		}
@@ -486,7 +528,7 @@ func (g *WorkGraph) findExistingWorkTx(ctx context.Context, tx *sql.Tx, explicit
 		}
 	}
 
-	if parentID != "" && (kind == WorkKindSeason || kind == WorkKindEpisode) {
+	if !noEpNum && parentID != "" && (kind == WorkKindSeason || kind == WorkKindEpisode) {
 		w, err := scanWorkRow(tx.QueryRowContext(ctx,
 			selectWorkBaseQuery+` WHERE kind = ? AND parent_work_id = ? AND season_number = ? AND episode_number = ? LIMIT 1`,
 			string(kind), parentID, season, episode))
@@ -596,10 +638,7 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	if !validHealthState(health) {
 		return nil, fmt.Errorf("%w: invalid health_state %q", ErrInvalidInput, health)
 	}
-	priority := in.Priority
-	if priority == 0 {
-		priority = 100
-	}
+	priority := in.Priority // default 100 applies only on INSERT (R-M08)
 
 	providerID := strings.TrimSpace(in.ProviderID)
 	if providerID == "" {
@@ -644,18 +683,11 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	}
 
 	now := g.nowRFC3339()
-
-	var itemID string
 	libraryID := strings.TrimSpace(in.LibraryID)
-	if libraryID != "" {
-		itemID, err = g.ensureProjectedItemTx(ctx, tx, work, libraryID, in.TechProfile.RuntimeTicks, now)
-		if err != nil {
-			return nil, err
-		}
-	}
 
 	// Deduplicate existing mounted source by explicit ID, (work_id, provider_id, remote_ref),
-	// (provider_id, remote_ref) across works, or file_path.
+	// (provider_id, remote_ref) across works, or file_path BEFORE projecting, so an existing
+	// scanned media_items row is preserved instead of being replaced by a bare stub (R-M08).
 	sourceID := strings.TrimSpace(in.ID)
 	if sourceID == "" {
 		_ = tx.QueryRowContext(ctx,
@@ -679,13 +711,15 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 		sourceID = newKernelID("src")
 	}
 
-	var oldItemID, oldLibraryID, oldWorkID string
-	var oldMissing int
+	var oldItemID, oldLibraryID, oldWorkID, oldTechJSON string
+	var oldMissing, oldPriority int
 	var exists int
 	if scanErr := tx.QueryRowContext(ctx,
-		`SELECT COALESCE(item_id, ''), COALESCE(library_id, ''), COALESCE(work_id, ''), COALESCE(missing, 0) FROM media_sources WHERE id = ?`,
+		`SELECT COALESCE(item_id, ''), COALESCE(library_id, ''), COALESCE(work_id, ''), COALESCE(missing, 0),
+		        COALESCE(priority, 0), COALESCE(tech_profile_json, '{}')
+		 FROM media_sources WHERE id = ?`,
 		sourceID,
-	).Scan(&oldItemID, &oldLibraryID, &oldWorkID, &oldMissing); scanErr == nil {
+	).Scan(&oldItemID, &oldLibraryID, &oldWorkID, &oldMissing, &oldPriority, &oldTechJSON); scanErr == nil {
 		exists = 1
 	}
 
@@ -693,7 +727,15 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	// preserve projection in the source's existing library so it remains visible under the new Work.
 	if libraryID == "" && oldLibraryID != "" && oldWorkID != "" && oldWorkID != in.WorkID {
 		libraryID = oldLibraryID
-		itemID, err = g.ensureProjectedItemTx(ctx, tx, work, libraryID, in.TechProfile.RuntimeTicks, now)
+	}
+
+	var itemID string
+	if libraryID != "" {
+		preferredItemID := strings.TrimSpace(in.PreferredItemID)
+		if preferredItemID == "" {
+			preferredItemID = oldItemID
+		}
+		itemID, err = g.ensureProjectedItemTx(ctx, tx, work, libraryID, preferredItemID, in.TechProfile.RuntimeTicks, now)
 		if err != nil {
 			return nil, err
 		}
@@ -714,6 +756,8 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	}
 
 	if exists > 0 {
+		// Field-masked tech profile update: a partial mount (e.g. container+size only from
+		// organize) must not zero previously probed codec/width/bitrate (R-M08).
 		_, err = tx.ExecContext(ctx, `
 			UPDATE media_sources SET
 				item_id = COALESCE(?, item_id),
@@ -728,25 +772,29 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 				strm_target = ?,
 				plugin_id = ?,
 				plugin_file_id = ?,
-				container = ?,
-				video_codec = ?,
-				audio_codec = ?,
-				width = ?,
-				height = ?,
-				bitrate = ?,
-				size_bytes = ?,
-				runtime_ticks = ?,
+				container = CASE WHEN ? != '' THEN ? ELSE container END,
+				video_codec = CASE WHEN ? != '' THEN ? ELSE video_codec END,
+				audio_codec = CASE WHEN ? != '' THEN ? ELSE audio_codec END,
+				width = CASE WHEN ? > 0 THEN ? ELSE width END,
+				height = CASE WHEN ? > 0 THEN ? ELSE height END,
+				bitrate = CASE WHEN ? > 0 THEN ? ELSE bitrate END,
+				size_bytes = CASE WHEN ? > 0 THEN ? ELSE size_bytes END,
+				runtime_ticks = CASE WHEN ? > 0 THEN ? ELSE runtime_ticks END,
 				tech_profile_json = ?,
-				priority = ?,
+				priority = CASE WHEN ? > 0 THEN ? ELSE priority END,
 				health_state = ?,
 				missing = 0,
 				updated_at = ?
 			WHERE id = ?
 		`, itemArg, libArg, in.WorkID, providerID, string(in.SourceKind), remoteRef,
 			in.RootPath, filePath, legacyKind, strmTarget, pluginID, pluginFileID,
-			tp.Container, tp.VideoCodec, tp.AudioCodec, tp.Width, tp.Height, tp.Bitrate, tp.SizeBytes, tp.RuntimeTicks,
-			string(tpJSON), priority, string(health), now, sourceID)
+			tp.Container, tp.Container, tp.VideoCodec, tp.VideoCodec, tp.AudioCodec, tp.AudioCodec,
+			tp.Width, tp.Width, tp.Height, tp.Height, tp.Bitrate, tp.Bitrate, tp.SizeBytes, tp.SizeBytes, tp.RuntimeTicks, tp.RuntimeTicks,
+			mergeTechProfileJSON(oldTechJSON, tp), priority, priority, string(health), now, sourceID)
 	} else {
+		if priority == 0 {
+			priority = 100
+		}
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO media_sources(
 				id, item_id, library_id, work_id, provider_id, source_kind, remote_ref,
@@ -778,7 +826,7 @@ func (g *WorkGraph) MountSource(ctx context.Context, in MountSourceInput) (*Medi
 	if err != nil {
 		return nil, err
 	}
-	if g.bus != nil {
+	if g.bus != nil && !in.SuppressEvent {
 		isNewOrRecovered := (exists == 0) || (oldMissing != 0) || (oldWorkID != "" && oldWorkID != in.WorkID)
 		g.bus.Publish(TopicSourceMounted, SourceMountedEvent{
 			SourceID:      src.ID,
@@ -866,56 +914,110 @@ func mapLegacySourceFields(sk SourceKind, providerID, remoteRef, strmTarget stri
 	}
 }
 
-func (g *WorkGraph) ensureProjectedItemTx(ctx context.Context, tx *sql.Tx, work *Work, libraryID string, runtimeTicks int64, now string) (string, error) {
-	var itemID string
-	err := tx.QueryRowContext(ctx, `SELECT id FROM media_items WHERE work_id = ? AND library_id = ? LIMIT 1`, work.ID, libraryID).Scan(&itemID)
-	if err == nil && itemID != "" {
-		_, err = tx.ExecContext(ctx, `
-			UPDATE media_items SET
-				missing = 0,
-				runtime_ticks = CASE WHEN ? > 0 THEN ? ELSE runtime_ticks END,
-				tmdb_id = CASE WHEN ? != '' THEN ? ELSE tmdb_id END,
-				imdb_id = CASE WHEN ? != '' THEN ? ELSE imdb_id END,
-				douban_id = CASE WHEN ? != '' THEN ? ELSE douban_id END,
-				updated_at = ?
-			WHERE id = ?
-		`, runtimeTicks, runtimeTicks, work.CanonicalKeys.TMDB, work.CanonicalKeys.TMDB,
-			work.CanonicalKeys.IMDB, work.CanonicalKeys.IMDB, work.CanonicalKeys.Douban, work.CanonicalKeys.Douban, now, itemID)
-		return itemID, err
+// projectedHierarchyTx resolves media_items hierarchy columns for a Work under the unified
+// Series->Episode two-level contract (R-M07). Legacy three-level Season intermediates remain
+// supported when the parent Work itself is a Season.
+func projectedHierarchyTx(ctx context.Context, tx *sql.Tx, work *Work, libraryID string) (parentItemID, seriesItemID, seasonItemID string, err error) {
+	if work.ParentWorkID == "" {
+		return "", "", "", nil
 	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var parentKind string
+	if err := tx.QueryRowContext(ctx, `SELECT kind FROM media_works WHERE id = ?`, work.ParentWorkID).Scan(&parentKind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", "", nil
+		}
+		return "", "", "", err
+	}
+	var pid string
+	var grandParent sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT id, parent_id FROM media_items WHERE work_id = ? AND library_id = ? LIMIT 1`, work.ParentWorkID, libraryID).Scan(&pid, &grandParent); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", "", nil
+		}
+		return "", "", "", err
+	}
+	if pid == "" {
+		return "", "", "", nil
+	}
+	if WorkKind(parentKind) == WorkKindSeason && work.Kind == WorkKindEpisode {
+		seasonItemID = pid
+		if grandParent.Valid && grandParent.String != "" && grandParent.String != libraryID {
+			seriesItemID = grandParent.String
+		}
+		return pid, seriesItemID, seasonItemID, nil
+	}
+	// Unified Series->Episode: the parent Series item is both parent_id and series_id.
+	return pid, pid, "", nil
+}
+
+func (g *WorkGraph) ensureProjectedItemTx(ctx context.Context, tx *sql.Tx, work *Work, libraryID, preferredItemID string, runtimeTicks int64, now string) (string, error) {
+	itemID := strings.TrimSpace(preferredItemID)
+	if itemID == "" {
+		_ = tx.QueryRowContext(ctx, `SELECT id FROM media_items WHERE work_id = ? AND library_id = ? LIMIT 1`, work.ID, libraryID).Scan(&itemID)
+	}
+	parentItemID, seriesItemID, seasonItemID, err := projectedHierarchyTx(ctx, tx, work, libraryID)
+	if err != nil {
 		return "", err
+	}
+
+	if itemID != "" {
+		// Preserve the scanned item (poster/NFO/hierarchy/tech params) and repair stale hierarchy
+		// columns on every mount, never overwriting them with libraryID (R-M07 / R-M08).
+		set := []string{
+			"work_id = ?",
+			"missing = 0",
+			"runtime_ticks = CASE WHEN ? > 0 THEN ? ELSE runtime_ticks END",
+			"tmdb_id = CASE WHEN ? != '' THEN ? ELSE tmdb_id END",
+			"imdb_id = CASE WHEN ? != '' THEN ? ELSE imdb_id END",
+			"douban_id = CASE WHEN ? != '' THEN ? ELSE douban_id END",
+			"updated_at = ?",
+		}
+		args := []any{work.ID, runtimeTicks, runtimeTicks,
+			work.CanonicalKeys.TMDB, work.CanonicalKeys.TMDB,
+			work.CanonicalKeys.IMDB, work.CanonicalKeys.IMDB,
+			work.CanonicalKeys.Douban, work.CanonicalKeys.Douban, now}
+		if parentItemID != "" {
+			set = append(set, "parent_id = ?")
+			args = append(args, parentItemID)
+		}
+		if seriesItemID != "" {
+			set = append(set, "series_id = ?")
+			args = append(args, seriesItemID)
+		}
+		if seasonItemID != "" {
+			set = append(set, "season_id = ?")
+			args = append(args, seasonItemID)
+		} else if work.Kind == WorkKindEpisode {
+			set = append(set, "season_id = NULL")
+		}
+		args = append(args, itemID)
+		_, err = tx.ExecContext(ctx, `UPDATE media_items SET `+strings.Join(set, ", ")+` WHERE id = ?`, args...)
+		return itemID, err
 	}
 
 	itemType := workKindToJellyfinType(work.Kind)
 	itemID = newKernelID("itm")
-	var parentItemID, seriesItemID, seasonItemID any
-	if work.ParentWorkID != "" {
-		var pid string
-		if pErr := tx.QueryRowContext(ctx, `SELECT id FROM media_items WHERE work_id = ? AND library_id = ? LIMIT 1`, work.ParentWorkID, libraryID).Scan(&pid); pErr == nil && pid != "" {
-			parentItemID = pid
-			if work.Kind == WorkKindSeason {
-				seriesItemID = pid
-			} else if work.Kind == WorkKindEpisode {
-				seasonItemID = pid
-				var sid sql.NullString
-				if sErr := tx.QueryRowContext(ctx, `SELECT parent_id FROM media_items WHERE id = ?`, pid).Scan(&sid); sErr == nil && sid.Valid && sid.String != "" {
-					seriesItemID = sid.String
-				}
-			}
-		}
+	var parentArg, seriesArg, seasonArg any
+	if parentItemID != "" {
+		parentArg = parentItemID
+	}
+	if seriesItemID != "" {
+		seriesArg = seriesItemID
+	}
+	if seasonItemID != "" {
+		seasonArg = seasonItemID
 	}
 
 	overview, _ := work.Metadata["overview"].(string)
 	posterPath, _ := work.Metadata["poster_path"].(string)
 	backdropPath, _ := work.Metadata["backdrop_path"].(string)
 
-	var yearArg, seasonArg, episodeArg any
+	var yearArg, seasonArgNum, episodeArg any
 	if work.Year > 0 {
 		yearArg = work.Year
 	}
 	if work.SeasonNumber > 0 {
-		seasonArg = work.SeasonNumber
+		seasonArgNum = work.SeasonNumber
 	}
 	if work.EpisodeNumber > 0 {
 		episodeArg = work.EpisodeNumber
@@ -929,15 +1031,60 @@ func (g *WorkGraph) ensureProjectedItemTx(ctx context.Context, tx *sql.Tx, work 
 			tmdb_id, imdb_id, douban_id, poster_path, backdrop_path,
 			work_id, missing, created_at, updated_at
 		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
-	`, itemID, libraryID, parentItemID, seriesItemID, seasonItemID, itemType,
+	`, itemID, libraryID, parentArg, seriesArg, seasonArg, itemType,
 		work.Title, work.OriginalTitle, strings.ToLower(work.Title), overview, yearArg,
-		seasonArg, episodeArg, runtimeTicks,
+		seasonArgNum, episodeArg, runtimeTicks,
 		work.CanonicalKeys.TMDB, work.CanonicalKeys.IMDB, work.CanonicalKeys.Douban, posterPath, backdropPath,
 		work.ID, now, now)
 	if err != nil {
 		return "", fmt.Errorf("project media_items: %w", err)
 	}
 	return itemID, nil
+}
+
+// mergeTechProfileJSON keeps previously probed fields when a later mount supplies only a
+// partial TechProfile (R-M08).
+func mergeTechProfileJSON(oldJSON string, tp TechProfile) string {
+	var merged TechProfile
+	_ = json.Unmarshal([]byte(oldJSON), &merged)
+	if tp.Container != "" {
+		merged.Container = tp.Container
+	}
+	if tp.VideoCodec != "" {
+		merged.VideoCodec = tp.VideoCodec
+	}
+	if tp.AudioCodec != "" {
+		merged.AudioCodec = tp.AudioCodec
+	}
+	if tp.Width > 0 {
+		merged.Width = tp.Width
+	}
+	if tp.Height > 0 {
+		merged.Height = tp.Height
+	}
+	if tp.Resolution != "" {
+		merged.Resolution = tp.Resolution
+	}
+	if tp.HDR != "" {
+		merged.HDR = tp.HDR
+	}
+	if tp.Bitrate > 0 {
+		merged.Bitrate = tp.Bitrate
+	}
+	if tp.SizeBytes > 0 {
+		merged.SizeBytes = tp.SizeBytes
+	}
+	if tp.RuntimeTicks > 0 {
+		merged.RuntimeTicks = tp.RuntimeTicks
+	}
+	if len(tp.SubtitleTags) > 0 {
+		merged.SubtitleTags = tp.SubtitleTags
+	}
+	if len(tp.AudioLanguages) > 0 {
+		merged.AudioLanguages = tp.AudioLanguages
+	}
+	b, _ := json.Marshal(merged)
+	return string(b)
 }
 
 func workKindToJellyfinType(k WorkKind) string {

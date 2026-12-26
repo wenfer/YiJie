@@ -127,9 +127,9 @@ func NewService(db *sql.DB, cfg *config.Manager, libSvc *library.Service, events
 	}
 }
 
-func (s *Service) WithClock(fn func() time.Time)               { s.now = fn }
+func (s *Service) WithClock(fn func() time.Time)                   { s.now = fn }
 func (s *Service) WithFreeSpaceFn(fn func(string) (uint64, error)) { s.freeFn = fn }
-func (s *Service) WithLinkFn(fn func(string, string) error)       { s.linkFn = fn }
+func (s *Service) WithLinkFn(fn func(string, string) error)        { s.linkFn = fn }
 func (s *Service) SetOnNewItems(fn func(ctx context.Context, itemIDs []string)) {
 	s.onNewItems = fn
 }
@@ -757,14 +757,15 @@ func (s *Service) syncOrganizedTargetToWorkGraph(ctx context.Context, t *Organiz
 	}
 	ext := strings.TrimPrefix(strings.ToLower(filepath.Ext(t.TargetPath)), ".")
 	_, err = wg.MountSource(ctx, kernel.MountSourceInput{
-		ID:         existingSrcID,
-		WorkID:     work.ID,
-		LibraryID:  targetLibID,
-		ProviderID: "local",
-		SourceKind: kernel.SourceKindLocal,
-		RemoteRef:  t.TargetPath,
-		RootPath:   targetRoot,
-		FilePath:   t.TargetPath,
+		ID:              existingSrcID,
+		WorkID:          work.ID,
+		PreferredItemID: existingItemID,
+		LibraryID:       targetLibID,
+		ProviderID:      "local",
+		SourceKind:      kernel.SourceKindLocal,
+		RemoteRef:       t.TargetPath,
+		RootPath:        targetRoot,
+		FilePath:        t.TargetPath,
 		TechProfile: kernel.TechProfile{
 			Container: ext,
 			SizeBytes: sizeBytes,
@@ -775,20 +776,16 @@ func (s *Service) syncOrganizedTargetToWorkGraph(ctx context.Context, t *Organiz
 	if err != nil {
 		return
 	}
-	if existingItemID != "" {
-		_, _ = s.db.ExecContext(ctx, `UPDATE media_items SET work_id = ?, updated_at = ? WHERE id = ?`,
-			work.ID, s.now().UTC().Format(time.RFC3339Nano), existingItemID)
-	}
 }
 
 // RollbackTask safely reverts a single completed organize task (FR-06 / DEC-01).
 func (s *Service) RollbackTask(ctx context.Context, taskID string) (*OrganizeTask, error) {
 	var (
-		t                        OrganizeTask
-		tgtSize, tgtMtime        int64
-		tgtInode, tgtHash, wdID  string
-		year, season, ep         sql.NullInt64
-		rolledBackAt             sql.NullString
+		t                       OrganizeTask
+		tgtSize, tgtMtime       int64
+		tgtInode, tgtHash, wdID string
+		year, season, ep        sql.NullInt64
+		rolledBackAt            sql.NullString
 	)
 	err := s.db.QueryRowContext(ctx, `
 		SELECT id, watch_dir_id, source_path, source_size, source_mtime, parsed_title, parsed_year, parsed_type, parsed_season, parsed_episode,

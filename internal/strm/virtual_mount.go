@@ -546,6 +546,11 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 		})
 	}
 
+	// Diff cleanup is only safe after a complete, untruncated crawl starting from the mount root.
+	// Checkpoint resumes, pagination pauses, cancellations and risk-control aborts must never prune.
+	fullCrawlFromRoot := mode == "full" || (len(cp.Queue) == 1 && cp.Queue[0].Depth == 0 && cp.Queue[0].PageCursor == "")
+	seenRefs := make(map[string]bool)
+
 	const maxDepth = 16
 	maxPages := s.getMaxPagesPerPass()
 	queue := cp.Queue
@@ -634,6 +639,7 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 					s.handleSyncTransientError(ctx, mount, err, buildCP(append([]bfsDirNode{cur}, restQueue...)))
 					return res, err
 				}
+				seenRefs[e.RemoteRef] = true
 				if existed {
 					res.Updated++
 				} else {
@@ -646,6 +652,14 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 			cur.PageCursor = resp.NextCursor
 		}
 		queue = restQueue
+	}
+
+	if fullCrawlFromRoot && !res.PausedAtCheckpoint && ctx.Err() == nil && wg != nil {
+		removed, dErr := s.softUnmountMissingVirtualRefs(ctx, wg, mount, seenRefs)
+		if dErr != nil {
+			return res, dErr
+		}
+		res.Removed += removed
 	}
 
 	res.SyncCursor = cp.RootChangeCursor
@@ -731,23 +745,62 @@ func (s *Service) mountVirtualEntry(ctx context.Context, wg *kernel.WorkGraph, m
 	).Scan(&workID)
 
 	if workID == "" {
-		keys := kernel.CanonicalKeys{
-			TMDB:     parsed.TMDBID,
-			IMDB:     parsed.IMDBID,
-			LocalKey: fmt.Sprintf("virtual:%s:%s", mount.PluginID, entry.RemoteRef),
+		if workKind == kernel.WorkKindEpisode {
+			// Group episodes under a Series Work (R-M10) and derive a per-episode LocalKey (R-M06).
+			seriesTitle := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(title)), " "))
+			seriesKey := fmt.Sprintf("virtual:%s:series:%s", mount.PluginID, seriesTitle)
+			if parsed.Year > 0 {
+				seriesKey += fmt.Sprintf(":%d", parsed.Year)
+			}
+			if parsed.TMDBID != "" {
+				seriesKey += ":tmdb:" + parsed.TMDBID
+			}
+			series, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+				Kind: kernel.WorkKindSeries,
+				CanonicalKeys: kernel.CanonicalKeys{
+					TMDB:     parsed.TMDBID,
+					IMDB:     parsed.IMDBID,
+					LocalKey: seriesKey,
+				},
+				Title: title,
+				Year:  parsed.Year,
+			})
+			if err != nil {
+				return err
+			}
+			epTitle := fmt.Sprintf("%s S%02dE%02d", title, parsed.Season, parsed.Episode)
+			ep, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+				Kind:          kernel.WorkKindEpisode,
+				ParentWorkID:  series.ID,
+				CanonicalKeys: kernel.DeriveEpisodeCanonicalKeys(series, parsed.Season, parsed.Episode),
+				Title:         epTitle,
+				Year:          parsed.Year,
+				SeasonNumber:  parsed.Season,
+				EpisodeNumber: parsed.Episode,
+			})
+			if err != nil {
+				return err
+			}
+			workID = ep.ID
+		} else {
+			keys := kernel.CanonicalKeys{
+				TMDB:     parsed.TMDBID,
+				IMDB:     parsed.IMDBID,
+				LocalKey: fmt.Sprintf("virtual:%s:%s", mount.PluginID, entry.RemoteRef),
+			}
+			work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
+				Kind:          workKind,
+				CanonicalKeys: keys,
+				Title:         title,
+				Year:          parsed.Year,
+				SeasonNumber:  parsed.Season,
+				EpisodeNumber: parsed.Episode,
+			})
+			if err != nil {
+				return err
+			}
+			workID = work.ID
 		}
-		work, err := wg.UpsertWork(ctx, kernel.UpsertWorkInput{
-			Kind:          workKind,
-			CanonicalKeys: keys,
-			Title:         title,
-			Year:          parsed.Year,
-			SeasonNumber:  parsed.Season,
-			EpisodeNumber: parsed.Episode,
-		})
-		if err != nil {
-			return err
-		}
-		workID = work.ID
 	}
 
 	tp := kernel.TechProfile{
@@ -784,6 +837,38 @@ func (s *Service) mountVirtualEntry(ctx context.Context, wg *kernel.WorkGraph, m
 		HealthState: kernel.HealthHealthy,
 	})
 	return err
+}
+
+// softUnmountMissingVirtualRefs emits TopicSourceRemoved (hard=false) for sources belonging to
+// this mount that were absent in a complete full crawl (R-M10). Work and user state are preserved.
+func (s *Service) softUnmountMissingVirtualRefs(ctx context.Context, wg *kernel.WorkGraph, mount VirtualMount, seen map[string]bool) (int, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, remote_ref FROM media_sources
+		WHERE provider_id = ? AND source_kind = 'virtual' AND missing = 0
+		  AND root_path = ? AND library_id = ?
+	`, mount.PluginID, mount.RemotePath, mount.TargetLibraryID)
+	if err != nil {
+		return 0, err
+	}
+	var stale []string
+	for rows.Next() {
+		var id, ref string
+		if err := rows.Scan(&id, &ref); err == nil && !seen[ref] {
+			stale = append(stale, id)
+		}
+	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, id := range stale {
+		if err := wg.UnmountSource(ctx, id, false); err != nil {
+			return removed, err
+		}
+		removed++
+	}
+	return removed, nil
 }
 
 func (s *Service) sourceExistsByProviderRef(ctx context.Context, providerID, remoteRef string) bool {

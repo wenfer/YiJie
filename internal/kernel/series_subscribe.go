@@ -104,7 +104,7 @@ func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID s
 		epWork, err := r.graph.UpsertWork(ctx, UpsertWorkInput{
 			Kind:          WorkKindEpisode,
 			ParentWorkID:  seriesWork.ID,
-			CanonicalKeys: seriesWork.CanonicalKeys,
+			CanonicalKeys: DeriveEpisodeCanonicalKeys(seriesWork, season, epNum),
 			Title:         fmt.Sprintf("%s S%02dE%02d", seriesWork.Title, season, epNum),
 			Year:          seriesWork.Year,
 			SeasonNumber:  season,
