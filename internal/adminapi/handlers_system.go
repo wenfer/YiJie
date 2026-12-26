@@ -432,116 +432,116 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 	maskedDoubanCookie := maskedSecret(c.DoubanCookie)
 	primaryProv := scrapePrimaryOrDefault(c.ScrapePrimaryProvider)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"server_id":                      c.ServerID,
-		"server_name":                    c.ServerName,
-		"language":                       c.Language,
-		"media_dirs":                     nonNilStrings(c.MediaDirs),
-		"enable_udp_discovery":           c.EnableUDPDiscovery,
-		"enable_quick_connect":           c.EnableQuickConnect,
-		"scrape_primary_provider":        primaryProv,
-		"scrape_fallback_enabled":        c.ScrapeFallbackEnabled,
-		"scrape_proxy_url":               c.ScrapeProxyURL,
-		"enable_tmdb":                    c.EnableTMDB,
-		"has_tmdb_api_key":               c.TMDBAPIKey != "",
-		"tmdb_api_key_masked":            maskedKey,
-		"tmdb_base_url":                  c.TMDBBaseURL,
-		"tmdb_image_base_url":            c.TMDBImageBaseURL,
-		"enable_douban":                  c.EnableDouban,
-		"has_douban_cookie":              c.DoubanCookie != "",
-		"douban_cookie_masked":           maskedDoubanCookie,
-		"douban_base_url":                c.DoubanBaseURL,
-		"metadata_languages":             c.MetadataLanguages,
-		"min_free_space_mb":              c.MinFreeSpaceMB,
-		"local_transfer_intake_mode":     c.LocalTransferIntakeMode,
-		"default_transfer_plugin_id":     c.DefaultTransferPluginID,
-		"watch_stable_seconds":     c.WatchStableSeconds,
-		"watch_min_size_mb":        c.WatchMinSizeMB,
-		"direct_link_max_ttl_sec":  c.DirectLinkMaxTTLSec,
+		"server_id":                          c.ServerID,
+		"server_name":                        c.ServerName,
+		"language":                           c.Language,
+		"media_dirs":                         nonNilStrings(c.MediaDirs),
+		"enable_udp_discovery":               c.EnableUDPDiscovery,
+		"enable_quick_connect":               c.EnableQuickConnect,
+		"scrape_primary_provider":            primaryProv,
+		"scrape_fallback_enabled":            c.ScrapeFallbackEnabled,
+		"scrape_proxy_url":                   c.ScrapeProxyURL,
+		"enable_tmdb":                        c.EnableTMDB,
+		"has_tmdb_api_key":                   c.TMDBAPIKey != "",
+		"tmdb_api_key_masked":                maskedKey,
+		"tmdb_base_url":                      c.TMDBBaseURL,
+		"tmdb_image_base_url":                c.TMDBImageBaseURL,
+		"enable_douban":                      c.EnableDouban,
+		"has_douban_cookie":                  c.DoubanCookie != "",
+		"douban_cookie_masked":               maskedDoubanCookie,
+		"douban_base_url":                    c.DoubanBaseURL,
+		"metadata_languages":                 c.MetadataLanguages,
+		"min_free_space_mb":                  c.MinFreeSpaceMB,
+		"local_transfer_intake_mode":         c.LocalTransferIntakeMode,
+		"default_transfer_plugin_id":         c.DefaultTransferPluginID,
+		"watch_stable_seconds":               c.WatchStableSeconds,
+		"watch_min_size_mb":                  c.WatchMinSizeMB,
+		"direct_link_max_ttl_sec":            c.DirectLinkMaxTTLSec,
 		"plugin_timeout_sec":                 c.PluginTimeoutSec,
 		"plugin_max_memory_mb":               c.PluginMaxMemoryMB,
 		"plugin_registry_url":                c.PluginRegistryURL,
 		"plugin_mirror_prefix":               c.PluginMirrorPrefix,
 		"plugin_update_check_interval_hours": c.PluginUpdateCheckIntervalHours,
-		"login_max_failures":       c.LoginMaxFailures,
-		"login_lock_minutes":       c.LoginLockMinutes,
-		"admin_session_days":       c.AdminSessionDays,
-		"played_threshold_pct":     c.PlayedThresholdPct,
-		"resume_min_pct":           c.ResumeMinPct,
-		"resume_min_rem_minutes":   c.ResumeMinRemMinutes,
-		"log_level":                c.LogLevel,
-		"telemetry_retention_days": c.TelemetryRetention,
-		"trusted_proxies":          c.TrustedProxies,
-		"allowed_lan_hosts":        c.AllowedLANHosts,
-		"enable_transcoding":              c.EnableTranscoding,
-		"enable_adaptive_transcoding":     c.EnableAdaptiveTranscoding,
-		"enable_experimental_hw_backends": c.EnableExperimentalHWBackends,
-		"transcode_backend":               c.TranscodeBackend,
-		"transcode_device":                c.TranscodeDevice,
-		"transcode_hw_profile":            c.TranscodeHWProfile,
-		"transcode_format":         c.TranscodeFormat,
-		"transcode_preset":         c.TranscodePreset,
-		"transcode_max_concurrent": c.TranscodeMaxConcurrent,
-		"transcode_throttle_secs":  c.TranscodeThrottleSecs,
-		"transcode_min_free_mb":    c.TranscodeMinFreeMB,
-		"enable_preview_thumbnails": c.EnablePreviewThumbnails,
-		"config_dir":               s.cfg.ConfigDir(),
-		"data_dir":                 s.cfg.DataDir(),
-		"backups_dir":              s.cfg.BackupsDir(),
-		"transcode_dir":            s.cfg.TranscodeDir(),
-		"app_name":                 config.AppName,
-		"app_version":              config.AppVersion,
-		"git_commit":               config.GitCommit,
-		"build_time":               config.BuildTime,
-		"jellyfin_version":         config.JellyfinVer,
-		"sandbox_status":           s.plugins.SandboxReport(),
+		"login_max_failures":                 c.LoginMaxFailures,
+		"login_lock_minutes":                 c.LoginLockMinutes,
+		"admin_session_days":                 c.AdminSessionDays,
+		"played_threshold_pct":               c.PlayedThresholdPct,
+		"resume_min_pct":                     c.ResumeMinPct,
+		"resume_min_rem_minutes":             c.ResumeMinRemMinutes,
+		"log_level":                          c.LogLevel,
+		"telemetry_retention_days":           c.TelemetryRetention,
+		"trusted_proxies":                    c.TrustedProxies,
+		"allowed_lan_hosts":                  c.AllowedLANHosts,
+		"enable_transcoding":                 c.EnableTranscoding,
+		"enable_adaptive_transcoding":        c.EnableAdaptiveTranscoding,
+		"enable_experimental_hw_backends":    c.EnableExperimentalHWBackends,
+		"transcode_backend":                  c.TranscodeBackend,
+		"transcode_device":                   c.TranscodeDevice,
+		"transcode_hw_profile":               c.TranscodeHWProfile,
+		"transcode_format":                   c.TranscodeFormat,
+		"transcode_preset":                   c.TranscodePreset,
+		"transcode_max_concurrent":           c.TranscodeMaxConcurrent,
+		"transcode_throttle_secs":            c.TranscodeThrottleSecs,
+		"transcode_min_free_mb":              c.TranscodeMinFreeMB,
+		"enable_preview_thumbnails":          c.EnablePreviewThumbnails,
+		"config_dir":                         s.cfg.ConfigDir(),
+		"data_dir":                           s.cfg.DataDir(),
+		"backups_dir":                        s.cfg.BackupsDir(),
+		"transcode_dir":                      s.cfg.TranscodeDir(),
+		"app_name":                           config.AppName,
+		"app_version":                        config.AppVersion,
+		"git_commit":                         config.GitCommit,
+		"build_time":                         config.BuildTime,
+		"jellyfin_version":                   config.JellyfinVer,
+		"sandbox_status":                     s.plugins.SandboxReport(),
 	})
 }
 
 type settingsUpdateRequest struct {
-	ServerName                   *string          `json:"server_name"`
-	Language                     *string          `json:"language"`
-	MediaDirs                    *[]string        `json:"media_dirs"`
-	EnableUDPDiscovery           *bool            `json:"enable_udp_discovery"`
-	EnableQuickConnect           *bool            `json:"enable_quick_connect"`
-	TrustedProxies               *[]string        `json:"trusted_proxies"`
-	AllowedLANHosts              *[]string        `json:"allowed_lan_hosts"`
-	ScrapePrimaryProvider        *string          `json:"scrape_primary_provider"`
-	ScrapeFallbackEnabled        *bool            `json:"scrape_fallback_enabled"`
-	ScrapeProxyURL               *string          `json:"scrape_proxy_url"`
-	EnableTMDB                   *bool            `json:"enable_tmdb"`
-	TMDBAPIKey                   *string          `json:"tmdb_api_key"`
-	TMDBBaseURL                  *string          `json:"tmdb_base_url"`
-	TMDBImageBaseURL             *string          `json:"tmdb_image_base_url"`
-	EnableDouban                 *bool            `json:"enable_douban"`
-	DoubanCookie                 *string          `json:"douban_cookie"`
-	DoubanBaseURL                *string          `json:"douban_base_url"`
-	MetadataLanguages            []string         `json:"metadata_languages"`
-	MinFreeSpaceMB               *int64           `json:"min_free_space_mb"`
-	LocalTransferIntakeMode      *string          `json:"local_transfer_intake_mode"`
-	DefaultTransferPluginID      *string          `json:"default_transfer_plugin_id"`
-	WatchStableSeconds           *int             `json:"watch_stable_seconds"`
-	WatchMinSizeMB               *int64           `json:"watch_min_size_mb"`
-	DirectLinkMaxTTLSec          *int             `json:"direct_link_max_ttl_sec"`
-	PluginTimeoutSec             *int             `json:"plugin_timeout_sec"`
-	PluginMaxMemoryMB            *int             `json:"plugin_max_memory_mb"`
+	ServerName                     *string          `json:"server_name"`
+	Language                       *string          `json:"language"`
+	MediaDirs                      *[]string        `json:"media_dirs"`
+	EnableUDPDiscovery             *bool            `json:"enable_udp_discovery"`
+	EnableQuickConnect             *bool            `json:"enable_quick_connect"`
+	TrustedProxies                 *[]string        `json:"trusted_proxies"`
+	AllowedLANHosts                *[]string        `json:"allowed_lan_hosts"`
+	ScrapePrimaryProvider          *string          `json:"scrape_primary_provider"`
+	ScrapeFallbackEnabled          *bool            `json:"scrape_fallback_enabled"`
+	ScrapeProxyURL                 *string          `json:"scrape_proxy_url"`
+	EnableTMDB                     *bool            `json:"enable_tmdb"`
+	TMDBAPIKey                     *string          `json:"tmdb_api_key"`
+	TMDBBaseURL                    *string          `json:"tmdb_base_url"`
+	TMDBImageBaseURL               *string          `json:"tmdb_image_base_url"`
+	EnableDouban                   *bool            `json:"enable_douban"`
+	DoubanCookie                   *string          `json:"douban_cookie"`
+	DoubanBaseURL                  *string          `json:"douban_base_url"`
+	MetadataLanguages              []string         `json:"metadata_languages"`
+	MinFreeSpaceMB                 *int64           `json:"min_free_space_mb"`
+	LocalTransferIntakeMode        *string          `json:"local_transfer_intake_mode"`
+	DefaultTransferPluginID        *string          `json:"default_transfer_plugin_id"`
+	WatchStableSeconds             *int             `json:"watch_stable_seconds"`
+	WatchMinSizeMB                 *int64           `json:"watch_min_size_mb"`
+	DirectLinkMaxTTLSec            *int             `json:"direct_link_max_ttl_sec"`
+	PluginTimeoutSec               *int             `json:"plugin_timeout_sec"`
+	PluginMaxMemoryMB              *int             `json:"plugin_max_memory_mb"`
 	PluginRegistryURL              *string          `json:"plugin_registry_url"`
 	PluginMirrorPrefix             *string          `json:"plugin_mirror_prefix"`
 	PluginUpdateCheckIntervalHours *int             `json:"plugin_update_check_interval_hours"`
-	LogLevel                     *string          `json:"log_level"`
-	PlayedThresholdPct           *float64         `json:"played_threshold_pct"`
-	ResumeMinPct                 *float64         `json:"resume_min_pct"`
-	EnableTranscoding            *bool            `json:"enable_transcoding"`
-	EnableAdaptiveTranscoding    *bool            `json:"enable_adaptive_transcoding"`
-	EnableExperimentalHWBackends *bool            `json:"enable_experimental_hw_backends"`
-	TranscodeBackend             *string          `json:"transcode_backend"`
-	TranscodeDevice              *string          `json:"transcode_device"`
-	TranscodeHWProfile           *json.RawMessage `json:"transcode_hw_profile"`
-	TranscodeFormat              *string          `json:"transcode_format"`
-	TranscodePreset              *string          `json:"transcode_preset"`
-	TranscodeMaxConcurrent       *int             `json:"transcode_max_concurrent"`
-	TranscodeThrottleSecs        *int             `json:"transcode_throttle_secs"`
-	TranscodeMinFreeMB           *int64           `json:"transcode_min_free_mb"`
-	EnablePreviewThumbnails      *bool            `json:"enable_preview_thumbnails"`
+	LogLevel                       *string          `json:"log_level"`
+	PlayedThresholdPct             *float64         `json:"played_threshold_pct"`
+	ResumeMinPct                   *float64         `json:"resume_min_pct"`
+	EnableTranscoding              *bool            `json:"enable_transcoding"`
+	EnableAdaptiveTranscoding      *bool            `json:"enable_adaptive_transcoding"`
+	EnableExperimentalHWBackends   *bool            `json:"enable_experimental_hw_backends"`
+	TranscodeBackend               *string          `json:"transcode_backend"`
+	TranscodeDevice                *string          `json:"transcode_device"`
+	TranscodeHWProfile             *json.RawMessage `json:"transcode_hw_profile"`
+	TranscodeFormat                *string          `json:"transcode_format"`
+	TranscodePreset                *string          `json:"transcode_preset"`
+	TranscodeMaxConcurrent         *int             `json:"transcode_max_concurrent"`
+	TranscodeThrottleSecs          *int             `json:"transcode_throttle_secs"`
+	TranscodeMinFreeMB             *int64           `json:"transcode_min_free_mb"`
+	EnablePreviewThumbnails        *bool            `json:"enable_preview_thumbnails"`
 }
 
 func (s *Server) applySettingsUpdate(w http.ResponseWriter, req settingsUpdateRequest) {
@@ -680,7 +680,12 @@ func (s *Server) applySettingsUpdate(w http.ResponseWriter, req settingsUpdateRe
 		}
 		if req.TranscodeBackend != nil && strings.TrimSpace(*req.TranscodeBackend) != "" {
 			bk := strings.ToLower(strings.TrimSpace(*req.TranscodeBackend))
-			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp" || bk == "v4l2" || bk == "omx") && !c.EnableExperimentalHWBackends {
+			switch bk {
+			case "auto", "software", "vaapi", "qsv", "nvenc", "rkmpp":
+			default:
+				return fmt.Errorf("不支持的硬解后端（%s），仅支持 auto/software/vaapi/qsv/nvenc/rkmpp", bk)
+			}
+			if (bk == "qsv" || bk == "nvenc" || bk == "rkmpp") && !c.EnableExperimentalHWBackends {
 				return fmt.Errorf("实验级硬解后端（%s）默认关闭，请先开启实验级后端选项", bk)
 			}
 			c.TranscodeBackend = bk
@@ -923,7 +928,7 @@ func (s *Server) handleRestoreBackup(w http.ResponseWriter, r *http.Request) {
 		"scheduled":   true,
 		"backup_path": bakPath,
 		"target_db":   s.cfg.DBPath(),
-		"message":     "备份完整性检查通过，已标记为待恢复数据库。下次重启 YiJie 进程时将自动原子替换生效。",
+		"message":     "备份完整性检查通过，已标记为待恢复数据库。下次重启 yijie 进程时将自动原子替换生效。",
 	})
 }
 

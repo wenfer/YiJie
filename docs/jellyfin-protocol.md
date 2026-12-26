@@ -1,10 +1,10 @@
-# YiJie Jellyfin 12.4.0 兼容协议基线
+# yijie Jellyfin 12.4.0 兼容协议基线
 
-> 对外报告版本：`12.4.0`（对齐 Jellyfin `12.x` 规范）。
+> 对外报告版本：`12.4.0`（对齐 Jellyfin `12.x` 规范；基线决策与兼容边界见 [ADR-011](adr/011-jellyfin-12-baseline.md)）。
 
 ## 1. 全局编码与鉴权约定
 
-1. **客户端服务器类型约定**：所有客户端以 **Jellyfin 服务器类型**添加 YiJie；上游 Jellyfin 12.0+ 已移除 `/emby/*` 与 `/mediabrowser/*` 路由前缀，本服务仅将 `/emby/*` 作为可选 P2 历史兜底别名，不承诺 Emby 协议兼容。
+1. **客户端服务器类型约定**：所有客户端以 **Jellyfin 服务器类型**添加 `yijie`；上游 Jellyfin 12.0+ 已移除 `/emby/*` 与 `/mediabrowser/*` 路由前缀，本服务保留 `/emby/*` 作为**默认开启**的 P2 历史兜底别名（见 [ADR-011](adr/011-jellyfin-12-baseline.md)），不承诺 Emby 专有协议兼容。
 2. **UDP 局域网发现（`7359/udp`）**：Docker 部署如需客户端广播自动发现，必须配置 `network_mode: host`（bridge 模式下广播包无法跨网段送达）。
 3. **JSON 命名**：所有 Jellyfin 接口响应使用 `PascalCase`。
 4. **ID 格式**：32 位无横线小写十六进制 GUID（基于稳定路径/命名空间确定性生成）。

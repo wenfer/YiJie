@@ -191,9 +191,9 @@ function LoginScreen({ onAuthed }: { onAuthed: (u?: AdminUserInfo | null) => voi
 
   return (
     <div className="auth-wrap page-enter">
-      <h1 className="auth-brand">YiJie</h1>
+      <h1 className="auth-brand">yijie</h1>
       <div className="card">
-        <h2 className="login-title">登录 YiJie</h2>
+        <h2 className="login-title">登录 yijie</h2>
         {err && <div className="alert err" role="alert">{err}</div>}
         <form onSubmit={doLogin}>
           <div style={{ marginBottom: 12 }}>
@@ -329,7 +329,7 @@ function Shell() {
     if (window.location.pathname !== targetPath) {
       window.history.replaceState(null, '', targetPath)
     }
-    document.title = `${navMeta(nav).title} · YiJie`
+    document.title = `${navMeta(nav).title} · yijie`
   }, [authed, currentUser, nav, detailItemId])
 
   const navigate = useCallback(
@@ -464,7 +464,7 @@ function Shell() {
   if (loading) {
     return (
       <div className="auth-wrap">
-        <h1 className="auth-brand">YiJie</h1>
+        <h1 className="auth-brand">yijie</h1>
         <div className="card">
           <SkeletonCard />
         </div>

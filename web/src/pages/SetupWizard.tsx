@@ -153,7 +153,7 @@ export default function SetupWizard({ onDone }: Props) {
   return (
     <div className="auth-wrap wizard-wrap">
       <div className="card">
-        <h1 style={{ marginTop: 0 }}>YiJie 初始化向导</h1>
+        <h1 style={{ marginTop: 0 }}>yijie 初始化向导</h1>
         <div className="steps" aria-label="初始化步骤">
           {labels.map((l, idx) => (
             <div key={l} className={`step-pill ${step === idx + 1 ? 'active' : ''}`}>{l}</div>

@@ -601,7 +601,7 @@ func buildFeishuCardJSON(msg ReplyMessage, imgKey string) string {
 
 	title := strings.TrimSpace(msg.Title)
 	if title == "" {
-		title = "YiJie 影音助手"
+		title = "yijie 影音助手"
 	}
 	card := map[string]any{
 		"header": map[string]any{

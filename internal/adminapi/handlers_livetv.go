@@ -325,7 +325,7 @@ func (s *Server) handleCinemaStreamLiveChannel(w http.ResponseWriter, r *http.Re
 	}
 	hw := &headerTrackWriter{ResponseWriter: w}
 	segToken := r.URL.Query().Get("seg")
-	if err := s.livetv.StreamChannelProxySegment(r.Context(), hw, r, id, "YiJie Web", segToken); err != nil && !hw.wroteHeader {
+	if err := s.livetv.StreamChannelProxySegment(r.Context(), hw, r, id, "yijie Web", segToken); err != nil && !hw.wroteHeader {
 		msgLower := strings.ToLower(err.Error())
 		switch {
 		case errors.Is(err, sql.ErrNoRows):

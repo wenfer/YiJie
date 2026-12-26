@@ -371,7 +371,7 @@ func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSo
 			SourceID:   src.id,
 			ProviderID: providerID,
 			RemoteRef:  remoteRef,
-			ClientName: "YiJie Web",
+			ClientName: "yijie Web",
 			UserAgent:  strings.TrimSpace(userAgent),
 			Container:  src.container,
 			IsLive:     src.sourceKind == "live" || src.kind == "live",
@@ -410,7 +410,7 @@ func (s *Server) resolveSourceMediaInput(ctx context.Context, src *playerMediaSo
 		if s.strm == nil {
 			return "", errors.New("strm 服务未启用")
 		}
-		return s.strm.ResolveTranscodeInput(ctx, src.kind, src.strmTarget, src.pluginID, src.pluginFileID, "YiJie Web")
+		return s.strm.ResolveTranscodeInput(ctx, src.kind, src.strmTarget, src.pluginID, src.pluginFileID, "yijie Web")
 	default:
 		return "", fmt.Errorf("不支持的媒体来源类型: %s", src.kind)
 	}
@@ -960,7 +960,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			SourceID:   src.id,
 			ProviderID: providerID,
 			RemoteRef:  remoteRef,
-			ClientName: "YiJie Web",
+			ClientName: "yijie Web",
 			ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
 			UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 			Container:  src.container,
@@ -1047,7 +1047,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		hw := &headerTrackWriter{ResponseWriter: w}
-		if dErr := s.strm.DeliverVirtualStrmProxy(r.Context(), hw, r, itemID, src.id, src.pluginID, src.pluginFileID, "YiJie Web"); dErr != nil && !hw.wroteHeader {
+		if dErr := s.strm.DeliverVirtualStrmProxy(r.Context(), hw, r, itemID, src.id, src.pluginID, src.pluginFileID, "yijie Web"); dErr != nil && !hw.wroteHeader {
 			http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 		}
 	default:
@@ -1280,7 +1280,7 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 			s.delivery.RecordTrace(traceCtx, delivery.DeliveryTrace{
 				WorkID:         src.workID,
 				SourceID:       src.id,
-				ClientName:     "YiJie Web",
+				ClientName:     "yijie Web",
 				Decision:       delivery.DecisionTranscode,
 				Device:         dev,
 				Codec:          transcode.FormatCodecDisplay(src.videoCodec),
@@ -1307,7 +1307,7 @@ func (s *Server) handlePlayerHLSMain(w http.ResponseWriter, r *http.Request) {
 		s.delivery.RecordTrace(r.Context(), delivery.DeliveryTrace{
 			WorkID:         src.workID,
 			SourceID:       src.id,
-			ClientName:     "YiJie Web",
+			ClientName:     "yijie Web",
 			Decision:       delivery.DecisionTranscode,
 			Device:         traceDevice,
 			Codec:          traceCodec,
@@ -1578,7 +1578,7 @@ func (s *Server) handlePlayerProgress(w http.ResponseWriter, r *http.Request) {
 		if errors.Is(err, sql.ErrNoRows) {
 			_, _ = s.db.ExecContext(r.Context(), `
 				INSERT INTO playback_sessions(play_session_id, user_id, item_id, media_source_id, client_name, device_name, device_id, remote_ip, play_method, position_ticks, is_paused, state, seq_no, started_at, last_activity_at)
-				VALUES(?, ?, ?, ?, 'YiJie Web', 'Web Browser', ?, ?, ?, ?, ?, 'playing', 1, ?, ?)
+				VALUES(?, ?, ?, ?, 'yijie Web', 'Web Browser', ?, ?, ?, ?, ?, 'playing', 1, ?, ?)
 			`, req.PlaySessionID, sess.User.ID, req.ItemID, req.MediaSourceID, devID, ip, req.PlayMethod, posTicks, boolToInt(req.IsPaused), now, now)
 		} else if err == nil && ownerID == sess.User.ID && state != "stopped" {
 			_, _ = s.db.ExecContext(r.Context(), `

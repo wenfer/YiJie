@@ -202,15 +202,15 @@ type BenchmarkResult struct {
 
 // SystemProbeReport summarizes startup hardware and media tool probing.
 type SystemProbeReport struct {
-	OS              string          `json:"os"`
-	Arch            string          `json:"arch"`
-	FFprobeFound    bool            `json:"ffprobe_found"`
-	FFprobeVersion  string          `json:"ffprobe_version,omitempty"`
-	FFprobeError    string          `json:"ffprobe_error,omitempty"`
-	FFmpegFound     bool            `json:"ffmpeg_found"`
-	FFmpegVersion   string          `json:"ffmpeg_version,omitempty"`
-	FFmpegError     string          `json:"ffmpeg_error,omitempty"`
-	TranscodeMode     string          `json:"transcode_mode"` // "on_demand_hls_v02" or "disabled_ffmpeg_missing"
+	OS                 string              `json:"os"`
+	Arch               string              `json:"arch"`
+	FFprobeFound       bool                `json:"ffprobe_found"`
+	FFprobeVersion     string              `json:"ffprobe_version,omitempty"`
+	FFprobeError       string              `json:"ffprobe_error,omitempty"`
+	FFmpegFound        bool                `json:"ffmpeg_found"`
+	FFmpegVersion      string              `json:"ffmpeg_version,omitempty"`
+	FFmpegError        string              `json:"ffmpeg_error,omitempty"`
+	TranscodeMode      string              `json:"transcode_mode"` // "on_demand_hls_v02" or "disabled_ffmpeg_missing"
 	AV1Encoders        []string            `json:"av1_encoders,omitempty"`
 	HDRToneMapFilters  []string            `json:"hdr_tonemap_filters,omitempty"`
 	HardwareCandidates []HardwareCandidate `json:"hardware_candidates,omitempty"`
@@ -579,7 +579,6 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 	driNode, driErr := findAccessibleDRI()
 	nvidiaNode, nvidiaErr := findAccessibleNode([]string{"/dev/nvidia0", "/dev/nvidiactl"})
 	rkmppNode, rkmppAux, rkmppErr := detectRockchipNodes()
-	v4l2Node, v4l2Err := findAccessibleNode([]string{"/dev/video10", "/dev/video11", "/dev/video12"})
 
 	rkmppCapNote := "Rockchip ARM64 RKMPP/RKRGA 硬件通路（实验）"
 	if len(rkmppAux) > 0 {
@@ -612,7 +611,7 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 			return st
 		}
 		res := verifyBackendReal(ctx, ffPath, st, hdrFilters)
-		// Only VAAPI holds the verified hardware baseline; QSV/NVENC/RKMPP/V4L2 remain experimental.
+		// Only VAAPI holds the verified hardware baseline; QSV/NVENC/RKMPP remain experimental.
 		if backend == "VAAPI" && res.UsableV02 {
 			res.Tier = "verified"
 			res.TierLabel = "已验证"
@@ -626,7 +625,6 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 		checkBackend("VAAPI", "必选", driErr == nil, driNode, driErr, false, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
 		checkBackend("NVENC", "必选", nvidiaErr == nil, nvidiaNode, nvidiaErr, false, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
 		checkBackend("RKMPP", "推荐", rkmppErr == nil, rkmppNode, rkmppErr, false, rkmppCapNote),
-		checkBackend("V4L2", "实验", v4l2Err == nil, v4l2Node, v4l2Err, true, "部分加速、官方已弃用（仅实验通道手动启用）"),
 	}
 }
 
@@ -765,37 +763,6 @@ func verifyBackendReal(ctx context.Context, ffmpegPath string, st BackendStatus,
 			}
 		}
 		st.HDRToneMapSupported = hasString(hdrFilters, "tonemap_opencl") || hasString(hdrFilters, "tonemap")
-
-	case "V4L2":
-		v4Args := []string{"-v", "error", "-i", samplePath, "-vf", "format=yuv420p", "-c:v", "h264_v4l2m2m", "-f", "null", "-"}
-		if _, _, err := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, v4Args...); err == nil {
-			st.H264HWEncode = true
-			st.UsableV02 = true
-			st.Reason = "已通过 V4L2 M2M 编码实测（部分加速、官方已弃用，默认关闭）"
-		} else {
-			st.TestOutputExcerpt = clipExcerpt(err.Error())
-			st.Reason = "V4L2 M2M 实测失败（部分加速、官方已弃用）"
-		}
-
-	case "OMX":
-		h264SamplePath := filepath.Join(tmpDir, "h264_omx.mp4")
-		if genH264Err := generate1080pH264Sample(ctx, ffmpegPath, h264SamplePath, 4); genH264Err != nil {
-			st.Reason = "生成 1080p H.264 样片失败: " + genH264Err.Error()
-		} else {
-			omxDecArgs := []string{"-v", "error", "-c:v", "h264_omx_dec", "-i", h264SamplePath, "-f", "null", "-"}
-			if _, _, err := runFFmpegTimed(ctx, ffmpegPath, 8*time.Second, omxDecArgs...); err == nil {
-				st.H264HWDecode = true
-				st.UsableV02 = true
-				st.Reason = "已通过 1080p H.264 OpenMAX IL 硬件解码实测（运行时将使用 OMX 硬解 + CPU 编码混合通道）"
-			} else {
-				st.TestOutputExcerpt = clipExcerpt(err.Error())
-				st.Reason = "OpenMAX IL 硬件解码实测失败，运行时将使用软解回退"
-			}
-			omxEncArgs := []string{"-v", "error", "-f", "lavfi", "-i", "color=c=black:s=256x144:r=24", "-frames:v", "2", "-vf", "format=yuv420p", "-c:v", "h264_omx", "-f", "null", "-"}
-			if _, _, encErr := runFFmpegTimed(ctx, ffmpegPath, 6*time.Second, omxEncArgs...); encErr == nil {
-				st.H264HWEncode = true
-			}
-		}
 	}
 
 	st.ProbeDurationMs = time.Since(start).Milliseconds()
@@ -1017,41 +984,6 @@ func RunHardwareBenchmark(ctx context.Context, ffmpegBin, backend, devicePath, p
 			res.EffectiveMode = "sw_fallback"
 			res.Error = clipExcerpt(uErr.Error())
 			res.Detail = "RKMPP 失败，已验证软解回退可用"
-		}
-	case "OMX":
-		h264SamplePath := filepath.Join(tmpDir, "bench_omx_h264.mp4")
-		if genErr := generate1080pH264Sample(ctx, ffPath, h264SamplePath, 12); genErr == nil {
-			swW, swC, swH264Err := runFFmpegTimed(ctx, ffPath, 20*time.Second,
-				"-v", "error", "-c:v", "h264", "-i", h264SamplePath, "-vf", "scale=1280:720:flags=bilinear,format=yuv420p", "-c:v", "libx264", "-preset", preset, "-f", "null", "-",
-			)
-			hwW, hwC, hwDecErr := runFFmpegTimed(ctx, ffPath, 20*time.Second,
-				"-v", "error", "-c:v", "h264_omx_dec", "-i", h264SamplePath, "-vf", "scale=1280:720:flags=bilinear,format=yuv420p", "-c:v", "libx264", "-preset", preset, "-f", "null", "-",
-			)
-			if swH264Err == nil && hwDecErr == nil {
-				res.Success = true
-				res.EffectiveMode = "hw_decode"
-				res.H264HWDecode = true
-				res.SampleDescription = "1080p H.264 8-bit → 720p (yuv420p, 12 frames)"
-				res.SWWallMs = swW.Milliseconds()
-				res.SWCPUMs = swC.Milliseconds()
-				res.HWWallMs = hwW.Milliseconds()
-				res.HWCPUMs = hwC.Milliseconds()
-				res.Detail = "已验证 OpenMAX IL H.264 硬件解码 + CPU 编码混合通道可用"
-			} else {
-				res.Success = true
-				res.EffectiveMode = "sw_fallback"
-				if hwDecErr != nil {
-					res.Error = clipExcerpt(hwDecErr.Error())
-				} else if swH264Err != nil {
-					res.Error = clipExcerpt(swH264Err.Error())
-				}
-				res.Detail = "OpenMAX IL 失败，已验证软解回退可用"
-			}
-		} else {
-			res.Success = true
-			res.EffectiveMode = "sw_fallback"
-			res.Error = clipExcerpt(genErr.Error())
-			res.Detail = "OpenMAX IL 测试样片生成失败，已验证软解回退可用"
 		}
 	default:
 		res.Success = true
@@ -1354,36 +1286,6 @@ func discoverHardwareCandidatesFrom(ctx context.Context, devRoot, sysfsDRMRoot s
 		})
 	}
 
-	// 4. HiSilicon / Kirin OpenMAX IL VDEC node (/dev/hi_vdec).
-	hiVdec := filepath.Join(devRoot, "hi_vdec")
-	if isNodeOrDirAccessible(hiVdec) {
-		boardName := readDeviceTreeModel()
-		if boardName == "" {
-			boardName = "HiSilicon VDEC"
-		}
-		out = append(out, HardwareCandidate{
-			ID:         "omx:" + hiVdec,
-			Backend:    "omx",
-			DevicePath: hiVdec,
-			DeviceName: boardName,
-			Label:      fmt.Sprintf("OpenMAX IL · %s (%s)", boardName, hiVdec),
-		})
-	}
-
-	// 5. V4L2 M2M nodes (/dev/video10, /dev/video11, /dev/video12).
-	for _, name := range []string{"video10", "video11", "video12"} {
-		p := filepath.Join(devRoot, name)
-		if isNodeOrDirAccessible(p) {
-			out = append(out, HardwareCandidate{
-				ID:         "v4l2:" + p,
-				Backend:    "v4l2",
-				DevicePath: p,
-				DeviceName: "V4L2 M2M",
-				Label:      fmt.Sprintf("V4L2 M2M · %s", p),
-			})
-		}
-	}
-
 	return out
 }
 
@@ -1421,14 +1323,6 @@ func isDisplayOnlySoCDRM(vendor, driver string) bool {
 	default:
 		return false
 	}
-}
-
-func readDeviceTreeModel() string {
-	b, err := os.ReadFile("/proc/device-tree/model")
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", ""))
 }
 
 func describeDRIRenderNode(sysfsDRMRoot, renderName string) (vendor string, name string) {
@@ -1572,14 +1466,6 @@ func ProbeHardwareTarget(ctx context.Context, ffmpegBin, backend, devicePath str
 			if d, _, err := detectRockchipNodes(); err == nil {
 				dev = d
 			}
-		case "OMX":
-			if d, err := findAccessibleNode([]string{"/dev/hi_vdec"}); err == nil {
-				dev = d
-			}
-		case "V4L2":
-			if d, err := findAccessibleNode([]string{"/dev/video10", "/dev/video11", "/dev/video12"}); err == nil {
-				dev = d
-			}
 		}
 	}
 
@@ -1601,12 +1487,6 @@ func ProbeHardwareTarget(ctx context.Context, ffmpegBin, backend, devicePath str
 		idx := strings.TrimPrefix(dev, "/dev/nvidia")
 		if name := queryNvidiaDeviceNames(ctx)[idx]; name != "" {
 			st.DeviceName = name
-		}
-	} else if bk == "OMX" {
-		if m := readDeviceTreeModel(); m != "" {
-			st.DeviceName = m
-		} else {
-			st.DeviceName = "HiSilicon VDEC"
 		}
 	}
 
@@ -1638,31 +1518,8 @@ func ProbeHardwareTarget(ctx context.Context, ffmpegBin, backend, devicePath str
 	res.DecodeCodecs, res.EncodeCodecs = summarizeCodecCapabilities(caps)
 	if bk == "VAAPI" {
 		syncVAAPIStatusFromCapabilities(&res, caps)
-	} else if bk == "OMX" {
-		syncOMXStatusFromCapabilities(&res, caps)
 	}
 	return res
-}
-
-func syncOMXStatusFromCapabilities(st *BackendStatus, caps []CodecCapability) {
-	hasDec := false
-	hasEnc := false
-	for _, c := range caps {
-		if c.Decode {
-			hasDec = true
-		}
-		if c.Encode {
-			hasEnc = true
-		}
-		switch c.Codec {
-		case "H.264":
-			st.H264HWDecode = c.Decode
-			st.H264HWEncode = c.Encode
-		case "HEVC 10-bit":
-			st.HEVC10BitHWDecode = c.Decode
-		}
-	}
-	st.UsableV02 = hasDec || hasEnc
 }
 
 func buildEmptyCodecCapabilities() []CodecCapability {
@@ -1743,94 +1600,9 @@ func probeBackendCodecMatrix(ctx context.Context, ffPath string, st BackendStatu
 			}
 		}
 		return caps
-	case "V4L2":
-		caps := buildEmptyCodecCapabilities()
-		for i := range caps {
-			if caps[i].Codec == "H.264" {
-				caps[i].Encode = st.H264HWEncode
-			}
-		}
-		return caps
-	case "OMX":
-		return probeOMXCodecsViaFFmpeg(ctx, ffPath)
 	default:
 		return buildEmptyCodecCapabilities()
 	}
-}
-
-func probeOMXCodecsViaFFmpeg(ctx context.Context, ffPath string) []CodecCapability {
-	caps := buildEmptyCodecCapabilities()
-	tmpDir, err := os.MkdirTemp("", "yijie-omxcodecs-*")
-	if err != nil {
-		return caps
-	}
-	defer os.RemoveAll(tmpDir)
-
-	type decSpec struct {
-		codec   string
-		decoder string
-		ext     string
-		encArgs []string
-	}
-	decSpecs := []decSpec{
-		{codec: "H.264", decoder: "h264_omx_dec", ext: "mp4", encArgs: []string{"-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "ultrafast"}},
-		{codec: "HEVC", decoder: "hevc_omx_dec", ext: "mp4", encArgs: []string{"-c:v", "libx265", "-pix_fmt", "yuv420p", "-preset", "ultrafast"}},
-		{codec: "HEVC 10-bit", decoder: "hevc_omx_dec", ext: "mp4", encArgs: []string{"-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-preset", "ultrafast"}},
-		{codec: "MPEG-2", decoder: "mpeg2_omx_dec", ext: "mpg", encArgs: []string{"-c:v", "mpeg2video", "-pix_fmt", "yuv420p"}},
-		{codec: "VP8", decoder: "vp8_omx_dec", ext: "webm", encArgs: []string{"-c:v", "libvpx"}},
-		{codec: "VP9", decoder: "vp9_omx_dec", ext: "webm", encArgs: []string{"-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8"}},
-	}
-
-	decOK := make(map[string]bool)
-	encOK := make(map[string]bool)
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 4)
-
-	for _, ds := range decSpecs {
-		ds := ds
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			sample := filepath.Join(tmpDir, strings.ReplaceAll(ds.codec, " ", "_")+"."+ds.ext)
-			genArgs := append([]string{"-v", "error", "-y", "-f", "lavfi", "-i", "color=c=black:s=256x144:r=24", "-frames:v", "2"}, ds.encArgs...)
-			genArgs = append(genArgs, sample)
-			if _, _, gErr := runFFmpegTimed(ctx, ffPath, 6*time.Second, genArgs...); gErr != nil {
-				return
-			}
-			decArgs := []string{"-v", "error", "-c:v", ds.decoder, "-i", sample, "-f", "null", "-"}
-			if _, _, dErr := runFFmpegTimed(ctx, ffPath, 6*time.Second, decArgs...); dErr == nil {
-				mu.Lock()
-				decOK[ds.codec] = true
-				mu.Unlock()
-			}
-		}()
-	}
-
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		sem <- struct{}{}
-		defer func() { <-sem }()
-
-		encArgs := []string{"-v", "error", "-f", "lavfi", "-i", "color=c=black:s=256x144:r=24", "-frames:v", "2", "-vf", "format=yuv420p", "-c:v", "h264_omx", "-f", "null", "-"}
-		if _, _, eErr := runFFmpegTimed(ctx, ffPath, 6*time.Second, encArgs...); eErr == nil {
-			mu.Lock()
-			encOK["H.264"] = true
-			mu.Unlock()
-		}
-	}()
-
-	wg.Wait()
-
-	for i := range caps {
-		caps[i].Decode = decOK[caps[i].Codec]
-		caps[i].Encode = encOK[caps[i].Codec]
-	}
-	return caps
 }
 
 func probeVAAPICodecsViaVAInfo(ctx context.Context, devicePath string) ([]CodecCapability, bool) {

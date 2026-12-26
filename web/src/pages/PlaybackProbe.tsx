@@ -124,7 +124,7 @@ function shortToolVersion(raw?: string): string {
 
 function isHardwareBackend(raw?: string): boolean {
   const b = (raw || '').trim().toLowerCase()
-  return b === 'vaapi' || b === 'qsv' || b === 'nvenc' || b === 'rkmpp' || b === 'v4l2' || b === 'omx'
+  return b === 'vaapi' || b === 'qsv' || b === 'nvenc' || b === 'rkmpp'
 }
 
 export default function PlaybackProbe() {

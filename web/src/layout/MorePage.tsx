@@ -46,7 +46,7 @@ export default function MorePage({ currentUser, appVersion, onNavigate }: MorePa
       })}
       {versionLabel && (
         <div className="muted" style={{ textAlign: 'center', fontSize: 'var(--text-xs)', padding: '6px 0' }}>
-          YiJie {versionLabel}
+          yijie {versionLabel}
         </div>
       )}
     </div>

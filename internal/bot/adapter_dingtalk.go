@@ -372,7 +372,7 @@ func (a *dingTalkAdapter) parseDingTalkMessageJSON(raw []byte) (IncomingEvent, b
 func (a *dingTalkAdapter) Send(ctx context.Context, _ string, userID string, msg ReplyMessage) error {
 	mdTitle := strings.TrimSpace(msg.Title)
 	if mdTitle == "" {
-		mdTitle = "YiJie 影音助手"
+		mdTitle = "yijie 影音助手"
 	}
 	mdText := formatReplyText(msg, true)
 	if img := strings.TrimSpace(msg.ImageURL); img != "" {

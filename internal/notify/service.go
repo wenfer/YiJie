@@ -61,10 +61,10 @@ func NewService(db *sql.DB, cfgMgr *config.Manager, guard *delivery.Guard, bus *
 		})
 	}
 	return &Service{
-		db:      db,
-		cfgMgr:  cfgMgr,
-		guard:   guard,
-		httpCli: guard.HTTPClient(defaultHTTPTimeout),
+		db:               db,
+		cfgMgr:           cfgMgr,
+		guard:            guard,
+		httpCli:          guard.HTTPClient(defaultHTTPTimeout),
 		bus:              bus,
 		nowFn:            func() time.Time { return time.Now().UTC() },
 		coalesceDebounce: DefaultCoalesceDebounce,
@@ -405,7 +405,7 @@ func (s *Service) TestChannel(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	return s.deliverToRecord(ctx, rec, "system.test", "YiJie 通知测试", "这是一条来自 YiJie（亦界）的渠道连通性测试消息。", map[string]any{
+	return s.deliverToRecord(ctx, rec, "system.test", "yijie 通知测试", "这是一条来自 yijie 的渠道连通性测试消息。", map[string]any{
 		"channel_id": rec.id,
 		"kind":       rec.kind,
 		"test":       true,

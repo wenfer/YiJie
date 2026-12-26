@@ -1,6 +1,8 @@
 services:
   yijie:
-    image: ghcr.io/wenfer/yijie:latest
+    # 默认跟随 latest（每次推送 v* 正式版本标签发布镜像时同步更新），升级执行 docker compose pull && docker compose up -d；
+    # 如需锁定版本，在同级 .env 写入 YIJIE_TAG=YY.WW.N 或 YIJIE_TAG=v26.52.3 即可覆盖。
+    image: ghcr.io/wenfer/yijie:${YIJIE_TAG:-latest}
     # 如需从本地源码构建镜像，可取消下方注释并使用 docker compose up -d --build
     # build:
     #   context: ..

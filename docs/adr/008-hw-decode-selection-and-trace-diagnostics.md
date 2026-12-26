@@ -4,7 +4,7 @@
 Accepted
 
 ## Context
-1. 主机可能挂载多块 GPU、多个渲染节点（`/dev/dri/renderD*`）或多种驱动后端，且部分老旧显卡（如 AMD Oland UVD 3.1）仅支持特定编码的硬件解码而无硬件编码引擎。默认枚举全部 5 个后端会造成探测冗余与信息噪音。
+1. 主机可能挂载多块 GPU、多个渲染节点（`/dev/dri/renderD*`）或多种驱动后端，且部分老旧显卡（如 AMD Oland UVD 3.1）仅支持特定编码的硬件解码而无硬件编码引擎。默认枚举后端集合已由 ADR-013 收敛为 4 个（VAAPI / QSV / NVENC / RKMPP，不再包含 V4L2/OMX）。
 2. `delivery_traces` 原先记录了未走转码/硬解的本地 `direct` 串流，挤占了严格上限为 5 条的诊断环形队列，且缺乏实际使用的硬件设备与编码转换信息。
 
 ## Decision

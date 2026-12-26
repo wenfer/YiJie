@@ -14,7 +14,7 @@ import (
 )
 
 const (
-	AppName     = "YiJie"
+	AppName     = "yijie"
 	JellyfinVer = "12.4.0"
 	DefaultPort = 8096
 
@@ -48,105 +48,105 @@ var (
 )
 
 type Config struct {
-	ServerID                     string   `json:"server_id"`
-	ServerName                   string   `json:"server_name"`
-	Language                     string   `json:"language"`
-	SetupCompleted               bool     `json:"setup_completed"`
-	ListenAddr                   string   `json:"listen_addr"`
-	EnableUDPDiscovery           bool     `json:"enable_udp_discovery"`
-	EnableQuickConnect           bool     `json:"enable_quick_connect"`
-	UDPPort                      int      `json:"udp_port"`
-	MediaDirs                    []string `json:"media_dirs,omitempty"`
-	ScrapePrimaryProvider        string   `json:"scrape_primary_provider"`
-	ScrapeFallbackEnabled        bool     `json:"scrape_fallback_enabled"`
-	ScrapeProxyURL               string   `json:"scrape_proxy_url,omitempty"`
-	EnableTMDB                   bool     `json:"enable_tmdb"`
-	TMDBAPIKey                   string   `json:"tmdb_api_key,omitempty"`
-	TMDBBaseURL                  string   `json:"tmdb_base_url,omitempty"`
-	TMDBImageBaseURL             string   `json:"tmdb_image_base_url,omitempty"`
-	EnableDouban                 bool     `json:"enable_douban"`
-	DoubanCookie                 string   `json:"douban_cookie,omitempty"`
-	DoubanBaseURL                string   `json:"douban_base_url,omitempty"`
-	MetadataLanguages            []string `json:"metadata_languages"`
-	MinFreeSpaceMB               int64    `json:"min_free_space_mb"`
-	LocalTransferIntakeMode      string   `json:"local_transfer_intake_mode"`
-	DefaultTransferPluginID      string   `json:"default_transfer_plugin_id,omitempty"`
-	WatchStableSeconds           int      `json:"watch_stable_seconds"`
-	WatchMinSizeMB               int64    `json:"watch_min_size_mb"`
-	DirectLinkMaxTTLSec          int      `json:"direct_link_max_ttl_sec"`
-	PluginTimeoutSec             int      `json:"plugin_timeout_sec"`
-	PluginMaxMemoryMB            int      `json:"plugin_max_memory_mb,omitempty"`
-	PluginRegistryURL              string   `json:"plugin_registry_url,omitempty"`
-	PluginMirrorPrefix             string   `json:"plugin_mirror_prefix,omitempty"`
-	PluginUpdateCheckIntervalHours int      `json:"plugin_update_check_interval_hours"`
-	LoginMaxFailures             int      `json:"login_max_failures"`
-	LoginLockMinutes             int      `json:"login_lock_minutes"`
-	AdminSessionDays             int      `json:"admin_session_days"`
-	PlayedThresholdPct           float64  `json:"played_threshold_pct"`
-	ResumeMinPct                 float64  `json:"resume_min_pct"`
-	ResumeMinRemMinutes          float64  `json:"resume_min_rem_minutes"`
-	TrustedProxies               []string `json:"trusted_proxies,omitempty"`
-	AllowedLANHosts              []string `json:"allowed_lan_hosts,omitempty"`
-	LogLevel                     string   `json:"log_level"`
-	TelemetryRetention           int      `json:"telemetry_retention_days"`
-	FFmpegPath                   string   `json:"ffmpeg_path,omitempty"`
-	FFprobePath                  string   `json:"ffprobe_path,omitempty"`
-	EnableTranscoding            bool     `json:"enable_transcoding"`
-	EnableAdaptiveTranscoding    bool     `json:"enable_adaptive_transcoding"`
-	EnableExperimentalHWBackends bool            `json:"enable_experimental_hw_backends"`
-	TranscodeBackend             string          `json:"transcode_backend"`
-	TranscodeDevice              string          `json:"transcode_device,omitempty"`
-	TranscodeHWProfile           json.RawMessage `json:"transcode_hw_profile,omitempty"`
-	TranscodeFormat              string   `json:"transcode_format"`
-	TranscodePreset              string   `json:"transcode_preset"`
-	TranscodeMaxConcurrent       int      `json:"transcode_max_concurrent"`
-	TranscodeThrottleSecs        int      `json:"transcode_throttle_secs"`
-	TranscodeMinFreeMB           int64    `json:"transcode_min_free_mb"`
-	EnablePreviewThumbnails      bool     `json:"enable_preview_thumbnails"`
+	ServerID                       string          `json:"server_id"`
+	ServerName                     string          `json:"server_name"`
+	Language                       string          `json:"language"`
+	SetupCompleted                 bool            `json:"setup_completed"`
+	ListenAddr                     string          `json:"listen_addr"`
+	EnableUDPDiscovery             bool            `json:"enable_udp_discovery"`
+	EnableQuickConnect             bool            `json:"enable_quick_connect"`
+	UDPPort                        int             `json:"udp_port"`
+	MediaDirs                      []string        `json:"media_dirs,omitempty"`
+	ScrapePrimaryProvider          string          `json:"scrape_primary_provider"`
+	ScrapeFallbackEnabled          bool            `json:"scrape_fallback_enabled"`
+	ScrapeProxyURL                 string          `json:"scrape_proxy_url,omitempty"`
+	EnableTMDB                     bool            `json:"enable_tmdb"`
+	TMDBAPIKey                     string          `json:"tmdb_api_key,omitempty"`
+	TMDBBaseURL                    string          `json:"tmdb_base_url,omitempty"`
+	TMDBImageBaseURL               string          `json:"tmdb_image_base_url,omitempty"`
+	EnableDouban                   bool            `json:"enable_douban"`
+	DoubanCookie                   string          `json:"douban_cookie,omitempty"`
+	DoubanBaseURL                  string          `json:"douban_base_url,omitempty"`
+	MetadataLanguages              []string        `json:"metadata_languages"`
+	MinFreeSpaceMB                 int64           `json:"min_free_space_mb"`
+	LocalTransferIntakeMode        string          `json:"local_transfer_intake_mode"`
+	DefaultTransferPluginID        string          `json:"default_transfer_plugin_id,omitempty"`
+	WatchStableSeconds             int             `json:"watch_stable_seconds"`
+	WatchMinSizeMB                 int64           `json:"watch_min_size_mb"`
+	DirectLinkMaxTTLSec            int             `json:"direct_link_max_ttl_sec"`
+	PluginTimeoutSec               int             `json:"plugin_timeout_sec"`
+	PluginMaxMemoryMB              int             `json:"plugin_max_memory_mb,omitempty"`
+	PluginRegistryURL              string          `json:"plugin_registry_url,omitempty"`
+	PluginMirrorPrefix             string          `json:"plugin_mirror_prefix,omitempty"`
+	PluginUpdateCheckIntervalHours int             `json:"plugin_update_check_interval_hours"`
+	LoginMaxFailures               int             `json:"login_max_failures"`
+	LoginLockMinutes               int             `json:"login_lock_minutes"`
+	AdminSessionDays               int             `json:"admin_session_days"`
+	PlayedThresholdPct             float64         `json:"played_threshold_pct"`
+	ResumeMinPct                   float64         `json:"resume_min_pct"`
+	ResumeMinRemMinutes            float64         `json:"resume_min_rem_minutes"`
+	TrustedProxies                 []string        `json:"trusted_proxies,omitempty"`
+	AllowedLANHosts                []string        `json:"allowed_lan_hosts,omitempty"`
+	LogLevel                       string          `json:"log_level"`
+	TelemetryRetention             int             `json:"telemetry_retention_days"`
+	FFmpegPath                     string          `json:"ffmpeg_path,omitempty"`
+	FFprobePath                    string          `json:"ffprobe_path,omitempty"`
+	EnableTranscoding              bool            `json:"enable_transcoding"`
+	EnableAdaptiveTranscoding      bool            `json:"enable_adaptive_transcoding"`
+	EnableExperimentalHWBackends   bool            `json:"enable_experimental_hw_backends"`
+	TranscodeBackend               string          `json:"transcode_backend"`
+	TranscodeDevice                string          `json:"transcode_device,omitempty"`
+	TranscodeHWProfile             json.RawMessage `json:"transcode_hw_profile,omitempty"`
+	TranscodeFormat                string          `json:"transcode_format"`
+	TranscodePreset                string          `json:"transcode_preset"`
+	TranscodeMaxConcurrent         int             `json:"transcode_max_concurrent"`
+	TranscodeThrottleSecs          int             `json:"transcode_throttle_secs"`
+	TranscodeMinFreeMB             int64           `json:"transcode_min_free_mb"`
+	EnablePreviewThumbnails        bool            `json:"enable_preview_thumbnails"`
 }
 
 func DefaultConfig() Config {
 	return Config{
-		ServerName:              AppName,
-		Language:                "zh-CN",
-		ListenAddr:              fmt.Sprintf(":%d", DefaultPort),
-		EnableUDPDiscovery:      true,
-		EnableQuickConnect:      true,
-		UDPPort:                 7359,
-		MediaDirs:               []string{},
-		ScrapePrimaryProvider:   "tmdb",
-		ScrapeFallbackEnabled:   true,
-		EnableTMDB:              true,
-		EnableDouban:            true,
-		MetadataLanguages:       []string{"zh-CN", "en-US"},
-		MinFreeSpaceMB:          500,
-		LocalTransferIntakeMode: LocalTransferIntakeHardlink,
-		WatchStableSeconds:      15,
-		WatchMinSizeMB:          50,
-		DirectLinkMaxTTLSec:     3600,
+		ServerName:                     AppName,
+		Language:                       "zh-CN",
+		ListenAddr:                     fmt.Sprintf(":%d", DefaultPort),
+		EnableUDPDiscovery:             true,
+		EnableQuickConnect:             true,
+		UDPPort:                        7359,
+		MediaDirs:                      []string{},
+		ScrapePrimaryProvider:          "tmdb",
+		ScrapeFallbackEnabled:          true,
+		EnableTMDB:                     true,
+		EnableDouban:                   true,
+		MetadataLanguages:              []string{"zh-CN", "en-US"},
+		MinFreeSpaceMB:                 500,
+		LocalTransferIntakeMode:        LocalTransferIntakeHardlink,
+		WatchStableSeconds:             15,
+		WatchMinSizeMB:                 50,
+		DirectLinkMaxTTLSec:            3600,
 		PluginTimeoutSec:               10,
 		PluginUpdateCheckIntervalHours: 24,
-		LoginMaxFailures:        5,
-		LoginLockMinutes:        5,
-		AdminSessionDays:        7,
-		PlayedThresholdPct:      90,
-		ResumeMinPct:            5,
-		ResumeMinRemMinutes:     5,
-		TrustedProxies:          []string{},
-		AllowedLANHosts:         []string{},
-		LogLevel:                "info",
-		TelemetryRetention:      30,
-		FFmpegPath:              "ffmpeg",
-		FFprobePath:             "ffprobe",
-		EnableTranscoding:         false,
-		EnableAdaptiveTranscoding: true,
-		TranscodeBackend:          "software",
-		TranscodeFormat:         "ts",
-		TranscodePreset:         "veryfast",
-		TranscodeMaxConcurrent:  2,
-		TranscodeThrottleSecs:   30,
-		TranscodeMinFreeMB:      1024,
-		EnablePreviewThumbnails: true,
+		LoginMaxFailures:               5,
+		LoginLockMinutes:               5,
+		AdminSessionDays:               7,
+		PlayedThresholdPct:             90,
+		ResumeMinPct:                   5,
+		ResumeMinRemMinutes:            5,
+		TrustedProxies:                 []string{},
+		AllowedLANHosts:                []string{},
+		LogLevel:                       "info",
+		TelemetryRetention:             30,
+		FFmpegPath:                     "ffmpeg",
+		FFprobePath:                    "ffprobe",
+		EnableTranscoding:              false,
+		EnableAdaptiveTranscoding:      true,
+		TranscodeBackend:               "software",
+		TranscodeFormat:                "ts",
+		TranscodePreset:                "veryfast",
+		TranscodeMaxConcurrent:         2,
+		TranscodeThrottleSecs:          30,
+		TranscodeMinFreeMB:             1024,
+		EnablePreviewThumbnails:        true,
 	}
 }
 
@@ -324,13 +324,13 @@ func (m *Manager) Update(fn func(*Config) error) error {
 	return nil
 }
 
-func (m *Manager) ConfigDir() string     { return m.configDir }
-func (m *Manager) DataDir() string       { return m.dataDir }
-func (m *Manager) DBPath() string        { return filepath.Join(m.dataDir, "yijie.db") }
-func (m *Manager) LogsDir() string       { return filepath.Join(m.dataDir, "logs") }
-func (m *Manager) BackupsDir() string    { return filepath.Join(m.dataDir, "backups") }
-func (m *Manager) PluginsDir() string    { return filepath.Join(m.dataDir, "plugins") }
-func (m *Manager) TranscodeDir() string     { return filepath.Join(m.dataDir, "transcode") }
+func (m *Manager) ConfigDir() string         { return m.configDir }
+func (m *Manager) DataDir() string           { return m.dataDir }
+func (m *Manager) DBPath() string            { return filepath.Join(m.dataDir, "yijie.db") }
+func (m *Manager) LogsDir() string           { return filepath.Join(m.dataDir, "logs") }
+func (m *Manager) BackupsDir() string        { return filepath.Join(m.dataDir, "backups") }
+func (m *Manager) PluginsDir() string        { return filepath.Join(m.dataDir, "plugins") }
+func (m *Manager) TranscodeDir() string      { return filepath.Join(m.dataDir, "transcode") }
 func (m *Manager) ThumbnailsDir() string     { return filepath.Join(m.dataDir, "thumbnails") }
 func (m *Manager) LibraryCoversDir() string  { return filepath.Join(m.dataDir, "library-covers") }
 func (m *Manager) DiscoverImagesDir() string { return filepath.Join(m.dataDir, "discover-images") }

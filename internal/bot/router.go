@@ -32,7 +32,7 @@ type DiscoverSearcher interface {
 	Search(ctx context.Context, scope discover.UserScope, q discover.SearchQuery) (*discover.SearchResponse, error)
 }
 
-// Deps supplies core YiJie services reused by the private-chat bot router and manager.
+// Deps supplies core yijie services reused by the private-chat bot router and manager.
 type Deps struct {
 	DB         *sql.DB
 	Cfg        *config.Manager
@@ -55,7 +55,7 @@ type CommandRouter struct {
 	rates  map[string][]time.Time
 }
 
-// NewCommandRouter creates a CommandRouter wired to canonical YiJie kernel services.
+// NewCommandRouter creates a CommandRouter wired to canonical yijie kernel services.
 func NewCommandRouter(store *Store, deps Deps) *CommandRouter {
 	return &CommandRouter{
 		store: store,
@@ -108,7 +108,7 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 		case "/start", "/help", "帮助":
 			if !bot.Settings.InteractiveEnabled() {
 				return &ReplyMessage{
-					Title: "YiJie 通知绑定",
+					Title: "yijie 通知绑定",
 					Body: strings.Join([]string{
 						"当前渠道已开启事件推送，绑定后可接收个人权限内的入库通知：",
 						"• /bind <绑定码> — 绑定网页端账号",
@@ -117,7 +117,7 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 				}
 			}
 			return &ReplyMessage{
-				Title: "YiJie 影音助手",
+				Title: "yijie 影音助手",
 				Body: strings.Join([]string{
 					"直接发送片名即可搜索并一键订阅，常用指令：",
 					"• /bind <绑定码> — 绑定网页端账号",
@@ -137,12 +137,12 @@ func (r *CommandRouter) HandleIncoming(ctx context.Context, bot botRecord, ev In
 		}
 	}
 
-	// Require bound, active YiJie user for all media & library actions.
+	// Require bound, active yijie user for all media & library actions.
 	binding, err := r.store.FindBinding(ctx, bot.ID, ev.ExternalUserID)
 	if err != nil {
 		return &ReplyMessage{
 			Title:      "尚未绑定账号",
-			Body:       "请在 YiJie 网页端右上角「账户菜单 → 机器人绑定」生成绑定码，然后发送：\n/bind <6位绑定码>",
+			Body:       "请在 yijie 网页端右上角「账户菜单 → 机器人绑定」生成绑定码，然后发送：\n/bind <6位绑定码>",
 			CallbackID: ev.CallbackID,
 		}
 	}
@@ -257,14 +257,14 @@ func (r *CommandRouter) handleBind(ctx context.Context, bot botRecord, ev Incomi
 	if code == "" {
 		return &ReplyMessage{
 			Title: "用法：/bind <绑定码>",
-			Body:  "请在 YiJie 网页端右上角「账户菜单 → 机器人绑定」获取 6 位绑定码。",
+			Body:  "请在 yijie 网页端右上角「账户菜单 → 机器人绑定」获取 6 位绑定码。",
 		}
 	}
 	userID, ok := r.store.ConsumeBindCode(code)
 	if !ok {
 		return &ReplyMessage{
 			Title: "绑定码无效或已过期",
-			Body:  "请在 YiJie 网页端重新生成 6 位绑定码。",
+			Body:  "请在 yijie 网页端重新生成 6 位绑定码。",
 		}
 	}
 	user, err := r.loadActiveUser(ctx, userID)
@@ -280,7 +280,7 @@ func (r *CommandRouter) handleBind(ctx context.Context, bot botRecord, ev Incomi
 	}
 	return &ReplyMessage{
 		Title: "绑定成功",
-		Body:  fmt.Sprintf("已绑定 YiJie 用户「%s」。现在可以直接发送片名搜索并一键订阅。", user.Username),
+		Body:  fmt.Sprintf("已绑定 yijie 用户「%s」。现在可以直接发送片名搜索并一键订阅。", user.Username),
 	}
 }
 
@@ -642,7 +642,7 @@ func (r *CommandRouter) executeSubscribe(ctx context.Context, bot botRecord, use
 	case kernel.IntentStateFulfilled:
 		return &ReplyMessage{
 			Title: fmt.Sprintf("《%s》已在片库中", work.Title),
-			Body:  "片源已就绪，可直接前往 YiJie 观影。",
+			Body:  "片源已就绪，可直接前往 yijie 观影。",
 		}
 	case kernel.IntentStateAcquiring:
 		return &ReplyMessage{
@@ -1060,7 +1060,7 @@ func (r *CommandRouter) handleSystemStatus(ctx context.Context, user auth.User) 
 		lines = append(lines, "系统运行正常")
 	}
 	return &ReplyMessage{
-		Title: "YiJie 运行状态",
+		Title: "yijie 运行状态",
 		Body:  strings.Join(lines, "\n"),
 	}
 }

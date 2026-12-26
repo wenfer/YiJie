@@ -1,4 +1,4 @@
-# YiJie（亦界）内核架构
+# yijie 内核架构
 
 本文档说明如何将 [CONSTITUTION.md](CONSTITUTION.md) 的产品定位与领域公理落实为三层内核架构、核心数据模型、`yijie.plugin.v2` 四槽插件契约与交付体系。
 
@@ -129,4 +129,11 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 - [ADR-004：统一调度器、剧集自动补齐与智能合集](adr/004-m2-scheduler-series-collections.md)
 - [ADR-005：渐进式富化管线、加密事件通知与发现聚合](adr/005-m3-enrichment-notifications-profiles.md)
 - [ADR-006：通讯软件通知扩展与私聊交互式机器人](adr/006-im-notifications-and-bots.md)
+- [ADR-007：下载器转存与本地 Intake 入库](adr/007-downloader-transfer-local-intake.md)
+- [ADR-008：显式硬件解码选择与播放链路诊断增强](adr/008-hw-decode-selection-and-trace-diagnostics.md)（后端范围经 ADR-013 收窄为 4 个）
+- [ADR-009：转码会话保留与诊断](adr/009-transcode-session-retention-and-diagnostics.md)
 - [ADR-010：云端本地 `.strm` 镜像同步、风控保护与通知聚合](adr/010-cloud-local-strm-sync-and-notify-batching.md)
+- [ADR-011：Jellyfin 对外协议基线固定为 12.4.0 与兼容边界](adr/011-jellyfin-12-baseline.md)
+- [ADR-012：品牌唯一写法小写 `yijie` 与外部技术标识冻结边界](adr/012-brand-lowercase-yijie.md)
+- [ADR-013：硬件解码后端收敛为 QSV/VAAPI/NVENC/RKMPP（移除 V4L2 与 OMX）](adr/013-hw-backend-four-scope.md)
+- [ADR-014：1–5 人家庭 RBAC 信任模型与文件安全边界](adr/014-household-rbac-trust-model.md)

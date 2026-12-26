@@ -285,7 +285,7 @@ func TestRouterEndToEndSubscribeConfirmListCancelAndRBAC(t *testing.T) {
 	bcAdm, _ := store.CreateBindCode(adminUser.ID)
 	_ = router.HandleIncoming(ctx, *botRec, IncomingEvent{BotID: botRec.ID, ExternalUserID: "tg-admin", Text: "/bind " + bcAdm.Code})
 	repAdmStatus := router.HandleIncoming(ctx, *botRec, IncomingEvent{BotID: botRec.ID, ExternalUserID: "tg-admin", Text: "/status"})
-	if repAdmStatus == nil || !strings.Contains(repAdmStatus.Title, "YiJie 运行状态") {
+	if repAdmStatus == nil || !strings.Contains(repAdmStatus.Title, "yijie 运行状态") {
 		t.Fatalf("expected admin /status reply, got %+v", repAdmStatus)
 	}
 
@@ -583,7 +583,7 @@ func TestUnifiedChannelPushTargetEventsAndInteractiveToggle(t *testing.T) {
 	if len(msgs) != 3 ||
 		!strings.Contains(msgs[0], "奥本海默") || !strings.Contains(msgs[0], "-100999888") ||
 		!strings.Contains(msgs[1], "已入库可播") ||
-		!strings.Contains(msgs[2], "YiJie 通知测试") {
+		!strings.Contains(msgs[2], "yijie 通知测试") {
 		t.Fatalf("unexpected sent messages: %#v", msgs)
 	}
 

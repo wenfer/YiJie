@@ -36,7 +36,7 @@ type Manager struct {
 	wg               sync.WaitGroup
 }
 
-// NewManager creates a Manager sharing canonical YiJie kernel services and delivery.Guard.
+// NewManager creates a Manager sharing canonical yijie kernel services and delivery.Guard.
 func NewManager(deps Deps) *Manager {
 	guard := deps.Guard
 	if guard == nil {
@@ -247,8 +247,8 @@ func (m *Manager) TestBot(ctx context.Context, id string) error {
 			}
 		}
 		testMsg := ReplyMessage{
-			Title: "YiJie 通知测试",
-			Body:  "这是一条来自 YiJie（亦界）的渠道连通性与事件推送测试消息。",
+			Title: "yijie 通知测试",
+			Body:  "这是一条来自 yijie 的渠道连通性与事件推送测试消息。",
 		}
 		for _, tgt := range targets {
 			if err := adapter.Send(ctx, tgt.chatID, tgt.userID, testMsg); err != nil {

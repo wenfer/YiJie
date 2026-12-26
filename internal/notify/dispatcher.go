@@ -143,7 +143,7 @@ func buildOutboundPayload(kind, endpoint, secret, eventName, title, body string,
 		}
 		mdTitle := strings.TrimSpace(title)
 		if mdTitle == "" {
-			mdTitle = "YiJie 通知"
+			mdTitle = "yijie 通知"
 		}
 		payload := map[string]any{
 			"msgtype": "markdown",

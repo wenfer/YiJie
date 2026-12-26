@@ -187,7 +187,7 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [botSaving, setBotSaving] = useState(false)
   const [botErr, setBotErr] = useState('')
   const [botBusyKey, setBotBusyKey] = useState('')
-  const [serverName, setServerName] = useState('YiJie')
+  const [serverName, setServerName] = useState('yijie')
   const [logLevel, setLogLevel] = useState('info')
   const [enableThumbs, setEnableThumbs] = useState(true)
   const [enableUdpDiscovery, setEnableUdpDiscovery] = useState(true)

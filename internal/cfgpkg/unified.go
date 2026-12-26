@@ -43,23 +43,23 @@ type UnifiedBackupManifest struct {
 
 // UnifiedPreflightReport summarizes compatibility, checksum, SQLite integrity, and pending refills.
 type UnifiedPreflightReport struct {
-	Valid              bool                   `json:"valid"`
-	Manifest           UnifiedBackupManifest  `json:"manifest"`
-	ConfigPreflight    PreflightReport        `json:"config_preflight"`
-	PendingCredentials []CredentialPrompt     `json:"pending_credentials"`
-	DBIntegrityOK      bool                   `json:"db_integrity_ok"`
-	Warnings           []string               `json:"warnings,omitempty"`
-	Errors             []string               `json:"errors,omitempty"`
+	Valid              bool                  `json:"valid"`
+	Manifest           UnifiedBackupManifest `json:"manifest"`
+	ConfigPreflight    PreflightReport       `json:"config_preflight"`
+	PendingCredentials []CredentialPrompt    `json:"pending_credentials"`
+	DBIntegrityOK      bool                  `json:"db_integrity_ok"`
+	Warnings           []string              `json:"warnings,omitempty"`
+	Errors             []string              `json:"errors,omitempty"`
 }
 
 // UnifiedRestoreReport summarizes the outcome of importing a unified backup bundle.
 type UnifiedRestoreReport struct {
-	PreRestoreBackupPath string               `json:"pre_restore_backup_path,omitempty"`
-	StagedDBPath         string               `json:"staged_db_path"`
-	TargetDBPath         string               `json:"target_db_path"`
-	ConfigImport         ImportReport         `json:"config_import"`
-	RemainingPrompts     []CredentialPrompt   `json:"remaining_prompts,omitempty"`
-	Message              string               `json:"message"`
+	PreRestoreBackupPath string             `json:"pre_restore_backup_path,omitempty"`
+	StagedDBPath         string             `json:"staged_db_path"`
+	TargetDBPath         string             `json:"target_db_path"`
+	ConfigImport         ImportReport       `json:"config_import"`
+	RemainingPrompts     []CredentialPrompt `json:"remaining_prompts,omitempty"`
+	Message              string             `json:"message"`
 }
 
 // ExportUnifiedBackup packages an online VACUUM INTO SQLite snapshot, a sanitized ConfigBundle,
@@ -297,7 +297,7 @@ func (s *Service) RestoreUnifiedBackup(ctx context.Context, archiveBytes []byte,
 		TargetDBPath:         s.cfg.DBPath(),
 		ConfigImport:         *cfgRep,
 		RemainingPrompts:     cfgRep.RemainingPrompts,
-		Message:              "统一备份包校验通过：完整配置与凭据已实时生效；历史 SQLite 快照已校验并标记为待恢复，下次重启 YiJie 时将自动原子替换数据库。",
+		Message:              "统一备份包校验通过：完整配置与凭据已实时生效；历史 SQLite 快照已校验并标记为待恢复，下次重启 yijie 时将自动原子替换数据库。",
 	}, nil
 }
 

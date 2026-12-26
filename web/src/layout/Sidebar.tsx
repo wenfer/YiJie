@@ -66,7 +66,7 @@ export default function Sidebar({ nav, currentUser, appVersion, onNavigate, onLo
               onClick={() => onNavigate('libraries')}
               title="返回媒体库"
             >
-              YiJie
+              yijie
             </button>
             {!inCinema && !collapsed && <span className="sidebar-mode-badge">控制台</span>}
           </div>

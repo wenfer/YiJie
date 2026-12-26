@@ -1,4 +1,4 @@
-# YiJie 仓库研发约束（AGENTS.md）
+# yijie 仓库研发约束（AGENTS.md）
 
 本仓库中的所有设计与代码变更，必须严格遵循以下内核边界与工程纪律：
 
@@ -15,12 +15,18 @@
 ## 3. 插件与安全红线
 - **能力边界**：内核代码严禁内置具体资源站爬虫、BT/PT 下载逻辑或特定网盘私有适配；外部能力一律通过 `yijie.plugin.v2` 四槽契约由独立沙箱插件提供。
 - **零信任约束**：严禁新增绕过 5 层 OS 沙箱与 UDS 出站白名单代理的插件启动路径；API Key、Cookie、Token 与直链敏感参数严禁明文写入日志、错误响应或跨插件透传。
+- **家庭信任模型与品牌**：信任模型为「1–5 人家庭 RBAC + 库级可见性隔离」（[ADR-014](docs/adr/014-household-rbac-trust-model.md)），写越界防护与凭据安全不因家庭受信豁免；产品唯一品牌写法为小写 `yijie`（[ADR-012](docs/adr/012-brand-lowercase-yijie.md)），冻结的 `X-YiJie-*` 协议头与外部仓 URL 除外。
 
 ## 4. Web 双面隔离
 - 前端页面与组件必须明确归属「观影面（Cinema）」或「运维面（Console）」，不得把后台运维参数、调试控件混入观影流。
 - 观影面播放、进度上报与收藏状态必须直接消费统一交付接口与 `user_work_state`，不得维护独立的私有播放状态机。
 
 ## 5. 架构决策与不变量门禁
-- 涉及核心 Schema、插件协议、沙箱安全策略或 Jellyfin 外部契约的改动，须先在 `docs/adr/` 新增简短 ADR 记录设计依据与影响范围。
+- 涉及核心 Schema、插件协议、沙箱安全策略或 Jellyfin 外部契约（含 `JellyfinVer` 与路由前缀策略，见 [ADR-011](docs/adr/011-jellyfin-12-baseline.md)）的改动，须先在 `docs/adr/` 新增简短 ADR 记录设计依据与影响范围。
 - 修改 Jellyfin 协议、沙箱隔离、403 自动降级、硬链/数据库回滚或插件契约时，必须同步更新并通过对应的自动化契约/不变量测试。
+- **发布通道红线**：禁止在 workflow 中以注释方式全局禁用测试门禁；镜像打包发布**仅由推送 `vYY.WW.N` 标签（如 `v26.52.3`）触发**（`main` 分支日常推送不打包镜像、不支持手动 workflow 打包，非 `vYY.WW.N` 格式 tag 直接报错拒绝）；镜像同时打 `YY.WW.N`（由 tag 去掉 `v` 得到，严格一致）、`vYY.WW.N` 与 `latest`。
+- **发版指令执行 SOP（用户说「发版」时执行）**：
+  1. 确认工作区状态与目标提交（默认当前 `HEAD`），先跑 `go build ./...` 与相关测试确认可发布；若有未提交改动需随版发布，先 commit 并 push 到 `main`。
+  2. 计算版本号 `YY.WW.N`：`YY_WW` 取 `TZ=Asia/Shanghai date +%g.%V`（两位 ISO 年.两位 ISO 周）；汇总远端 git tags（`git ls-remote --tags origin`）与 GHCR 已有标签中属于本周 `${YY_WW}` 的数字 N（兼容 `vYY.WW.N` 与裸 `YY.WW.N`），取最大 N + 1（本周首个则为 1）。
+  3. 打 tag 并推送远端触发打包：`git tag "v${YY_WW}.${NEXT_N}" <commit>` 后执行 `git push origin "v${YY_WW}.${NEXT_N}"`；推送后回查 tag 已上远端，并向用户报告版本号、commit 与镜像标签。
 - 每个阶段收尾须主动执行一次代码熵减清理：合并重复逻辑、移除未被核心抽象吸收的临时补丁与死代码。

@@ -129,7 +129,7 @@ export default function CinemaTopBar({
               className="cinema-brand"
               onClick={() => onNavigate('libraries')}
             >
-              YiJie
+              yijie
             </button>
           )}
         </div>

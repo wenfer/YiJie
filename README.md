@@ -1,4 +1,4 @@
-# YiJie（亦界）
+# yijie
 
 面向个人与家庭混合存储影音场景的**单二进制、零信任沙箱化「声明式媒体内核（Declarative Media Kernel）」** —— 基于 Go 单二进制、SQLite 与内嵌 React 双面应用构建，原生支持 `linux/amd64` 与 `linux/arm64` 多架构容器化部署。
 
@@ -26,20 +26,27 @@
 
 ## 快速部署（Docker Compose）
 
-仓库已通过 GitHub Actions 自动发布多架构镜像（支持 `linux/amd64` 与 `linux/arm64`），每次构建按 `YY.WW.N` 自动递增版本号标签并同步更新 `latest`：
+仓库通过 GitHub Actions 发布多架构镜像（支持 `linux/amd64` 与 `linux/arm64`），镜像标签规则如下：
 
-```text
-ghcr.io/wenfer/yijie:latest
+- **只有推送 `vYY.WW.N` 格式的正式版本标签（如 `v26.52.3`）才会触发打包发布镜像**，`main` 分支日常 push 不打包镜像、也不更新 `latest`；不符合 `vYY.WW.N` 格式的 tag 会被工作流直接拒绝；
+- 每次发布都会生成纯版本标签 `YY.WW.N`（及单架构标签 `YY.WW.N-amd64` / `YY.WW.N-arm64`）与同名 `vYY.WW.N` 标签，并同步更新 `:latest` 与 `:latest-<arch>`；
+- 默认 compose 直接跟随 `latest`，日常更新一条命令 `docker compose pull && docker compose up -d` 即可；如需固定版本，可通过 `.env` 中的 `YIJIE_TAG` 指定。
+
+### 1. 创建 `docker-compose.yml`（可选 `.env`）
+
+可以直接复制仓库中的 [`deploy/docker-compose.yml`](deploy/docker-compose.yml)。默认使用 `latest` 无需额外配置；如需锁定固定版本，在 compose 同级创建 `.env`：
+
+```dotenv
+# .env（可选）：不建此文件默认使用 latest；指定后锁定为该版本标签
+YIJIE_TAG=26.50.7
 ```
 
-### 1. 创建 `docker-compose.yml`
-
-可以直接复制仓库中的 [`deploy/docker-compose.yml`](deploy/docker-compose.yml)，或按以下示例创建：
+`docker-compose.yml` 中的镜像行配置为（未设置 `YIJIE_TAG` 时默认使用 `latest`）：
 
 ```yaml
 services:
   yijie:
-    image: ghcr.io/wenfer/yijie:latest
+    image: ghcr.io/wenfer/yijie:${YIJIE_TAG:-latest}
     container_name: yijie
     restart: unless-stopped
     # 若需客户端通过 UDP 7359 局域网广播自动发现，建议改用 network_mode: host 并注释 ports
@@ -73,7 +80,7 @@ docker compose up -d
 # 查看运行日志
 docker compose logs -f yijie
 
-# 更新到最新镜像
+# 更新到最新镜像（跟随 latest 时直接 pull；固定版本则先改 .env 中 YIJIE_TAG 再执行）
 docker compose pull && docker compose up -d
 ```
 
@@ -105,7 +112,7 @@ ls -d /dev/dri /dev/dma_heap /dev/mali0 /dev/rga /dev/mpp_service /dev/iep /dev/
 ```yaml
 services:
   yijie:
-    image: ghcr.io/wenfer/yijie:latest
+    image: ghcr.io/wenfer/yijie:${YIJIE_TAG:-latest}
     container_name: yijie
     restart: unless-stopped
     privileged: true

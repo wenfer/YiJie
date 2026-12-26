@@ -37,26 +37,26 @@ var (
 
 // SessionRequest defines parameters to start or reuse an on-demand HLS transcoding session.
 type SessionRequest struct {
-	PlaySessionID       string
-	UserID              string
-	DeviceID            string
-	ItemID              string
-	MediaSourceID       string
-	InputPath           string
-	Format              string // "ts" or "fmp4"
-	MaxBitrate          int64  // bits per second
-	SourceWidth         int
-	SourceHeight        int
-	SourceBitrate       int64
-	SourceVideoCodec    string
-	MaxWidth            int
-	MaxHeight           int
-	TargetWidth         int    // resolved output width (0 = keep source)
-	TargetHeight        int    // resolved output height (0 = keep source)
-	CapWidth            int    // non-upscaling max width when source dimensions are unknown
-	CapHeight           int    // non-upscaling max height when source dimensions are unknown
-	VideoBitrate        int64  // resolved target video bps
-	AudioBitrate        int64  // resolved target audio bps
+	PlaySessionID         string
+	UserID                string
+	DeviceID              string
+	ItemID                string
+	MediaSourceID         string
+	InputPath             string
+	Format                string // "ts" or "fmp4"
+	MaxBitrate            int64  // bits per second
+	SourceWidth           int
+	SourceHeight          int
+	SourceBitrate         int64
+	SourceVideoCodec      string
+	MaxWidth              int
+	MaxHeight             int
+	TargetWidth           int    // resolved output width (0 = keep source)
+	TargetHeight          int    // resolved output height (0 = keep source)
+	CapWidth              int    // non-upscaling max width when source dimensions are unknown
+	CapHeight             int    // non-upscaling max height when source dimensions are unknown
+	VideoBitrate          int64  // resolved target video bps
+	AudioBitrate          int64  // resolved target audio bps
 	StartTicks            int64  // Jellyfin ticks (10,000,000 ticks/sec)
 	AudioStreamIndex      *int   // explicit container audio stream index (nil = default 0:a:0?)
 	SubtitleFile          string // external text subtitle path for burn-in
@@ -64,9 +64,9 @@ type SessionRequest struct {
 	SubtitleRelativeIndex int    // 0-based subtitle-relative index for ffmpeg subtitles=:si= (-1 if unset)
 	SubtitleCodec         string // e.g., srt, ass, vtt, pgssub, dvd_subtitle
 	SubtitleMethod        string // "Encode" to burn in
-	VideoCodec          string // "" / "h264" (default HLS) or "av1" (experimental fMP4)
-	DynamicRange        string // "" / "SDR", "HDR10", "DOVI_P5", "DOVI_P8" (tone-mapping)
-	ForceBackend        string // optional explicit backend override
+	VideoCodec            string // "" / "h264" (default HLS) or "av1" (experimental fMP4)
+	DynamicRange          string // "" / "SDR", "HDR10", "DOVI_P5", "DOVI_P8" (tone-mapping)
+	ForceBackend          string // optional explicit backend override
 }
 
 // StageAttempt records execution details of a single backend stage inside a transcode session.
@@ -389,16 +389,7 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 
 	needsCPUFilter := (req.SubtitleMethod == "Encode" && (req.SubtitleFile != "" || req.SubtitleStreamIndex >= 0)) || isDolbyVisionRange(req.DynamicRange)
 	allowVAAPIDecode := !needsCPUFilter && canUseVAAPIDecodeStage(req.SourceVideoCodec, req.DynamicRange)
-	var stages []string
-	if requested == "omx" {
-		if c.EnableExperimentalHWBackends && canUseOMXDecodeStage(req.SourceVideoCodec, req.DynamicRange) {
-			stages = []string{"omx_decode", "software"}
-		} else {
-			stages = []string{"software"}
-		}
-	} else {
-		stages = buildBackendLadderForRequest(requested, c.TranscodeDevice, needsCPUFilter, c.EnableExperimentalHWBackends, allowVAAPIDecode)
-	}
+	stages := buildBackendLadderForRequest(requested, c.TranscodeDevice, needsCPUFilter, c.EnableExperimentalHWBackends, allowVAAPIDecode)
 	if len(stages) == 0 {
 		stages = []string{"software"}
 	}
@@ -1289,23 +1280,6 @@ func hasRockchipDevice() bool {
 	return false
 }
 
-func omxDecoderForCodec(sourceCodec string) string {
-	switch strings.ToLower(strings.TrimSpace(sourceCodec)) {
-	case "h264", "avc", "avc1":
-		return "h264_omx_dec"
-	case "hevc", "h265", "hev1", "hvc1":
-		return "hevc_omx_dec"
-	case "mpeg2video", "mpeg2":
-		return "mpeg2_omx_dec"
-	case "mpeg4":
-		return "mpeg4_omx_dec"
-	case "mpeg1video", "mpeg1":
-		return "mpeg1_omx_dec"
-	default:
-		return ""
-	}
-}
-
 func nativeSoftwareDecoderForCodec(sourceCodec string) string {
 	switch strings.ToLower(strings.TrimSpace(sourceCodec)) {
 	case "h264", "avc", "avc1":
@@ -1319,13 +1293,6 @@ func nativeSoftwareDecoderForCodec(sourceCodec string) string {
 	default:
 		return ""
 	}
-}
-
-func canUseOMXDecodeStage(sourceCodec, dynRange string) bool {
-	if normalizeDynamicRange(dynRange) != "" {
-		return false
-	}
-	return omxDecoderForCodec(sourceCodec) != ""
 }
 
 func canUseVAAPIDecodeStage(sourceCodec, dynRange string) bool {
@@ -1378,17 +1345,7 @@ func buildBackendLadderForRequest(requested, devicePath string, hasSubtitleBurnI
 			return []string{"rkmpp_upload", "software"}
 		}
 		return []string{"rkmpp", "rkmpp_upload", "software"}
-	case "v4l2":
-		if !allowExperimental {
-			return []string{"software"}
-		}
-		return []string{"v4l2", "software"}
-	case "omx":
-		if !allowExperimental || !allowVAAPIDecode {
-			return []string{"software"}
-		}
-		return []string{"omx_decode", "software"}
-	default: // "auto"
+	case "auto":
 		if allowExperimental {
 			if _, err := os.Stat("/dev/nvidia0"); err == nil {
 				return []string{"nvenc", "software"}
@@ -1407,6 +1364,8 @@ func buildBackendLadderForRequest(requested, devicePath string, hasSubtitleBurnI
 		} else if _, err := os.Stat("/dev/dri/renderD128"); err == nil {
 			return vaapiStages(hasSubtitleBurnIn, allowVAAPIDecode)
 		}
+		return []string{"software"}
+	default:
 		return []string{"software"}
 	}
 }
@@ -1480,11 +1439,7 @@ func buildFFmpegArgsWithSysfs(ffPath, outDir string, req SessionRequest, c confi
 		args = append(args, "-ss", fmt.Sprintf("%.3f", sec))
 	}
 
-	if stage == "omx_decode" {
-		if dec := omxDecoderForCodec(req.SourceVideoCodec); dec != "" {
-			args = append(args, "-c:v", dec)
-		}
-	} else if stage == "software" {
+	if stage == "software" {
 		if dec := nativeSoftwareDecoderForCodec(req.SourceVideoCodec); dec != "" {
 			args = append(args, "-c:v", dec)
 		}
@@ -1638,8 +1593,6 @@ func buildFFmpegArgsWithSysfs(ffPath, outDir string, req SessionRequest, c confi
 			} else {
 				args = append(args, "-c:v", "h264_rkmpp")
 			}
-		case "v4l2":
-			args = append(args, "-c:v", "h264_v4l2m2m")
 		default:
 			args = append(args, "-c:v", "libx264", "-preset", preset)
 		}
@@ -1757,18 +1710,6 @@ func FormatTraceDeviceAndCodec(info SessionInfo) (device, codec string) {
 		} else {
 			device = "RKMPP"
 		}
-	case "v4l2":
-		if dev != "" {
-			device = fmt.Sprintf("V4L2 (%s)", dev)
-		} else {
-			device = "V4L2"
-		}
-	case "omx_decode":
-		if dev != "" {
-			device = fmt.Sprintf("OpenMAX IL 仅硬解 (%s)", dev)
-		} else {
-			device = "OpenMAX IL 仅硬解"
-		}
 	default:
 		device = "软件转码"
 	}
@@ -1819,16 +1760,6 @@ func resolveEffectiveStageDevice(c config.Config, stage string) string {
 			return raw
 		}
 		return "/dev/mpp_service"
-	case "v4l2":
-		if strings.HasPrefix(raw, "/dev/video") && config.ValidateTranscodeDevice(raw) == nil {
-			return raw
-		}
-		return ""
-	case "omx_decode":
-		if raw != "" && config.ValidateTranscodeDevice(raw) == nil {
-			return raw
-		}
-		return "/dev/hi_vdec"
 	default:
 		return ""
 	}
