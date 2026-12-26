@@ -2,7 +2,6 @@ package library
 
 import (
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -155,7 +154,6 @@ func (s *Service) SyncItemToWorkGraphWithOptions(ctx context.Context, itemID str
 	}
 	_ = rows.Close()
 
-	now := time.Now().UTC().Format(time.RFC3339Nano)
 	for _, src := range srcs {
 		srcKind := kernel.SourceKindLocal
 		providerID := "local"
@@ -200,14 +198,25 @@ func (s *Service) SyncItemToWorkGraphWithOptions(ctx context.Context, itemID str
 			SizeBytes:    src.sizeBytes,
 			RuntimeTicks: src.runtimeTicks,
 		}
-		tpJSON, _ := json.Marshal(tp)
-
-		if workID != "" {
-			_, _ = s.db.ExecContext(ctx, `
-				UPDATE media_sources
-				SET work_id = ?, provider_id = ?, source_kind = ?, remote_ref = ?, tech_profile_json = ?, priority = ?, health_state = 'healthy', updated_at = ?
-				WHERE id = ?
-			`, workID, providerID, string(srcKind), remoteRef, string(tpJSON), priority, now, src.id)
+		// All source projection/linking goes through WorkGraph.MountSource in one transaction
+		// (R-M08): no parallel SQL patch that force-revives health_state or swallows errors.
+		if workID != "" && wg != nil {
+			if _, mErr := wg.MountSource(ctx, kernel.MountSourceInput{
+				ID:            src.id,
+				WorkID:        workID,
+				LibraryID:     libraryID,
+				ProviderID:    providerID,
+				SourceKind:    srcKind,
+				RemoteRef:     remoteRef,
+				FilePath:      src.filePath,
+				StrmTarget:    src.strmTarget,
+				TechProfile:   tp,
+				Priority:      priority,
+				HealthState:   kernel.HealthHealthy,
+				SuppressEvent: true,
+			}); mErr != nil {
+				return workID, mErr
+			}
 		}
 
 		if bus != nil && workID != "" && opts.EmitMountEvent {

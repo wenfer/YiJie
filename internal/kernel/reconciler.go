@@ -188,9 +188,9 @@ type ListIntentsFilter struct {
 
 // ReconcileResult summarizes the outcome of a ReconcileIntent pass.
 type ReconcileResult struct {
-	Intent     *WorkIntent      `json:"intent"`
-	Task       *AcquisitionTask `json:"task,omitempty"`
-	Source     *MediaSource     `json:"source,omitempty"`
+	Intent     *WorkIntent       `json:"intent"`
+	Task       *AcquisitionTask  `json:"task,omitempty"`
+	Source     *MediaSource      `json:"source,omitempty"`
 	Candidates []ScoredCandidate `json:"candidates,omitempty"`
 }
 
@@ -989,7 +989,7 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 			if epWork, uErr := r.graph.UpsertWork(ctx, UpsertWorkInput{
 				Kind:          WorkKindEpisode,
 				ParentWorkID:  seriesWork.ID,
-				CanonicalKeys: seriesWork.CanonicalKeys,
+				CanonicalKeys: DeriveEpisodeCanonicalKeys(seriesWork, season, epNum),
 				Title:         epTitle,
 				Year:          seriesWork.Year,
 				SeasonNumber:  season,
