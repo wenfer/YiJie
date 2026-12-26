@@ -1732,7 +1732,8 @@ func (s *Server) handleLegacyPlayingStop(w http.ResponseWriter, r *http.Request,
 
 func (s *Server) updateUserProgressLocked(ctx context.Context, userID, itemID string, positionTicks int64, isStop bool) {
 	var runtimeTicks int64
-	_ = s.db.QueryRowContext(ctx, `SELECT runtime_ticks FROM media_items WHERE id = ?`, itemID).Scan(&runtimeTicks)
+	var workID string
+	_ = s.db.QueryRowContext(ctx, `SELECT runtime_ticks, COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&runtimeTicks, &workID)
 
 	c := s.cfg.Get()
 	playedPct := c.PlayedThresholdPct
@@ -1750,8 +1751,21 @@ func (s *Server) updateUserProgressLocked(ctx context.Context, userID, itemID st
 
 	var curPlayed, curPlayCount int
 	var curFav int
-	_ = s.db.QueryRowContext(ctx, `SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = ? AND item_id = ?`, userID, itemID).
-		Scan(&curPlayed, &curPlayCount, &curFav)
+	if workID != "" && s.workGraph != nil {
+		// Single authoritative source: user_work_state (R-M09).
+		if st, wErr := s.workGraph.GetUserWorkState(ctx, userID, workID); wErr == nil && st != nil {
+			if st.Played {
+				curPlayed = 1
+			}
+			curPlayCount = st.PlayCount
+			if st.IsFavorite {
+				curFav = 1
+			}
+		}
+	} else {
+		_ = s.db.QueryRowContext(ctx, `SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = ? AND item_id = ?`, userID, itemID).
+			Scan(&curPlayed, &curPlayCount, &curFav)
+	}
 
 	savedPos := positionTicks
 	played := curPlayed
@@ -1776,6 +1790,17 @@ func (s *Server) updateUserProgressLocked(ctx context.Context, userID, itemID st
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if workID != "" && s.workGraph != nil {
+		playedBool := played != 0
+		_, _ = s.workGraph.PatchUserWorkState(ctx, kernel.UserWorkStatePatch{
+			UserID: userID, WorkID: workID,
+			PositionTicks: &savedPos,
+			Played:        &playedBool,
+			PlayCount:     &playCount,
+			LastPlayedAt:  &now,
+		})
+		return
+	}
 	_, _ = s.db.ExecContext(ctx, `
 		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -1783,10 +1808,10 @@ func (s *Server) updateUserProgressLocked(ctx context.Context, userID, itemID st
 			position_ticks = excluded.position_ticks,
 			played = excluded.played,
 			play_count = excluded.play_count,
+			is_favorite = excluded.is_favorite,
 			last_played_at = excluded.last_played_at,
 			updated_at = excluded.updated_at
 	`, userID, itemID, savedPos, played, playCount, curFav, now, now)
-	s.mirrorUserItemStateToWorkGraph(ctx, userID, itemID)
 }
 
 func (s *Server) handleSessionsList(w http.ResponseWriter, r *http.Request, _ map[string]string) {
@@ -1836,21 +1861,38 @@ func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID st
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	p := boolToInt(played)
-	_, err := s.db.ExecContext(r.Context(), `
-		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
-		VALUES(?, ?, 0, ?, ?, 0, ?, ?)
-		ON CONFLICT(user_id, item_id) DO UPDATE SET
-			played = excluded.played,
-			position_ticks = CASE WHEN excluded.played = 1 THEN 0 ELSE user_item_data.position_ticks END,
-			play_count = CASE WHEN excluded.played = 1 THEN user_item_data.play_count + 1 ELSE user_item_data.play_count END,
-			last_played_at = excluded.last_played_at,
-			updated_at = excluded.updated_at
-	`, sess.User.ID, itemID, p, p, now, now)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	var workID string
+	_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&workID)
+	if workID != "" && s.workGraph != nil {
+		patch := kernel.UserWorkStatePatch{
+			UserID: sess.User.ID, WorkID: workID,
+			Played: &played, LastPlayedAt: &now,
+		}
+		if played {
+			zero := int64(0)
+			patch.PositionTicks = &zero
+			patch.IncrementPlayCount = 1
+		}
+		if _, err := s.workGraph.PatchUserWorkState(r.Context(), patch); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	} else {
+		_, err := s.db.ExecContext(r.Context(), `
+			INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+			VALUES(?, ?, 0, ?, ?, 0, ?, ?)
+			ON CONFLICT(user_id, item_id) DO UPDATE SET
+				played = excluded.played,
+				position_ticks = CASE WHEN excluded.played = 1 THEN 0 ELSE user_item_data.position_ticks END,
+				play_count = CASE WHEN excluded.played = 1 THEN user_item_data.play_count + 1 ELSE user_item_data.play_count END,
+				last_played_at = excluded.last_played_at,
+				updated_at = excluded.updated_at
+		`, sess.User.ID, itemID, p, p, now, now)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
-	s.mirrorUserItemStateToWorkGraph(r.Context(), sess.User.ID, itemID)
 	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
 	go s.NotifyUserDataChanged(sess.User.ID, itemID)
 }
@@ -1871,56 +1913,60 @@ func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID 
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	f := boolToInt(fav)
-	_, err := s.db.ExecContext(r.Context(), `
-		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, updated_at)
-		VALUES(?, ?, 0, 0, 0, ?, ?)
-		ON CONFLICT(user_id, item_id) DO UPDATE SET
-			is_favorite = excluded.is_favorite,
-			updated_at = excluded.updated_at
-	`, sess.User.ID, itemID, f, now)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
+	var workID string
+	_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&workID)
+	if workID != "" && s.workGraph != nil {
+		if _, err := s.workGraph.PatchUserWorkState(r.Context(), kernel.UserWorkStatePatch{
+			UserID: sess.User.ID, WorkID: workID,
+			IsFavorite: &fav, UpdatedAt: &now,
+		}); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	} else {
+		_, err := s.db.ExecContext(r.Context(), `
+			INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, updated_at)
+			VALUES(?, ?, 0, 0, 0, ?, ?)
+			ON CONFLICT(user_id, item_id) DO UPDATE SET
+				is_favorite = excluded.is_favorite,
+				updated_at = excluded.updated_at
+		`, sess.User.ID, itemID, f, now)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
 	}
-	s.mirrorUserItemStateToWorkGraph(r.Context(), sess.User.ID, itemID)
 	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
 	go s.NotifyUserDataChanged(sess.User.ID, itemID)
-}
-
-// mirrorUserItemStateToWorkGraph synchronizes user_item_data mutations into canonical user_work_state
-// whenever the media_item is projected from a WorkGraph Work (media_items.work_id != ”).
-func (s *Server) mirrorUserItemStateToWorkGraph(ctx context.Context, userID, itemID string) {
-	if s.workGraph == nil || strings.TrimSpace(userID) == "" || strings.TrimSpace(itemID) == "" {
-		return
-	}
-	var workID string
-	if err := s.db.QueryRowContext(ctx, `SELECT work_id FROM media_items WHERE id = ?`, itemID).Scan(&workID); err != nil || strings.TrimSpace(workID) == "" {
-		return
-	}
-	var pos int64
-	var played, playCount, fav int
-	var lastPlayed sql.NullString
-	if err := s.db.QueryRowContext(ctx,
-		`SELECT position_ticks, played, play_count, is_favorite, last_played_at FROM user_item_data WHERE user_id = ? AND item_id = ?`,
-		userID, itemID,
-	).Scan(&pos, &played, &playCount, &fav, &lastPlayed); err != nil {
-		return
-	}
-	_, _ = s.workGraph.SetUserWorkState(ctx, kernel.UserWorkState{
-		UserID:        userID,
-		WorkID:        workID,
-		PositionTicks: pos,
-		Played:        played != 0,
-		PlayCount:     playCount,
-		IsFavorite:    fav != 0,
-		LastPlayedAt:  lastPlayed.String,
-	})
 }
 
 func (s *Server) getUserItemDataDTO(ctx context.Context, userID, itemID string) UserItemDataDto {
 	var pos int64
 	var played, playCount, fav int
 	var lastPlayed sql.NullString
+	var workID string
+	_ = s.db.QueryRowContext(ctx, `SELECT COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&workID)
+	if workID != "" && s.workGraph != nil {
+		if st, err := s.workGraph.GetUserWorkState(ctx, userID, workID); err == nil && st != nil {
+			pos = st.PositionTicks
+			if st.Played {
+				played = 1
+			}
+			playCount = st.PlayCount
+			if st.IsFavorite {
+				fav = 1
+			}
+			lastPlayed = sql.NullString{String: st.LastPlayedAt, Valid: st.LastPlayedAt != ""}
+			return UserItemDataDto{
+				PlaybackPositionTicks: pos,
+				PlayCount:             playCount,
+				IsFavorite:            fav != 0,
+				Played:                played != 0,
+				Key:                   itemID,
+				LastPlayedDate:        lastPlayed.String,
+			}
+		}
+	}
 	_ = s.db.QueryRowContext(ctx,
 		`SELECT position_ticks, played, play_count, is_favorite, last_played_at FROM user_item_data WHERE user_id = ? AND item_id = ?`,
 		userID, itemID,

@@ -653,18 +653,14 @@ func (s *Server) handlePlayerSession(w http.ResponseWriter, r *http.Request) {
 
 	runtimeSec := float64(effRuntimeTicks) / 10_000_000.0
 	var posTicks int64
-	errPos := s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_item_data WHERE user_id = ? AND item_id = ?`, sess.User.ID, itemID).Scan(&posTicks)
-	if errPos != nil || posTicks == 0 {
-		workID := activeSrc.workID
-		if workID == "" {
-			_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(work_id,'') FROM media_items WHERE id = ?`, itemID).Scan(&workID)
-		}
-		if workID != "" {
-			var workPos int64
-			if s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_work_state WHERE user_id = ? AND work_id = ?`, sess.User.ID, workID).Scan(&workPos) == nil && workPos > 0 {
-				posTicks = workPos
-			}
-		}
+	workID := activeSrc.workID
+	if workID == "" {
+		_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(work_id,'') FROM media_items WHERE id = ?`, itemID).Scan(&workID)
+	}
+	if workID != "" && s.workGraph != nil {
+		_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_work_state WHERE user_id = ? AND work_id = ?`, sess.User.ID, workID).Scan(&posTicks)
+	} else {
+		_ = s.db.QueryRowContext(r.Context(), `SELECT COALESCE(position_ticks,0) FROM user_item_data WHERE user_id = ? AND item_id = ?`, sess.User.ID, itemID).Scan(&posTicks)
 	}
 	resumeSec := float64(posTicks) / 10_000_000.0
 	if resumeSec < 5 || (runtimeSec > 0 && resumeSec/runtimeSec >= 0.90) {
@@ -1727,22 +1723,20 @@ func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, ite
 	}
 
 	var curPlayed, curPlayCount, curFav int
-	_ = s.db.QueryRowContext(ctx, `SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = ? AND item_id = ?`, userID, itemID).
-		Scan(&curPlayed, &curPlayCount, &curFav)
-
-	isFavorite := curFav != 0
 	if s.workGraph != nil && workID != "" {
+		// Single authoritative source: user_work_state (R-M09); never merge with stale projection.
 		if prevState, wErr := s.workGraph.GetUserWorkState(ctx, userID, workID); wErr == nil && prevState != nil {
-			if prevState.IsFavorite {
-				isFavorite = true
-			}
 			if prevState.Played {
 				curPlayed = 1
 			}
-			if prevState.PlayCount > curPlayCount {
-				curPlayCount = prevState.PlayCount
+			curPlayCount = prevState.PlayCount
+			if prevState.IsFavorite {
+				curFav = 1
 			}
 		}
+	} else {
+		_ = s.db.QueryRowContext(ctx, `SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = ? AND item_id = ?`, userID, itemID).
+			Scan(&curPlayed, &curPlayCount, &curFav)
 	}
 
 	savedPos := positionTicks
@@ -1766,6 +1760,17 @@ func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, ite
 	}
 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if s.workGraph != nil && workID != "" {
+		playedBool := played != 0
+		_, _ = s.workGraph.PatchUserWorkState(ctx, kernel.UserWorkStatePatch{
+			UserID: userID, WorkID: workID,
+			PositionTicks: &savedPos,
+			Played:        &playedBool,
+			PlayCount:     &playCount,
+			LastPlayedAt:  &now,
+		})
+		return
+	}
 	_, _ = s.db.ExecContext(ctx, `
 		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
 		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
@@ -1773,22 +1778,10 @@ func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, ite
 			position_ticks = excluded.position_ticks,
 			played = excluded.played,
 			play_count = excluded.play_count,
-			is_favorite = CASE WHEN user_item_data.is_favorite = 1 OR excluded.is_favorite = 1 THEN 1 ELSE 0 END,
+			is_favorite = excluded.is_favorite,
 			last_played_at = excluded.last_played_at,
 			updated_at = excluded.updated_at
-	`, userID, itemID, savedPos, played, playCount, boolToInt(isFavorite), now, now)
-
-	if s.workGraph != nil && workID != "" {
-		_, _ = s.workGraph.SetUserWorkState(ctx, kernel.UserWorkState{
-			UserID:        userID,
-			WorkID:        workID,
-			PositionTicks: savedPos,
-			Played:        played != 0,
-			PlayCount:     playCount,
-			IsFavorite:    isFavorite,
-			LastPlayedAt:  now,
-		})
-	}
+	`, userID, itemID, savedPos, played, playCount, curFav, now, now)
 }
 
 func boolToInt(v bool) int {

@@ -390,9 +390,9 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	var (
 		lid, ityp, seriesID, workID, title, orig, sortTitle, overview, premiereDate, tmdbID, doubanID, imdbID, genresJSON, studiosJSON, tagsJSON, officialRating, lockedJSON, nfoPath, poster, backdrop, scStat, scErr, cat, uat string
-		year, sea, ep, miss                                                                                                                                                                                                int
-		ticks                                                                                                                                                                                                              int64
-		commRating                                                                                                                                                                                                         float64
+		year, sea, ep, miss                                                                                                                                                                                                      int
+		ticks                                                                                                                                                                                                                    int64
+		commRating                                                                                                                                                                                                               float64
 	)
 	err := s.db.QueryRowContext(r.Context(), `
 		SELECT library_id, type, COALESCE(series_id,''), COALESCE(work_id,''), title, original_title, sort_title, overview, COALESCE(premiere_date,''), COALESCE(year,0), COALESCE(season_number,0), COALESCE(episode_number,0),
@@ -520,34 +520,17 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	var userPlayed, userPlayCount, userFav int
 	var userLastPlayed string
 	if userID != "" {
-		errItemData := s.db.QueryRowContext(r.Context(), `
-			SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(is_favorite,0), COALESCE(last_played_at,'')
-			FROM user_item_data WHERE user_id = ? AND item_id = ?
-		`, userID, id).Scan(&userPosTicks, &userPlayed, &userPlayCount, &userFav, &userLastPlayed)
+		// Single authoritative source: user_work_state; user_item_data is a read-only projection (R-M09).
 		if workID != "" {
-			var wPos int64
-			var wPlayed, wPlayCount, wFav int
-			var wLastPlayed string
-			if s.db.QueryRowContext(r.Context(), `
+			_ = s.db.QueryRowContext(r.Context(), `
 				SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(is_favorite,0), COALESCE(last_played_at,'')
 				FROM user_work_state WHERE user_id = ? AND work_id = ?
-			`, userID, workID).Scan(&wPos, &wPlayed, &wPlayCount, &wFav, &wLastPlayed) == nil {
-				if errItemData != nil || (userPosTicks == 0 && wPos > 0) {
-					userPosTicks = wPos
-				}
-				if wPlayed != 0 {
-					userPlayed = 1
-				}
-				if wPlayCount > userPlayCount {
-					userPlayCount = wPlayCount
-				}
-				if wFav != 0 {
-					userFav = 1
-				}
-				if userLastPlayed == "" && wLastPlayed != "" {
-					userLastPlayed = wLastPlayed
-				}
-			}
+			`, userID, workID).Scan(&userPosTicks, &userPlayed, &userPlayCount, &userFav, &userLastPlayed)
+		} else {
+			_ = s.db.QueryRowContext(r.Context(), `
+				SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(is_favorite,0), COALESCE(last_played_at,'')
+				FROM user_item_data WHERE user_id = ? AND item_id = ?
+			`, userID, id).Scan(&userPosTicks, &userPlayed, &userPlayCount, &userFav, &userLastPlayed)
 		}
 	}
 	userData := map[string]any{
@@ -1076,7 +1059,7 @@ func (s *Server) handleCinemaResume(w http.ResponseWriter, r *http.Request) {
 	resume := make([]cinemaSpotlightItem, 0, 12)
 	for resumeRows.Next() {
 		var (
-			it                                     cinemaSpotlightItem
+			it                                   cinemaSpotlightItem
 			genresJSON, posterPath, backdropPath string
 		)
 		if resumeRows.Scan(
@@ -1114,7 +1097,7 @@ func (s *Server) handleCinemaResume(w http.ResponseWriter, r *http.Request) {
 			spotlight = append(spotlight, rItem)
 		} else if rItem.Type == "Episode" && rItem.SeriesID != "" && !seenSpotlight[rItem.SeriesID] {
 			var (
-				ser                                    cinemaSpotlightItem
+				ser                                  cinemaSpotlightItem
 				genresJSON, posterPath, backdropPath string
 			)
 			if s.db.QueryRowContext(ctx, `
@@ -1160,7 +1143,7 @@ func (s *Server) handleCinemaResume(w http.ResponseWriter, r *http.Request) {
 		if sErr == nil {
 			for spotRows.Next() && len(spotlight) < 5 {
 				var (
-					it                                     cinemaSpotlightItem
+					it                                   cinemaSpotlightItem
 					genresJSON, posterPath, backdropPath string
 				)
 				if spotRows.Scan(
@@ -1194,4 +1177,3 @@ func (s *Server) handleCinemaResume(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- Watch & Organize ---
-
