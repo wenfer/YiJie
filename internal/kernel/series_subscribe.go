@@ -221,13 +221,7 @@ func (r *Reconciler) submitEpisodeTransfer(ctx context.Context, intent *WorkInte
 		}
 	}
 
-	res, err := r.transfer.SubmitTransfer(ctx, TransferSubmitRequest{
-		IntentID:         intent.ID,
-		WorkID:           episodeWorkID,
-		Candidate:        cand,
-		TargetProviderID: targetProvider,
-		TargetLibraryID:  intent.TargetLibraryID,
-	})
+	task, res, err := r.submitTransferTracked(ctx, intent, episodeWorkID, cand, targetProvider)
 	if err != nil {
 		if r.recordIfRateLimited(targetProvider, err) {
 			return nil, nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
@@ -237,33 +231,11 @@ func (r *Reconciler) submitEpisodeTransfer(ctx context.Context, intent *WorkInte
 	if r.budget != nil && targetProvider != "" {
 		r.budget.RecordSuccess(targetProvider)
 	}
-	if res.TargetProviderID != "" {
-		targetProvider = res.TargetProviderID
-	}
 
-	now := r.nowRFC3339()
-	taskID := newKernelID("acq")
-	candJSON, _ := json.Marshal(cand)
-	_, err = r.db.ExecContext(ctx, `
-		INSERT INTO acquisition_tasks(
-			id, intent_id, work_id, resolver_plugin_id, transfer_plugin_id, external_task_id,
-			candidate_json, target_provider_id, state, progress_pct, bound_source_id, error_detail,
-			created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?)
-	`, taskID, intent.ID, episodeWorkID, cand.ResolverPluginID, res.TransferPluginID, res.ExternalTaskID,
-		string(candJSON), targetProvider, string(AcqStateRunning), now, now)
-	if err != nil {
-		return nil, nil, fmt.Errorf("insert episode acquisition_tasks: %w", err)
-	}
-
-	task, err := r.GetAcquisitionTask(ctx, taskID)
-	if err != nil {
-		return nil, nil, err
-	}
 	r.emitAcquisitionUpdated(task)
 
 	if res.ImmediateSource != nil {
-		return r.CompleteAcquisition(ctx, taskID, *res.ImmediateSource)
+		return r.CompleteAcquisition(ctx, task.ID, *res.ImmediateSource)
 	}
 	return task, nil, nil
 }
