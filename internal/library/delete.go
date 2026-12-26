@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -100,6 +101,25 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 		DeletedFolders: []string{},
 	}
 
+	sweepDeleteQuarantine(protectedRoots)
+
+	// Plan only (no destructive disk removal yet): map cleanRoot -> candidate paths to remove from disk.
+	rootTargets := make(map[string][]string)
+	addTarget := func(cleanRoot, p string) {
+		cleanRoot = filepath.Clean(cleanRoot)
+		p = filepath.Clean(p)
+		if cleanRoot == "" || p == "" {
+			return
+		}
+		list := rootTargets[cleanRoot]
+		for _, existing := range list {
+			if existing == p {
+				return
+			}
+		}
+		rootTargets[cleanRoot] = append(list, p)
+	}
+
 	if opts.DeleteFiles || opts.DeleteFolder {
 		removedFolderSet := make(map[string]bool)
 		if opts.DeleteFolder {
@@ -109,10 +129,11 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 				if removedFolderSet[cleanDir] {
 					continue
 				}
-				reason := s.tryDeleteDedicatedFolder(ctx, cleanDir, cd.rootPath, protectedRoots, targetIDSet)
+				reason := s.validateDedicatedFolder(ctx, cleanDir, cd.rootPath, protectedRoots, targetIDSet)
 				if reason == "" {
 					removedFolderSet[cleanDir] = true
 					res.DeletedFolders = append(res.DeletedFolders, cleanDir)
+					addTarget(cd.rootPath, cleanDir)
 				} else {
 					res.SkippedReasons = append(res.SkippedReasons, reason)
 				}
@@ -124,12 +145,14 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 				if isUnderAnyDir(src.filePath, removedFolderSet) {
 					continue
 				}
-				if s.tryDeleteFileWithinRoot(src.filePath, src.rootPath, protectedRoots) {
+				if s.validateFileWithinRoot(src.filePath, src.rootPath, protectedRoots) {
 					res.DeletedFiles = append(res.DeletedFiles, filepath.Clean(src.filePath))
+					addTarget(src.rootPath, src.filePath)
 					// Also remove same-stem sidecar metadata/artwork when deleting individual file.
 					for _, side := range findSameStemSidecars(src.filePath) {
-						if s.tryDeleteFileWithinRoot(side, src.rootPath, protectedRoots) {
+						if s.validateFileWithinRoot(side, src.rootPath, protectedRoots) {
 							res.DeletedFiles = append(res.DeletedFiles, side)
+							addTarget(src.rootPath, side)
 						}
 					}
 				}
@@ -139,8 +162,9 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 					continue
 				}
 				if root := matchingRootForPath(sp, sources); root != "" {
-					if s.tryDeleteFileWithinRoot(sp, root, protectedRoots) {
+					if s.validateFileWithinRoot(sp, root, protectedRoots) {
 						res.DeletedFiles = append(res.DeletedFiles, filepath.Clean(sp))
+						addTarget(root, sp)
 					}
 				}
 			}
@@ -154,8 +178,9 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 						if strings.EqualFold(filepath.Base(p), "tvshow.nfo") && target.typ != "Series" {
 							continue
 						}
-						if s.tryDeleteFileWithinRoot(p, root, protectedRoots) {
+						if s.validateFileWithinRoot(p, root, protectedRoots) {
 							res.DeletedFiles = append(res.DeletedFiles, filepath.Clean(p))
+							addTarget(root, p)
 						}
 					}
 				}
@@ -163,7 +188,33 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 		}
 	}
 
-	// Clean internal thumbnail cache files/directory inside cfg.ThumbnailsDir().
+	// Phase 1: atomically stage candidate paths into same-filesystem quarantine (.yijie-trash/<batch>).
+	batches, stageErr := stageQuarantinedMoves(target.libraryID, rootTargets)
+	if stageErr != nil {
+		if s.events != nil {
+			s.events.RecordEvent(ctx, "item_delete_aborted_stage", map[string]any{
+				"item_id": target.id, "library_id": target.libraryID, "error": stageErr.Error(),
+			})
+		}
+		return nil, fmt.Errorf("删除前暂存失败，未删除任何文件或数据库记录: %w", stageErr)
+	}
+
+	// Phase 2: commit DB deletion; roll back staged disk moves on failure so files and DB stay consistent.
+	if err := s.deleteItemsTx(ctx, target, targetIDs); err != nil {
+		rbErr := rollbackBatches(batches)
+		if s.events != nil {
+			s.events.RecordEvent(ctx, "item_delete_rollback", map[string]any{
+				"item_id": target.id, "library_id": target.libraryID,
+				"error": err.Error(), "rollback_error": errString(rbErr),
+			})
+		}
+		if rbErr != nil {
+			return nil, fmt.Errorf("数据库删除失败且部分文件回滚异常（请检查 .yijie-trash）: db=%v rollback=%w", err, rbErr)
+		}
+		return nil, err
+	}
+
+	// Phase 3: DB committed -> clean internal thumbnail cache and asynchronously purge quarantine dirs.
 	if s.cfg != nil {
 		thumbsRoot := filepath.Clean(s.cfg.ThumbnailsDir())
 		for _, it := range items {
@@ -183,10 +234,7 @@ func (s *Service) DeleteItem(ctx context.Context, itemID string, opts DeleteOpti
 			}
 		}
 	}
-
-	if err := s.deleteItemsTx(ctx, target, targetIDs); err != nil {
-		return nil, err
-	}
+	finalizeCommittedBatches(batches)
 
 	if bus := s.getEventBus(); bus != nil {
 		for _, src := range sources {
@@ -426,7 +474,7 @@ func (s *Service) candidateFoldersToDelete(ctx context.Context, target deleteIte
 	return out
 }
 
-func (s *Service) tryDeleteDedicatedFolder(ctx context.Context, dir, rootPath string, protectedRoots []string, targetIDSet map[string]bool) string {
+func (s *Service) validateDedicatedFolder(ctx context.Context, dir, rootPath string, protectedRoots []string, targetIDSet map[string]bool) string {
 	cleanDir := filepath.Clean(dir)
 	cleanRoot := filepath.Clean(rootPath)
 	if cleanDir == "" || cleanDir == "/" || cleanDir == cleanRoot {
@@ -462,7 +510,7 @@ func (s *Service) tryDeleteDedicatedFolder(ctx context.Context, dir, rootPath st
 
 	// Refuse RemoveAll if any OTHER active media_sources live inside this directory.
 	prefix := cleanDir + string(filepath.Separator)
-	rows, err := s.db.QueryContext(ctx, `SELECT item_id, file_path FROM media_sources WHERE missing = 0 AND file_path LIKE ?`, prefix+"%")
+	rows, err := s.db.QueryContext(ctx, `SELECT item_id, file_path FROM media_sources WHERE missing = 0 AND file_path LIKE ? AND file_path NOT LIKE '%/.yijie-trash/%'`, prefix+"%")
 	if err == nil {
 		shared := false
 		for rows.Next() {
@@ -478,13 +526,10 @@ func (s *Service) tryDeleteDedicatedFolder(ctx context.Context, dir, rootPath st
 		}
 	}
 
-	if err := os.RemoveAll(realDir); err != nil {
-		return "删除目录失败: " + err.Error()
-	}
 	return ""
 }
 
-func (s *Service) tryDeleteFileWithinRoot(filePath, rootPath string, protectedRoots []string) bool {
+func (s *Service) validateFileWithinRoot(filePath, rootPath string, protectedRoots []string) bool {
 	if filePath == "" || rootPath == "" {
 		return false
 	}
@@ -512,13 +557,20 @@ func (s *Service) tryDeleteFileWithinRoot(filePath, rootPath string, protectedRo
 		if pErr != nil || (parentReal != realRoot && !isStrictlyInsideClean(parentReal, realRoot)) {
 			return false
 		}
-		return os.Remove(cleanFile) == nil
+		return true
 	}
 	realFile, err := filepath.EvalSymlinks(cleanFile)
 	if err != nil || !isStrictlyInsideClean(realFile, realRoot) {
 		return false
 	}
-	return os.Remove(realFile) == nil
+	return true
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 func (s *Service) deleteItemsTx(ctx context.Context, target deleteItemRow, targetIDs []string) error {

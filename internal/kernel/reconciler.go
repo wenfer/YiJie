@@ -696,13 +696,7 @@ func (r *Reconciler) submitCandidateTransfer(ctx context.Context, intent *WorkIn
 		}
 	}
 
-	res, err := r.transfer.SubmitTransfer(ctx, TransferSubmitRequest{
-		IntentID:         intent.ID,
-		WorkID:           intent.WorkID,
-		Candidate:        cand,
-		TargetProviderID: targetProvider,
-		TargetLibraryID:  intent.TargetLibraryID,
-	})
+	task, res, err := r.submitTransferTracked(ctx, intent, intent.WorkID, cand, targetProvider)
 	if err != nil {
 		if r.recordIfRateLimited(targetProvider, err) {
 			_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateWanted, "transfer rate limited: "+err.Error(), ranked)
@@ -715,31 +709,8 @@ func (r *Reconciler) submitCandidateTransfer(ctx context.Context, intent *WorkIn
 		r.budget.RecordSuccess(targetProvider)
 	}
 
-	if res.TargetProviderID != "" {
-		targetProvider = res.TargetProviderID
-	}
-
-	now := r.nowRFC3339()
-	taskID := newKernelID("acq")
-	candJSON, _ := json.Marshal(cand)
-	_, err = r.db.ExecContext(ctx, `
-		INSERT INTO acquisition_tasks(
-			id, intent_id, work_id, resolver_plugin_id, transfer_plugin_id, external_task_id,
-			candidate_json, target_provider_id, state, progress_pct, bound_source_id, error_detail,
-			created_at, updated_at
-		) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?)
-	`, taskID, intent.ID, intent.WorkID, cand.ResolverPluginID, res.TransferPluginID, res.ExternalTaskID,
-		string(candJSON), targetProvider, string(AcqStateRunning), now, now)
-	if err != nil {
-		return nil, nil, fmt.Errorf("insert acquisition_tasks: %w", err)
-	}
-
+	taskID := task.ID
 	if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateAcquiring, "transfer submitted: "+taskID, ranked); err != nil {
-		return nil, nil, err
-	}
-
-	task, err := r.GetAcquisitionTask(ctx, taskID)
-	if err != nil {
 		return nil, nil, err
 	}
 	r.emitAcquisitionUpdated(task)
@@ -751,6 +722,121 @@ func (r *Reconciler) submitCandidateTransfer(ctx context.Context, intent *WorkIn
 	return task, nil, nil
 }
 
+// submitTransferTracked persists a pending acquisition task with an idempotency key BEFORE calling
+// external SubmitTransfer, then binds external_task_id afterwards. This avoids orphan remote tasks
+// when local DB writes fail, and compensates via CancelTransfer if binding fails after remote accept.
+func (r *Reconciler) submitTransferTracked(ctx context.Context, intent *WorkIntent, workID string, cand Candidate, targetProvider string) (*AcquisitionTask, *TransferSubmitResult, error) {
+	now := r.nowRFC3339()
+	taskID := newKernelID("acq")
+	candJSON, _ := json.Marshal(cand)
+	if _, err := r.db.ExecContext(ctx, `
+		INSERT INTO acquisition_tasks(
+			id, intent_id, work_id, resolver_plugin_id, transfer_plugin_id, external_task_id,
+			candidate_json, target_provider_id, state, progress_pct, bound_source_id, error_detail,
+			created_at, updated_at, idempotency_key, artifact_progress_json
+		) VALUES(?, ?, ?, ?, '', '', ?, ?, ?, 0, '', '', ?, ?, ?, '{}')
+	`, taskID, intent.ID, workID, cand.ResolverPluginID, string(candJSON), targetProvider, string(AcqStatePending),
+		now, now, taskID); err != nil {
+		return nil, nil, fmt.Errorf("pre-insert acquisition_tasks before external submit: %w", err)
+	}
+
+	submitCtx := ctx
+	if submitCtx == nil {
+		submitCtx = context.Background()
+	}
+	opts := map[string]string{"idempotency_key": taskID}
+	res, err := r.transfer.SubmitTransfer(submitCtx, TransferSubmitRequest{
+		IntentID:         intent.ID,
+		WorkID:           workID,
+		Candidate:        cand,
+		TargetProviderID: targetProvider,
+		TargetLibraryID:  intent.TargetLibraryID,
+		Options:          opts,
+	})
+	if err != nil {
+		now = r.nowRFC3339()
+		_, _ = r.db.ExecContext(ctx, `UPDATE acquisition_tasks SET state = ?, error_detail = ?, updated_at = ? WHERE id = ?`,
+			string(AcqStateFailed), clipKernelText(err.Error(), 512), now, taskID)
+		return nil, nil, err
+	}
+	if res == nil {
+		now = r.nowRFC3339()
+		_, _ = r.db.ExecContext(ctx, `UPDATE acquisition_tasks SET state = ?, error_detail = ?, updated_at = ? WHERE id = ?`,
+			string(AcqStateFailed), "transfer submit returned nil result", now, taskID)
+		return nil, nil, errors.New("transfer submit returned nil result")
+	}
+
+	now = r.nowRFC3339()
+	_, uErr := r.db.ExecContext(ctx, `
+		UPDATE acquisition_tasks SET
+			transfer_plugin_id = ?, external_task_id = ?, target_provider_id = ?,
+			state = ?, progress_pct = 0, error_detail = '', updated_at = ?
+		WHERE id = ?
+	`, res.TransferPluginID, res.ExternalTaskID, firstNonEmptyStr(res.TargetProviderID, targetProvider),
+		string(AcqStateRunning), now, taskID)
+	if uErr != nil {
+		// Remote task accepted but local binding failed: compensate by cancelling the remote task.
+		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_ = r.transfer.CancelTransfer(cctx, res.TransferPluginID, res.ExternalTaskID)
+		cancel()
+		_, _ = r.db.ExecContext(ctx, `UPDATE acquisition_tasks SET state = ?, error_detail = ?, updated_at = ? WHERE id = ?`,
+			string(AcqStateFailed), "failed to bind external task id; cancel requested: "+clipKernelText(uErr.Error(), 256), now, taskID)
+		return nil, nil, fmt.Errorf("bind external_task_id after transfer submit: %w", uErr)
+	}
+
+	task, err := r.GetAcquisitionTask(ctx, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	return task, res, nil
+}
+
+func firstNonEmptyStr(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func clipKernelText(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
+type artifactProgressEntry struct {
+	SourceID     string `json:"source_id,omitempty"`
+	FinalPath    string `json:"final_path,omitempty"`
+	RootPath     string `json:"root_path,omitempty"`
+	LibraryID    string `json:"library_id,omitempty"`
+	TargetWorkID string `json:"target_work_id,omitempty"`
+}
+
+func (r *Reconciler) loadArtifactProgress(ctx context.Context, taskID string) map[string]artifactProgressEntry {
+	out := make(map[string]artifactProgressEntry)
+	var raw string
+	if err := r.db.QueryRowContext(ctx, `SELECT COALESCE(artifact_progress_json, '') FROM acquisition_tasks WHERE id = ?`, taskID).Scan(&raw); err != nil || raw == "" {
+		return out
+	}
+	_ = json.Unmarshal([]byte(raw), &out)
+	if out == nil {
+		out = make(map[string]artifactProgressEntry)
+	}
+	return out
+}
+
+func (r *Reconciler) saveArtifactProgress(ctx context.Context, taskID string, progress map[string]artifactProgressEntry) error {
+	raw, err := json.Marshal(progress)
+	if err != nil {
+		return err
+	}
+	_, err = r.db.ExecContext(ctx, `UPDATE acquisition_tasks SET artifact_progress_json = ?, updated_at = ? WHERE id = ?`,
+		string(raw), r.nowRFC3339(), taskID)
+	return err
+}
+
 // PollAcquisition queries the TransferSubmitter for the current status of taskID.
 // When the transfer reports completion with a mounted asset, it calls CompleteAcquisition automatically.
 func (r *Reconciler) PollAcquisition(ctx context.Context, taskID string) (*AcquisitionTask, error) {
@@ -759,6 +845,10 @@ func (r *Reconciler) PollAcquisition(ctx context.Context, taskID string) (*Acqui
 		return nil, err
 	}
 	if task.State == AcqStateCompleted || task.State == AcqStateFailed || task.State == AcqStateCancelled {
+		return task, nil
+	}
+	if strings.TrimSpace(task.ExternalTaskID) == "" {
+		// Pre-inserted submission row whose external submit is still in-flight or failed to bind.
 		return task, nil
 	}
 	if r.transfer == nil {
@@ -856,6 +946,11 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 		providerID = task.TransferPluginID
 	}
 
+	progress := r.loadArtifactProgress(ctx, taskID)
+	persistProgress := func() {
+		_ = r.saveArtifactProgress(ctx, taskID, progress)
+	}
+
 	var mounted []*MediaSource
 	for _, art := range artifacts {
 		artLocalPath := strings.TrimSpace(art.LocalPath)
@@ -919,41 +1014,72 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 		libID := intent.TargetLibraryID
 		filePath := ""
 		rootPath := ""
+		skipIntake := false
+		if ent, ok := progress[ref]; ok {
+			if ent.SourceID != "" {
+				if src, gErr := r.graph.GetSource(ctx, ent.SourceID); gErr == nil && src != nil {
+					mounted = append(mounted, src)
+					continue
+				}
+			}
+			// Previously ingested (e.g. moved to library) but mount not yet recorded: skip re-intake.
+			if ent.FinalPath != "" || ent.RootPath != "" || ent.LibraryID != "" {
+				skipIntake = true
+				filePath = ent.FinalPath
+				rootPath = ent.RootPath
+				if ent.LibraryID != "" {
+					libID = ent.LibraryID
+				}
+				if ent.TargetWorkID != "" {
+					targetWorkID = ent.TargetWorkID
+				}
+			}
+		}
+
 		if artSourceKind == SourceKindLocal {
 			localPath := artLocalPath
 			if localPath == "" && base != nil {
 				localPath = strings.TrimSpace(base.FilePath)
 			}
-			if localPath == "" {
+			if localPath == "" && !skipIntake {
 				return nil, mounted, fmt.Errorf("local artifact %s missing local_path", ref)
 			}
-			filePath = localPath
-			if r.localIntake != nil {
-				intakeRes, iErr := r.localIntake.IntakeLocalFile(ctx, LocalIntakeRequest{
-					SourcePath:      localPath,
-					Work:            targetWork,
-					TargetLibraryID: libID,
-					SeasonNumber:    season,
-					EpisodeNumber:   epNum,
-					CandidateTitle:  task.Candidate.Title,
-				})
-				if iErr != nil {
-					return nil, mounted, fmt.Errorf("intake local artifact %s: %w", localPath, iErr)
+			if !skipIntake {
+				filePath = localPath
+				if r.localIntake != nil {
+					intakeRes, iErr := r.localIntake.IntakeLocalFile(ctx, LocalIntakeRequest{
+						SourcePath:      localPath,
+						Work:            targetWork,
+						TargetLibraryID: libID,
+						SeasonNumber:    season,
+						EpisodeNumber:   epNum,
+						CandidateTitle:  task.Candidate.Title,
+					})
+					if iErr != nil {
+						return nil, mounted, fmt.Errorf("intake local artifact %s: %w", localPath, iErr)
+					}
+					if intakeRes != nil {
+						if strings.TrimSpace(intakeRes.FinalPath) != "" {
+							filePath = strings.TrimSpace(intakeRes.FinalPath)
+						}
+						if strings.TrimSpace(intakeRes.RootPath) != "" {
+							rootPath = strings.TrimSpace(intakeRes.RootPath)
+						}
+						if strings.TrimSpace(intakeRes.LibraryID) != "" {
+							libID = strings.TrimSpace(intakeRes.LibraryID)
+						}
+						if tp.SizeBytes == 0 && intakeRes.SizeBytes > 0 {
+							tp.SizeBytes = intakeRes.SizeBytes
+						}
+					}
 				}
-				if intakeRes != nil {
-					if strings.TrimSpace(intakeRes.FinalPath) != "" {
-						filePath = strings.TrimSpace(intakeRes.FinalPath)
-					}
-					if strings.TrimSpace(intakeRes.RootPath) != "" {
-						rootPath = strings.TrimSpace(intakeRes.RootPath)
-					}
-					if strings.TrimSpace(intakeRes.LibraryID) != "" {
-						libID = strings.TrimSpace(intakeRes.LibraryID)
-					}
-					if tp.SizeBytes == 0 && intakeRes.SizeBytes > 0 {
-						tp.SizeBytes = intakeRes.SizeBytes
-					}
+				progress[ref] = artifactProgressEntry{
+					FinalPath:    filePath,
+					RootPath:     rootPath,
+					LibraryID:    libID,
+					TargetWorkID: targetWorkID,
 				}
+				persistProgress()
 			}
 		} else if base != nil && len(artifacts) == 1 && strings.TrimSpace(base.FilePath) != "" {
 			filePath = strings.TrimSpace(base.FilePath)
@@ -975,6 +1101,14 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 		if mErr != nil {
 			return nil, mounted, fmt.Errorf("mount artifact %s: %w", ref, mErr)
 		}
+		progress[ref] = artifactProgressEntry{
+			SourceID:     src.ID,
+			FinalPath:    filePath,
+			RootPath:     rootPath,
+			LibraryID:    libID,
+			TargetWorkID: targetWorkID,
+		}
+		persistProgress()
 		mounted = append(mounted, src)
 	}
 	if len(mounted) == 0 && base != nil {
