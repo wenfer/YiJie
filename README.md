@@ -28,7 +28,7 @@
 
 仓库通过 GitHub Actions 发布多架构镜像（支持 `linux/amd64` 与 `linux/arm64`），镜像标签规则如下：
 
-- **只有推送 `vYY.WW.N` 格式的正式版本标签（如 `v26.52.3`）才会触发打包发布镜像**，`main` 分支日常 push 不打包镜像、也不更新 `latest`；不符合 `vYY.WW.N` 格式的 tag 会被工作流直接拒绝；
+- **只有推送 `vYY.WW.N` 格式的正式版本标签（如 `v26.52.3`）才会触发打包发布镜像**，`main` 分支日常 push 不打包镜像、也不更新 `latest`；不符合 `vYY.WW.N` 格式的 tag 会被工作流直接拒绝；打包前强制运行 `quality-gate`（`go vet`、核心并发包 `go test -race`、全量功能测试、`contract-test` 与交叉编译），测试不过绝不发布镜像；
 - 每次发布都会生成纯版本标签 `YY.WW.N`（及单架构标签 `YY.WW.N-amd64` / `YY.WW.N-arm64`）与同名 `vYY.WW.N` 标签，并同步更新 `:latest` 与 `:latest-<arch>`；
 - 默认 compose 直接跟随 `latest`，日常更新一条命令 `docker compose pull && docker compose up -d` 即可；如需固定版本，可通过 `.env` 中的 `YIJIE_TAG` 指定。
 

@@ -321,6 +321,7 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 		if matchParams {
 			s.lastAcc = time.Now().UTC()
 			info := s.info
+			info.StageHistory = append([]StageAttempt(nil), s.info.StageHistory...)
 			s.mu.Unlock()
 			m.mu.Unlock()
 			return info, nil
@@ -533,12 +534,15 @@ func (m *Manager) StartOrReuse(ctx context.Context, req SessionRequest) (Session
 	if len(stageHistory) > 0 {
 		running.info.StageHistory = append([]StageAttempt(nil), stageHistory...)
 	}
+	// Snapshot under lock with a deep-copied StageHistory slice so persistSessionRow/returned info
+	// never share backing memory with the process-exit monitor goroutine's status updates.
 	cp := running.info
-	subIdx := running.subtitleStreamIndex
-	running.mu.Unlock()
+	cp.StageHistory = append([]StageAttempt(nil), running.info.StageHistory...)
 	if tail := clipTail(telemetry.RedactURLsInText(running.stderrBuf.String()), 4096); tail != "" {
 		cp.StderrTail = tail
 	}
+	subIdx := running.subtitleStreamIndex
+	running.mu.Unlock()
 
 	m.mu.Lock()
 	m.sessions[sessID] = running
@@ -662,9 +666,9 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		if !as.stopped && as.info.Status == "running" {
 			if as.waitErr != nil {
 				as.info.Status = "failed"
-				msg := tail
-				if msg == "" {
-					msg = telemetry.RedactURLsInText(as.waitErr.Error())
+				msg := telemetry.RedactURLsInText(as.waitErr.Error())
+				if tail != "" {
+					msg += ": " + tail
 				}
 				as.info.ExitError = clipMsg(msg)
 			} else {
@@ -745,9 +749,14 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 				return as, attempt, nil
 			}
 			tail := clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
-			msg := tail
-			if msg == "" && as.waitErr != nil {
+			msg := ""
+			if as.waitErr != nil {
 				msg = telemetry.RedactURLsInText(as.waitErr.Error())
+			} else {
+				msg = "ffmpeg exited before first HLS segment was ready"
+			}
+			if tail != "" {
+				msg += ": " + tail
 			}
 			attempt.Status = "failed"
 			attempt.DurationMs = time.Since(stageStart).Milliseconds()
@@ -760,9 +769,9 @@ func (m *Manager) spawnAndWaitFirstSegment(ctx context.Context, ffPath, sessID, 
 		case <-deadline.C:
 			m.abortStageProcess(as)
 			tail := clipTail(telemetry.RedactURLsInText(stderrBuf.String()), 4096)
-			msg := tail
-			if msg == "" {
-				msg = "ffmpeg first HLS segment timed out"
+			msg := fmt.Sprintf("ffmpeg first HLS segment timed out after %s (stage=%s)", m.firstSegmentTimeout(), stage)
+			if tail != "" {
+				msg += ": " + tail
 			}
 			attempt.Status = "timed_out"
 			attempt.DurationMs = time.Since(stageStart).Milliseconds()

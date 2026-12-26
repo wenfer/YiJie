@@ -663,20 +663,30 @@ func TestAdminDeleteItemAndUserDeletePermission(t *testing.T) {
 
 	var libID, itemID string
 	_ = d.QueryRow(`SELECT id FROM libraries LIMIT 1`).Scan(&libID)
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
+	var lastScanErr error
+	lastScanMsg := ""
 	for time.Now().Before(deadline) {
 		if err := d.QueryRow(`SELECT id FROM media_items WHERE library_id = ? LIMIT 1`, libID).Scan(&itemID); err == nil && itemID != "" {
 			break
 		}
 		sum, scanErr := libSvc.ScanLibrary(ctx, libID, false)
+		lastScanErr = scanErr
+		if sum != nil {
+			lastScanMsg = fmt.Sprintf("added=%d updated=%d skipped=%d totalFiles=%d newIDs=%d", sum.Added, sum.Updated, sum.Skipped, sum.TotalFiles, len(sum.NewItemIDs))
+		}
 		if scanErr == nil && sum != nil && len(sum.NewItemIDs) > 0 {
 			itemID = sum.NewItemIDs[0]
 			break
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(50 * time.Millisecond)
 	}
 	if itemID == "" {
-		t.Fatalf("expected scanned itemID in library %s", libID)
+		var rows int
+		_ = d.QueryRow(`SELECT COUNT(1) FROM media_items WHERE library_id = ?`, libID).Scan(&rows)
+		var allRows int
+		_ = d.QueryRow(`SELECT COUNT(1) FROM media_items`).Scan(&allRows)
+		t.Fatalf("expected scanned itemID in library %s (rows=%d allRows=%d lastErr=%v lastSum=%s)", libID, rows, allRows, lastScanErr, lastScanMsg)
 	}
 
 	// Create ordinary user with can_delete=false
@@ -1099,7 +1109,7 @@ func TestUnifiedScanHooksTriggerAutoScrapeAcrossEntryPoints(t *testing.T) {
 	if ran := libSvc.RunScheduledScans(ctx, time.Now().UTC()); ran != 1 {
 		t.Fatalf("expected 1 scheduled scan run, got %d", ran)
 	}
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && prov.hits.Load() < 1 {
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -1116,7 +1126,7 @@ func TestUnifiedScanHooksTriggerAutoScrapeAcrossEntryPoints(t *testing.T) {
 	if rec.Code != http.StatusAccepted {
 		t.Fatalf("expected 202 from manual scan, got %d: %s", rec.Code, rec.Body.String())
 	}
-	deadline = time.Now().Add(5 * time.Second)
+	deadline = time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) && (prov.hits.Load() < 2 || libChangedCalls.Load() < 2) {
 		time.Sleep(25 * time.Millisecond)
 	}

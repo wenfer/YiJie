@@ -259,10 +259,35 @@ func (r *Runner) Execute(ctx context.Context) (*Report, error) {
 	// P0: Item detail + Seasons + Episodes
 	resp, _ = doReq("GET", "/Items/"+movieID, tok, nil, nil)
 	check(TierP0, "GET /Items/{id}", resp != nil && resp.StatusCode == 200, "")
-	resp, _ = doReq("GET", "/Shows/"+seriesID+"/Seasons", tok, nil, nil)
-	check(TierP0, "GET /Shows/{id}/Seasons", resp != nil && resp.StatusCode == 200, "")
-	resp, _ = doReq("GET", "/Shows/"+seriesID+"/Episodes", tok, nil, nil)
-	check(TierP0, "GET /Shows/{id}/Episodes", resp != nil && resp.StatusCode == 200, "")
+	resp, b = doReq("GET", "/Shows/"+seriesID+"/Seasons", tok, nil, nil)
+	var seasonsRes jellyfin.QueryResult
+	_ = json.Unmarshal(b, &seasonsRes)
+	stSeasons := 0
+	if resp != nil {
+		stSeasons = resp.StatusCode
+	}
+	check(TierP0, "GET /Shows/{id}/Seasons (non-empty)",
+		resp != nil && resp.StatusCode == 200 && len(seasonsRes.Items) >= 1 && seasonsRes.TotalRecordCount >= 1,
+		fmt.Sprintf("status=%d total=%d items=%d series=%s", stSeasons, seasonsRes.TotalRecordCount, len(seasonsRes.Items), seriesID))
+	resp, b = doReq("GET", "/Shows/"+seriesID+"/Episodes", tok, nil, nil)
+	var epRes jellyfin.QueryResult
+	_ = json.Unmarshal(b, &epRes)
+	stEp := 0
+	if resp != nil {
+		stEp = resp.StatusCode
+	}
+	epOK := resp != nil && resp.StatusCode == 200 && epRes.TotalRecordCount >= 2 && len(epRes.Items) >= 2
+	foundEp1 := false
+	for _, it := range epRes.Items {
+		if it.Type != "Episode" || it.SeriesId != seriesID {
+			epOK = false
+		}
+		if it.Id == ep1ID {
+			foundEp1 = true
+		}
+	}
+	check(TierP0, "GET /Shows/{id}/Episodes (non-empty, correct series)", epOK && foundEp1,
+		fmt.Sprintf("status=%d total=%d items=%d foundEp1=%v series=%s", stEp, epRes.TotalRecordCount, len(epRes.Items), foundEp1, seriesID))
 
 	// P0: PlaybackInfo (GET & POST) + explicit unsupported transcoding check
 	resp, b = doReq("POST", "/Items/"+movieID+"/PlaybackInfo", tok, []byte(`{"EnableDirectPlay":true}`), nil)

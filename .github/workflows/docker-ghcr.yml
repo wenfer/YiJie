@@ -14,8 +14,13 @@ permissions:
   packages: write
 
 jobs:
+  quality-gate:
+    name: Quality Gate (vet, race tests, contract-test)
+    uses: ./.github/workflows/ci.yml
+
   version:
     name: Compute YY.WW.N Version
+    needs: quality-gate
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.calc.outputs.version }}

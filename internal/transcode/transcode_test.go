@@ -48,6 +48,8 @@ func TestHLSTSFMP4SeekFallbackConcurrencyLowDiskAndSubtitles(t *testing.T) {
 
 	events := telemetry.NewEventStore(d.DB, nil)
 	mgr := NewManager(d.DB, cfg, events, nil)
+	// Allow headroom for ffmpeg/libass startup and CPU scheduling spikes on loaded CI runners.
+	mgr.FirstSegmentTimeout = 90 * time.Second
 	defer mgr.ShutdownAll()
 
 	samplePath := filepath.Join(tmp, "sample.mp4")
@@ -102,7 +104,40 @@ func TestHLSTSFMP4SeekFallbackConcurrencyLowDiskAndSubtitles(t *testing.T) {
 	}
 
 	// 3. Concurrency cap (EX-13): active=1, new PlaySessionID rejected while existing session stays intact!
-	if _, err := mgr.StartOrReuse(ctx, SessionRequest{
+	// Use an isolated manager with a stub ffmpeg that emits a ready HLS playlist+segment then blocks,
+	// so the held session is deterministically "running" regardless of how fast the 10s sample encodes.
+	_ = cfg.Update(func(c *config.Config) error {
+		c.TranscodeBackend = "software"
+		c.TranscodeMaxConcurrent = 1
+		return nil
+	})
+	fakeFF := filepath.Join(tmp, "fake-ffmpeg.sh")
+	fakeScript := "#!/bin/sh\nfor last in \"$@\"; do :; done\ndir=$(dirname \"$last\")\n" +
+		"printf '#EXTM3U\\n#EXT-X-TARGETDURATION:4\\n#EXTINF:4,\\nseg_00000.ts\\n' > \"$last\"\n" +
+		"printf 'fake-seg' > \"$dir/seg_00000.ts\"\nexec sleep 60\n"
+	if err := os.WriteFile(fakeFF, []byte(fakeScript), 0o755); err != nil {
+		t.Fatalf("write fake ffmpeg stub: %v", err)
+	}
+	concMgr := NewManager(d.DB, cfg, events, nil)
+	defer concMgr.ShutdownAll()
+	concMgr.LookPathFn = func(string) (string, error) { return fakeFF, nil }
+
+	holdInfo, err := concMgr.StartOrReuse(ctx, SessionRequest{
+		PlaySessionID: "ps-conc-hold",
+		UserID:        "u1",
+		DeviceID:      "dev-hold",
+		ItemID:        "item-conc-hold",
+		InputPath:     samplePath,
+		Format:        "ts",
+		MaxBitrate:    1_000_000,
+	})
+	if err != nil {
+		t.Fatalf("start held concurrency session failed: %v", err)
+	}
+	if holdInfo.Status != "running" {
+		t.Fatalf("held session should be running, got status=%s", holdInfo.Status)
+	}
+	if _, err := concMgr.StartOrReuse(ctx, SessionRequest{
 		PlaySessionID: "ps-second",
 		UserID:        "u2",
 		ItemID:        "item1",
@@ -112,8 +147,12 @@ func TestHLSTSFMP4SeekFallbackConcurrencyLowDiskAndSubtitles(t *testing.T) {
 	}); !errors.Is(err, ErrConcurrencyLimit) {
 		t.Fatalf("expected ErrConcurrencyLimit, got %v", err)
 	}
-	if mgr.ActiveCount() != 1 {
-		t.Fatalf("existing session must stay alive when second session rejected, active=%d", mgr.ActiveCount())
+	if concMgr.ActiveCount() != 1 {
+		t.Fatalf("existing held session must stay alive when second session rejected, active=%d", concMgr.ActiveCount())
+	}
+	concMgr.ShutdownAll()
+	if concMgr.ActiveCount() != 0 {
+		t.Fatalf("expected 0 active sessions after concMgr shutdown, got %d", concMgr.ActiveCount())
 	}
 
 	// 4. Seek cleanly tears down old temp dir and starts new session with StartTicks & fMP4 format (FR-51)

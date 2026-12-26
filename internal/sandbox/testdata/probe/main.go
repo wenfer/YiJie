@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -38,8 +39,13 @@ func main() {
 	if defaultMode == "forkbomb" {
 		// Controlled fork-limit probe: attempt 24 concurrent child processes inside cgroup pids.max cap.
 		denied := 0
+		var firstR1 uintptr
+		var firstErrno syscall.Errno
 		for i := 0; i < 24; i++ {
 			r1, _, errno := syscall.RawSyscall(syscall.SYS_CLONE, uintptr(syscall.SIGCHLD), 0, 0)
+			if i == 0 {
+				firstR1, firstErrno = r1, errno
+			}
 			if errno != 0 {
 				denied++
 				continue
@@ -50,9 +56,19 @@ func main() {
 			}
 		}
 		fmt.Printf("FORK_DENIED=%d\n", denied)
-		if denied == 0 {
-			os.Exit(3)
+		if denied == 24 {
+			return
 		}
+		seccompMode := "unknown"
+		if b, err := os.ReadFile("/proc/self/status"); err == nil {
+			for _, line := range strings.Split(string(b), "\n") {
+				if strings.HasPrefix(line, "Seccomp:") || strings.HasPrefix(line, "NoNewPrivs:") {
+					seccompMode += " " + strings.TrimSpace(line)
+				}
+			}
+		}
+		fmt.Fprintf(os.Stderr, "fork probe detail: first_clone_r1=%d first_errno=%v%s\n", firstR1, firstErrno, seccompMode)
+		os.Exit(3)
 		return
 	}
 	if defaultMode == "membomb" {

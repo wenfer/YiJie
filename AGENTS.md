@@ -24,7 +24,7 @@
 ## 5. 架构决策与不变量门禁
 - 涉及核心 Schema、插件协议、沙箱安全策略或 Jellyfin 外部契约（含 `JellyfinVer` 与路由前缀策略，见 [ADR-011](docs/adr/011-jellyfin-12-baseline.md)）的改动，须先在 `docs/adr/` 新增简短 ADR 记录设计依据与影响范围。
 - 修改 Jellyfin 协议、沙箱隔离、403 自动降级、硬链/数据库回滚或插件契约时，必须同步更新并通过对应的自动化契约/不变量测试。
-- **发布通道红线**：禁止在 workflow 中以注释方式全局禁用测试门禁；镜像打包发布**仅由推送 `vYY.WW.N` 标签（如 `v26.52.3`）触发**（`main` 分支日常推送不打包镜像、不支持手动 workflow 打包，非 `vYY.WW.N` 格式 tag 直接报错拒绝）；镜像同时打 `YY.WW.N`（由 tag 去掉 `v` 得到，严格一致）、`vYY.WW.N` 与 `latest`。
+- **发布通道红线**：禁止在 workflow 中以注释方式全局禁用测试门禁；镜像打包发布**仅由推送 `vYY.WW.N` 标签（如 `v26.52.3`）触发**（`main` 分支日常推送不打包镜像、不支持手动 workflow 打包，非 `vYY.WW.N` 格式 tag 直接报错拒绝），且必须先通过 `quality-gate` 调用 `ci.yml`（`go vet`、核心并发包 `go test -race`、全量功能测试、`contract-test`、交叉编译全绿）才允许构建推送镜像；镜像同时打 `YY.WW.N`（由 tag 去掉 `v` 得到，严格一致）、`vYY.WW.N` 与 `latest`。
 - **发版指令执行 SOP（用户说「发版」时执行）**：
   1. 确认工作区状态与目标提交（默认当前 `HEAD`），先跑 `go build ./...` 与相关测试确认可发布；若有未提交改动需随版发布，先 commit 并 push 到 `main`。
   2. 计算版本号 `YY.WW.N`：`YY_WW` 取 `TZ=Asia/Shanghai date +%g.%V`（两位 ISO 年.两位 ISO 周）；汇总远端 git tags（`git ls-remote --tags origin`）与 GHCR 已有标签中属于本周 `${YY_WW}` 的数字 N（兼容 `vYY.WW.N` 与裸 `YY.WW.N`），取最大 N + 1（本周首个则为 1）。
