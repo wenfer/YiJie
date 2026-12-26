@@ -176,8 +176,11 @@ func TestConfigExportPreflightImportAndSecretRedactionFR54(t *testing.T) {
 	if _, sErr := os.Stat(resRep.StagedDBPath); sErr != nil {
 		t.Fatalf("staged db missing: %v", sErr)
 	}
-	if dstCfg.Get().TMDBAPIKey != "UNIFIED_TMDB_OK" {
-		t.Fatalf("expected unified refill applied, got %q", dstCfg.Get().TMDBAPIKey)
+	if dstCfg.Get().TMDBAPIKey == "UNIFIED_TMDB_OK" {
+		t.Fatalf("R-M19: unified refill must be deferred until restart swap, not applied online (got %q)", dstCfg.Get().TMDBAPIKey)
+	}
+	if strings.Contains(resRep.Message, "实时生效") || !strings.Contains(resRep.Message, "重启") {
+		t.Fatalf("expected restart-only semantics in message, got %q", resRep.Message)
 	}
 }
 

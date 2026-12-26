@@ -225,8 +225,9 @@ type PreflightReport struct {
 }
 
 type ImportOptions struct {
-	ValidateDirs bool              `json:"validate_dirs"`
-	Refills      map[string]string `json:"refills,omitempty"`
+	ValidateDirs   bool              `json:"validate_dirs"`
+	Refills        map[string]string `json:"refills,omitempty"`
+	ArchiveSHA256  string            `json:"archive_sha256,omitempty"`
 }
 
 type ImportReport struct {

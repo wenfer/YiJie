@@ -200,7 +200,9 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const [dirPickerOpen, setDirPickerOpen] = useState(false)
   const [logs, setLogs] = useState<string[]>([])
   const [tasksList, setTasksList] = useState<any[]>([])
-  const [unifiedBase64, setUnifiedBase64] = useState('')
+  const [unifiedFile, setUnifiedFile] = useState<File | null>(null)
+  const [unifiedToken, setUnifiedToken] = useState('')
+  const [unifiedSHA, setUnifiedSHA] = useState('')
   const [unifiedPreflight, setUnifiedPreflight] = useState<any>(null)
   const [unifiedRestoreRep, setUnifiedRestoreRep] = useState<any>(null)
   const [validateDirs, setValidateDirs] = useState(false)
@@ -639,60 +641,67 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
   const exportUnifiedBackup = async () => {
     setUnifiedRestoreRep(null)
     try {
-      const res = await api('/api/v1/system/unified-backup/export?format=json')
-      setUnifiedBase64(res.archive_base64 || '')
-      setUnifiedPreflight(null)
-      try {
-        const bin = Uint8Array.from(atob(res.archive_base64), (c) => c.charCodeAt(0))
-        const blob = new Blob([bin], { type: 'application/gzip' })
-        const url = URL.createObjectURL(blob)
-        const a = document.createElement('a')
-        a.href = url
-        a.download = res.filename || 'yijie-unified-backup.tar.gz'
-        a.click()
-        URL.revokeObjectURL(url)
-      } catch {}
-      toast.ok('完整备份已生成')
+      const res = await fetch('/api/v1/system/unified-backup/export', { credentials: 'include' })
+      if (!res.ok) {
+        const txt = await res.text()
+        throw new Error(txt || `HTTP ${res.status}`)
+      }
+      const blob = await res.blob()
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = 'yijie-unified-backup.tar.gz'
+      a.click()
+      URL.revokeObjectURL(url)
+      toast.ok('完整备份已生成并开始下载（服务端亦已保存至备份目录）')
     } catch (e: any) { toast.err(e.message) }
   }
 
   const preflightUnified = async () => {
+    if (!unifiedFile) return
     setUnifiedRestoreRep(null)
     try {
+      const fd = new FormData()
+      fd.append('file', unifiedFile)
+      fd.append('validate_dirs', String(validateDirs))
       const rep = await api('/api/v1/system/unified-backup/preflight', {
         method: 'POST',
-        body: JSON.stringify({ archive_base64: unifiedBase64, validate_dirs: validateDirs })
+        body: fd,
+        timeoutMs: 30 * 60 * 1000
       })
       setUnifiedPreflight(rep)
+      setUnifiedToken(rep.preflight_token || '')
+      setUnifiedSHA(rep.archive_sha256 || '')
       if (!rep.valid) {
         toast.err(`校验未通过：${(rep.errors || []).join('；')}`)
       } else {
-        toast.ok('校验通过，备份文件完整')
+        toast.ok('校验通过，备份文件完整；恢复将在重启后生效')
       }
     } catch (e: any) { toast.err(e.message) }
   }
 
   const restoreUnified = async () => {
+    if (!unifiedToken) {
+      toast.err('请先点击「校验」完成备份预检')
+      return
+    }
     try {
       const rep = await api('/api/v1/system/unified-backup/restore', {
         method: 'POST',
-        body: JSON.stringify({ archive_base64: unifiedBase64, validate_dirs: validateDirs, refills })
+        body: JSON.stringify({ preflight_token: unifiedToken, archive_sha256: unifiedSHA, validate_dirs: validateDirs, refills }),
+        timeoutMs: 10 * 60 * 1000
       })
       setUnifiedRestoreRep(rep)
-      toast.ok(rep.message || '备份已恢复')
+      toast.ok(rep.message || '备份已暂存，重启后生效')
       load()
     } catch (e: any) { toast.err(e.message) }
   }
 
   const loadBundleFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const f = e.target.files?.[0]
-    if (!f) return
-    const buf = new Uint8Array(await f.arrayBuffer())
-    let b64 = ''
-    for (let i = 0; i < buf.length; i += 8192) {
-      b64 += String.fromCharCode(...buf.subarray(i, i + 8192))
-    }
-    setUnifiedBase64(btoa(b64))
+    const f = e.target.files?.[0] || null
+    setUnifiedFile(f)
+    setUnifiedToken('')
+    setUnifiedSHA('')
     setUnifiedPreflight(null)
     setUnifiedRestoreRep(null)
     setRefills({})
@@ -1713,11 +1722,11 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
             </label>
           </div>
 
-          {unifiedBase64 && (
+          {unifiedFile && (
             <div className="row">
-              <span className="tag ok">已选择备份 ({Math.ceil(unifiedBase64.length * 0.75 / 1024)} KB)</span>
+              <span className="tag ok">已选择备份 {unifiedFile.name} ({Math.ceil(unifiedFile.size / 1024)} KB)</span>
               <button type="button" onClick={preflightUnified}>校验</button>
-              <button type="button" className="primary" onClick={restoreUnified}>确认恢复</button>
+              <button type="button" className="primary" onClick={restoreUnified} disabled={!unifiedToken}>确认恢复（需重启生效）</button>
             </div>
           )}
 

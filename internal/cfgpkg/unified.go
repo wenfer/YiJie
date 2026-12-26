@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,7 +24,11 @@ import (
 const (
 	UnifiedFormatName    = "yijie.unified.backup"
 	UnifiedFormatVersion = "1.0"
-	maxUnifiedArchiveRaw = 256 * 1024 * 1024
+
+	unifiedStagingDirName   = ".unified-staging"
+	unifiedStagingRetention = 24 * time.Hour
+	// maxUnifiedPreflightSmallEntry bounds in-memory JSON/config entries read back after extraction.
+	maxUnifiedJSONEntryBytes = 64 * 1024 * 1024
 )
 
 // UnifiedBackupManifest describes the contents and integrity digests of a unified backup bundle.
@@ -48,6 +53,8 @@ type UnifiedPreflightReport struct {
 	ConfigPreflight    PreflightReport       `json:"config_preflight"`
 	PendingCredentials []CredentialPrompt    `json:"pending_credentials"`
 	DBIntegrityOK      bool                  `json:"db_integrity_ok"`
+	ArchiveSHA256      string                `json:"archive_sha256,omitempty"`
+	PreflightToken     string                `json:"preflight_token,omitempty"`
 	Warnings           []string              `json:"warnings,omitempty"`
 	Errors             []string              `json:"errors,omitempty"`
 }
@@ -62,43 +69,50 @@ type UnifiedRestoreReport struct {
 	Message              string             `json:"message"`
 }
 
-// ExportUnifiedBackup packages an online VACUUM INTO SQLite snapshot, a sanitized ConfigBundle,
-// and integrity manifest metadata into a single .tar.gz archive.
-func (s *Service) ExportUnifiedBackup(ctx context.Context) ([]byte, *UnifiedBackupManifest, error) {
-	if s.db == nil || s.cfg == nil {
-		return nil, nil, errors.New("db/config service uninitialized")
-	}
+type unifiedStagingReceipt struct {
+	Token         string `json:"token"`
+	ArchiveSHA256 string `json:"archive_sha256"`
+	DBFilename    string `json:"db_filename"`
+	DBSHA256      string `json:"db_sha256"`
+	DBSizeBytes   int64  `json:"db_size_bytes"`
+	IntegrityOK   bool   `json:"integrity_ok"`
+	CreatedAt     string `json:"created_at"`
+}
 
+// WriteUnifiedBackup streams an online VACUUM INTO snapshot + sanitized config + SHA-256 manifest as
+// tar.gz into dst without holding the database in memory. There is no 256MiB ceiling.
+func (s *Service) WriteUnifiedBackup(ctx context.Context, dst io.Writer) (*UnifiedBackupManifest, error) {
+	if s.db == nil || s.cfg == nil {
+		return nil, errors.New("db/config service uninitialized")
+	}
 	tmpDir, err := os.MkdirTemp("", "yijie-unified-exp-*")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	defer os.RemoveAll(tmpDir)
 
 	snapPath := filepath.Join(tmpDir, "yijie.db")
 	escaped := strings.ReplaceAll(snapPath, "'", "''")
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); err != nil {
-		return nil, nil, fmt.Errorf("create sqlite snapshot failed: %w", err)
+		return nil, fmt.Errorf("create sqlite snapshot failed: %w", err)
 	}
 	if err := db.VerifyBackupIntegrity(ctx, snapPath); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	dbBytes, err := os.ReadFile(snapPath)
+	dbSumHex, dbSize, err := db.FileSHA256Hex(snapPath)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	schemaVer, _ := db.CurrentSchemaVersion(ctx, s.db)
 
 	bundle, err := s.Export(ctx)
 	if err != nil {
-		return nil, nil, fmt.Errorf("export sanitized config bundle failed: %w", err)
+		return nil, fmt.Errorf("export sanitized config bundle failed: %w", err)
 	}
 	cfgBytes, err := json.MarshalIndent(bundle, "", "  ")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-
-	dbSum := sha256.Sum256(dbBytes)
 	cfgSum := sha256.Sum256(cfgBytes)
 	manifest := UnifiedBackupManifest{
 		Format:         UnifiedFormatName,
@@ -108,79 +122,251 @@ func (s *Service) ExportUnifiedBackup(ctx context.Context) ([]byte, *UnifiedBack
 		SchemaVersion:  schemaVer,
 		CreatedAtUTC:   time.Now().UTC().Format(time.RFC3339),
 		DBFilename:     "yijie.db",
-		DBSHA256:       hex.EncodeToString(dbSum[:]),
-		DBSizeBytes:    int64(len(dbBytes)),
+		DBSHA256:       dbSumHex,
+		DBSizeBytes:    dbSize,
 		ConfigFilename: "config_bundle.json",
 		ConfigSHA256:   hex.EncodeToString(cfgSum[:]),
 	}
 	manBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 
-	var out bytes.Buffer
-	gw := gzip.NewWriter(&out)
+	gw := gzip.NewWriter(dst)
 	tw := tar.NewWriter(gw)
-	writeEntry := func(name string, payload []byte) error {
-		hdr := &tar.Header{
-			Name:    name,
-			Mode:    0o640,
-			Size:    int64(len(payload)),
-			ModTime: time.Now().UTC(),
-		}
+	writeBytes := func(name string, payload []byte) error {
+		hdr := &tar.Header{Name: name, Mode: 0o640, Size: int64(len(payload)), ModTime: time.Now().UTC()}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
 		_, err := tw.Write(payload)
 		return err
 	}
-	for _, item := range []struct {
-		name string
-		data []byte
-	}{
-		{"manifest.json", manBytes},
-		{"config_bundle.json", cfgBytes},
-		{"yijie.db", dbBytes},
-	} {
-		if err := writeEntry(item.name, item.data); err != nil {
-			_ = tw.Close()
-			_ = gw.Close()
-			return nil, nil, err
-		}
+	if err := writeBytes("manifest.json", manBytes); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := writeBytes("config_bundle.json", cfgBytes); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	if err := tw.WriteHeader(&tar.Header{Name: "yijie.db", Mode: 0o640, Size: dbSize, ModTime: time.Now().UTC()}); err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	dbFile, err := os.Open(snapPath)
+	if err != nil {
+		_ = gw.Close()
+		return nil, err
+	}
+	_, cpErr := io.Copy(tw, dbFile)
+	_ = dbFile.Close()
+	if cpErr != nil {
+		_ = gw.Close()
+		return nil, cpErr
 	}
 	if err := tw.Close(); err != nil {
 		_ = gw.Close()
-		return nil, nil, err
+		return nil, err
 	}
 	if err := gw.Close(); err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-
-	// Best-effort save into backups_dir for operator visibility.
-	if bDir := s.cfg.BackupsDir(); bDir != "" {
-		_ = os.MkdirAll(bDir, 0o750)
-		dest := filepath.Join(bDir, "yijie-unified-"+time.Now().UTC().Format("20060102-150405")+".tar.gz")
-		_ = os.WriteFile(dest, out.Bytes(), 0o600)
-	}
-	return out.Bytes(), &manifest, nil
+	return &manifest, nil
 }
 
-// PreflightUnifiedBackup verifies archive safety, digests, schema version, DB integrity, and config bundle compatibility.
-func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byte, validateDirs bool) (*UnifiedPreflightReport, error) {
-	rep := &UnifiedPreflightReport{}
-	files, err := readUnifiedArchiveEntries(archiveBytes)
+// ExportUnifiedBackup compatibility wrapper returning archive bytes (saves a managed .tar.gz into backups_dir).
+// For large databases prefer WriteUnifiedBackup streaming straight to a file/HTTP response.
+func (s *Service) ExportUnifiedBackup(ctx context.Context) ([]byte, *UnifiedBackupManifest, error) {
+	var buf bytes.Buffer
+	manifest, err := s.WriteUnifiedBackup(ctx, &buf)
 	if err != nil {
-		rep.Errors = append(rep.Errors, err.Error())
-		return rep, nil
+		return nil, nil, err
 	}
-	manRaw, ok := files["manifest.json"]
-	if !ok {
+	data := buf.Bytes()
+	if bDir := s.cfg.BackupsDir(); bDir != "" {
+		s.saveUnifiedArchiveFile(data, manifest)
+	}
+	return data, manifest, nil
+}
+
+func (s *Service) saveUnifiedArchiveFile(data []byte, man *UnifiedBackupManifest) string {
+	bDir := s.cfg.BackupsDir()
+	if bDir == "" {
+		return ""
+	}
+	if err := os.MkdirAll(bDir, 0o750); err != nil {
+		return ""
+	}
+	name := fmt.Sprintf("yijie-unified-%s-%s.tar.gz", time.Now().UTC().Format("20060102-150405"), randomHexSuffix(4))
+	dest := filepath.Join(bDir, name)
+	tmp := dest + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return ""
+	}
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return ""
+	}
+	_, _ = db.PruneUnifiedBackups(bDir, db.DefaultUnifiedBackupRetention)
+	return dest
+}
+
+// PreflightUnifiedBackup verifies an in-memory archive (legacy compatibility API) using disk-backed extraction.
+func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byte, validateDirs bool) (*UnifiedPreflightReport, error) {
+	rep, token, err := s.preflightUnifiedFromReader(ctx, bytes.NewReader(archiveBytes), int64(len(archiveBytes)), "", validateDirs)
+	if err != nil {
+		return rep, err
+	}
+	if token != "" {
+		// Legacy bytes API does not hand out a restore token: remove staging copy immediately after preflight.
+		_ = os.RemoveAll(filepath.Join(s.cfg.BackupsDir(), unifiedStagingDirName, token))
+	}
+	return rep, nil
+}
+
+// PreflightUnifiedBackupFile streams an uploaded archive file into persistent staging on backups_dir,
+// verifies digests and runs PRAGMA integrity_check once, returning a token bound to the staged DB SHA-256.
+func (s *Service) PreflightUnifiedBackupFile(ctx context.Context, archivePath string, expectedArchiveSHA string, validateDirs bool) (*UnifiedPreflightReport, string, error) {
+	bDir := s.cfg.BackupsDir()
+	stagingRoot := filepath.Join(bDir, unifiedStagingDirName)
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		return nil, "", err
+	}
+	s.cleanupStaleUnifiedStaging(stagingRoot)
+
+	archiveSHA, _, hErr := db.FileSHA256Hex(archivePath)
+	if hErr != nil {
+		return nil, "", hErr
+	}
+	rep := &UnifiedPreflightReport{ArchiveSHA256: archiveSHA}
+	if expectedArchiveSHA != "" && !strings.EqualFold(strings.TrimSpace(expectedArchiveSHA), archiveSHA) {
+		rep.Errors = append(rep.Errors, "上传备份包 SHA-256 与声明值不一致")
+		return rep, "", nil
+	}
+
+	token := randomHexSuffix(16)
+	stagingDir := filepath.Join(stagingRoot, token)
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		return nil, "", err
+	}
+	f, err := os.Open(archivePath)
+	if err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return nil, "", err
+	}
+	meta, exErr := extractUnifiedArchiveToDir(f, stagingDir)
+	_ = f.Close()
+	if exErr != nil {
+		_ = os.RemoveAll(stagingDir)
+		rep.Errors = append(rep.Errors, exErr.Error())
+		return rep, "", nil
+	}
+	if ok := s.evaluatePreflightFromDir(ctx, rep, stagingDir, meta, validateDirs, true); !ok {
+		_ = os.RemoveAll(stagingDir)
+		return rep, "", nil
+	}
+	receipt := unifiedStagingReceipt{
+		Token:         token,
+		ArchiveSHA256: archiveSHA,
+		DBFilename:    rep.Manifest.DBFilename,
+		DBSHA256:      rep.Manifest.DBSHA256,
+		DBSizeBytes:   rep.Manifest.DBSizeBytes,
+		IntegrityOK:   true,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := writeReceiptJSON(filepath.Join(stagingDir, "receipt.json"), receipt); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return nil, "", err
+	}
+	rep.PreflightToken = token
+	return rep, token, nil
+}
+
+func (s *Service) preflightUnifiedFromReader(ctx context.Context, r io.Reader, _ int64, expectedArchiveSHA string, validateDirs bool) (*UnifiedPreflightReport, string, error) {
+	rep := &UnifiedPreflightReport{}
+	bDir := s.cfg.BackupsDir()
+	stagingRoot := filepath.Join(bDir, unifiedStagingDirName)
+	if err := os.MkdirAll(stagingRoot, 0o700); err != nil {
+		return rep, "", err
+	}
+	s.cleanupStaleUnifiedStaging(stagingRoot)
+
+	token := randomHexSuffix(16)
+	stagingDir := filepath.Join(stagingRoot, token)
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		return rep, "", err
+	}
+
+	// Compute compressed archive SHA-256 by streaming once to a temp upload file inside stagingDir (no RAM retention).
+	tmpArchive := filepath.Join(stagingDir, ".upload.tar.gz")
+	h := sha256.New()
+	fOut, cErr := os.OpenFile(tmpArchive, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o600)
+	if cErr != nil {
+		_ = os.RemoveAll(stagingDir)
+		return rep, "", cErr
+	}
+	_, cpErr := io.Copy(io.MultiWriter(fOut, h), r)
+	_ = fOut.Close()
+	if cpErr != nil {
+		_ = os.RemoveAll(stagingDir)
+		rep.Errors = append(rep.Errors, "保存上传备份失败: "+cpErr.Error())
+		return rep, "", nil
+	}
+	archiveSHA := hex.EncodeToString(h.Sum(nil))
+	if expectedArchiveSHA != "" && !strings.EqualFold(strings.TrimSpace(expectedArchiveSHA), archiveSHA) {
+		_ = os.RemoveAll(stagingDir)
+		rep.Errors = append(rep.Errors, "上传备份包 SHA-256 与声明值不一致")
+		return rep, "", nil
+	}
+	rep.ArchiveSHA256 = archiveSHA
+
+	archF, oErr := os.Open(tmpArchive)
+	if oErr != nil {
+		_ = os.RemoveAll(stagingDir)
+		return rep, "", oErr
+	}
+	meta, exErr := extractUnifiedArchiveToDir(archF, stagingDir)
+	_ = archF.Close()
+	_ = os.Remove(tmpArchive)
+	if exErr != nil {
+		_ = os.RemoveAll(stagingDir)
+		rep.Errors = append(rep.Errors, exErr.Error())
+		return rep, "", nil
+	}
+
+	if ok := s.evaluatePreflightFromDir(ctx, rep, stagingDir, meta, validateDirs, true); !ok {
+		_ = os.RemoveAll(stagingDir)
+		return rep, "", nil
+	}
+
+	receipt := unifiedStagingReceipt{
+		Token:         token,
+		ArchiveSHA256: archiveSHA,
+		DBFilename:    rep.Manifest.DBFilename,
+		DBSHA256:      rep.Manifest.DBSHA256,
+		DBSizeBytes:   rep.Manifest.DBSizeBytes,
+		IntegrityOK:   true,
+		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+	}
+	if err := writeReceiptJSON(filepath.Join(stagingDir, "receipt.json"), receipt); err != nil {
+		_ = os.RemoveAll(stagingDir)
+		return rep, "", err
+	}
+	rep.PreflightToken = token
+	return rep, token, nil
+}
+
+func (s *Service) evaluatePreflightFromDir(ctx context.Context, rep *UnifiedPreflightReport, stagingDir string, meta map[string]entryDigest, validateDirs bool, runIntegrityCheck bool) bool {
+	manPath := filepath.Join(stagingDir, "manifest.json")
+	manRaw, rErr := readSmallFileBounded(manPath)
+	if rErr != nil {
 		rep.Errors = append(rep.Errors, "统一备份包缺少 manifest.json")
-		return rep, nil
+		return false
 	}
 	if err := json.Unmarshal(manRaw, &rep.Manifest); err != nil {
 		rep.Errors = append(rep.Errors, "解析 manifest.json 失败: "+err.Error())
-		return rep, nil
+		return false
 	}
 	if rep.Manifest.Format != UnifiedFormatName {
 		rep.Errors = append(rep.Errors, fmt.Sprintf("不支持的备份格式 %q", rep.Manifest.Format))
@@ -188,7 +374,6 @@ func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byt
 	if rep.Manifest.FormatVersion != UnifiedFormatVersion {
 		rep.Errors = append(rep.Errors, fmt.Sprintf("不支持的备份格式版本 %q", rep.Manifest.FormatVersion))
 	}
-
 	maxSchema, _ := db.MaxEmbeddedSchemaVersion()
 	if maxSchema > 0 && rep.Manifest.SchemaVersion > maxSchema {
 		rep.Errors = append(rep.Errors, fmt.Sprintf("备份数据库 schema v%d 高于当前核心支持上限 v%d，请先升级核心版本", rep.Manifest.SchemaVersion, maxSchema))
@@ -196,35 +381,38 @@ func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byt
 		rep.Warnings = append(rep.Warnings, fmt.Sprintf("备份 schema v%d 低于当前 v%d，停服替换恢复后重启核心将自动迁移", rep.Manifest.SchemaVersion, curSchema))
 	}
 
-	dbRaw, hasDB := files[rep.Manifest.DBFilename]
-	cfgRaw, hasCfg := files[rep.Manifest.ConfigFilename]
+	if !isFlatSafeName(rep.Manifest.DBFilename) || !isFlatSafeName(rep.Manifest.ConfigFilename) {
+		rep.Errors = append(rep.Errors, "manifest 声明的备份文件名非法")
+		return false
+	}
+	dbMeta, hasDB := meta[rep.Manifest.DBFilename]
+	cfgMeta, hasCfg := meta[rep.Manifest.ConfigFilename]
 	if !hasDB || !hasCfg {
 		rep.Errors = append(rep.Errors, "统一备份包内容不完整（缺少数据库快照或配置包）")
-		return rep, nil
+		return false
 	}
-	if sum := sha256HexBytes(dbRaw); sum != rep.Manifest.DBSHA256 {
+	if !strings.EqualFold(dbMeta.sha256, rep.Manifest.DBSHA256) || dbMeta.size != rep.Manifest.DBSizeBytes {
 		rep.Errors = append(rep.Errors, "数据库快照 SHA-256 校验失败")
 	}
-	if sum := sha256HexBytes(cfgRaw); sum != rep.Manifest.ConfigSHA256 {
+	if !strings.EqualFold(cfgMeta.sha256, rep.Manifest.ConfigSHA256) {
 		rep.Errors = append(rep.Errors, "配置包 SHA-256 校验失败")
 	}
 
-	// Verify SQLite snapshot integrity offline in a temp file.
-	tmpDir, tErr := os.MkdirTemp("", "yijie-unified-chk-*")
-	if tErr != nil {
-		return rep, tErr
-	}
-	defer os.RemoveAll(tmpDir)
-	tmpDB := filepath.Join(tmpDir, "check.db")
-	if wErr := os.WriteFile(tmpDB, dbRaw, 0o600); wErr != nil {
-		return rep, wErr
-	}
-	if iErr := db.VerifyBackupIntegrity(ctx, tmpDB); iErr != nil {
-		rep.Errors = append(rep.Errors, "数据库完整性校验失败: "+iErr.Error())
-	} else {
-		rep.DBIntegrityOK = true
+	if runIntegrityCheck && !strings.EqualFold(dbMeta.sha256, rep.Manifest.DBSHA256) {
+		rep.DBIntegrityOK = false
+	} else if runIntegrityCheck {
+		if iErr := db.VerifyBackupIntegrity(ctx, filepath.Join(stagingDir, rep.Manifest.DBFilename)); iErr != nil {
+			rep.Errors = append(rep.Errors, "数据库完整性校验失败: "+iErr.Error())
+		} else {
+			rep.DBIntegrityOK = true
+		}
 	}
 
+	cfgRaw, cfgErr := readSmallFileBounded(filepath.Join(stagingDir, rep.Manifest.ConfigFilename))
+	if cfgErr != nil {
+		rep.Errors = append(rep.Errors, "读取 config_bundle.json 失败")
+		return false
+	}
 	var cfgBundle ConfigBundle
 	if uErr := json.Unmarshal(cfgRaw, &cfgBundle); uErr != nil {
 		rep.Errors = append(rep.Errors, "解析 config_bundle.json 失败: "+uErr.Error())
@@ -235,85 +423,199 @@ func (s *Service) PreflightUnifiedBackup(ctx context.Context, archiveBytes []byt
 		rep.Warnings = append(rep.Warnings, cp.Warnings...)
 		rep.Errors = append(rep.Errors, cp.Errors...)
 	}
-
 	rep.Valid = len(rep.Errors) == 0 && rep.DBIntegrityOK
-	return rep, nil
+	return rep.Valid
 }
 
-// RestoreUnifiedBackup verifies the archive, takes a pre-restore safety DB backup, applies sanitized config + refills,
-// and stages the verified SQLite snapshot into backups_dir ready for stop-and-swap.
+// RestoreUnifiedBackup streams a unified archive from memory and stages it for restart swap without online Import.
 func (s *Service) RestoreUnifiedBackup(ctx context.Context, archiveBytes []byte, opts ImportOptions) (*UnifiedRestoreReport, error) {
-	pre, err := s.PreflightUnifiedBackup(ctx, archiveBytes, opts.ValidateDirs)
+	return s.RestoreUnifiedBackupFromReader(ctx, bytes.NewReader(archiveBytes), opts)
+}
+
+// RestoreUnifiedBackupFromReader streams an archive from r into preflight staging then stages for restart.
+func (s *Service) RestoreUnifiedBackupFromReader(ctx context.Context, r io.Reader, opts ImportOptions) (*UnifiedRestoreReport, error) {
+	pre, token, err := s.preflightUnifiedFromReader(ctx, r, 0, opts.ArchiveSHA256, opts.ValidateDirs)
 	if err != nil {
 		return nil, err
 	}
-	if !pre.Valid {
+	if !pre.Valid || token == "" {
 		return nil, fmt.Errorf("统一备份包预检未通过: %s", strings.Join(pre.Errors, "; "))
 	}
+	return s.RestoreUnifiedBackupFromStaged(ctx, token, opts)
+}
 
-	files, err := readUnifiedArchiveEntries(archiveBytes)
+// RestoreUnifiedBackupFromStaged consumes a prior preflight token. Because preflight already bound
+// PRAGMA integrity_check to the staged DB's SHA-256, restore verifies SHA-256 only (no repeated full
+// integrity_check), does NOT run online s.Import, and schedules atomic DB swap on next restart.
+func (s *Service) RestoreUnifiedBackupFromStaged(ctx context.Context, token string, opts ImportOptions) (*UnifiedRestoreReport, error) {
+	if token == "" || filepath.Base(token) != token || strings.ContainsAny(token, "/\\. ") {
+		return nil, errors.New("无效的预检凭据 token")
+	}
+	bDir := s.cfg.BackupsDir()
+	stagingDir := filepath.Join(bDir, unifiedStagingDirName, token)
+	receiptRaw, err := os.ReadFile(filepath.Join(stagingDir, "receipt.json"))
 	if err != nil {
-		return nil, err
+		return nil, errors.New("预检凭据已失效或不存在，请重新上传并预检备份")
+	}
+	var receipt unifiedStagingReceipt
+	if err := json.Unmarshal(receiptRaw, &receipt); err != nil || !receipt.IntegrityOK || receipt.Token != token {
+		return nil, errors.New("预检回执无效，请重新预检备份")
+	}
+	if opts.ArchiveSHA256 != "" && !strings.EqualFold(strings.TrimSpace(opts.ArchiveSHA256), receipt.ArchiveSHA256) {
+		return nil, errors.New("备份包 SHA-256 与预检 token 绑定的归档不一致，请重新预检")
+	}
+
+	stagedInDir := filepath.Join(stagingDir, receipt.DBFilename)
+	curSHA, curSize, hErr := db.FileSHA256Hex(stagedInDir)
+	if hErr != nil || curSize != receipt.DBSizeBytes || !strings.EqualFold(curSHA, receipt.DBSHA256) {
+		return nil, errors.New("暂存数据库快照与预检时的 SHA-256 不一致（文件已被变更），拒绝恢复，请重新预检")
+	}
+
+	cfgRaw, cfgErr := readSmallFileBounded(filepath.Join(stagingDir, "config_bundle.json"))
+	if cfgErr != nil {
+		// Fallback to manifest ConfigFilename if non-default.
+		receiptDir := stagingDir
+		mRaw, _ := os.ReadFile(filepath.Join(receiptDir, "manifest.json"))
+		var m UnifiedBackupManifest
+		_ = json.Unmarshal(mRaw, &m)
+		if isFlatSafeName(m.ConfigFilename) {
+			cfgRaw, cfgErr = readSmallFileBounded(filepath.Join(stagingDir, m.ConfigFilename))
+		}
+	}
+	if cfgErr != nil {
+		return nil, errors.New("暂存配置包缺失")
 	}
 	var cfgBundle ConfigBundle
-	if err := json.Unmarshal(files[pre.Manifest.ConfigFilename], &cfgBundle); err != nil {
+	if err := json.Unmarshal(cfgRaw, &cfgBundle); err != nil {
 		return nil, err
 	}
 
-	// 1. Pre-restore safety snapshot before mutating anything.
-	bDir := s.cfg.BackupsDir()
+	// 1. Pre-restore safety snapshot of live DB before scheduling swap (live DB is NOT mutated).
 	_ = os.MkdirAll(bDir, 0o750)
-	ts := time.Now().UTC().Format("20060102-150405")
-	preRestorePath := filepath.Join(bDir, "pre-restore-"+ts+".db")
+	preRestorePath := uniqueBackupDirPath(bDir, "pre-restore-")
 	escaped := strings.ReplaceAll(preRestorePath, "'", "''")
 	if _, bErr := s.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); bErr != nil {
 		return nil, fmt.Errorf("创建恢复前安全快照失败: %w", bErr)
 	}
 
-	// 2. Stage verified DB snapshot inside backups_dir.
+	// 2. Move verified DB snapshot atomically into backups_dir for restart swap (same filesystem).
+	ts := strings.TrimSuffix(filepath.Base(preRestorePath), ".db")
+	ts = strings.TrimPrefix(ts, "pre-restore-")
 	stagedDBPath := filepath.Join(bDir, "staged-restore-"+ts+".db")
-	if err := os.WriteFile(stagedDBPath, files[pre.Manifest.DBFilename], 0o600); err != nil {
+	if err := moveFileAtomicOrCopy(stagedInDir, stagedDBPath); err != nil {
+		_ = os.Remove(preRestorePath)
 		return nil, fmt.Errorf("暂存数据库快照失败: %w", err)
 	}
-	if err := db.VerifyBackupIntegrity(ctx, stagedDBPath); err != nil {
-		_ = os.Remove(stagedDBPath)
+
+	// 3. Persist deferred bundle + refill options sidecars (0600, deleted after post-restart apply).
+	// Online s.Import is intentionally NOT called: nothing overwrites live DB or config.json before restart.
+	base := strings.TrimSuffix(filepath.Base(stagedDBPath), ".db")
+	bp, op := db.PostRestoreSidecarPaths(bDir, base)
+	if err := writePrivateFileAtomic(bp, cfgRaw); err != nil {
+		return nil, err
+	}
+	optsRaw, mErr := json.Marshal(ImportOptions{ValidateDirs: opts.ValidateDirs, Refills: opts.Refills})
+	if mErr != nil {
+		return nil, mErr
+	}
+	if err := writePrivateFileAtomic(op, optsRaw); err != nil {
 		return nil, err
 	}
 
-	// 3. Apply sanitized config + libraries/rules + credential refills cleanly.
-	cfgRep, err := s.Import(ctx, cfgBundle, opts)
-	if err != nil {
+	// 4. Schedule restart swap bound to SHA-256 (skip redundant PRAGMA integrity_check).
+	if err := db.SchedulePendingRestoreWithDigest(bDir, filepath.Base(stagedDBPath), receipt.DBSHA256, true); err != nil {
 		return nil, err
 	}
+	_ = os.RemoveAll(stagingDir)
 
-	// 4. Schedule staged DB snapshot to auto-apply on next startup.
-	if err := db.SchedulePendingRestore(bDir, filepath.Base(stagedDBPath)); err != nil {
-		return nil, err
+	remaining := make([]CredentialPrompt, 0, len(cfgBundle.PendingCredentials))
+	for _, pr := range cfgBundle.PendingCredentials {
+		if strings.TrimSpace(opts.Refills[pr.Key]) == "" {
+			remaining = append(remaining, pr)
+		}
 	}
-
 	return &UnifiedRestoreReport{
 		PreRestoreBackupPath: preRestorePath,
 		StagedDBPath:         stagedDBPath,
 		TargetDBPath:         s.cfg.DBPath(),
-		ConfigImport:         *cfgRep,
-		RemainingPrompts:     cfgRep.RemainingPrompts,
-		Message:              "统一备份包校验通过：完整配置与凭据已实时生效；历史 SQLite 快照已校验并标记为待恢复，下次重启 yijie 时将自动原子替换数据库。",
+		ConfigImport: ImportReport{
+			Applied:          false,
+			RemainingPrompts: remaining,
+		},
+		RemainingPrompts: remaining,
+		Message:          "统一备份包校验与 SHA-256 绑定通过：已生成恢复前安全快照并暂存数据库。当前运行的配置与数据库未被在线修改；请重启 yijie，重启时将自动原子替换数据库并一次性应用备份配置与已补填凭据。",
 	}, nil
 }
 
-func readUnifiedArchiveEntries(archiveBytes []byte) (map[string][]byte, error) {
-	if int64(len(archiveBytes)) > maxUnifiedArchiveRaw {
-		return nil, errors.New("备份包体积超过 256MB 上限")
+// ApplyPendingPostRestore applies deferred config bundle + credential refills exactly once AFTER a
+// restart has atomically swapped the DB snapshot in. It is a no-op when no pending post-restore marker exists.
+func (s *Service) ApplyPendingPostRestore(ctx context.Context) (*ImportReport, error) {
+	if s.cfg == nil || s.db == nil {
+		return nil, errors.New("cfgpkg service uninitialized")
 	}
-	gr, err := gzip.NewReader(bytes.NewReader(archiveBytes))
+	bDir := s.cfg.BackupsDir()
+	base, err := db.PendingPostRestoreBase(bDir)
+	if err != nil || base == "" {
+		return nil, err
+	}
+	bp, op := db.PostRestoreSidecarPaths(bDir, base)
+	bRaw, bErr := readSmallFileBounded(bp)
+	oRaw, oErr := os.ReadFile(op)
+	if bErr != nil || oErr != nil {
+		return nil, errors.New("延后恢复配置或参数 sidecar 缺失")
+	}
+	var bundle ConfigBundle
+	var opts ImportOptions
+	if err := json.Unmarshal(bRaw, &bundle); err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(oRaw, &opts); err != nil {
+		return nil, err
+	}
+	rep, err := s.Import(ctx, bundle, opts)
+	if err != nil {
+		// Keep sidecars for retry on next restart (or admin cleanup); do not half-clear.
+		return rep, err
+	}
+	db.ClearPendingPostRestore(bDir, base)
+	return rep, nil
+}
+
+func (s *Service) cleanupStaleUnifiedStaging(stagingRoot string) {
+	entries, err := os.ReadDir(stagingRoot)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-unifiedStagingRetention)
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		info, iErr := e.Info()
+		if iErr != nil || info.ModTime().After(cutoff) {
+			continue
+		}
+		_ = os.RemoveAll(filepath.Join(stagingRoot, e.Name()))
+	}
+}
+
+type entryDigest struct {
+	sha256 string
+	size   int64
+}
+
+// extractUnifiedArchiveToDir streams tar.gz entries straight to disk inside destDir (no 256MiB limit,
+// no full-archive RAM buffering) and returns per-entry SHA-256 and byte size computed during the write.
+func extractUnifiedArchiveToDir(r io.Reader, destDir string) (map[string]entryDigest, error) {
+	gr, err := gzip.NewReader(r)
 	if err != nil {
 		return nil, fmt.Errorf("读取 gzip 备份包失败: %w", err)
 	}
 	defer gr.Close()
 
-	tr := tar.NewReader(io.LimitReader(gr, maxUnifiedArchiveRaw))
-	out := make(map[string][]byte)
-	var total int64
+	tr := tar.NewReader(gr)
+	out := make(map[string]entryDigest)
+	buf := make([]byte, 256*1024)
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -326,36 +628,128 @@ func readUnifiedArchiveEntries(archiveBytes []byte) (map[string][]byte, error) {
 		if hdr.Typeflag == tar.TypeDir {
 			continue
 		}
-		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
-			return nil, fmt.Errorf("备份包禁止包含符号链接或硬链接: %s", hdr.Name)
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			return nil, fmt.Errorf("备份包禁止包含非普通文件或链接: %s", hdr.Name)
 		}
-		if clean == "." || strings.Contains(clean, "..") || strings.HasPrefix(clean, "/") || strings.Contains(clean, "/") {
+		if !isFlatSafeName(clean) {
 			return nil, fmt.Errorf("备份包包含非法路径: %s", hdr.Name)
 		}
 		if _, exists := out[clean]; exists {
 			return nil, fmt.Errorf("备份包存在重复条目: %s", clean)
 		}
-		if hdr.Size < 0 || total+hdr.Size > maxUnifiedArchiveRaw {
-			return nil, errors.New("备份包解压体积超限")
+		if hdr.Size < 0 {
+			return nil, fmt.Errorf("备份条目 %s 长度非法", clean)
 		}
-		data, rErr := io.ReadAll(io.LimitReader(tr, hdr.Size+1))
-		if rErr != nil {
-			return nil, rErr
+		outPath := filepath.Join(destDir, clean)
+		f, oErr := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if oErr != nil {
+			return nil, fmt.Errorf("创建暂存条目失败: %w", oErr)
 		}
-		if int64(len(data)) != hdr.Size {
+		h := sha256.New()
+		n, cpErr := io.CopyBuffer(io.MultiWriter(f, h), tr, buf)
+		_ = f.Close()
+		if cpErr != nil {
+			return nil, fmt.Errorf("写入备份条目 %s 失败: %w", clean, cpErr)
+		}
+		if n != hdr.Size {
 			return nil, fmt.Errorf("备份条目 %s 长度不匹配", clean)
 		}
-		total += hdr.Size
-		out[clean] = data
+		out[clean] = entryDigest{sha256: hex.EncodeToString(h.Sum(nil)), size: n}
 	}
-	// Drain trailing tar padding so gzip.Reader validates the trailing CRC32 & ISIZE checksum.
-	if _, dErr := io.Copy(io.Discard, io.LimitReader(gr, 1024*1024)); dErr != nil {
+	// Drain trailing tar padding so gzip.Reader validates trailing CRC32 & ISIZE checksum.
+	if _, dErr := io.CopyBuffer(io.Discard, gr, buf); dErr != nil {
 		return nil, fmt.Errorf("校验 gzip 归档尾部 CRC 失败: %w", dErr)
 	}
 	return out, nil
 }
 
-func sha256HexBytes(b []byte) string {
-	s := sha256.Sum256(b)
-	return hex.EncodeToString(s[:])
+func isFlatSafeName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if filepath.Base(name) != name || strings.ContainsAny(name, "/\\") || strings.Contains(name, "..") {
+		return false
+	}
+	return true
+}
+
+func readSmallFileBounded(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if st.Size() > maxUnifiedJSONEntryBytes {
+		return nil, errors.New("备份元数据文件过大")
+	}
+	return io.ReadAll(io.LimitReader(f, maxUnifiedJSONEntryBytes))
+}
+
+func writeReceiptJSON(path string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return writePrivateFileAtomic(path, raw)
+}
+
+func writePrivateFileAtomic(path string, data []byte) error {
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+func randomHexSuffix(nBytes int) string {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return fmt.Sprintf("%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(b)
+}
+
+func uniqueBackupDirPath(bDir, prefix string) string {
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("%s%s-%s.db", prefix, time.Now().UTC().Format("20060102-150405"), randomHexSuffix(3))
+		p := filepath.Join(bDir, name)
+		if _, err := os.Stat(p); os.IsNotExist(err) {
+			return p
+		}
+	}
+	return filepath.Join(bDir, fmt.Sprintf("%s%d.db", prefix, time.Now().UnixNano()))
+}
+
+func moveFileAtomicOrCopy(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	_, cpErr := io.Copy(out, in)
+	_ = out.Sync()
+	cErr := out.Close()
+	if cpErr != nil || cErr != nil {
+		_ = os.Remove(dst)
+		if cpErr != nil {
+			return cpErr
+		}
+		return cErr
+	}
+	return nil
 }

@@ -1,11 +1,14 @@
 package adminapi
 
 import (
+	"context"
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -959,17 +962,19 @@ func (s *Server) handleRunContractTest(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
+const maxUnifiedHTTPBodyBytes int64 = 20 << 30 // 20 GiB HTTP 上传防护上限（取消原 256MiB 业务硬上限，防 NAS 磁盘打满）
+
 func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
 		writeErr(w, http.StatusNotImplemented, "统一备份服务未启用")
 		return
 	}
-	archive, man, err := s.cfgpkg.ExportUnifiedBackup(r.Context())
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
 	if r.URL.Query().Get("format") == "json" {
+		archive, man, err := s.cfgpkg.ExportUnifiedBackup(r.Context())
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"filename":       "yijie-unified-backup.tar.gz",
 			"archive_base64": base64.StdEncoding.EncodeToString(archive),
@@ -977,33 +982,67 @@ func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Reques
 		})
 		return
 	}
+
+	// Stream directly to HTTP response and managed backup file simultaneously without RAM buffering.
+	bDir := s.cfg.BackupsDir()
+	_ = os.MkdirAll(bDir, 0o750)
+	bf, fErr := os.CreateTemp(bDir, "yijie-unified-*.tar.gz")
+	if fErr != nil {
+		writeErr(w, http.StatusInternalServerError, fErr.Error())
+		return
+	}
+	bakPath := bf.Name()
+
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", `attachment; filename="yijie-unified-backup.tar.gz"`)
-	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(archive)
+	cw := &countingWriteCloser{w: io.MultiWriter(w, bf), closer: bf}
+	_, err := s.cfgpkg.WriteUnifiedBackup(r.Context(), cw)
+	closeErr := cw.Close()
+	if err != nil || closeErr != nil {
+		_ = os.Remove(bakPath)
+		if cw.n == 0 {
+			msg := "导出统一备份失败"
+			if err != nil {
+				msg = err.Error()
+			} else if closeErr != nil {
+				msg = closeErr.Error()
+			}
+			writeErr(w, http.StatusInternalServerError, msg)
+		}
+		return
+	}
+	_, _ = db.PruneUnifiedBackups(bDir, db.DefaultUnifiedBackupRetention)
 }
+
+type countingWriteCloser struct {
+	w      io.Writer
+	closer io.Closer
+	n      int64
+}
+
+func (c *countingWriteCloser) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingWriteCloser) Close() error { return c.closer.Close() }
 
 func (s *Server) handlePreflightUnifiedBackup(w http.ResponseWriter, r *http.Request) {
 	if s.cfgpkg == nil {
 		writeErr(w, http.StatusNotImplemented, "统一备份服务未启用")
 		return
 	}
-	var req struct {
-		ArchiveBase64 string `json:"archive_base64"`
-		ValidateDirs  bool   `json:"validate_dirs"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
-		return
-	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
-	if err != nil || len(raw) == 0 {
-		writeErr(w, http.StatusBadRequest, "无效的备份包 base64 内容")
-		return
-	}
-	rep, err := s.cfgpkg.PreflightUnifiedBackup(r.Context(), raw, req.ValidateDirs)
+	up, err := s.spoolUnifiedHTTPUpload(w, r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	defer os.Remove(up.path)
+
+	rep, _, pErr := s.cfgpkg.PreflightUnifiedBackupFile(r.Context(), up.path, up.archiveSHA, up.validateDirs)
+	if pErr != nil {
+		writeErr(w, http.StatusBadRequest, pErr.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, rep)
@@ -1014,24 +1053,60 @@ func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Reque
 		writeErr(w, http.StatusNotImplemented, "统一备份服务未启用")
 		return
 	}
-	var req struct {
-		ArchiveBase64 string            `json:"archive_base64"`
-		ValidateDirs  bool              `json:"validate_dirs"`
-		Refills       map[string]string `json:"refills"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "请求格式错误")
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if mediaType == "application/json" || mediaType == "" {
+		body := http.MaxBytesReader(w, r.Body, maxUnifiedHTTPBodyBytes)
+		var req struct {
+			PreflightToken string            `json:"preflight_token"`
+			ArchiveSHA256  string            `json:"archive_sha256"`
+			ArchiveBase64  string            `json:"archive_base64"`
+			ValidateDirs   bool              `json:"validate_dirs"`
+			Refills        map[string]string `json:"refills"`
+		}
+		if err := json.NewDecoder(body).Decode(&req); err != nil {
+			writeErr(w, http.StatusBadRequest, "请求格式错误")
+			return
+		}
+		var rep *cfgpkg.UnifiedRestoreReport
+		var err error
+		if strings.TrimSpace(req.PreflightToken) != "" {
+			rep, err = s.cfgpkg.RestoreUnifiedBackupFromStaged(r.Context(), strings.TrimSpace(req.PreflightToken), cfgpkg.ImportOptions{
+				ValidateDirs:  req.ValidateDirs,
+				Refills:       req.Refills,
+				ArchiveSHA256: req.ArchiveSHA256,
+			})
+		} else if strings.TrimSpace(req.ArchiveBase64) != "" {
+			upPath, sErr := s.spoolUnifiedReaderToTempFile(base64.NewDecoder(base64.StdEncoding, strings.NewReader(req.ArchiveBase64)))
+			if sErr != nil {
+				writeErr(w, http.StatusBadRequest, sErr.Error())
+				return
+			}
+			defer os.Remove(upPath)
+			rep, err = s.restoreUnifiedFromTempFile(r.Context(), upPath, req.ArchiveSHA256, req.ValidateDirs, req.Refills)
+		} else {
+			writeErr(w, http.StatusBadRequest, "缺少 preflight_token 或备份包内容")
+			return
+		}
+		if err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if s.plugins != nil {
+			s.plugins.InvalidateMarketplaceCache()
+		}
+		writeJSON(w, http.StatusOK, rep)
 		return
 	}
-	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(req.ArchiveBase64))
-	if err != nil || len(raw) == 0 {
-		writeErr(w, http.StatusBadRequest, "无效的备份包 base64 内容")
+
+	// Non-JSON (multipart/form-data or raw gzip) restore: stream upload to disk then preflight+stage once.
+	up, err := s.spoolUnifiedHTTPUpload(w, r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	rep, err := s.cfgpkg.RestoreUnifiedBackup(r.Context(), raw, cfgpkg.ImportOptions{
-		ValidateDirs: req.ValidateDirs,
-		Refills:      req.Refills,
-	})
+	defer os.Remove(up.path)
+
+	rep, err := s.restoreUnifiedFromTempFile(r.Context(), up.path, up.archiveSHA, up.validateDirs, up.refills)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -1040,6 +1115,120 @@ func (s *Server) handleRestoreUnifiedBackup(w http.ResponseWriter, r *http.Reque
 		s.plugins.InvalidateMarketplaceCache()
 	}
 	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) restoreUnifiedFromTempFile(ctx context.Context, upPath, archiveSHA string, validateDirs bool, refills map[string]string) (*cfgpkg.UnifiedRestoreReport, error) {
+	pre, token, err := s.cfgpkg.PreflightUnifiedBackupFile(ctx, upPath, archiveSHA, validateDirs)
+	if err != nil {
+		return nil, err
+	}
+	if !pre.Valid || token == "" {
+		return nil, fmt.Errorf("统一备份包预检未通过: %s", strings.Join(pre.Errors, "; "))
+	}
+	return s.cfgpkg.RestoreUnifiedBackupFromStaged(ctx, token, cfgpkg.ImportOptions{
+		ValidateDirs:  validateDirs,
+		Refills:       refills,
+		ArchiveSHA256: archiveSHA,
+	})
+}
+
+func (s *Server) spoolUnifiedReaderToTempFile(r io.Reader) (string, error) {
+	bDir := s.cfg.BackupsDir()
+	_ = os.MkdirAll(bDir, 0o750)
+	f, err := os.CreateTemp(bDir, "unified-upload-*.tar.gz")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	_, cpErr := io.Copy(f, r)
+	cErr := f.Close()
+	if cpErr != nil || cErr != nil {
+		_ = os.Remove(path)
+		if cpErr != nil {
+			return "", cpErr
+		}
+		return "", cErr
+	}
+	return path, nil
+}
+
+type unifiedHTTPUpload struct {
+	path        string
+	validateDirs bool
+	archiveSHA  string
+	refills     map[string]string
+}
+
+// spoolUnifiedHTTPUpload applies http.MaxBytesReader and streams multipart file parts (via MultipartReader,
+// avoiding net/http's temp-file copies and in-memory accumulation) or raw gzip body straight to a temp file.
+func (s *Server) spoolUnifiedHTTPUpload(w http.ResponseWriter, r *http.Request) (*unifiedHTTPUpload, error) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxUnifiedHTTPBodyBytes)
+	mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	up := &unifiedHTTPUpload{}
+
+	if mediaType == "multipart/form-data" {
+		mr, mErr := r.MultipartReader()
+		if mErr != nil {
+			return nil, errors.New("无效的 multipart 上传")
+		}
+		cleanupOnErr := func(err error) (*unifiedHTTPUpload, error) {
+			if up.path != "" {
+				_ = os.Remove(up.path)
+			}
+			return nil, err
+		}
+		for {
+			part, pErr := mr.NextPart()
+			if pErr == io.EOF {
+				break
+			}
+			if pErr != nil {
+				return cleanupOnErr(errors.New("读取 multipart 表单失败"))
+			}
+			switch part.FormName() {
+			case "validate_dirs":
+				b, _ := io.ReadAll(io.LimitReader(part, 64))
+				up.validateDirs = strings.TrimSpace(string(b)) == "true"
+				_ = part.Close()
+			case "archive_sha256":
+				b, _ := io.ReadAll(io.LimitReader(part, 128))
+				up.archiveSHA = strings.TrimSpace(string(b))
+				_ = part.Close()
+			case "refills":
+				b, _ := io.ReadAll(io.LimitReader(part, 1<<20))
+				_ = json.Unmarshal(b, &up.refills)
+				_ = part.Close()
+			case "file", "archive":
+				if up.path != "" {
+					_ = part.Close()
+					continue
+				}
+				p, sErr := s.spoolUnifiedReaderToTempFile(part)
+				_ = part.Close()
+				if sErr != nil {
+					return cleanupOnErr(sErr)
+				}
+				up.path = p
+			default:
+				_ = part.Close()
+			}
+		}
+		if up.path == "" {
+			return nil, errors.New("multipart 上传缺少 file 文件字段")
+		}
+		return up, nil
+	}
+
+	// Raw gzip / octet-stream body upload.
+	p, err := s.spoolUnifiedReaderToTempFile(r.Body)
+	if err != nil {
+		return nil, err
+	}
+	up.path = p
+	if r.URL.Query().Get("validate_dirs") == "true" {
+		up.validateDirs = true
+	}
+	return up, nil
 }
 
 func (s *Server) handleExportConfigBundle(w http.ResponseWriter, r *http.Request) {
