@@ -1501,13 +1501,30 @@ func (s *Server) handlePlayerThumbnail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePlayerTranscodeStatus(w http.ResponseWriter, r *http.Request) {
+	sess := currentAdminSession(r)
+	if sess == nil {
+		writeErr(w, http.StatusUnauthorized, "未登录或会话已失效")
+		return
+	}
+	psID := strings.TrimSpace(r.PathValue("playSessionId"))
+	if psID != "" {
+		var ownerID string
+		err := s.db.QueryRowContext(r.Context(), `SELECT user_id FROM playback_sessions WHERE play_session_id = ?`, psID).Scan(&ownerID)
+		if err == nil && ownerID != sess.User.ID {
+			writeErr(w, http.StatusForbidden, "播放会话属于其他用户")
+			return
+		}
+	}
 	if s.transcode == nil {
 		writeJSON(w, http.StatusOK, map[string]any{"active": false})
 		return
 	}
-	psID := strings.TrimSpace(r.PathValue("playSessionId"))
 	for _, ts := range s.transcode.ListActive() {
 		if ts.PlaySessionID == psID {
+			if ts.UserID != "" && ts.UserID != sess.User.ID {
+				writeErr(w, http.StatusForbidden, "转码会话属于其他用户")
+				return
+			}
 			writeJSON(w, http.StatusOK, map[string]any{
 				"active":             true,
 				"id":                 ts.ID,
@@ -1547,6 +1564,48 @@ func decodePlayerReportBody(r *http.Request, out *playerReportReq) error {
 	return json.Unmarshal(raw, out)
 }
 
+// checkWebPlayerWriteAccess 校验 Web 播放进度/停止写入的库可见性、会话属主与条目一致性（R-G04）。
+// 返回 code=0 表示允许写入；code=204 表示已停止会话按幂等空操作处理；其余为 HTTP 错误码。
+func (s *Server) checkWebPlayerWriteAccess(ctx context.Context, sess *auth.AuthSession, itemID, playSessionID string) (int, string) {
+	if sess == nil {
+		return http.StatusUnauthorized, "未登录或会话已失效"
+	}
+	if !sess.User.AllowsPlay() {
+		return http.StatusForbidden, "当前账号未开启播放权限"
+	}
+	if itemID != "" {
+		var libID string
+		err := s.db.QueryRowContext(ctx, `SELECT COALESCE(library_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&libID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return http.StatusNotFound, "媒体条目不存在"
+		}
+		if err != nil {
+			return http.StatusInternalServerError, "查询媒体条目失败"
+		}
+		if libID != "" && !sess.User.CanAccessLibrary(libID) {
+			return http.StatusForbidden, "当前账号无权访问该媒体库"
+		}
+	}
+	if playSessionID != "" {
+		var ownerID, sessItemID, state string
+		err := s.db.QueryRowContext(ctx, `SELECT user_id, COALESCE(item_id, ''), state FROM playback_sessions WHERE play_session_id = ?`, playSessionID).Scan(&ownerID, &sessItemID, &state)
+		if err == nil {
+			if ownerID != sess.User.ID {
+				return http.StatusForbidden, "播放会话属于其他用户"
+			}
+			if itemID != "" && sessItemID != "" && sessItemID != itemID {
+				return http.StatusForbidden, "上报条目与播放会话条目不一致"
+			}
+			if state == "stopped" {
+				return http.StatusNoContent, ""
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return http.StatusInternalServerError, "查询播放会话失败"
+		}
+	}
+	return 0, ""
+}
+
 func (s *Server) handlePlayerProgress(w http.ResponseWriter, r *http.Request) {
 	sess := currentAdminSession(r)
 	if sess == nil || !sess.User.AllowsPlay() {
@@ -1571,6 +1630,15 @@ func (s *Server) handlePlayerProgress(w http.ResponseWriter, r *http.Request) {
 
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
+
+	if code, msg := s.checkWebPlayerWriteAccess(r.Context(), sess, req.ItemID, req.PlaySessionID); code != 0 {
+		if code == http.StatusNoContent {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			writeErr(w, code, msg)
+		}
+		return
+	}
 
 	if req.PlaySessionID != "" {
 		var ownerID, state string
@@ -1610,6 +1678,15 @@ func (s *Server) handlePlayerStop(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.playMu.Lock()
+	if code, msg := s.checkWebPlayerWriteAccess(r.Context(), sess, req.ItemID, req.PlaySessionID); code != 0 {
+		s.playMu.Unlock()
+		if code == http.StatusNoContent {
+			w.WriteHeader(http.StatusNoContent)
+		} else {
+			writeErr(w, code, msg)
+		}
+		return
+	}
 	if req.PlaySessionID != "" {
 		var ownerID, state string
 		err := s.db.QueryRowContext(r.Context(), `SELECT user_id, state FROM playback_sessions WHERE play_session_id = ?`, req.PlaySessionID).Scan(&ownerID, &state)

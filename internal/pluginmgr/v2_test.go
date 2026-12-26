@@ -258,7 +258,10 @@ func TestHandshakeAndSandboxPolicyValidation(t *testing.T) {
 	if err := mgr.validateSandboxLaunchPolicy("", false); err == nil {
 		t.Fatalf("expected degraded host without approval to fail closed")
 	}
-	if err := mgr.validateSandboxLaunchPolicy("", true); err != nil {
-		t.Fatalf("expected degraded host with explicit approval allowed, got %v", err)
+	if err := mgr.validateSandboxLaunchPolicy("", true); err == nil {
+		t.Fatalf("expected empty helperBin to fail closed in production even with explicit degraded approval")
+	}
+	if err := mgr.validateSandboxLaunchPolicyFor("", true, true); err != nil {
+		t.Fatalf("expected degraded host with explicit approval and test spawn allowed, got %v", err)
 	}
 }

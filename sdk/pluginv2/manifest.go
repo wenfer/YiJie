@@ -89,7 +89,9 @@ type Permissions struct {
 // SandboxMeta declares plugin expectations for the core Linux 5-layer OS sandbox.
 type SandboxMeta struct {
 	RequireOutboundProxy bool `json:"require_outbound_proxy,omitempty"`
-	AllowDegraded        bool `json:"allow_degraded,omitempty"`
+	// Deprecated: AllowDegraded 仅为解析存量 manifest 保留字段，内核不再据此授予降级沙箱运行许可；
+	// 降级许可只能由管理员显式确认并持久化（R-M01 / AGENTS.md §3 沙箱红线）。
+	AllowDegraded bool `json:"allow_degraded,omitempty"`
 }
 
 // Manifest declares plugin identity, strict v2 contract version, capability slots, config schema, and sandbox permissions.
