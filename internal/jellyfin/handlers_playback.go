@@ -1459,12 +1459,59 @@ type playbackProgressReq struct {
 	PlayMethod    string `json:"PlayMethod"`
 }
 
+// checkPlaybackWriteAccess 统一校验进度/已播/收藏写入前的库可见性、会话属主与条目一致性（R-G04）。
+// 返回 code=0 表示允许写入；code=204 表示会话已停止按幂等空操作返回 204；其余为对应 HTTP 错误码。
+func (s *Server) checkPlaybackWriteAccess(ctx context.Context, sess *auth.AuthSession, itemID, playSessionID string) (int, string) {
+	if sess == nil {
+		return http.StatusUnauthorized, "authentication required"
+	}
+	if itemID != "" {
+		libID, found := s.itemLibraryID(ctx, itemID)
+		if !found {
+			return http.StatusNotFound, "item not found"
+		}
+		if libID != "" && !sess.User.CanAccessLibrary(libID) {
+			return http.StatusForbidden, "forbidden: library access denied"
+		}
+	}
+	if playSessionID != "" {
+		var ownerID, sessItemID, state string
+		err := s.db.QueryRowContext(ctx, `SELECT user_id, COALESCE(item_id, ''), state FROM playback_sessions WHERE play_session_id = ?`, playSessionID).Scan(&ownerID, &sessItemID, &state)
+		if err == nil {
+			if ownerID != sess.User.ID {
+				return http.StatusForbidden, "forbidden: playback session belongs to another user"
+			}
+			if itemID != "" && sessItemID != "" && sessItemID != itemID {
+				return http.StatusForbidden, "forbidden: itemId does not match playback session item"
+			}
+			if state == "stopped" {
+				return http.StatusNoContent, ""
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return http.StatusInternalServerError, "failed to query playback session"
+		}
+	}
+	return 0, ""
+}
+
+func writePlaybackCheckFailure(w http.ResponseWriter, code int, msg string) {
+	if code == http.StatusNoContent {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Error(w, msg, code)
+}
+
 func (s *Server) handleSessionPlaying(w http.ResponseWriter, r *http.Request, _ map[string]string) {
 	sess := sessionFromReq(r)
 	var req playbackProgressReq
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	if req.ItemId == "" {
 		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
 	psID := req.PlaySessionId
@@ -1506,6 +1553,10 @@ func (s *Server) handleSessionProgress(w http.ResponseWriter, r *http.Request, _
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	if req.ItemId == "" {
 		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1550,6 +1601,10 @@ func (s *Server) handleSessionStopped(w http.ResponseWriter, r *http.Request, _ 
 	sess := sessionFromReq(r)
 	var req playbackProgressReq
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.playMu.Lock()
@@ -1636,6 +1691,10 @@ func (s *Server) ReapStalePlaybackSessions(ctx context.Context, maxIdle time.Dur
 func (s *Server) handleLegacyPlayingStart(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, r.URL.Query().Get("playSessionId")); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
@@ -1646,6 +1705,10 @@ func (s *Server) handleLegacyPlayingStart(w http.ResponseWriter, r *http.Request
 func (s *Server) handleLegacyPlayingProgress(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, r.URL.Query().Get("playSessionId")); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
@@ -1656,6 +1719,10 @@ func (s *Server) handleLegacyPlayingProgress(w http.ResponseWriter, r *http.Requ
 func (s *Server) handleLegacyPlayingStop(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, r.URL.Query().Get("playSessionId")); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
@@ -1763,6 +1830,10 @@ func (s *Server) handleUnmarkPlayed(w http.ResponseWriter, r *http.Request, para
 
 func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID string, played bool) {
 	sess := sessionFromReq(r)
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, ""); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	p := boolToInt(played)
 	_, err := s.db.ExecContext(r.Context(), `
@@ -1794,6 +1865,10 @@ func (s *Server) handleUnmarkFavorite(w http.ResponseWriter, r *http.Request, pa
 
 func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID string, fav bool) {
 	sess := sessionFromReq(r)
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, ""); code != 0 {
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	f := boolToInt(fav)
 	_, err := s.db.ExecContext(r.Context(), `

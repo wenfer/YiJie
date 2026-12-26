@@ -8,9 +8,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"yijie/internal/config"
 	"yijie/internal/kernel"
@@ -37,7 +39,10 @@ func (s *Service) IntakeLocalFile(ctx context.Context, req kernel.LocalIntakeReq
 		return nil, fmt.Errorf("本地下载路径为目录而非文件: %s", srcPath)
 	}
 
-	allowedRoots := s.collectAuthorizedLocalRoots(ctx)
+	allowedRoots, err := s.collectAuthorizedLocalRoots(ctx)
+	if err != nil {
+		return nil, err
+	}
 	matchedAllowedRoot, ok := findContainingAuthorizedRoot(allowedRoots, srcPath)
 	if !ok {
 		return nil, fmt.Errorf("本地下载文件路径不在允许的媒体目录或媒体库范围内，请将其上级目录添加到系统设置的「媒体目录白名单」: %s", srcPath)
@@ -125,41 +130,70 @@ func (s *Service) IntakeLocalFile(ctx context.Context, req kernel.LocalIntakeReq
 	outRoot := targetRoot
 	outLibID := targetLibID
 
-	switch mode {
-	case config.LocalTransferIntakeHardlink:
-		if err := linkFn(srcPath, finalPath); err != nil {
-			if isCrossDeviceErr(err) {
-				// Preserve seeding safety and zero duplicate disk consumption when source & library span filesystems.
-				actualMode = config.LocalTransferIntakeReadonlyMount
-				outPath = srcPath
-				outRoot = matchedAllowedRoot
-				if lib, libRoot, found := s.resolveLibraryForPath(ctx, srcPath); found {
-					outRoot = libRoot
-					outLibID = lib.ID
+	// 并发入库时其他进程可能在我们判存后抢先占用候选名：所有落盘方式均不覆盖已有目标，遇 EEXIST 重新选名重试。
+	for attempt := 0; attempt < 5; attempt++ {
+		actualMode = mode
+		note = ""
+		outPath = finalPath
+		outRoot = targetRoot
+		outLibID = targetLibID
+
+		var placeErr error
+		switch mode {
+		case config.LocalTransferIntakeHardlink:
+			if err := linkFn(srcPath, finalPath); err != nil {
+				if isCrossDeviceErr(err) {
+					// Preserve seeding safety and zero duplicate disk consumption when source & library span filesystems.
+					actualMode = config.LocalTransferIntakeReadonlyMount
+					outPath = srcPath
+					outRoot = matchedAllowedRoot
+					if lib, libRoot, found := s.resolveLibraryForPath(ctx, srcPath); found {
+						outRoot = libRoot
+						outLibID = lib.ID
+					}
+					note = "跨文件系统硬链不可用，已自动改为原地只读挂载"
+				} else {
+					placeErr = fmt.Errorf("创建硬链接失败: %w", err)
 				}
-				note = "跨文件系统硬链不可用，已自动改为原地只读挂载"
-			} else {
-				return nil, fmt.Errorf("创建硬链接失败: %w", err)
+			}
+		case config.LocalTransferIntakeCopy:
+			if err := atomicCopyFileNoReplace(ctx, srcPath, finalPath); err != nil {
+				placeErr = fmt.Errorf("复制本地下载文件失败: %w", err)
+			}
+		case config.LocalTransferIntakeMove:
+			if err := renameNoReplace(srcPath, finalPath); err != nil {
+				if isCrossDeviceErr(err) {
+					if cErr := atomicCopyFileNoReplace(ctx, srcPath, finalPath); cErr != nil {
+						placeErr = fmt.Errorf("跨盘移动复制失败: %w", cErr)
+					} else if rmErr := os.Remove(srcPath); rmErr != nil {
+						_ = os.Remove(finalPath)
+						placeErr = fmt.Errorf("移动删除源文件失败: %w", rmErr)
+					} else {
+						note = "跨文件系统移动已通过原子复制+删除完成"
+					}
+				} else {
+					placeErr = fmt.Errorf("移动本地下载文件失败: %w", err)
+				}
 			}
 		}
-	case config.LocalTransferIntakeCopy:
-		if err := atomicCopyFile(ctx, srcPath, finalPath); err != nil {
-			return nil, fmt.Errorf("复制本地下载文件失败: %w", err)
+
+		if placeErr == nil {
+			break
 		}
-	case config.LocalTransferIntakeMove:
-		if err := os.Rename(srcPath, finalPath); err != nil {
-			if isCrossDeviceErr(err) {
-				if cErr := atomicCopyFile(ctx, srcPath, finalPath); cErr != nil {
-					return nil, fmt.Errorf("跨盘移动复制失败: %w", cErr)
-				}
-				if rmErr := os.Remove(srcPath); rmErr != nil {
-					_ = os.Remove(finalPath)
-					return nil, fmt.Errorf("移动删除源文件失败: %w", rmErr)
-				}
-				note = "跨文件系统移动已通过原子复制+删除完成"
-			} else {
-				return nil, fmt.Errorf("移动本地下载文件失败: %w", err)
+		if !isExistErr(placeErr) || attempt == 4 {
+			return nil, placeErr
+		}
+		finalPath, sameExisting, err = resolveNonCollidingTargetPath(targetRoot, targetPath, srcPath, srcInfo)
+		if err != nil {
+			return nil, err
+		}
+		if sameExisting {
+			res := &kernel.LocalIntakeResult{
+				FinalPath: finalPath, RootPath: targetRoot, LibraryID: targetLibID,
+				ModeUsed: mode, SizeBytes: srcInfo.Size(), Note: "目标路径已存在同一文件，直接挂载",
 			}
+			s.recordLocalIntakeEvent(ctx, srcPath, res)
+			return res, nil
 		}
 	}
 
@@ -180,7 +214,7 @@ func (s *Service) IntakeLocalFile(ctx context.Context, req kernel.LocalIntakeReq
 	return res, nil
 }
 
-func (s *Service) collectAuthorizedLocalRoots(ctx context.Context) []string {
+func (s *Service) collectAuthorizedLocalRoots(ctx context.Context) ([]string, error) {
 	seen := make(map[string]struct{})
 	var roots []string
 	addRoot := func(raw string) {
@@ -214,19 +248,24 @@ func (s *Service) collectAuthorizedLocalRoots(ctx context.Context) []string {
 		}
 	}
 	if s.db != nil {
-		rows, err := s.db.QueryContext(ctx, `SELECT source_path, target_root_path FROM organize_watch_dirs`)
-		if err == nil {
-			defer rows.Close()
-			for rows.Next() {
-				var srcP, tgtP string
-				if rows.Scan(&srcP, &tgtP) == nil {
-					addRoot(srcP)
-					addRoot(tgtP)
-				}
+		rows, err := s.db.QueryContext(ctx, `SELECT source_path, target_root_path FROM watch_dirs WHERE enabled = 1`)
+		if err != nil {
+			return nil, fmt.Errorf("查询监控目录授权根失败: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var srcP, tgtP string
+			if scanErr := rows.Scan(&srcP, &tgtP); scanErr != nil {
+				return nil, fmt.Errorf("读取监控目录授权根失败: %w", scanErr)
 			}
+			addRoot(srcP)
+			addRoot(tgtP)
+		}
+		if rowsErr := rows.Err(); rowsErr != nil {
+			return nil, fmt.Errorf("遍历监控目录授权根失败: %w", rowsErr)
 		}
 	}
-	return roots
+	return roots, nil
 }
 
 func findContainingAuthorizedRoot(roots []string, srcPath string) (string, bool) {
@@ -314,29 +353,91 @@ func resolveNonCollidingTargetPath(targetRoot, targetPath, srcPath string, srcIn
 	if err := ensureInsideRoot(targetRoot, targetPath); err != nil {
 		return "", false, err
 	}
-	existInfo, err := os.Stat(targetPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return targetPath, false, nil
-		}
-		return "", false, fmt.Errorf("检查目标路径失败: %w", err)
-	}
-	if os.SameFile(srcInfo, existInfo) {
-		return targetPath, true, nil
-	}
-
 	sum := sha256.Sum256([]byte(srcPath))
 	tag := hex.EncodeToString(sum[:])[:8]
 	ext := filepath.Ext(targetPath)
 	stem := strings.TrimSuffix(targetPath, ext)
-	altPath := fmt.Sprintf("%s [%s]%s", stem, tag, ext)
-	if err := ensureInsideRoot(targetRoot, altPath); err != nil {
-		return "", false, err
+
+	// 依次探测 targetPath、targetPath [tag]、targetPath [tag-2]...，直到遇到不存在或同一 inode 的候选。
+	for i := 0; i < 1000; i++ {
+		candidate := targetPath
+		if i == 1 {
+			candidate = fmt.Sprintf("%s [%s]%s", stem, tag, ext)
+		} else if i > 1 {
+			candidate = fmt.Sprintf("%s [%s-%d]%s", stem, tag, i, ext)
+		}
+		if err := ensureInsideRoot(targetRoot, candidate); err != nil {
+			return "", false, err
+		}
+		// 使用 Lstat：悬空软链或指向其他文件的软链均视为占用，绝不跟随覆盖其目标。
+		existInfo, err := os.Lstat(candidate)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return candidate, false, nil
+			}
+			return "", false, fmt.Errorf("检查目标路径失败: %w", err)
+		}
+		if os.SameFile(srcInfo, existInfo) {
+			return candidate, true, nil
+		}
 	}
-	if altInfo, altErr := os.Stat(altPath); altErr == nil && os.SameFile(srcInfo, altInfo) {
-		return altPath, true, nil
+	return "", false, errors.New("目标目录同名冲突文件过多，无法分配安全入库文件名")
+}
+
+func isExistErr(err error) bool {
+	return err != nil && (os.IsExist(err) || errors.Is(err, syscall.EEXIST))
+}
+
+// atomicCopyFileNoReplace 先写临时文件并 fsync，最后以不覆盖方式原子改名到 dst。
+func atomicCopyFileNoReplace(ctx context.Context, src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
 	}
-	return altPath, false, nil
+	defer in.Close()
+
+	out, err := os.CreateTemp(filepath.Dir(dst), ".yijie-intake-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	cleanup := true
+	defer func() {
+		_ = out.Close()
+		if cleanup {
+			_ = os.Remove(tmp)
+		}
+	}()
+
+	buf := make([]byte, 256*1024)
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n, rErr := in.Read(buf)
+		if n > 0 {
+			if _, wErr := out.Write(buf[:n]); wErr != nil {
+				return wErr
+			}
+		}
+		if rErr == io.EOF {
+			break
+		}
+		if rErr != nil {
+			return rErr
+		}
+	}
+	if err := out.Sync(); err != nil {
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := renameNoReplace(tmp, dst); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func (s *Service) checkIntakeFreeSpace(ctx context.Context, targetRoot, mode string, minFreeMB, fileSize int64) error {

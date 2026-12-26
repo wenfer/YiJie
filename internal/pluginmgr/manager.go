@@ -103,7 +103,7 @@ type Manager struct {
 }
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
-	return &Manager{
+	m := &Manager{
 		db:                  db,
 		cfg:                 cfg,
 		events:              events,
@@ -118,6 +118,19 @@ func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, l
 		now:                 func() time.Time { return time.Now().UTC() },
 		sandboxHost:         sandbox.ProbeHost(),
 	}
+	// 从持久化存储恢复管理员已确认的降级许可（仅管理员确认来源，manifest 声明不入此表）。
+	if db != nil {
+		if rows, err := db.Query(`SELECT plugin_id FROM plugin_sandbox_degraded_grants`); err == nil {
+			defer rows.Close()
+			for rows.Next() {
+				var id string
+				if rows.Scan(&id) == nil && strings.TrimSpace(id) != "" {
+					m.degradedApproved[id] = true
+				}
+			}
+		}
+	}
+	return m
 }
 
 func (m *Manager) WithClock(fn func() time.Time) { m.now = fn }
@@ -362,12 +375,11 @@ func (m *Manager) prepareEnable(ctx context.Context, pluginID string, riskConfir
 		return nil, errors.New("启用第三方插件前必须先确认权限与风险声明")
 	}
 
-	sandboxMeta := loadPluginSandboxMeta(filepath.Dir(p.BinaryPath))
-	allowDegraded := sandboxMeta != nil && sandboxMeta.AllowDegraded
+	// R-M01：包内 sandbox.allow_degraded 不参与授权判定，降级运行必须由管理员显式确认并持久化。
 	degraded := len(degradedConfirmed) > 0 && degradedConfirmed[0]
 
 	if m.sandboxHost.Level != sandbox.LevelStrict {
-		if !degraded && !allowDegraded {
+		if !degraded {
 			return nil, fmt.Errorf("当前宿主机沙箱等级为 %q（缺失：%s），默认拒绝启用；请管理员显式确认降级运行",
 				m.sandboxHost.Level, strings.Join(m.sandboxHost.MissingLayers, "、"))
 		}
@@ -383,6 +395,18 @@ func (m *Manager) prepareEnable(ctx context.Context, pluginID string, riskConfir
 		}
 		if m.logger != nil {
 			m.logger.Warn("sandbox degraded plugin enable confirmed", "plugin_id", pluginID, "level", m.sandboxHost.Level, "missing", m.sandboxHost.MissingLayers)
+		}
+	}
+
+	now := m.now().UTC().Format(time.RFC3339Nano)
+	if degraded {
+		if _, err := m.db.ExecContext(ctx, `INSERT INTO plugin_sandbox_degraded_grants(plugin_id, approved_at) VALUES(?, ?)
+			ON CONFLICT(plugin_id) DO UPDATE SET approved_at = excluded.approved_at`, pluginID, now); err != nil {
+			return nil, fmt.Errorf("持久化插件降级运行许可失败: %w", err)
+		}
+	} else {
+		if _, err := m.db.ExecContext(ctx, `DELETE FROM plugin_sandbox_degraded_grants WHERE plugin_id = ?`, pluginID); err != nil {
+			return nil, fmt.Errorf("清除插件降级运行许可失败: %w", err)
 		}
 	}
 
@@ -515,6 +539,7 @@ func (m *Manager) Disable(ctx context.Context, pluginID string) error {
 	delete(m.degradedApproved, pluginID)
 	m.mu.Unlock()
 	now := m.now().UTC().Format(time.RFC3339Nano)
+	_, _ = m.db.ExecContext(ctx, `DELETE FROM plugin_sandbox_degraded_grants WHERE plugin_id = ?`, pluginID)
 	_, err := m.db.ExecContext(ctx, `UPDATE plugins SET enabled = 0, status = 'stopped', updated_at = ? WHERE id = ?`, now, pluginID)
 	return err
 }
@@ -733,6 +758,7 @@ func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManif
 func (m *Manager) Uninstall(ctx context.Context, pluginID string, purgeConfig bool) error {
 	m.cancelPendingEnable(pluginID)
 	m.stopProcess(pluginID)
+	_, _ = m.db.ExecContext(ctx, `DELETE FROM plugin_sandbox_degraded_grants WHERE plugin_id = ?`, pluginID)
 	if purgeConfig {
 		_ = os.RemoveAll(filepath.Join(m.cfg.PluginsDir(), pluginID))
 		_, err := m.db.ExecContext(ctx, `DELETE FROM plugins WHERE id = ?`, pluginID)
@@ -801,7 +827,9 @@ func (m *Manager) GetLogs(pluginID string) []string {
 	p.logMu.Lock()
 	defer p.logMu.Unlock()
 	out := make([]string, len(p.logs))
-	copy(out, p.logs)
+	for i, line := range p.logs {
+		out[i] = telemetry.RedactURLsInText(line)
+	}
 	return out
 }
 
@@ -869,15 +897,14 @@ func (m *Manager) startProcessWithTask(ctx context.Context, pluginID string, tas
 
 	pluginDir := filepath.Dir(p.BinaryPath)
 	sandboxMeta := loadPluginSandboxMeta(pluginDir)
-	allowDegraded := sandboxMeta != nil && sandboxMeta.AllowDegraded
 	requireOutboundProxy := sandboxMeta == nil || sandboxMeta.RequireOutboundProxy
 
 	m.mu.Lock()
-	degradedOK := allowDegraded || m.degradedApproved[pluginID]
+	degradedOK := m.degradedApproved[pluginID]
 	m.mu.Unlock()
 
 	helperBin := m.resolveSandboxHelper()
-	if err := m.validateSandboxLaunchPolicy(helperBin, degradedOK); err != nil {
+	if err := m.validateSandboxLaunchPolicyFor(helperBin, degradedOK, isGoTestBinary()); err != nil {
 		m.markPluginError(ctx, pluginID, err.Error())
 		return err
 	}
@@ -978,7 +1005,7 @@ func (m *Manager) startProcessWithTask(ctx context.Context, pluginID string, tas
 		cmd.Env = cleanEnv
 		cmd.Dir = pluginDir
 		cmd.SysProcAttr = pluginSysProcAttr()
-		task.log("warn", "沙箱辅助入口不可用，以基础隔离模式启动插件进程")
+		task.log("warn", "测试二进制环境未提供沙箱辅助入口，仅在测试进程内直接拉起插件二进制")
 	}
 
 	rp := &runningProc{
@@ -1133,7 +1160,7 @@ func summarizeStartupErrorLog(rp *runningProc) string {
 	}
 	for _, kw := range keywords {
 		for _, raw := range rp.logs {
-			line := strings.TrimSpace(raw)
+			line := strings.TrimSpace(telemetry.RedactURLsInText(raw))
 			if line == "" {
 				continue
 			}
@@ -1143,7 +1170,7 @@ func summarizeStartupErrorLog(rp *runningProc) string {
 		}
 	}
 	for i := len(rp.logs) - 1; i >= 0; i-- {
-		line := strings.TrimSpace(rp.logs[i])
+		line := strings.TrimSpace(telemetry.RedactURLsInText(rp.logs[i]))
 		if line == "" || strings.HasPrefix(line, "gs ") || strings.HasPrefix(line, "fs ") || strings.HasPrefix(line, "cs ") {
 			continue
 		}
@@ -1229,7 +1256,7 @@ func (m *Manager) handleCrash(pluginID, reason string) {
 	recent = append(recent, now.Unix())
 	newRaw, _ := json.Marshal(recent)
 	_, _ = m.db.ExecContext(ctx, `UPDATE plugins SET restart_timestamps_json = ?, last_error = ?, updated_at = ? WHERE id = ?`,
-		string(newRaw), telemetry.RedactSensitive(reason), now.Format(time.RFC3339Nano), pluginID)
+		string(newRaw), telemetry.RedactURLsInText(reason), now.Format(time.RFC3339Nano), pluginID)
 
 	if m.events != nil {
 		m.events.RecordAlert(ctx, "warning", "plugin", "PLUGIN_CRASHED_RESTARTING", fmt.Sprintf("插件 %s 异常退出，正在第 %d 次自动拉起", pluginID, len(recent)))
@@ -1284,7 +1311,7 @@ func (m *Manager) stopProcess(pluginID string) {
 
 func (m *Manager) markPluginError(ctx context.Context, pluginID, reason string) {
 	_, _ = m.db.ExecContext(ctx, `UPDATE plugins SET status = 'error', last_error = ?, updated_at = ? WHERE id = ?`,
-		telemetry.RedactSensitive(reason), m.now().UTC().Format(time.RFC3339Nano), pluginID)
+		telemetry.RedactURLsInText(reason), m.now().UTC().Format(time.RFC3339Nano), pluginID)
 }
 
 func (m *Manager) resolveSandboxHelper() string {
@@ -1308,13 +1335,19 @@ func isGoTestBinary() bool {
 	return err == nil && strings.HasSuffix(exe, ".test")
 }
 
-// validateSandboxLaunchPolicy enforces fail-closed sandbox guarantees before spawning any plugin binary.
+// validateSandboxLaunchPolicy enforces production fail-closed sandbox guarantees before spawning any plugin binary.
 func (m *Manager) validateSandboxLaunchPolicy(helperBin string, degradedOK bool) error {
+	return m.validateSandboxLaunchPolicyFor(helperBin, degradedOK, false)
+}
+
+// validateSandboxLaunchPolicyFor 中 degradedOK 只豁免缺失的内核沙箱层（如 Landlock/NetNS），
+// 绝不豁免空 helperBin 的裸 exec.Command 启动；仅单元测试进程允许 allowTestUnsandboxed=true 直启测试插件二进制。
+func (m *Manager) validateSandboxLaunchPolicyFor(helperBin string, degradedOK, allowTestUnsandboxed bool) error {
 	if m.sandboxHost.Level != sandbox.LevelStrict && !degradedOK {
 		return fmt.Errorf("宿主机沙箱处于降级状态（%s）且插件未获准降级运行，拒绝启动", m.sandboxHost.Level)
 	}
-	if strings.TrimSpace(helperBin) == "" && !degradedOK && !isGoTestBinary() {
-		return errors.New("沙箱辅助执行入口不可用且插件未获准降级运行，拒绝无沙箱启动")
+	if strings.TrimSpace(helperBin) == "" && !allowTestUnsandboxed {
+		return errors.New("沙箱辅助执行入口 sandbox-exec 不可用，拒绝绕过 5 层沙箱裸启动插件进程")
 	}
 	return nil
 }
@@ -1548,6 +1581,8 @@ func (w *pluginLogWriter) Write(p []byte) (int, error) {
 }
 
 func (w *pluginLogWriter) recordLine(line string, task *installTask) {
+	// 凭据红线：插件 stdout/stderr 在进入内存缓冲、安装任务日志前统一脱敏。
+	line = telemetry.RedactURLsInText(line)
 	if w.rp != nil {
 		w.rp.logMu.Lock()
 		w.rp.logs = append(w.rp.logs, line)

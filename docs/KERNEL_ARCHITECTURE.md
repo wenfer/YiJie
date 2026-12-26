@@ -137,3 +137,4 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 - [ADR-012：品牌唯一写法小写 `yijie` 与外部技术标识冻结边界](adr/012-brand-lowercase-yijie.md)
 - [ADR-013：硬件解码后端收敛为 QSV/VAAPI/NVENC/RKMPP（移除 V4L2 与 OMX）](adr/013-hw-backend-four-scope.md)
 - [ADR-014：1–5 人家庭 RBAC 信任模型与文件安全边界](adr/014-household-rbac-trust-model.md)
+- [ADR-015：B1 第一批安全止血策略（插件降级、Intake 防覆盖与播放状态归属）](adr/015-b1-security-stopgap-policy.md)

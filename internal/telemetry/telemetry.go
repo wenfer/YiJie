@@ -19,8 +19,8 @@ import (
 )
 
 var (
-	secretQueryRe  = regexp.MustCompile(`(?i)(api_key|apikey|token|access_token|refresh_token|cookie|sig|signature|auth|password|secret|x-emby-token)=([^&\s"'\\]+)`)
-	secretJSONRe   = regexp.MustCompile(`(?i)("(?:api_key|apikey|token|access_token|refresh_token|cookie|set-cookie|authorization|password|secret|x-emby-token|pw)"\s*:\s*")([^"]*)(")`)
+	secretQueryRe  = regexp.MustCompile(`(?i)((?:^|[?&\s;,"'{])(?:api_key|apikey|token|access_token|refresh_token|cookie|sig|signature|sign|auth|password|pass|secret|key|x-emby-token))=([^&\s"'\\]+)`)
+	secretJSONRe   = regexp.MustCompile(`(?i)("(?:api_key|apikey|token|access_token|refresh_token|cookie|set-cookie|authorization|password|secret|key|sign|x-emby-token|pw)"\s*:\s*")([^"]*)(")`)
 	secretHeaderRe = regexp.MustCompile(`(?im)^(\s*(?:Cookie|Set-Cookie|X-Emby-Token|Authorization)\s*:\s*)(.+)$`)
 	bearerRe       = regexp.MustCompile(`(?i)(MediaBrowser\s+Token="|Emby\s+Token="|Bearer\s+)([^"\s\\]+)`)
 	httpURLRe      = regexp.MustCompile(`https?://[^\s"'<>\\]+`)
@@ -42,6 +42,10 @@ func RedactSensitive(s string) string {
 func RedactURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
+		// 解析失败时绝不保留 '?' 后内容，避免畸形 URL 中的签名/token 原样外泄。
+		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
+			raw = raw[:idx]
+		}
 		return RedactSensitive(raw)
 	}
 	if u.RawQuery != "" {
