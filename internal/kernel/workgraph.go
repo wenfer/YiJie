@@ -1368,23 +1368,36 @@ func (g *WorkGraph) ListWorks(ctx context.Context, f ListWorksFilter) ([]Work, e
 	return works, nil
 }
 
-// SetUserWorkState persists unified playback progress, play count, and favorite state against a Work ID.
-func (g *WorkGraph) SetUserWorkState(ctx context.Context, st UserWorkState) (*UserWorkState, error) {
-	if strings.TrimSpace(st.UserID) == "" || strings.TrimSpace(st.WorkID) == "" {
+// UserWorkStatePatch describes a field-level mutation to the canonical user_work_state (R-M09).
+// Nil fields are left untouched; the single transaction converges the read-only user_item_data
+// projection without ever reading it as an authority.
+type UserWorkStatePatch struct {
+	UserID             string
+	WorkID             string
+	PositionTicks      *int64
+	Played             *bool
+	PlayCount          *int
+	IsFavorite         *bool
+	LastPlayedAt       *string
+	UpdatedAt          *string
+	IncrementPlayCount int
+}
+
+func boolToIntValue(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// PatchUserWorkState is the single authoritative write entry for per-user progress and favorites.
+func (g *WorkGraph) PatchUserWorkState(ctx context.Context, patch UserWorkStatePatch) (*UserWorkState, error) {
+	if strings.TrimSpace(patch.UserID) == "" || strings.TrimSpace(patch.WorkID) == "" {
 		return nil, fmt.Errorf("%w: user_id and work_id are required", ErrInvalidInput)
 	}
 	now := g.nowRFC3339()
-	playedInt := 0
-	if st.Played {
-		playedInt = 1
-	}
-	favInt := 0
-	if st.IsFavorite {
-		favInt = 1
-	}
-	var lastPlayedArg any
-	if strings.TrimSpace(st.LastPlayedAt) != "" {
-		lastPlayedArg = st.LastPlayedAt
+	if patch.UpdatedAt != nil && strings.TrimSpace(*patch.UpdatedAt) != "" {
+		now = strings.TrimSpace(*patch.UpdatedAt)
 	}
 
 	tx, err := g.db.BeginTx(ctx, nil)
@@ -1392,6 +1405,35 @@ func (g *WorkGraph) SetUserWorkState(ctx context.Context, st UserWorkState) (*Us
 		return nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	var pos int64
+	var played, playCount, fav int
+	var lastPlayed string
+	err = tx.QueryRowContext(ctx, `
+		SELECT COALESCE(position_ticks,0), COALESCE(played,0), COALESCE(play_count,0), COALESCE(is_favorite,0), COALESCE(last_played_at,'')
+		FROM user_work_state WHERE user_id = ? AND work_id = ?
+	`, patch.UserID, patch.WorkID).Scan(&pos, &played, &playCount, &fav, &lastPlayed)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if patch.PositionTicks != nil {
+		pos = *patch.PositionTicks
+	}
+	if patch.Played != nil {
+		played = boolToIntValue(*patch.Played)
+	}
+	if patch.PlayCount != nil {
+		playCount = *patch.PlayCount
+	}
+	playCount += patch.IncrementPlayCount
+	if patch.IsFavorite != nil {
+		fav = boolToIntValue(*patch.IsFavorite)
+	}
+	var lastPlayedArg any
+	if patch.LastPlayedAt != nil && strings.TrimSpace(*patch.LastPlayedAt) != "" {
+		lastPlayed = strings.TrimSpace(*patch.LastPlayedAt)
+		lastPlayedArg = lastPlayed
+	}
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO user_work_state(user_id, work_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
@@ -1403,13 +1445,13 @@ func (g *WorkGraph) SetUserWorkState(ctx context.Context, st UserWorkState) (*Us
 			is_favorite = excluded.is_favorite,
 			last_played_at = COALESCE(excluded.last_played_at, user_work_state.last_played_at),
 			updated_at = excluded.updated_at
-	`, st.UserID, st.WorkID, st.PositionTicks, playedInt, st.PlayCount, favInt, lastPlayedArg, now)
+	`, patch.UserID, patch.WorkID, pos, played, playCount, fav, lastPlayedArg, now)
 	if err != nil {
 		return nil, fmt.Errorf("upsert user_work_state: %w", err)
 	}
 
-	// Mirror to any projected media_items in user_item_data so Jellyfin/Infuse reflects the same single source of truth.
-	_, _ = tx.ExecContext(ctx, `
+	// Converge the read-only projection in the same transaction; projection errors must not be swallowed.
+	_, err = tx.ExecContext(ctx, `
 		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
 		SELECT ?, id, ?, ?, ?, ?, ?, ?
 		FROM media_items WHERE work_id = ?
@@ -1420,15 +1462,19 @@ func (g *WorkGraph) SetUserWorkState(ctx context.Context, st UserWorkState) (*Us
 			is_favorite = excluded.is_favorite,
 			last_played_at = COALESCE(excluded.last_played_at, user_item_data.last_played_at),
 			updated_at = excluded.updated_at
-	`, st.UserID, st.PositionTicks, playedInt, st.PlayCount, favInt, lastPlayedArg, now, st.WorkID)
+	`, patch.UserID, pos, played, playCount, fav, lastPlayedArg, now, patch.WorkID)
+	if err != nil {
+		return nil, fmt.Errorf("project user_item_data: %w", err)
+	}
 
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 
-	out, err := g.GetUserWorkState(ctx, st.UserID, st.WorkID)
-	if err != nil {
-		return nil, err
+	out := &UserWorkState{
+		UserID: patch.UserID, WorkID: patch.WorkID,
+		PositionTicks: pos, Played: played != 0, PlayCount: playCount,
+		IsFavorite: fav != 0, LastPlayedAt: lastPlayed, UpdatedAt: now,
 	}
 	if g.bus != nil {
 		g.bus.Publish(TopicUserStateChanged, UserStateChangedEvent{
@@ -1440,6 +1486,20 @@ func (g *WorkGraph) SetUserWorkState(ctx context.Context, st UserWorkState) (*Us
 		})
 	}
 	return out, nil
+}
+
+// SetUserWorkState persists a full unified playback/favorite state against a Work ID.
+func (g *WorkGraph) SetUserWorkState(ctx context.Context, st UserWorkState) (*UserWorkState, error) {
+	return g.PatchUserWorkState(ctx, UserWorkStatePatch{
+		UserID:        st.UserID,
+		WorkID:        st.WorkID,
+		PositionTicks: &st.PositionTicks,
+		Played:        &st.Played,
+		PlayCount:     &st.PlayCount,
+		IsFavorite:    &st.IsFavorite,
+		LastPlayedAt:  &st.LastPlayedAt,
+		UpdatedAt:     &st.UpdatedAt,
+	})
 }
 
 // GetUserWorkState loads per-user progress and favorite state for a canonical Work.
