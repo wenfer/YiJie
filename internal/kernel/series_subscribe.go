@@ -183,6 +183,11 @@ func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID s
 			continue
 		}
 
+		resolverKey, err := r.allowResolverBudget()
+		if err != nil {
+			awaitingEps = append(awaitingEps, epNum)
+			continue
+		}
 		cands, err := r.resolver.ResolveCandidates(ctx, ResolveRequest{
 			Work:          *epWork,
 			SeasonNumber:  season,
@@ -190,11 +195,14 @@ func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID s
 			Quality:       *profile,
 		})
 		if err != nil {
-			if r.recordIfRateLimited(intent.TargetProviderID, err) {
+			if r.recordResolverRateLimited(err) {
 				awaitingEps = append(awaitingEps, epNum)
 				continue
 			}
 			return nil, err
+		}
+		if r.budget != nil && resolverKey != "" {
+			r.budget.RecordSuccess(resolverKey)
 		}
 		ranked := RankCandidates(*profile, cands)
 		if len(ranked) == 0 {

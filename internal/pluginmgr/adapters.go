@@ -150,19 +150,46 @@ func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req ke
 		}
 		return out, nil
 	})
-	var (
-		all     []kernel.Candidate
-		lastErr error
-	)
-	for i := range resolvers {
-		if errs[i] != nil {
-			lastErr = errs[i]
+	return mergeResolverResults(resolvers, results, errs, a.mgr.getRateBudget())
+}
+
+// Some plugins return only an HTTP status, without "Too Many Requests".
+// Require status context so a resource ID containing 429 is not a denial.
+var resolverHTTP429 = regexp.MustCompile(`(?i)(?:^|\b(?:http|status|upstream|desc)[ :=]+)429\b`)
+
+func mergeResolverResults(resolvers []PluginRecord, results [][]kernel.Candidate, errs []error, budget *kernel.RateBudget) ([]kernel.Candidate, error) {
+	var all []kernel.Candidate
+	for _, candidates := range results {
+		all = append(all, candidates...)
+	}
+	var lastErr error
+	var limited *kernel.ProviderRateLimitError
+	for i, rp := range resolvers {
+		err := errs[i]
+		if err == nil {
 			continue
 		}
-		all = append(all, results[i]...)
+		lastErr = err
+		if !isRateLimitError(err) && !resolverHTTP429.MatchString(err.Error()) {
+			continue
+		}
+		// Manager.allowRateBudget denied the call locally; never extend its cooldown.
+		if strings.Contains(err.Error(), "rate limited, retry after") {
+			continue
+		}
+		if len(all) == 0 && limited == nil {
+			// Reconciler records the one error returned to it.
+			limited = &kernel.ProviderRateLimitError{ProviderID: rp.ID, Err: err}
+		} else if budget != nil {
+			// Partial success or another resolver's error hides this denial.
+			budget.RecordRateLimit(rp.ID, 0)
+		}
 	}
-	if len(all) == 0 && lastErr != nil {
-		return nil, wrapRateLimitError(lastErr)
+	if limited != nil {
+		return nil, limited
+	}
+	if len(all) == 0 {
+		return nil, lastErr
 	}
 	return all, nil
 }

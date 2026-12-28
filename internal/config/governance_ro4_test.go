@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,41 +39,99 @@ func TestJellyfinBaselineBackedByADR(t *testing.T) {
 	}
 }
 
-// R-O4: 禁止通过注释/删除步骤关闭 CI 测试门禁；慢压测只能用 -skip 白名单。
-func TestCIGatesPresentAndNotCommentedOut(t *testing.T) {
-	ci := repoFile(t, ".github/workflows/ci.yml")
-	required := []string{
-		"go vet ./...",
-		"go test -race",
-		"go test -count=1",
-		"contract-test",
-		"GOOS=linux GOARCH=amd64",
-		"GOOS=linux GOARCH=arm64",
-		"-skip TestScale100kItemsAnd1000ProgressUpdates",
-	}
-	for _, token := range required {
-		if !strings.Contains(ci, token) {
-			t.Fatalf("ci.yml missing required gate %q (gates must not be disabled; slow tests use -skip allowlist)", token)
+// activeWorkflow handles the repository's line-oriented workflow syntax.
+// Comments neither satisfy a required gate nor count as disabled steps.
+func activeWorkflow(raw string) (string, error) {
+	var active strings.Builder
+	for _, line := range strings.Split(raw, "\n") {
+		if i := strings.IndexByte(line, '#'); i >= 0 && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+			line = line[:i]
 		}
-	}
-	for _, line := range strings.Split(ci, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if !strings.HasPrefix(trimmed, "#") {
+		line = strings.TrimRight(line, " \t\r")
+		if line == "" {
 			continue
 		}
-		lower := strings.ToLower(trimmed)
-		for _, banned := range []string{"go test", "go vet", "contract-test", "go build"} {
-			if strings.Contains(lower, banned) {
-				t.Fatalf("ci.yml appears to comment out a test gate: %q", trimmed)
+		field := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		key, value, _ := strings.Cut(field, ":")
+		key = strings.ToLower(strings.Trim(strings.TrimSpace(key), "\"'"))
+		value = strings.ToLower(strings.TrimSpace(value))
+		value = strings.Trim(value, "\"'")
+		if strings.HasPrefix(value, "${{") && strings.HasSuffix(value, "}}") {
+			value = strings.TrimSpace(value[3 : len(value)-2])
+		}
+		if (key == "if" && value == "false") || (key == "continue-on-error" && value == "true") {
+			return "", fmt.Errorf("workflow disables a required gate: %s", field)
+		}
+		active.WriteString(line)
+		active.WriteByte('\n')
+	}
+	return active.String(), nil
+}
+
+// Only inspect run commands, including indented block scalars. Step names
+// and descriptive text must not stand in for an executable gate.
+func ciCommands(workflow string) []string {
+	var commands []string
+	blockIndent := -1
+	for _, line := range strings.Split(workflow, "\n") {
+		trimmed := strings.TrimSpace(line)
+		indent := len(line) - len(trimmed)
+		if blockIndent >= 0 && indent > blockIndent {
+			commands = append(commands, trimmed)
+			continue
+		}
+		blockIndent = -1
+		command, ok := strings.CutPrefix(strings.TrimPrefix(trimmed, "- "), "run:")
+		if !ok {
+			continue
+		}
+		command = strings.TrimSpace(command)
+		if strings.HasPrefix(command, "|") || strings.HasPrefix(command, ">") {
+			blockIndent = indent
+		} else {
+			commands = append(commands, strings.Trim(command, "\"'"))
+		}
+	}
+	return commands
+}
+
+// R-O4: 禁止通过注释/删除步骤关闭 CI 测试门禁；慢压测只能用 -skip 白名单。
+func TestCIGatesPresentAndNotCommentedOut(t *testing.T) {
+	ci, err := activeWorkflow(repoFile(t, ".github/workflows/ci.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands := ciCommands(ci)
+	require := func(prefix, argument string) {
+		t.Helper()
+		for _, command := range commands {
+			command = strings.TrimPrefix(command, "CGO_ENABLED=0 ")
+			if strings.HasPrefix(command+" ", prefix+" ") && (argument == "" || strings.Contains(" "+command+" ", " "+argument+" ")) {
+				return
 			}
 		}
+		t.Errorf("ci.yml missing active gate %q with %q", prefix, argument)
+	}
+	require("go vet ./...", "")
+	for _, pkg := range []string{"kernel", "organize", "library", "transcode", "sandbox"} {
+		require("go test -race", "./internal/"+pkg)
+	}
+	require("go test -count=1", "-skip TestScale100kItemsAnd1000ProgressUpdates ./...")
+	require("go run", "./cmd/yijie contract-test")
+	for _, arch := range []string{"amd64", "arm64"} {
+		prefix := "GOOS=linux GOARCH=" + arch + " go build"
+		require(prefix, "./cmd/yijie")
+		require(prefix, "./cmd/example-v2-plugin")
 	}
 }
 
 // R-O4: 镜像发布必须由 quality-gate 复用 ci.yml 且仅 vYY.WW.N 标签触发。
 func TestReleaseWorkflowReusesCIGateAndTagOnly(t *testing.T) {
-	wf := repoFile(t, ".github/workflows/docker-ghcr.yml")
-	if !strings.Contains(wf, "./.github/workflows/ci.yml") {
+	wf, err := activeWorkflow(repoFile(t, ".github/workflows/docker-ghcr.yml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(wf, "uses: ./.github/workflows/ci.yml") {
 		t.Fatalf("docker-ghcr.yml must call ci.yml as quality-gate")
 	}
 	if !strings.Contains(wf, "needs: quality-gate") {
@@ -88,5 +147,37 @@ func TestReleaseWorkflowReusesCIGateAndTagOnly(t *testing.T) {
 	}
 	if !strings.Contains(onSection, "tags:") {
 		t.Fatalf("docker-ghcr.yml must trigger on version tags")
+	}
+}
+
+func TestWorkflowGateDetection(t *testing.T) {
+	for _, disabled := range []string{
+		"if: false",
+		"- if: FALSE # disabled",
+		"if: ${{ false }}",
+		"continue-on-error: true",
+		"continue-on-error: '${{ true }}'",
+	} {
+		if _, err := activeWorkflow("  " + disabled); err == nil {
+			t.Errorf("accepted %q", disabled)
+		}
+	}
+
+	active, err := activeWorkflow(`
+    # if: false
+    # continue-on-error: true
+    # go test is required
+    - name: go vet ./...
+      # run: go vet ./...
+      run: go test -race ./internal/kernel # contract-test
+    - run: |
+        # go build
+        go test ./...
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(ciCommands(active), "\n"); got != "go test -race ./internal/kernel\ngo test ./..." {
+		t.Errorf("unexpected active commands: %q", got)
 	}
 }

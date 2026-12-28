@@ -41,6 +41,7 @@ type bfsDirNode struct {
 type bfsCheckpoint struct {
 	Queue            []bfsDirNode `json:"queue,omitempty"`
 	SeenPaths        []string     `json:"seen_paths,omitempty"`
+	SeenIncomplete   bool         `json:"seen_incomplete,omitempty"`
 	Visited          []string     `json:"visited,omitempty"`
 	RootChangeCursor string       `json:"root_change_cursor,omitempty"`
 }
@@ -181,15 +182,32 @@ func sanitizeStrmSingleLine(s string) string {
 	}, s)
 }
 
+// sanitizeStrmContainer restricts .strm metadata container names to lowercase
+// ASCII alphanumerics ([a-z0-9]) so crafted plugin tech profiles or extensions
+// cannot inject newlines or forged metadata fields into the .strm file.
+func sanitizeStrmContainer(raw string) string {
+	s := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if s == "" {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+			return ""
+		}
+	}
+	return s
+}
+
 func buildStrmContent(pluginID string, e pluginv2.StorageEntry) string {
 	ref := sanitizeStrmSingleLine(strings.TrimLeft(strings.TrimSpace(e.RemoteRef), "/"))
 	pluginID = sanitizeStrmSingleLine(strings.TrimSpace(pluginID))
 	container := ""
 	if e.TechProfile != nil && strings.TrimSpace(e.TechProfile.Container) != "" {
-		container = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(e.TechProfile.Container)), ".")
+		container = sanitizeStrmContainer(e.TechProfile.Container)
 	}
 	if container == "" {
-		container = strings.TrimPrefix(strings.ToLower(path.Ext(strings.TrimSpace(e.Name))), ".")
+		container = sanitizeStrmContainer(path.Ext(strings.TrimSpace(e.Name)))
 	}
 	if container == "" || container == "strm" {
 		container = "mp4"
@@ -509,6 +527,17 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 			})
 			res.PagesFetched++
 			if wErr != nil {
+				if errors.Is(wErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					s.persistMountOutcome(context.Background(), mountOutcome{
+						mountID:        mount.ID,
+						status:         "cancelled",
+						errMsg:         wErr.Error(),
+						syncCursor:     cursor,
+						checkpointJSON: mount.SyncCheckpointJSON,
+						initialDone:    mount.InitialSyncCompleted,
+					})
+					return res, wErr
+				}
 				if isRiskControlError(wErr) {
 					res.RateLimited = true
 					s.handleSyncRiskControl(ctx, mount, wErr, "")
@@ -628,15 +657,19 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 	for _, v := range cp.Visited {
 		visited[v] = true
 	}
+	seenIncomplete := cp.SeenIncomplete
 	seenSet := make(map[string]bool, len(cp.SeenPaths)+64)
 	for _, p := range cp.SeenPaths {
 		seenSet[p] = true
 	}
 
 	buildCP := func(queue []bfsDirNode) bfsCheckpoint {
-		seenList := make([]string, 0, len(seenSet))
-		for p := range seenSet {
-			seenList = append(seenList, p)
+		var seenList []string
+		if !seenIncomplete {
+			seenList = make([]string, 0, len(seenSet))
+			for p := range seenSet {
+				seenList = append(seenList, p)
+			}
 		}
 		visitedList := make([]string, 0, len(visited))
 		for v := range visited {
@@ -645,6 +678,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 		return bfsCheckpoint{
 			Queue:            queue,
 			SeenPaths:        seenList,
+			SeenIncomplete:   seenIncomplete,
 			Visited:          visitedList,
 			RootChangeCursor: cp.RootChangeCursor,
 		}
@@ -673,7 +707,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					status:         "cancelled",
 					errMsg:         ctx.Err().Error(),
 					syncCursor:     mount.SyncCursor,
-					checkpointJSON: encodeCheckpoint(buildCP(pending)),
+					checkpointJSON: trimCheckpointJSON(buildCP(pending), checkpointMaxJSONBytes),
 					initialDone:    mount.InitialSyncCompleted,
 				})
 				return res, ctx.Err()
@@ -687,7 +721,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					status:         "paused",
 					errMsg:         fmt.Sprintf("已达单次分页上限（%d 页），已保存断点，下次同步将续扫", maxPages),
 					syncCursor:     mount.SyncCursor,
-					checkpointJSON: encodeCheckpoint(buildCP(pending)),
+					checkpointJSON: trimCheckpointJSON(buildCP(pending), checkpointMaxJSONBytes),
 					initialDone:    mount.InitialSyncCompleted,
 				})
 				return res, nil
@@ -702,7 +736,18 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 			res.PagesFetched++
 			if lErr != nil {
 				pending := append([]bfsDirNode{cur}, restQueue...)
-				cpRaw := encodeCheckpoint(buildCP(pending))
+				cpRaw := trimCheckpointJSON(buildCP(pending), checkpointMaxJSONBytes)
+				if errors.Is(lErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					s.persistMountOutcome(context.Background(), mountOutcome{
+						mountID:        mount.ID,
+						status:         "cancelled",
+						errMsg:         lErr.Error(),
+						syncCursor:     mount.SyncCursor,
+						checkpointJSON: cpRaw,
+						initialDone:    mount.InitialSyncCompleted,
+					})
+					return res, lErr
+				}
 				if isRiskControlError(lErr) {
 					res.RateLimited = true
 					s.handleSyncRiskControl(ctx, mount, lErr, cpRaw)
@@ -788,13 +833,19 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 		queue = restQueue
 		dirsProcessed++
 		if dirsProcessed%maxCheckpointIntervalDirs == 0 && len(queue) > 0 {
-			s.persistMountCheckpoint(ctx, mount.ID, trimCheckpointJSON(buildCP(queue), maxCheckpointJSONBytes))
+			s.persistMountCheckpoint(ctx, mount.ID, trimCheckpointJSON(buildCP(queue), checkpointMaxJSONBytes))
 		}
 	}
 
 	// Full traversal succeeded with zero errors: remove stale .strm files belonging strictly to this plugin,
-	// unless another enabled mount for the same plugin shares LocalStrmDir or mass-wipe circuit breaker triggers.
-	if !s.hasSiblingMountOnSameDir(ctx, mount) {
+	// unless the resumed checkpoint had dropped SeenPaths, another enabled mount for the same plugin
+	// shares LocalStrmDir, or the mass-wipe circuit breaker triggers.
+	if seenIncomplete {
+		if s.events != nil {
+			s.events.RecordAlert(ctx, "warn", "strm_sync", "STRM_CLEANUP_SKIPPED_INCOMPLETE_SEEN",
+				fmt.Sprintf("挂载 %s 续扫断点曾裁剪已见路径集合，本轮已跳过过期 .strm 清理以防误删", mount.Name))
+		}
+	} else if !s.hasSiblingMountOnSameDir(ctx, mount) {
 		deleted, skippedMassWipe, skipReason := safeCleanupStaleStrms(mount.LocalStrmDir, mount.PluginID, seenSet, 50)
 		res.Deleted = deleted
 		res.Removed = deleted

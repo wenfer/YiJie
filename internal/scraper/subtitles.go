@@ -228,25 +228,33 @@ func writeSubtitleAtomic(targetPath string, data []byte) error {
 	if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
 		return mkErr
 	}
+	// Keep existing access restrictions without following a symlink at the destination.
+	mode := os.FileMode(0o644)
+	if info, err := os.Lstat(targetPath); err == nil {
+		if info.Mode().IsRegular() {
+			mode = info.Mode().Perm()
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	tmpFile, err := os.CreateTemp(dir, ".yijie-sub-*.tmp")
 	if err != nil {
 		return err
 	}
 	tmpPath := tmpFile.Name()
-	if _, wErr := tmpFile.Write(data); wErr != nil {
-		_ = tmpFile.Close()
-		_ = os.Remove(tmpPath)
-		return wErr
+	if _, err = tmpFile.Write(data); err == nil {
+		err = tmpFile.Chmod(mode)
 	}
-	if cErr := tmpFile.Close(); cErr != nil {
-		_ = os.Remove(tmpPath)
-		return cErr
+	if closeErr := tmpFile.Close(); err == nil {
+		err = closeErr
 	}
-	if rErr := os.Rename(tmpPath, targetPath); rErr != nil {
-		_ = os.Remove(tmpPath)
-		return rErr
+	if err == nil {
+		err = os.Rename(tmpPath, targetPath)
 	}
-	return nil
+	if err != nil {
+		_ = os.Remove(tmpPath)
+	}
+	return err
 }
 
 // DownloadSubtitleToMedia validates, downloads, decompresses if gzipped, and atomically writes a sidecar subtitle beside mediaPath.

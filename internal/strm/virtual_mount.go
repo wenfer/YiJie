@@ -434,19 +434,23 @@ func (s *Service) SyncVirtualMountWithMode(ctx context.Context, mountID, mode st
 	// R-G05: reject manual syncs inside an active cooldown immediately (409 +
 	// retry_after) instead of letting the request block on RateBudget.Wait.
 	nowUTC := s.now().UTC()
-	var cooldownUntil time.Time
+	var mountCooldownUntil time.Time
 	if mount.NextRetryAt != "" {
 		if retryAt, pErr := time.Parse(time.RFC3339Nano, mount.NextRetryAt); pErr == nil && retryAt.After(nowUTC) {
-			cooldownUntil = retryAt
+			mountCooldownUntil = retryAt
 		}
 	}
+	cooldownUntil := mountCooldownUntil
 	if rb := s.getRateBudget(); rb != nil {
 		st := rb.Status(mount.PluginID)
 		if st.InBackoff && st.BackoffUntil.After(nowUTC) && st.BackoffUntil.After(cooldownUntil) {
 			cooldownUntil = st.BackoffUntil
 		}
-		if !cooldownUntil.IsZero() {
-			rb.SetBackoffUntil(mount.PluginID, cooldownUntil, mount.ConsecutiveErrors)
+		// Only propagate a mount's persisted retry window into the plugin-wide RateBudget
+		// when the mount actually hit upstream rate limiting; local transient failures
+		// ("failed") only apply to this mount and must not circuit-break sibling mounts or playback.
+		if !mountCooldownUntil.IsZero() && strings.EqualFold(strings.TrimSpace(mount.LastStatus), "rate_limited") {
+			rb.SetBackoffUntil(mount.PluginID, mountCooldownUntil, mount.ConsecutiveErrors)
 		}
 	}
 	if !cooldownUntil.IsZero() {
@@ -470,8 +474,9 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 		SyncMode:   SyncModeVirtual,
 	}
 
-	// 1. Try incremental WatchChanges when we already hold a sync cursor and not forcing full.
-	if mode != "full" && strings.TrimSpace(mount.SyncCursor) != "" {
+	// 1. Try incremental WatchChanges when we already hold a sync cursor, not forcing full,
+	// and no resumable checkpoint is pending (otherwise WatchChanges completion would wipe it).
+	if mode != "full" && strings.TrimSpace(mount.SyncCursor) != "" && strings.TrimSpace(mount.SyncCheckpointJSON) == "" {
 		cursor := mount.SyncCursor
 		needFull := false
 		for {
@@ -483,6 +488,17 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 			})
 			res.PagesFetched++
 			if wErr != nil {
+				if errors.Is(wErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					s.persistMountOutcome(context.Background(), mountOutcome{
+						mountID:        mount.ID,
+						status:         "cancelled",
+						errMsg:         wErr.Error(),
+						syncCursor:     cursor,
+						checkpointJSON: mount.SyncCheckpointJSON,
+						initialDone:    mount.InitialSyncCompleted,
+					})
+					return res, wErr
+				}
 				if isRiskControlError(wErr) {
 					res.RateLimited = true
 					s.handleSyncRiskControl(ctx, mount, wErr, mount.SyncCheckpointJSON)
@@ -571,16 +587,17 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 		for v := range visited {
 			visitedList = append(visitedList, v)
 		}
-		return encodeCheckpoint(bfsCheckpoint{
+		return trimCheckpointJSON(bfsCheckpoint{
 			Queue:            queue,
+			SeenIncomplete:   cp.SeenIncomplete,
 			Visited:          visitedList,
 			RootChangeCursor: cp.RootChangeCursor,
-		})
+		}, checkpointMaxJSONBytes)
 	}
 
 	// Diff cleanup is only safe after a complete, untruncated crawl starting from the mount root.
 	// Checkpoint resumes, pagination pauses, cancellations and risk-control aborts must never prune.
-	fullCrawlFromRoot := mode == "full" || (len(cp.Queue) == 1 && cp.Queue[0].Depth == 0 && cp.Queue[0].PageCursor == "")
+	fullCrawlFromRoot := mode == "full" || (len(cp.Queue) == 1 && cp.Queue[0].Depth == 0 && cp.Queue[0].PageCursor == "" && !cp.SeenIncomplete)
 	seenRefs := make(map[string]bool)
 
 	const maxDepth = 16
@@ -627,6 +644,17 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 			if lErr != nil {
 				pending := append([]bfsDirNode{cur}, restQueue...)
 				cpRaw := buildCP(pending)
+				if errors.Is(lErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+					s.persistMountOutcome(context.Background(), mountOutcome{
+						mountID:        mount.ID,
+						status:         "cancelled",
+						errMsg:         lErr.Error(),
+						syncCursor:     mount.SyncCursor,
+						checkpointJSON: cpRaw,
+						initialDone:    mount.InitialSyncCompleted,
+					})
+					return res, lErr
+				}
 				if isRiskControlError(lErr) {
 					res.RateLimited = true
 					s.handleSyncRiskControl(ctx, mount, lErr, cpRaw)
@@ -872,25 +900,61 @@ func (s *Service) mountVirtualEntry(ctx context.Context, wg *kernel.WorkGraph, m
 
 // softUnmountMissingVirtualRefs emits TopicSourceRemoved (hard=false) for sources belonging to
 // this mount that were absent in a complete full crawl (R-M10). Work and user state are preserved.
+// Empty remote listings and partial/truncated listings (<80% of owned active sources when >=5)
+// are guarded against accidental mass-unmount.
 func (s *Service) softUnmountMissingVirtualRefs(ctx context.Context, wg *kernel.WorkGraph, mount VirtualMount, seen map[string]bool) (int, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, remote_ref FROM media_sources
-		WHERE provider_id = ? AND source_kind = 'virtual' AND missing = 0
-		  AND root_path = ? AND library_id = ?
-	`, mount.PluginID, mount.RemotePath, mount.TargetLibraryID)
+	libID := strings.TrimSpace(mount.TargetLibraryID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if libID == "" {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, remote_ref FROM media_sources
+			WHERE provider_id = ? AND source_kind = 'virtual' AND missing = 0
+			  AND root_path = ? AND (library_id IS NULL OR library_id = '')
+		`, mount.PluginID, mount.RemotePath)
+	} else {
+		rows, err = s.db.QueryContext(ctx, `
+			SELECT id, remote_ref FROM media_sources
+			WHERE provider_id = ? AND source_kind = 'virtual' AND missing = 0
+			  AND root_path = ? AND library_id = ?
+		`, mount.PluginID, mount.RemotePath, libID)
+	}
 	if err != nil {
 		return 0, err
 	}
+	totalOwned := 0
 	var stale []string
 	for rows.Next() {
 		var id, ref string
-		if err := rows.Scan(&id, &ref); err == nil && !seen[ref] {
-			stale = append(stale, id)
+		if err := rows.Scan(&id, &ref); err == nil {
+			totalOwned++
+			if !seen[ref] {
+				stale = append(stale, id)
+			}
 		}
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, err
+	}
+	if len(stale) == 0 {
+		return 0, nil
+	}
+	if len(seen) == 0 && totalOwned > 0 {
+		if s.events != nil {
+			s.events.RecordAlert(ctx, "warn", "virtual_mount", "VIRTUAL_MASS_WIPE_SKIPPED",
+				fmt.Sprintf("挂载 %s 远端返回空列表且已有 %d 条活跃虚拟源，已触发防误清保护跳过卸载", mount.Name, totalOwned))
+		}
+		return 0, nil
+	}
+	if totalOwned >= 5 && len(seen)*100 < totalOwned*80 {
+		if s.events != nil {
+			s.events.RecordAlert(ctx, "warn", "virtual_mount", "VIRTUAL_MASS_WIPE_SKIPPED",
+				fmt.Sprintf("挂载 %s 本轮远端可见 %d 条，低于上轮 %d 条的 80%%，已触发防误清保护跳过卸载", mount.Name, len(seen), totalOwned))
+		}
+		return 0, nil
 	}
 	removed := 0
 	for _, id := range stale {
@@ -955,6 +1019,10 @@ const maxCheckpointIntervalDirs = 200
 // multi-megabyte rows that hammer SQLite WAL and SD/SSD endurance (R-G14).
 const maxCheckpointJSONBytes = 4 << 20
 
+// checkpointMaxJSONBytes defaults to maxCheckpointJSONBytes and may be overridden
+// in package-internal tests to exercise checkpoint trimming without huge fixtures.
+var checkpointMaxJSONBytes = maxCheckpointJSONBytes
+
 func trimCheckpointJSON(cp bfsCheckpoint, maxBytes int) string {
 	out := encodeCheckpoint(cp)
 	if out == "" || len(out) <= maxBytes {
@@ -967,6 +1035,7 @@ func trimCheckpointJSON(cp bfsCheckpoint, maxBytes int) string {
 		return out
 	}
 	trimmed.SeenPaths = nil
+	trimmed.SeenIncomplete = true
 	return encodeCheckpoint(trimmed)
 }
 

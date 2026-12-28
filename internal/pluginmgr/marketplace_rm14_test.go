@@ -36,7 +36,9 @@ func TestB2R_M14ManagerRateBudgetGatesStorageRPCs(t *testing.T) {
 		t.Fatalf("per-provider isolation broken: %v", err)
 	}
 
-	// Blocking wait honors a caller deadline shorter than the refill window.
+	// Blocking wait honors a caller deadline shorter than the refill window
+	// and reports ErrRateBudgetWaitTimeout (NOT kernel.ErrRateLimited) so local
+	// queueing is never escalated into a global upstream risk-control breaker.
 	rbSlow := kernel.NewRateBudget(kernel.ProviderBudgetConfig{
 		RatePerSec:     0.001, // ~17 minutes per token
 		Burst:          1,
@@ -50,10 +52,30 @@ func TestB2R_M14ManagerRateBudgetGatesStorageRPCs(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	err = pm.waitRateBudget(ctx, "p3")
-	if !errors.Is(err, kernel.ErrRateLimited) {
-		t.Fatalf("waitRateBudget must surface ErrRateLimited on deadline, got %v", err)
+	if !errors.Is(err, ErrRateBudgetWaitTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("waitRateBudget must surface ErrRateBudgetWaitTimeout/DeadlineExceeded on deadline, got %v", err)
+	}
+	if errors.Is(err, kernel.ErrRateLimited) {
+		t.Fatalf("local wait timeout must NOT wrap kernel.ErrRateLimited, got %v", err)
 	}
 	if time.Since(start) > time.Second {
 		t.Fatal("waitRateBudget must not block beyond the caller deadline")
+	}
+	if rbSlow.Status("p3").InBackoff {
+		t.Fatal("local wait timeout must not put provider into global backoff")
+	}
+
+	// Caller cancellation must return context.Canceled without triggering rate-limit semantics.
+	cctx, ccancel := context.WithCancel(context.Background())
+	ccancel()
+	err = pm.waitRateBudget(cctx, "p3")
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("waitRateBudget must return context.Canceled on cancellation, got %v", err)
+	}
+	if errors.Is(err, kernel.ErrRateLimited) || errors.Is(err, ErrRateBudgetWaitTimeout) {
+		t.Fatalf("canceled wait must not wrap ErrRateLimited or ErrRateBudgetWaitTimeout, got %v", err)
+	}
+	if rbSlow.Status("p3").InBackoff {
+		t.Fatal("canceled wait must not put provider into global backoff")
 	}
 }

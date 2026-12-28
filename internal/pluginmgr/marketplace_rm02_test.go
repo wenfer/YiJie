@@ -15,7 +15,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"yijie/internal/config"
 	"yijie/sdk/pluginv2"
@@ -368,4 +370,130 @@ func buildTestPluginZip(t *testing.T, m pluginv2.Manifest) ([]byte, string) {
 	_ = zw.Close()
 	sum := sha256.Sum256(buf.Bytes())
 	return buf.Bytes(), hex.EncodeToString(sum[:])
+}
+
+func TestB1R_M02MarketplaceIndexAndSigRejectHTTPRedirects(t *testing.T) {
+	ctx := context.Background()
+	pm, _ := setupMarketplaceTestManager(t)
+	guard := pm.newMarketplaceGuard()
+
+	rawIndex := []byte(`{"schema_version":1,"plugins":[]}`)
+	sig := signMarketplaceIndex(testMarketPriv(), rawIndex)
+
+	var finalHTTPS *httptest.Server
+	finalHTTPS = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, ".sig") {
+			_, _ = w.Write([]byte(sig))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(rawIndex)
+	}))
+	defer finalHTTPS.Close()
+
+	var plainHits atomic.Int32
+	plainHTTP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		plainHits.Add(1)
+		if r.URL.Query().Get("bounce") == "1" {
+			http.Redirect(w, r, finalHTTPS.URL+r.URL.Path, http.StatusFound)
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, ".sig") {
+			_, _ = w.Write([]byte(sig))
+			return
+		}
+		_, _ = w.Write(rawIndex)
+	}))
+	defer plainHTTP.Close()
+
+	originHTTPS := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/single/registry.json":
+			http.Redirect(w, r, plainHTTP.URL+"/registry.json", http.StatusFound)
+		case "/bounce/registry.json":
+			http.Redirect(w, r, plainHTTP.URL+"/registry.json?bounce=1", http.StatusFound)
+		case "/sig-single/registry.json", "/sig-bounce/registry.json":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(rawIndex)
+		case "/sig-single/registry.json.sig":
+			http.Redirect(w, r, plainHTTP.URL+"/registry.json.sig", http.StatusFound)
+		case "/sig-bounce/registry.json.sig":
+			http.Redirect(w, r, plainHTTP.URL+"/registry.json.sig?bounce=1", http.StatusFound)
+		case "/ok/registry.json":
+			http.Redirect(w, r, finalHTTPS.URL+"/registry.json", http.StatusFound)
+		case "/ok/registry.json.sig":
+			http.Redirect(w, r, finalHTTPS.URL+"/registry.json.sig", http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer originHTTPS.Close()
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{"index single-hop https->http", "/single/registry.json"},
+		{"index two-hop https->http->https", "/bounce/registry.json"},
+		{"sig single-hop https->http", "/sig-single/registry.json"},
+		{"sig two-hop https->http->https", "/sig-bounce/registry.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plainHits.Store(0)
+			if _, err := pm.fetchRegistry(ctx, guard, originHTTPS.URL+tc.path, ""); err == nil {
+				t.Fatalf("%s: expected redirect through plain http:// to be rejected", tc.name)
+			}
+			if hits := plainHits.Load(); hits != 0 {
+				t.Fatalf("%s: plain HTTP hop was contacted %d times (CheckRedirect must block BEFORE dialing)", tc.name, hits)
+			}
+		})
+	}
+
+	// Pure HTTPS->HTTPS redirects for both index and .sig must still succeed.
+	if _, err := pm.fetchRegistry(ctx, guard, originHTTPS.URL+"/ok/registry.json", ""); err != nil {
+		t.Fatalf("expected https->https redirect for index and .sig to succeed, got %v", err)
+	}
+}
+
+func TestUpgradeConfirmationTTLPruneAndCapacityCap(t *testing.T) {
+	pm, _ := setupMarketplaceTestManager(t)
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	pm.now = func() time.Time { return now }
+
+	// 1. Expired tokens are pruned when new tokens are issued or consumed.
+	expiredTok, _ := pm.issueUpgradeConfirmation("p1", "sha-old", []string{"net:a"}, now)
+	now = now.Add(upgradeConfirmationTTL + time.Minute)
+	freshTok, _ := pm.issueUpgradeConfirmation("p1", "sha-new", []string{"net:b"}, now)
+
+	pm.marketMu.Lock()
+	_, oldStillPresent := pm.upgradeConfirmations[expiredTok]
+	countAfterPrune := len(pm.upgradeConfirmations)
+	pm.marketMu.Unlock()
+	if oldStillPresent || countAfterPrune != 1 {
+		t.Fatalf("expected expired token pruned on issue, oldStillPresent=%v count=%d", oldStillPresent, countAfterPrune)
+	}
+	if !pm.consumeUpgradeConfirmation("p1", "sha-new", []string{"net:b"}, freshTok) {
+		t.Fatal("expected fresh token to be accepted")
+	}
+
+	// 2. Issuing more than maxPendingUpgradeConfirmations caps map size and evicts oldest entries.
+	tokens := make([]string, 0, maxPendingUpgradeConfirmations+20)
+	for i := 0; i < maxPendingUpgradeConfirmations+20; i++ {
+		now = now.Add(time.Second)
+		tok, _ := pm.issueUpgradeConfirmation("p-cap", "sha-cap", []string{"net:cap"}, now)
+		tokens = append(tokens, tok)
+	}
+	pm.marketMu.Lock()
+	gotLen := len(pm.upgradeConfirmations)
+	pm.marketMu.Unlock()
+	if gotLen != maxPendingUpgradeConfirmations {
+		t.Fatalf("expected confirmation map capped at %d, got %d", maxPendingUpgradeConfirmations, gotLen)
+	}
+	// Oldest tokens must have been evicted; newest token must still be valid.
+	if pm.consumeUpgradeConfirmation("p-cap", "sha-cap", []string{"net:cap"}, tokens[0]) {
+		t.Fatal("oldest token should have been evicted once capacity was exceeded")
+	}
+	if !pm.consumeUpgradeConfirmation("p-cap", "sha-cap", []string{"net:cap"}, tokens[len(tokens)-1]) {
+		t.Fatal("newest token should remain valid within capacity")
+	}
 }

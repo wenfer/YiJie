@@ -299,7 +299,18 @@ func (a *dingTalkAdapter) HandleWebhook(ctx context.Context, w http.ResponseWrit
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"msgtype":"empty"}`))
 	if ev, ok := a.parseDingTalkMessageJSON(body); ok {
-		if !a.replay.Claim(ev.Platform, a.botID, ev.MessageID) {
+		// DingTalk's callback signature binds only timestamp + secret, not the body.
+		// Claim the signed (timestamp, sign) tuple once so a captured request cannot
+		// be replayed with a mutated body or msgId, and keep msgId dedup for retries.
+		sigEventID := fallbackReplayEventID(nil, "dingtalk-sig", ts, sig)
+		eventID := strings.TrimSpace(ev.MessageID)
+		if eventID == "" {
+			eventID = sigEventID
+		}
+		if !a.replay.Claim(ev.Platform, a.botID, eventID) {
+			return
+		}
+		if eventID != sigEventID && !a.replay.Claim(ev.Platform, a.botID, sigEventID) {
 			return
 		}
 		go func() {

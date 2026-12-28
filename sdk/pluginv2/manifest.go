@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -287,10 +288,17 @@ func validatePermissionPath(field, rawPath string) error {
 			return fmt.Errorf("permissions.%s entry %q must not contain '..'", field, rawPath)
 		}
 	}
-	clean := filepath.Clean(p)
+	// Landlock grants apply recursively. Check both directions using Linux path components.
+	clean := path.Clean(p)
+	if clean == "/" {
+		return fmt.Errorf("permissions.%s entry %q must not grant access to the filesystem root", field, rawPath)
+	}
 	for _, root := range blockedSystemPathRoots {
 		if clean == root || strings.HasPrefix(clean, root+"/") {
 			return fmt.Errorf("permissions.%s entry %q targets protected system path %q", field, rawPath, root)
+		}
+		if strings.HasPrefix(root, clean+"/") {
+			return fmt.Errorf("permissions.%s entry %q is an ancestor of protected system path %q", field, rawPath, root)
 		}
 	}
 	return nil

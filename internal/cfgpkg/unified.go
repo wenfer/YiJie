@@ -26,9 +26,18 @@ const (
 	UnifiedFormatVersion = "1.0"
 
 	unifiedStagingDirName   = ".unified-staging"
+	unifiedExportTmpDirName = ".unified-export-tmp"
 	unifiedStagingRetention = 24 * time.Hour
-	// maxUnifiedPreflightSmallEntry bounds in-memory JSON/config entries read back after extraction.
-	maxUnifiedJSONEntryBytes = 64 * 1024 * 1024
+)
+
+// Package-level unified archive safety limits (initialized from db defaults; overridable in tests).
+var (
+	maxUnifiedTarEntries       = db.DefaultMaxUnifiedTarEntries
+	maxUnifiedExtractedBytes   = db.DefaultMaxUnifiedExtractedBytes
+	maxUnifiedGzipTrailerBytes = db.DefaultMaxUnifiedGzipTrailerBytes
+	// maxUnifiedJSONEntryBytes bounds each non-.db (JSON/config) entry both during
+	// streaming extraction and when read back into memory after extraction.
+	maxUnifiedJSONEntryBytes int64 = 64 * 1024 * 1024
 )
 
 // UnifiedBackupManifest describes the contents and integrity digests of a unified backup bundle.
@@ -81,21 +90,37 @@ type unifiedStagingReceipt struct {
 
 // WriteUnifiedBackup streams an online VACUUM INTO snapshot + sanitized config + SHA-256 manifest as
 // tar.gz into dst without holding the database in memory. There is no 256MiB ceiling.
+// The temporary SQLite snapshot is written inside a hidden directory under BackupsDir() rather than /tmp.
 func (s *Service) WriteUnifiedBackup(ctx context.Context, dst io.Writer) (*UnifiedBackupManifest, error) {
 	if s.db == nil || s.cfg == nil {
 		return nil, errors.New("db/config service uninitialized")
 	}
-	tmpDir, err := os.MkdirTemp("", "yijie-unified-exp-*")
+	exportTmpRoot := ""
+	if bDir := strings.TrimSpace(s.cfg.BackupsDir()); bDir != "" {
+		exportTmpRoot = filepath.Join(bDir, unifiedExportTmpDirName)
+		if err := os.MkdirAll(exportTmpRoot, 0o700); err != nil {
+			return nil, fmt.Errorf("create export temp dir failed: %w", err)
+		}
+		s.cleanupStaleUnifiedStaging(exportTmpRoot)
+	}
+	tmpDir, err := os.MkdirTemp(exportTmpRoot, "exp-*")
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(tmpDir)
+	defer func() {
+		_ = os.RemoveAll(tmpDir)
+		if exportTmpRoot != "" {
+			_ = os.Remove(exportTmpRoot)
+		}
+	}()
 
 	snapPath := filepath.Join(tmpDir, "yijie.db")
 	escaped := strings.ReplaceAll(snapPath, "'", "''")
 	if _, err := s.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); err != nil {
+		_ = os.Remove(snapPath)
 		return nil, fmt.Errorf("create sqlite snapshot failed: %w", err)
 	}
+	_ = os.Chmod(snapPath, 0o600)
 	if err := db.VerifyBackupIntegrity(ctx, snapPath); err != nil {
 		return nil, err
 	}
@@ -200,12 +225,7 @@ func (s *Service) saveUnifiedArchiveFile(data []byte, man *UnifiedBackupManifest
 	}
 	name := fmt.Sprintf("yijie-unified-%s-%s.tar.gz", time.Now().UTC().Format("20060102-150405"), randomHexSuffix(4))
 	dest := filepath.Join(bDir, name)
-	tmp := dest + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
-		return ""
-	}
-	if err := os.Rename(tmp, dest); err != nil {
-		_ = os.Remove(tmp)
+	if err := writePrivateFileAtomic(dest, data); err != nil {
 		return ""
 	}
 	_, _ = db.PruneUnifiedBackups(bDir, db.DefaultUnifiedBackupRetention)
@@ -306,11 +326,17 @@ func (s *Service) preflightUnifiedFromReader(ctx context.Context, r io.Reader, _
 		_ = os.RemoveAll(stagingDir)
 		return rep, "", cErr
 	}
-	_, cpErr := io.Copy(io.MultiWriter(fOut, h), r)
+	maxRaw := maxUnifiedExtractedBytes
+	nRaw, cpErr := io.Copy(io.MultiWriter(fOut, h), io.LimitReader(r, maxRaw+1))
 	_ = fOut.Close()
 	if cpErr != nil {
 		_ = os.RemoveAll(stagingDir)
 		rep.Errors = append(rep.Errors, "保存上传备份失败: "+cpErr.Error())
+		return rep, "", nil
+	}
+	if nRaw > maxRaw {
+		_ = os.RemoveAll(stagingDir)
+		rep.Errors = append(rep.Errors, fmt.Sprintf("备份包大小超过上限 (%d 字节)", maxRaw))
 		return rep, "", nil
 	}
 	archiveSHA := hex.EncodeToString(h.Sum(nil))
@@ -491,26 +517,56 @@ func (s *Service) RestoreUnifiedBackupFromStaged(ctx context.Context, token stri
 	}
 
 	// 1. Pre-restore safety snapshot of live DB before scheduling swap (live DB is NOT mutated).
-	_ = os.MkdirAll(bDir, 0o750)
+	// Write via hidden .tmp -> chmod -> atomic rename so failures never leave partial .db files.
+	if err := os.MkdirAll(bDir, 0o750); err != nil {
+		return nil, fmt.Errorf("创建备份目录失败: %w", err)
+	}
 	preRestorePath := uniqueBackupDirPath(bDir, "pre-restore-")
-	escaped := strings.ReplaceAll(preRestorePath, "'", "''")
+	preRestoreTmp := filepath.Join(bDir, "."+filepath.Base(preRestorePath)+".tmp")
+	_ = os.Remove(preRestoreTmp)
+	escaped := strings.ReplaceAll(preRestoreTmp, "'", "''")
 	if _, bErr := s.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); bErr != nil {
+		_ = os.Remove(preRestoreTmp)
 		return nil, fmt.Errorf("创建恢复前安全快照失败: %w", bErr)
 	}
+	_ = os.Chmod(preRestoreTmp, 0o600)
+	if err := os.Rename(preRestoreTmp, preRestorePath); err != nil {
+		_ = os.Remove(preRestoreTmp)
+		return nil, fmt.Errorf("提交恢复前安全快照失败: %w", err)
+	}
+
+	// Roll back all newly created artifacts (especially plaintext .opts.json sidecar) if any later step fails.
+	var stagedDBPath, bp, op string
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if op != "" {
+			_ = os.Remove(op)
+		}
+		if bp != "" {
+			_ = os.Remove(bp)
+		}
+		if stagedDBPath != "" {
+			_ = os.Remove(stagedDBPath)
+		}
+		_ = os.Remove(preRestorePath)
+	}()
 
 	// 2. Move verified DB snapshot atomically into backups_dir for restart swap (same filesystem).
 	ts := strings.TrimSuffix(filepath.Base(preRestorePath), ".db")
 	ts = strings.TrimPrefix(ts, "pre-restore-")
-	stagedDBPath := filepath.Join(bDir, "staged-restore-"+ts+".db")
+	stagedDBPath = filepath.Join(bDir, "staged-restore-"+ts+".db")
 	if err := moveFileAtomicOrCopy(stagedInDir, stagedDBPath); err != nil {
-		_ = os.Remove(preRestorePath)
+		stagedDBPath = ""
 		return nil, fmt.Errorf("暂存数据库快照失败: %w", err)
 	}
 
 	// 3. Persist deferred bundle + refill options sidecars (0600, deleted after post-restart apply).
 	// Online s.Import is intentionally NOT called: nothing overwrites live DB or config.json before restart.
 	base := strings.TrimSuffix(filepath.Base(stagedDBPath), ".db")
-	bp, op := db.PostRestoreSidecarPaths(bDir, base)
+	bp, op = db.PostRestoreSidecarPaths(bDir, base)
 	if err := writePrivateFileAtomic(bp, cfgRaw); err != nil {
 		return nil, err
 	}
@@ -526,6 +582,7 @@ func (s *Service) RestoreUnifiedBackupFromStaged(ctx context.Context, token stri
 	if err := db.SchedulePendingRestoreWithDigest(bDir, filepath.Base(stagedDBPath), receipt.DBSHA256, true); err != nil {
 		return nil, err
 	}
+	committed = true
 	_ = os.RemoveAll(stagingDir)
 
 	remaining := make([]CredentialPrompt, 0, len(cfgBundle.PendingCredentials))
@@ -605,7 +662,8 @@ type entryDigest struct {
 }
 
 // extractUnifiedArchiveToDir streams tar.gz entries straight to disk inside destDir (no 256MiB limit,
-// no full-archive RAM buffering) and returns per-entry SHA-256 and byte size computed during the write.
+// no full-archive RAM buffering) while enforcing zip/gzip bomb bounds (entry count, cumulative disk bytes,
+// and trailing gzip drain bytes), returning per-entry SHA-256 and byte size computed during the write.
 func extractUnifiedArchiveToDir(r io.Reader, destDir string) (map[string]entryDigest, error) {
 	gr, err := gzip.NewReader(r)
 	if err != nil {
@@ -616,6 +674,12 @@ func extractUnifiedArchiveToDir(r io.Reader, destDir string) (map[string]entryDi
 	tr := tar.NewReader(gr)
 	out := make(map[string]entryDigest)
 	buf := make([]byte, 256*1024)
+	entryCount := 0
+	var totalBytes int64
+	maxEntries := maxUnifiedTarEntries
+	maxTotalBytes := maxUnifiedExtractedBytes
+	maxTrailerBytes := maxUnifiedGzipTrailerBytes
+
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -623,6 +687,10 @@ func extractUnifiedArchiveToDir(r io.Reader, destDir string) (map[string]entryDi
 		}
 		if err != nil {
 			return nil, fmt.Errorf("解析 tar 备份包失败: %w", err)
+		}
+		entryCount++
+		if entryCount > maxEntries {
+			return nil, fmt.Errorf("备份包条目数量超过上限 (%d)，疑似归档炸弹", maxEntries)
 		}
 		clean := filepath.Clean(strings.TrimPrefix(hdr.Name, "./"))
 		if hdr.Typeflag == tar.TypeDir {
@@ -640,25 +708,58 @@ func extractUnifiedArchiveToDir(r io.Reader, destDir string) (map[string]entryDi
 		if hdr.Size < 0 {
 			return nil, fmt.Errorf("备份条目 %s 长度非法", clean)
 		}
+		remaining := maxTotalBytes - totalBytes
+		isDBEntry := strings.HasSuffix(strings.ToLower(clean), ".db")
+		entryLimit := remaining
+		perEntryCap := false
+		if !isDBEntry && entryLimit > maxUnifiedJSONEntryBytes {
+			entryLimit = maxUnifiedJSONEntryBytes
+			perEntryCap = true
+		}
+		if hdr.Size > entryLimit {
+			if perEntryCap {
+				return nil, fmt.Errorf("备份条目 %s 超过单条大小上限 (%d 字节)，疑似归档炸弹", clean, maxUnifiedJSONEntryBytes)
+			}
+			return nil, fmt.Errorf("备份包解压总大小超过上限 (%d 字节)，疑似归档炸弹", maxTotalBytes)
+		}
 		outPath := filepath.Join(destDir, clean)
 		f, oErr := os.OpenFile(outPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 		if oErr != nil {
 			return nil, fmt.Errorf("创建暂存条目失败: %w", oErr)
 		}
 		h := sha256.New()
-		n, cpErr := io.CopyBuffer(io.MultiWriter(f, h), tr, buf)
-		_ = f.Close()
+		n, cpErr := io.CopyBuffer(io.MultiWriter(f, h), io.LimitReader(tr, entryLimit+1), buf)
+		cErr := f.Close()
 		if cpErr != nil {
+			_ = os.Remove(outPath)
 			return nil, fmt.Errorf("写入备份条目 %s 失败: %w", clean, cpErr)
 		}
+		if cErr != nil {
+			_ = os.Remove(outPath)
+			return nil, fmt.Errorf("关闭备份条目 %s 失败: %w", clean, cErr)
+		}
+		if n > entryLimit {
+			_ = os.Remove(outPath)
+			if perEntryCap {
+				return nil, fmt.Errorf("备份条目 %s 超过单条大小上限 (%d 字节)，疑似归档炸弹", clean, maxUnifiedJSONEntryBytes)
+			}
+			return nil, fmt.Errorf("备份包解压总大小超过上限 (%d 字节)，疑似归档炸弹", maxTotalBytes)
+		}
 		if n != hdr.Size {
+			_ = os.Remove(outPath)
 			return nil, fmt.Errorf("备份条目 %s 长度不匹配", clean)
 		}
+		totalBytes += n
 		out[clean] = entryDigest{sha256: hex.EncodeToString(h.Sum(nil)), size: n}
 	}
-	// Drain trailing tar padding so gzip.Reader validates trailing CRC32 & ISIZE checksum.
-	if _, dErr := io.CopyBuffer(io.Discard, gr, buf); dErr != nil {
+	// Drain bounded trailing tar padding so gzip.Reader validates trailing CRC32 & ISIZE checksum
+	// without allowing an unbounded post-tar gzip bomb to burn CPU.
+	drained, dErr := io.CopyBuffer(io.Discard, io.LimitReader(gr, maxTrailerBytes+1), buf)
+	if dErr != nil {
 		return nil, fmt.Errorf("校验 gzip 归档尾部 CRC 失败: %w", dErr)
+	}
+	if drained > maxTrailerBytes {
+		return nil, fmt.Errorf("备份包尾部冗余数据超过上限 (%d 字节)，疑似 gzip 炸弹", maxTrailerBytes)
 	}
 	return out, nil
 }
@@ -698,8 +799,23 @@ func writeReceiptJSON(path string, v any) error {
 }
 
 func writePrivateFileAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
 		return err
 	}
 	if err := os.Rename(tmp, path); err != nil {

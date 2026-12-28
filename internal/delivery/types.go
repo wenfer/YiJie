@@ -75,20 +75,20 @@ type StreamResolver interface {
 
 // DeliveryRequest carries work/source context and delivery hints for tracing and routing.
 type DeliveryRequest struct {
-	WorkID           string               `json:"work_id"`
-	SourceID         string               `json:"source_id"`
-	TargetRef        string               `json:"target_ref,omitempty"`
-	ProviderID       string               `json:"provider_id,omitempty"`
-	RemoteRef        string               `json:"remote_ref,omitempty"`
-	ClientName       string               `json:"client_name,omitempty"`
-	ClientIP         string               `json:"client_ip,omitempty"`
-	UserAgent        string               `json:"user_agent,omitempty"`
-	Container        string               `json:"container,omitempty"`
-	ForceProxy       bool                 `json:"force_proxy,omitempty"`
-	IsLive           bool                 `json:"is_live,omitempty"`
-	Headers          map[string]string    `json:"headers,omitempty"`
-	M3U8URLRewriter  func(string) string  `json:"-"`
-	SkipSuccessTrace bool                 `json:"-"`
+	WorkID           string              `json:"work_id"`
+	SourceID         string              `json:"source_id"`
+	TargetRef        string              `json:"target_ref,omitempty"`
+	ProviderID       string              `json:"provider_id,omitempty"`
+	RemoteRef        string              `json:"remote_ref,omitempty"`
+	ClientName       string              `json:"client_name,omitempty"`
+	ClientIP         string              `json:"client_ip,omitempty"`
+	UserAgent        string              `json:"user_agent,omitempty"`
+	Container        string              `json:"container,omitempty"`
+	ForceProxy       bool                `json:"force_proxy,omitempty"`
+	IsLive           bool                `json:"is_live,omitempty"`
+	Headers          map[string]string   `json:"headers,omitempty"`
+	M3U8URLRewriter  func(string) string `json:"-"`
+	SkipSuccessTrace bool                `json:"-"`
 }
 
 // DeliveryTrace is a structured routing and failure diagnostic record stored in delivery_traces.
@@ -133,7 +133,7 @@ type SQLiteTraceStore struct {
 }
 
 // NewSQLiteTraceStore creates a TraceStore backed by the provided SQLite connection
-// with the default strict retention cap (DefaultMaxDeliveryTraces = 5).
+// with the default strict retention cap (DefaultMaxDeliveryTraces = 100).
 func NewSQLiteTraceStore(db *sql.DB) *SQLiteTraceStore {
 	return NewSQLiteTraceStoreWithLimit(db, DefaultMaxDeliveryTraces)
 }
@@ -176,17 +176,8 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 		)`); err != nil {
 		return err
 	}
-	for _, stmt := range []string{
-		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_work ON delivery_traces(work_id, created_at DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_source ON delivery_traces(source_id, created_at DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_target ON delivery_traces(target_ref, created_at DESC)`,
-		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_created ON delivery_traces(created_at DESC)`,
-	} {
-		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
-			return err
-		}
-	}
-	// Idempotent column add for databases created before R-G07.
+	// Idempotent column add for databases created before R-G07 must run BEFORE
+	// creating idx_delivery_traces_target, otherwise upgrading legacy DBs fails.
 	var hasTargetRef int
 	if err := s.db.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM pragma_table_info('delivery_traces') WHERE name = 'target_ref'
@@ -195,6 +186,16 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 	}
 	if hasTargetRef == 0 {
 		if _, err := s.db.ExecContext(ctx, `ALTER TABLE delivery_traces ADD COLUMN target_ref TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_work ON delivery_traces(work_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_source ON delivery_traces(source_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_target ON delivery_traces(target_ref, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_created ON delivery_traces(created_at DESC)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return err
 		}
 	}
@@ -320,7 +321,7 @@ type MemoryTraceStore struct {
 	traces     []DeliveryTrace
 }
 
-// NewMemoryTraceStore creates a bounded in-memory trace store (default DefaultMaxDeliveryTraces = 5).
+// NewMemoryTraceStore creates a bounded in-memory trace store (default DefaultMaxDeliveryTraces = 100).
 func NewMemoryTraceStore(maxEntries int) *MemoryTraceStore {
 	if maxEntries <= 0 {
 		maxEntries = DefaultMaxDeliveryTraces
@@ -379,6 +380,7 @@ func (m *MemoryTraceStore) List(_ context.Context, f TraceFilter) ([]DeliveryTra
 
 	workID := strings.TrimSpace(f.WorkID)
 	sourceID := strings.TrimSpace(f.SourceID)
+	targetRef := strings.TrimSpace(f.TargetRef)
 	clientName := strings.TrimSpace(f.ClientName)
 	decision := strings.TrimSpace(f.Decision)
 
@@ -390,6 +392,9 @@ func (m *MemoryTraceStore) List(_ context.Context, f TraceFilter) ([]DeliveryTra
 			continue
 		}
 		if sourceID != "" && t.SourceID != sourceID {
+			continue
+		}
+		if targetRef != "" && t.TargetRef != targetRef {
 			continue
 		}
 		if clientName != "" && t.ClientName != clientName {

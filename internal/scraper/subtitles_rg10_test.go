@@ -101,8 +101,29 @@ func TestRG10SubtitleConcurrentWritesUseUniqueTempFiles(t *testing.T) {
 	// No temp leftovers.
 	entries, _ := os.ReadDir(tmpDir)
 	for _, e := range entries {
-		if strings.Contains(e.Name(), ".yijie.tmp") {
+		if e.Name() != filepath.Base(target) {
 			t.Fatalf("temp file leftover: %s", e.Name())
+		}
+	}
+}
+
+func TestWriteSubtitleAtomicPermissions(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "movie.zh.srt")
+	for _, mode := range []os.FileMode{0o644, 0o640, 0o600} {
+		if mode != 0o644 {
+			if err := os.Chmod(target, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := writeSubtitleAtomic(target, []byte("subtitle")); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := info.Mode().Perm(); got != mode {
+			t.Errorf("subtitle mode = %04o, want %04o", got, mode)
 		}
 	}
 }

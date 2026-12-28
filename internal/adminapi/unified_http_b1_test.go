@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -106,5 +107,63 @@ func TestB1UnifiedHTTPMultipartPreflightAndTokenRestore(t *testing.T) {
 	// Must NOT apply refill online before restart.
 	if cfg.Get().TMDBAPIKey == "HTTP_REFILL_KEY" {
 		t.Fatal("restore must not apply refill online before restart")
+	}
+}
+
+func TestHandleCreateBackupAtomicAndCleansUpOnCancel(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	srv := NewServer(Deps{DB: d.DB, Cfg: cfg, Auth: authSvc, Events: events})
+
+	if _, err := authSvc.CreateUserWithOptions(ctx, auth.CreateUserInput{Username: "admin_bak", Password: "admin12345", Role: auth.RoleAdmin}); err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := authSvc.Authenticate(ctx, "admin_bak", "admin12345", "admin", auth.ClientInfo{ClientName: "Web"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Canceled request reaching handleCreateBackup -> 500, no .db and no .tmp files left in BackupsDir.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	failReq := httptest.NewRequest(http.MethodPost, "/api/v1/system/backup", nil).WithContext(cCtx)
+	failRec := httptest.NewRecorder()
+	srv.handleCreateBackup(failRec, failReq)
+	if failRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on canceled backup request, got %d: %s", failRec.Code, failRec.Body.String())
+	}
+	if entries, _ := os.ReadDir(cfg.BackupsDir()); len(entries) != 0 {
+		t.Fatalf("expected no leftover files after canceled manual backup, got %d", len(entries))
+	}
+
+	// 2. Normal request -> 200 OK, verified backup file exists, no .tmp left behind.
+	okReq := httptest.NewRequest(http.MethodPost, "/api/v1/system/backup", nil)
+	okReq.Header.Set("Authorization", "Bearer "+tok)
+	okRec := httptest.NewRecorder()
+	srv.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on manual backup, got %d: %s", okRec.Code, okRec.Body.String())
+	}
+	var resp map[string]string
+	_ = json.Unmarshal(okRec.Body.Bytes(), &resp)
+	if resp["backup_path"] == "" {
+		t.Fatalf("missing backup_path in response: %s", okRec.Body.String())
+	}
+	if err := db.VerifyBackupIntegrity(ctx, resp["backup_path"]); err != nil {
+		t.Fatalf("manual backup integrity failed: %v", err)
+	}
+	if tmps, _ := filepath.Glob(filepath.Join(cfg.BackupsDir(), ".*.tmp")); len(tmps) != 0 {
+		t.Fatalf("unexpected hidden temp files left behind: %v", tmps)
 	}
 }

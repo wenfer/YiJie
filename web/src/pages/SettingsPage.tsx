@@ -640,21 +640,58 @@ export default function SettingsPage({ currentUser }: { currentUser?: AdminUserI
 
   const exportUnifiedBackup = async () => {
     setUnifiedRestoreRep(null)
+    const exportUrl = '/api/v1/system/unified-backup/export'
+    const filename = 'yijie-unified-backup.tar.gz'
     try {
-      const res = await fetch('/api/v1/system/unified-backup/export', { credentials: 'include' })
-      if (!res.ok) {
-        const txt = await res.text()
-        throw new Error(txt || `HTTP ${res.status}`)
+      const savePicker = (
+        window as Window & {
+          showSaveFilePicker?: (opts?: {
+            suggestedName?: string
+            types?: Array<{ description?: string; accept: Record<string, string[]> }>
+          }) => Promise<{ createWritable: () => Promise<WritableStream<Uint8Array>> }>
+        }
+      ).showSaveFilePicker
+
+      // Stream directly to disk via File System Access API when available in a secure context
+      // (avoids buffering multi-hundred-MB backup archives in browser RAM via res.blob()).
+      if (window.isSecureContext && typeof savePicker === 'function') {
+        let handle: { createWritable: () => Promise<WritableStream<Uint8Array>> }
+        try {
+          handle = await savePicker({
+            suggestedName: filename,
+            types: [{ description: 'yijie 统一备份 (.tar.gz)', accept: { 'application/gzip': ['.tar.gz', '.tgz'] } }]
+          })
+        } catch (pickerErr: any) {
+          if (pickerErr?.name === 'AbortError') return
+          throw pickerErr
+        }
+        const writable = await handle.createWritable()
+        const res = await fetch(exportUrl, { credentials: 'include' })
+        if (!res.ok) {
+          await writable.abort().catch(() => {})
+          const txt = await res.text()
+          throw new Error(txt || `HTTP ${res.status}`)
+        }
+        if (res.body) {
+          await res.body.pipeTo(writable)
+          toast.ok('完整备份已流式保存（服务端亦已保存至备份目录）')
+          return
+        }
+        await writable.abort().catch(() => {})
       }
-      const blob = await res.blob()
-      const url = URL.createObjectURL(blob)
+
+      // Fallback for HTTP LAN or browsers without File System Access API:
+      // rely on browser-native streaming download (same-origin cookie auth + Content-Disposition: attachment)
+      // so the response streams straight to disk without buffering in JS memory.
       const a = document.createElement('a')
-      a.href = url
-      a.download = 'yijie-unified-backup.tar.gz'
+      a.href = exportUrl
+      a.download = filename
+      a.rel = 'noopener'
+      document.body.appendChild(a)
       a.click()
-      URL.revokeObjectURL(url)
-      toast.ok('完整备份已生成并开始下载（服务端亦已保存至备份目录）')
-    } catch (e: any) { toast.err(e.message) }
+      a.remove()
+      toast.ok('完整备份已开始流式下载（服务端亦已保存至备份目录）')
+    } catch (e: any) { toast.err(e?.message || '导出备份失败') }
   }
 
   const preflightUnified = async () => {

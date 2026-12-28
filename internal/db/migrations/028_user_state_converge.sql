@@ -11,6 +11,8 @@ SELECT u.user_id, m.work_id,
        MAX(COALESCE(u.updated_at, ''))
 FROM user_item_data u
 JOIN media_items m ON m.id = u.item_id
+JOIN media_works mw ON mw.id = m.work_id
+JOIN users usr ON usr.id = u.user_id
 WHERE COALESCE(m.work_id, '') != ''
 GROUP BY u.user_id, m.work_id
 ON CONFLICT(user_id, work_id) DO UPDATE SET

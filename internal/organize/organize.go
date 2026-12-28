@@ -100,13 +100,12 @@ type stabilityEntry struct {
 	// exact size+mtime, so steady-state polls skip the per-file SQL
 	// (R-G13).
 	processed bool
-	// dir is the containing directory, used to maintain pendingDirs
-	// accounting (R-G13).
-	dir string
+	creating  bool   // reserves task creation across concurrent manual/scheduled polls
+	root      string // watch root at the time the pending entry was counted
 }
 
 // dirScanEntry caches a directory's ModTime and the last time it was fully
-// scanned, so unchanged subtrees are skipped between periodic full re-scans
+// scanned, so processed files can skip stat between periodic full re-scans
 // (R-G13). In-place file modifications do not change dir mtime; the periodic
 // re-scan bounds how long such a change can go unnoticed.
 type dirScanEntry struct {
@@ -335,108 +334,106 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 		stableDur := time.Duration(wd.StableSeconds) * time.Second
 		now := s.now().UTC()
 
+		// Directory mtime only describes direct entries. Always descend, even
+		// through unchanged ancestors, and skip stat only for known processed files.
+		scanFiles := make(map[string]bool)
+		missing := s.pendingSnapshot(wd.SourcePath)
+		complete := true
 		_ = filepath.WalkDir(wd.SourcePath, func(path string, d fs.DirEntry, walkErr error) error {
-			if ctx.Err() != nil || walkErr != nil {
+			if ctx.Err() != nil {
+				return filepath.SkipAll
+			}
+			if walkErr != nil {
+				complete = false
 				return nil
 			}
 			if d.IsDir() {
 				if strings.HasPrefix(d.Name(), ".") {
 					return filepath.SkipDir
 				}
-				// R-G13: skip subtrees whose directory mtime has not changed
-				// since the last scan, so steady-state polls stop hammering
-				// the disk. The periodic full re-scan bounds staleness.
-				if !s.shouldScanDir(path, d, now) {
-					return filepath.SkipDir
-				}
+				scanFiles[path] = s.shouldScanDir(path, d, now)
 				return nil
 			}
 			if !isOrganizableVideo(path) {
 				return nil
 			}
+
+			s.mu.Lock()
+			prev, seen := s.seen[path]
+			s.mu.Unlock()
+			if prev.creating || (prev.processed && !scanFiles[filepath.Dir(path)]) {
+				return nil
+			}
 			info, err := d.Info()
-			if err != nil || info.Size() < minBytes {
+			if err != nil {
+				delete(missing, path) // A transient stat failure does not imply removal.
+				return nil
+			}
+			if info.Size() < minBytes {
+				return nil
+			}
+			delete(missing, path)
+
+			st := prev
+			if !seen || prev.size != info.Size() || prev.mtime != info.ModTime().Unix() {
+				// Neither filesystem I/O nor SQLite may hold the shared service lock.
+				st = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now, root: wd.SourcePath}
+				st.processed, err = s.hasProcessedTask(ctx, path, st.size, st.mtime)
+				if err != nil {
+					return nil
+				}
+			} else if prev.processed || now.Sub(prev.firstSeen) < stableDur {
 				return nil
 			}
 
-			// R-G13: consult the in-memory seen state FIRST. Only files we
-			// have never observed (or whose size/mtime changed) fall through
-			// to a single task-existence SQL check; files already marked
-			// processed cost zero SQL per poll.
-			dirOf := filepath.Dir(path)
 			s.mu.Lock()
-			st, ok := s.seen[path]
-			if ok && st.processed && st.size == info.Size() && st.mtime == info.ModTime().Unix() {
+			if current, ok := s.seen[path]; ok != seen || current != prev {
+				// A concurrent poll observed a newer version or claimed this one.
 				s.mu.Unlock()
 				return nil
 			}
-			isNew := !ok || st.size != info.Size() || st.mtime != info.ModTime().Unix()
-			if isNew {
-				// R-M16: the seen map only grew before; cap it and evict the
-				// oldest firstSeen entries so long-lived NAS libraries cannot
-				// balloon resident memory.
-				if _, exists := s.seen[path]; !exists && len(s.seen) >= maxStabilitySeenEntries {
-					var oldestPath string
-					var oldestSeen time.Time
-					first := true
-					for p, e := range s.seen {
-						if first || e.firstSeen.Before(oldestSeen) {
-							oldestPath = p
-							oldestSeen = e.firstSeen
-							first = false
-						}
-					}
-					if oldestPath != "" {
-						if evicted := s.seen[oldestPath]; !evicted.processed {
-							s.decPending(evicted.dir)
-						}
-						delete(s.seen, oldestPath)
-					}
-				}
-				if s.hasProcessedTask(ctx, path, info.Size(), info.ModTime().Unix()) {
-					// Already organized: remember so future polls skip SQL entirely.
-					s.seen[path] = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now, processed: true, dir: dirOf}
-					s.mu.Unlock()
-					return nil
-				}
-				st = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now, dir: dirOf}
-				s.seen[path] = st
-				s.incPending(dirOf)
+			st.creating = !st.processed && now.Sub(st.firstSeen) >= stableDur
+			if !s.setSeenLocked(path, st) {
+				s.mu.Unlock()
+				return nil
 			}
-			elapsed := now.Sub(st.firstSeen)
 			s.mu.Unlock()
-
-			if elapsed < stableDur {
+			if !st.creating {
 				return nil
 			}
 
-			task, err := s.createOrganizeTask(ctx, wd, path, info.Size(), info.ModTime().Unix())
+			task, err := s.createOrganizeTask(ctx, wd, path, st.size, st.mtime)
+			s.mu.Lock()
+			if s.seen[path] == st {
+				st.creating = false
+				st.processed = err == nil
+				s.setSeenLocked(path, st)
+			}
+			s.mu.Unlock()
 			if err != nil {
 				return nil
 			}
 			created++
-			// R-G13: mark processed so steady-state polls never re-check SQL
-			// for this exact size+mtime, and release the dir pending hold.
-			s.mu.Lock()
-			st2 := s.seen[path]
-			st2.processed = true
-			s.seen[path] = st2
-			s.decPending(st2.dir)
-			s.mu.Unlock()
 			if wd.AutoExecute && task.Status == "pending" {
 				_, _ = s.ExecuteTask(ctx, task.ID)
 			}
 			return nil
 		})
+		if complete && ctx.Err() == nil && len(missing) > 0 {
+			s.mu.Lock()
+			for path, prev := range missing {
+				if s.seen[path] == prev {
+					s.removeSeenLocked(path)
+				}
+			}
+			s.mu.Unlock()
+		}
 	}
 	return created, nil
 }
 
-// shouldScanDir reports whether a directory needs (re)scanning this poll.
-// Unchanged directories (same ModTime, last full scan within
-// fullRescanInterval) are skipped so steady-state polling does not spin up
-// every disk in the watch tree (R-G13). Directories holding files that are
-// still pending stability observation are never skipped.
+// shouldScanDir decides whether to re-stat processed files directly in path.
+// New files, pending files and subdirectories are always visited.
 func (s *Service) shouldScanDir(path string, d fs.DirEntry, now time.Time) bool {
 	info, err := d.Info()
 	if err != nil {
@@ -456,33 +453,80 @@ func (s *Service) shouldScanDir(path string, d fs.DirEntry, now time.Time) bool 
 	return true
 }
 
-// incPending / decPending maintain the per-directory count of unprocessed
-// stability entries guarding dir-skip eligibility (R-G13).
-func (s *Service) incPending(dir string) {
+// A removed or truncated download must release its ancestors' pending counts.
+// Snapshot only pending entries so a concurrent poll cannot lose a new version.
+func (s *Service) pendingSnapshot(root string) map[string]stabilityEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pendingDirs[root] == 0 {
+		return nil
+	}
+	pending := make(map[string]stabilityEntry, s.pendingDirs[root])
+	for path, st := range s.seen {
+		if st.root == root && !st.processed && !st.creating {
+			pending[path] = st
+		}
+	}
+	return pending
+}
+
+func (s *Service) removeSeenLocked(path string) {
+	if st := s.seen[path]; !st.processed {
+		s.adjustPendingLocked(path, st.root, -1)
+	}
+	delete(s.seen, path)
+}
+
+// Count transitions into and out of pending, including SQL hits on changed files.
+func (s *Service) setSeenLocked(path string, next stabilityEntry) bool {
+	prev, exists := s.seen[path]
+	if !exists && len(s.seen) >= maxStabilitySeenEntries {
+		var oldest string
+		var oldestSeen time.Time
+		for p, e := range s.seen {
+			if !e.creating && (oldest == "" || e.firstSeen.Before(oldestSeen)) {
+				oldest, oldestSeen = p, e.firstSeen
+			}
+		}
+		if oldest == "" {
+			return false // All slots are reserved by in-flight task creations.
+		}
+		s.removeSeenLocked(oldest)
+	}
+	wasPending := exists && !prev.processed
+	if wasPending && (next.processed || prev.root != next.root) {
+		s.adjustPendingLocked(path, prev.root, -1)
+	}
+	if !next.processed && (!wasPending || prev.root != next.root) {
+		s.adjustPendingLocked(path, next.root, 1)
+	}
+	s.seen[path] = next
+	return true
+}
+
+// Count each pending file up to and including its watch root, never above it.
+func (s *Service) adjustPendingLocked(path, root string, delta int) {
 	if s.pendingDirs == nil {
 		s.pendingDirs = make(map[string]int)
 	}
-	s.pendingDirs[dir]++
-}
-
-func (s *Service) decPending(dir string) {
-	if dir == "" || s.pendingDirs == nil {
-		return
-	}
-	if n := s.pendingDirs[dir]; n <= 1 {
-		delete(s.pendingDirs, dir)
-	} else {
-		s.pendingDirs[dir] = n - 1
+	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+		s.pendingDirs[dir] += delta
+		if s.pendingDirs[dir] == 0 {
+			delete(s.pendingDirs, dir)
+		}
+		if dir == root || dir == filepath.Dir(dir) {
+			break
+		}
 	}
 }
 
-func (s *Service) hasProcessedTask(ctx context.Context, path string, size, mtime int64) bool {
-	var cnt int
-	_ = s.db.QueryRowContext(ctx,
-		`SELECT COUNT(1) FROM organize_tasks WHERE source_path = ? AND source_size = ? AND source_mtime = ? AND status != 'rolled_back'`,
+func (s *Service) hasProcessedTask(ctx context.Context, path string, size, mtime int64) (bool, error) {
+	var exists bool
+	err := s.db.QueryRowContext(ctx,
+		`SELECT EXISTS(SELECT 1 FROM organize_tasks WHERE source_path = ? AND source_size = ? AND source_mtime = ? AND status != 'rolled_back')`,
 		path, size, mtime,
-	).Scan(&cnt)
-	return cnt > 0
+	).Scan(&exists)
+	return exists, err
 }
 
 func (s *Service) createOrganizeTask(ctx context.Context, wd WatchDir, srcPath string, size, mtime int64) (*OrganizeTask, error) {

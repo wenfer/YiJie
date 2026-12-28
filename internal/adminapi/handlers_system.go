@@ -909,20 +909,20 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
-	ts := time.Now().UTC().Format("20060102-150405")
-	dest := filepath.Join(s.cfg.BackupsDir(), "yijie-backup-"+ts+".db")
+	now := time.Now().UTC()
+	bDir := s.cfg.BackupsDir()
+	dest := filepath.Join(bDir, "yijie-backup-"+now.Format("20060102-150405")+".db")
+	if _, err := os.Stat(dest); err == nil {
+		dest = filepath.Join(bDir, fmt.Sprintf("yijie-backup-%s-%d.db", now.Format("20060102-150405"), now.Nanosecond()))
+	}
 	timeout := time.Duration(s.cfg.Get().BackupTimeoutSec) * time.Second
 	if timeout <= 0 {
 		timeout = db.DefaultBackupTimeout
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), timeout)
-	defer cancel()
-	escaped := strings.ReplaceAll(dest, "'", "''")
-	if _, err := s.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); err != nil {
+	if err := db.ConsistentBackupSQLDBVerified(r.Context(), s.db, dest, timeout); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	_ = os.Chmod(dest, 0o600)
 	writeJSON(w, http.StatusOK, map[string]string{"backup_path": dest})
 }
 
@@ -1001,15 +1001,17 @@ func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Stream directly to HTTP response and managed backup file simultaneously without RAM buffering.
+	// Stream directly to HTTP response and a hidden temp file simultaneously without RAM buffering,
+	// then atomically rename to the final managed filename only after a clean completion.
 	bDir := s.cfg.BackupsDir()
 	_ = os.MkdirAll(bDir, 0o750)
-	bf, fErr := os.CreateTemp(bDir, "yijie-unified-*.tar.gz")
+	bf, fErr := os.CreateTemp(bDir, ".yijie-unified-*.tar.gz.tmp")
 	if fErr != nil {
 		writeErr(w, http.StatusInternalServerError, fErr.Error())
 		return
 	}
-	bakPath := bf.Name()
+	tmpPath := bf.Name()
+	_ = os.Chmod(tmpPath, 0o600)
 
 	w.Header().Set("Content-Type", "application/gzip")
 	w.Header().Set("Content-Disposition", `attachment; filename="yijie-unified-backup.tar.gz"`)
@@ -1017,7 +1019,7 @@ func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Reques
 	_, err := s.cfgpkg.WriteUnifiedBackup(r.Context(), cw)
 	closeErr := cw.Close()
 	if err != nil || closeErr != nil {
-		_ = os.Remove(bakPath)
+		_ = os.Remove(tmpPath)
 		if cw.n == 0 {
 			msg := "导出统一备份失败"
 			if err != nil {
@@ -1028,6 +1030,11 @@ func (s *Server) handleExportUnifiedBackup(w http.ResponseWriter, r *http.Reques
 			writeErr(w, http.StatusInternalServerError, msg)
 		}
 		return
+	}
+	now := time.Now().UTC()
+	finalPath := filepath.Join(bDir, fmt.Sprintf("yijie-unified-%s-%d.tar.gz", now.Format("20060102-150405"), now.UnixNano()%1000000))
+	if rErr := os.Rename(tmpPath, finalPath); rErr != nil {
+		_ = os.Remove(tmpPath)
 	}
 	_, _ = db.PruneUnifiedBackups(bDir, db.DefaultUnifiedBackupRetention)
 }
@@ -1153,7 +1160,7 @@ func (s *Server) restoreUnifiedFromTempFile(ctx context.Context, upPath, archive
 func (s *Server) spoolUnifiedReaderToTempFile(r io.Reader) (string, error) {
 	bDir := s.cfg.BackupsDir()
 	_ = os.MkdirAll(bDir, 0o750)
-	f, err := os.CreateTemp(bDir, "unified-upload-*.tar.gz")
+	f, err := os.CreateTemp(bDir, ".unified-upload-*.tar.gz.tmp")
 	if err != nil {
 		return "", err
 	}

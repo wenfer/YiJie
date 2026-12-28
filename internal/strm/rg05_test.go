@@ -13,6 +13,7 @@ import (
 
 	"yijie/internal/kernel"
 	"yijie/internal/library"
+	"yijie/internal/pluginmgr"
 	"yijie/sdk/pluginv2"
 )
 
@@ -156,5 +157,141 @@ func TestSyncSplitsLastAttemptAndLastSuccessAndRejectsManualCooldown(t *testing.
 	afterOK, _ := strmSvc.GetVirtualMount(ctx, vm.ID)
 	if afterOK.LastStatus != "completed" || afterOK.LastSyncAt == "" || afterOK.LastAttemptAt == "" || afterOK.NextRetryAt != "" {
 		t.Fatalf("unexpected mount state after success: %+v", afterOK)
+	}
+}
+
+func TestLocalTransientFailureCooldownDoesNotPoisonPluginRateBudget(t *testing.T) {
+	ctx := context.Background()
+	_, d, _, _, rb, libSvc, strmSvc := setupStrmSyncTestEnv(t)
+	now := time.Date(2026, 12, 28, 2, 0, 0, 0, time.UTC)
+	strmSvc.WithClock(func() time.Time { return now })
+	rb.WithClock(func() time.Time { return now })
+
+	lib, _ := libSvc.CreateLibrary(ctx, "隔离测试", library.TypeMovie, nil)
+	browser := &fakeStorageBrowser{
+		listFn: func(_ context.Context, _ string, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+			if req.Path == "/mount-a" {
+				return nil, errors.New("local temporary network glitch")
+			}
+			return &pluginv2.ListDirResponse{
+				Entries: []pluginv2.StorageEntry{{Name: "B.mkv", RemoteRef: "ref-b", SizeBytes: 500 << 20}},
+			}, nil
+		},
+	}
+	strmSvc.SetStorageBrowser(browser)
+
+	vmA, err := strmSvc.CreateVirtualMount(ctx, VirtualMount{
+		Name: "MountA", PluginID: "pan115", RemotePath: "/mount-a", TargetLibraryID: lib.ID, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	vmB, err := strmSvc.CreateVirtualMount(ctx, VirtualMount{
+		Name: "MountB", PluginID: "pan115", RemotePath: "/mount-b", TargetLibraryID: lib.ID, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// MountA hits a local transient error -> status="failed" with NextRetryAt.
+	if _, err := strmSvc.SyncVirtualMountWithMode(ctx, vmA.ID, "full"); err == nil {
+		t.Fatal("expected MountA transient failure")
+	}
+	if rb.Status("pan115").InBackoff {
+		t.Fatal("local transient error must not trigger plugin-wide RateBudget backoff")
+	}
+
+	// Retrying MountA inside its NextRetryAt window returns RetryCooldownError,
+	// but MUST NOT hydrate/poison the shared plugin-wide RateBudget.
+	_, err = strmSvc.SyncVirtualMountWithMode(ctx, vmA.ID, "full")
+	var cdErr *RetryCooldownError
+	if !errors.As(err, &cdErr) {
+		t.Fatalf("expected RetryCooldownError for MountA, got %v", err)
+	}
+	if rb.Status("pan115").InBackoff {
+		t.Fatal("retrying a locally failed mount must NOT poison plugin-wide RateBudget")
+	}
+
+	// Sibling MountB on the same plugin must continue syncing cleanly.
+	resB, err := strmSvc.SyncVirtualMountWithMode(ctx, vmB.ID, "full")
+	if err != nil {
+		t.Fatalf("sibling MountB should not be circuit-broken by MountA local failure: %v", err)
+	}
+	if resB.Generated != 1 {
+		t.Fatalf("expected MountB to generate 1 .strm, got %d", resB.Generated)
+	}
+
+	// Conversely, a genuinely persisted rate_limited mount (e.g. after process restart
+	// with a fresh RateBudget) MUST hydrate plugin-wide backoff on retry.
+	freshRB := kernel.NewRateBudget(kernel.ConservativeProviderBudgetConfig()).WithClock(func() time.Time { return now })
+	strmSvc.SetRateBudget(freshRB)
+	rlUntil := now.Add(20 * time.Minute).Format(time.RFC3339Nano)
+	if _, err := d.DB.Exec(`UPDATE virtual_mounts SET last_status = 'rate_limited', next_retry_at = ?, consecutive_errors = 1 WHERE id = ?`, rlUntil, vmA.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = strmSvc.SyncVirtualMountWithMode(ctx, vmA.ID, "full")
+	if !errors.As(err, &cdErr) {
+		t.Fatalf("expected RetryCooldownError for rate_limited MountA, got %v", err)
+	}
+	if !freshRB.Status("pan115").InBackoff {
+		t.Fatal("persisted rate_limited mount must hydrate plugin-wide RateBudget backoff")
+	}
+}
+
+func TestWaitBudgetTimeoutAndCancelDoNotTriggerGlobalRiskControl(t *testing.T) {
+	if isRiskControlError(pluginmgr.ErrRateBudgetWaitTimeout) {
+		t.Fatal("local pacing wait timeout must not be classified as upstream risk control")
+	}
+	if isRiskControlError(context.Canceled) {
+		t.Fatal("context.Canceled must not be classified as upstream risk control")
+	}
+
+	ctx := context.Background()
+	_, _, _, _, rb, libSvc, strmSvc := setupStrmSyncTestEnv(t)
+	now := time.Date(2026, 12, 28, 3, 0, 0, 0, time.UTC)
+	strmSvc.WithClock(func() time.Time { return now })
+	rb.WithClock(func() time.Time { return now })
+
+	lib, _ := libSvc.CreateLibrary(ctx, "PacingTest", library.TypeMovie, nil)
+	vm, err := strmSvc.CreateVirtualMount(ctx, VirtualMount{
+		Name: "PacingMount", PluginID: "pan115", RemotePath: "/p", TargetLibraryID: lib.ID, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Local pacing queue timeout must NOT escalate into global RateBudget backoff.
+	strmSvc.SetStorageBrowser(&fakeStorageBrowser{
+		listFn: func(_ context.Context, _ string, _ pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+			return nil, pluginmgr.ErrRateBudgetWaitTimeout
+		},
+	})
+	if _, err := strmSvc.SyncVirtualMountWithMode(ctx, vm.ID, "full"); !errors.Is(err, pluginmgr.ErrRateBudgetWaitTimeout) {
+		t.Fatalf("expected ErrRateBudgetWaitTimeout, got %v", err)
+	}
+	if rb.Status("pan115").InBackoff {
+		t.Fatal("local pacing wait timeout must not trigger global RateBudget backoff")
+	}
+	afterTimeout, _ := strmSvc.GetVirtualMount(ctx, vm.ID)
+	if afterTimeout.LastStatus != "failed" {
+		t.Fatalf("expected transient failed status (not rate_limited), got %q", afterTimeout.LastStatus)
+	}
+
+	// 2. Context cancellation must record cancelled with no global backoff and no next_retry_at.
+	now = now.Add(15 * time.Minute)
+	strmSvc.SetStorageBrowser(&fakeStorageBrowser{
+		listFn: func(_ context.Context, _ string, _ pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
+			return nil, context.Canceled
+		},
+	})
+	if _, err := strmSvc.SyncVirtualMountWithMode(ctx, vm.ID, "full"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if rb.Status("pan115").InBackoff {
+		t.Fatal("cancellation must not trigger global RateBudget backoff")
+	}
+	afterCancel, _ := strmSvc.GetVirtualMount(ctx, vm.ID)
+	if afterCancel.LastStatus != "cancelled" || afterCancel.NextRetryAt != "" {
+		t.Fatalf("expected cancelled with empty next_retry_at, got %+v", afterCancel)
 	}
 }

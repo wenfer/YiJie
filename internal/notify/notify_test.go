@@ -284,13 +284,13 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 
-	// 1. Verify Webhook HMAC-SHA256 signature & JSON body
+	// 1. Verify Webhook V1 & V2 HMAC-SHA256 signatures, timestamp binding & JSON body
 	wh := got["/webhook"]
 	mac := hmac.New(sha256.New, []byte(webhookSecret))
 	_, _ = mac.Write(wh.body)
 	wantSig := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	if wh.headers.Get("X-YiJie-Signature") != wantSig {
-		t.Fatalf("webhook HMAC mismatch: got %q want %q", wh.headers.Get("X-YiJie-Signature"), wantSig)
+		t.Fatalf("webhook V1 HMAC mismatch: got %q want %q", wh.headers.Get("X-YiJie-Signature"), wantSig)
 	}
 	if wh.headers.Get("X-YiJie-Event") != EventIntentFulfilled {
 		t.Fatalf("missing X-YiJie-Event header: %q", wh.headers.Get("X-YiJie-Event"))
@@ -305,6 +305,14 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 	}
 	if _, err := time.Parse(time.RFC3339, tsHeader); err != nil {
 		t.Fatalf("X-YiJie-Timestamp not RFC3339: %q err=%v", tsHeader, err)
+	}
+	macV2 := hmac.New(sha256.New, []byte(webhookSecret))
+	_, _ = macV2.Write([]byte(tsHeader))
+	_, _ = macV2.Write([]byte("."))
+	_, _ = macV2.Write(wh.body)
+	wantSigV2 := "sha256=" + hex.EncodeToString(macV2.Sum(nil))
+	if wh.headers.Get("X-YiJie-Signature-V2") != wantSigV2 {
+		t.Fatalf("webhook V2 HMAC mismatch: got %q want %q", wh.headers.Get("X-YiJie-Signature-V2"), wantSigV2)
 	}
 
 	// 2. Verify Telegram JSON payload
@@ -456,5 +464,86 @@ func TestEventBusListenerDispatchesIntentAndSourceEvents(t *testing.T) {
 	var lastSent sql.NullString
 	if err := database.DB.QueryRowContext(ctx, `SELECT last_sent_at FROM notification_channels LIMIT 1`).Scan(&lastSent); err != nil || !lastSent.Valid || lastSent.String == "" {
 		t.Fatalf("expected non-empty last_sent_at after delivery, got %+v err=%v", lastSent, err)
+	}
+}
+
+func TestWebhookSignatureV2TimestampBindingAndReplayPrevention(t *testing.T) {
+	// Mirror the documented receiver verification contract in docs/notification-webhook.md.
+	verifyDocContract := func(secret string, rawBody []byte, tsHeader, sigV2Header string, now time.Time) error {
+		ts, err := time.Parse(time.RFC3339, tsHeader)
+		if err != nil {
+			return errors.New("invalid timestamp")
+		}
+		if d := now.Sub(ts); d > 5*time.Minute || d < -5*time.Minute {
+			return errors.New("timestamp outside 5m window")
+		}
+		mac := hmac.New(sha256.New, []byte(secret))
+		_, _ = mac.Write([]byte(tsHeader))
+		_, _ = mac.Write([]byte("."))
+		_, _ = mac.Write(rawBody)
+		want := "sha256=" + hex.EncodeToString(mac.Sum(nil))
+		if !hmac.Equal([]byte(want), []byte(sigV2Header)) {
+			return errors.New("signature mismatch")
+		}
+		var env struct {
+			Timestamp string `json:"timestamp"`
+		}
+		if err := json.Unmarshal(rawBody, &env); err != nil {
+			return errors.New("invalid json body")
+		}
+		if env.Timestamp != tsHeader {
+			return errors.New("body timestamp mismatch")
+		}
+		return nil
+	}
+
+	const secret = "whsec_v2_binding_secret"
+	sentAt := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	out, err := buildOutboundPayload(KindWebhook, "https://example.com/hook", secret, EventIntentFulfilled, "Title", "Body", map[string]any{"k": "v"}, sentAt)
+	if err != nil {
+		t.Fatalf("buildOutboundPayload failed: %v", err)
+	}
+
+	tsHdr := out.headers["X-YiJie-Timestamp"]
+	sigV1 := out.headers["X-YiJie-Signature"]
+	sigV2 := out.headers["X-YiJie-Signature-V2"]
+	if tsHdr == "" || sigV1 == "" || sigV2 == "" {
+		t.Fatalf("expected timestamp, V1, and V2 signature headers, got %+v", out.headers)
+	}
+	if sigV1 == sigV2 {
+		t.Fatalf("V2 signature must differ from V1 signature because it covers timestamp")
+	}
+
+	// 1. Valid request within +-5m passes.
+	if err := verifyDocContract(secret, out.body, tsHdr, sigV2, sentAt.Add(2*time.Minute)); err != nil {
+		t.Fatalf("expected valid webhook to pass verification, got: %v", err)
+	}
+
+	// 2. Replaying an old body by rewriting X-YiJie-Timestamp to "now" must fail V2 verification.
+	replayNow := sentAt.Add(30 * time.Minute)
+	forgedTS := replayNow.UTC().Format(time.RFC3339)
+	if err := verifyDocContract(secret, out.body, forgedTS, sigV2, replayNow); err == nil {
+		t.Fatalf("expected forged X-YiJie-Timestamp with original V2 signature to fail")
+	}
+
+	// 3. Even if an attacker somehow had a signature over (forgedTS + "." + oldBody),
+	// post-verification body.timestamp == X-YiJie-Timestamp check must still reject it.
+	forgedSigV2 := "sha256=" + computeWebhookHMACV2(secret, forgedTS, out.body)
+	if err := verifyDocContract(secret, out.body, forgedTS, forgedSigV2, replayNow); err == nil || !strings.Contains(err.Error(), "body timestamp mismatch") {
+		t.Fatalf("expected body timestamp mismatch error, got: %v", err)
+	}
+
+	// 4. Stale timestamp (>5m) rejected.
+	if err := verifyDocContract(secret, out.body, tsHdr, sigV2, sentAt.Add(6*time.Minute)); err == nil {
+		t.Fatalf("expected stale timestamp to be rejected")
+	}
+
+	// 5. Empty secret omits both V1 and V2 signature headers.
+	noSec, err := buildOutboundPayload(KindWebhook, "https://example.com/hook", "", EventIntentFulfilled, "Title", "Body", nil, sentAt)
+	if err != nil {
+		t.Fatalf("buildOutboundPayload without secret failed: %v", err)
+	}
+	if noSec.headers["X-YiJie-Signature"] != "" || noSec.headers["X-YiJie-Signature-V2"] != "" {
+		t.Fatalf("expected no signature headers when secret is empty, got %+v", noSec.headers)
 	}
 }

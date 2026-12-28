@@ -135,10 +135,35 @@ func (m *Manager) newMarketplaceGuard() *delivery.Guard {
 }
 
 func (m *Manager) marketplaceHTTPClient(guard *delivery.Guard, timeout time.Duration) *http.Client {
+	var cli *http.Client
 	if m.marketHTTPClient != nil {
-		return m.marketHTTPClient
+		cp := *m.marketHTTPClient
+		cli = &cp
+	} else {
+		cli = guard.HTTPClient(timeout)
 	}
-	return guard.HTTPClient(timeout)
+	baseCheck := cli.CheckRedirect
+	cli.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if baseCheck != nil {
+			if err := baseCheck(req, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 8 {
+			return errors.New("重定向次数过多")
+		}
+		if err := validateMarketHTTPSURL(guard, req.URL.String()); err != nil {
+			return err
+		}
+		if len(via) > 0 {
+			origHost := via[0].URL.Host
+			prevHost := via[len(via)-1].URL.Host
+			if !strings.EqualFold(req.URL.Host, origHost) || !strings.EqualFold(req.URL.Host, prevHost) {
+				delivery.StripSensitiveHeaders(req.Header)
+			}
+		}
+		return nil
+	}
+	return cli
 }
 
 func (m *Manager) marketplaceDownloadClient(guard *delivery.Guard, mirrorPrefix string, timeout time.Duration) *http.Client {

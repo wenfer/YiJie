@@ -6,6 +6,7 @@ import (
 	"crypto/cipher"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -228,5 +229,300 @@ func TestB1RG03TelegramUpdateIDDedup(t *testing.T) {
 	case <-got:
 		t.Fatal("B1 R-G03 regression: duplicate Telegram update_id processed twice")
 	case <-time.After(350 * time.Millisecond):
+	}
+}
+
+func TestReplayGuardEmptyEventIDFailClosed(t *testing.T) {
+	mem := newMemoryReplayGuard(nil)
+	if mem.Claim(PlatformDingTalk, "b1", "") || mem.Claim(PlatformDingTalk, "b1", "   ") {
+		t.Fatal("memory ReplayGuard must fail closed on empty eventID")
+	}
+
+	cfgMgr, database := setupBotTestDB(t)
+	store := NewStore(database.DB, cfgMgr)
+	dbg := store.ReplayGuard()
+	if dbg.Claim(PlatformFeishu, "b1", "") || dbg.Claim(PlatformFeishu, "b1", "  ") {
+		t.Fatal("DB ReplayGuard must fail closed on empty eventID")
+	}
+}
+
+func TestTelegramRejectsNonPositiveUpdateID(t *testing.T) {
+	ctx := context.Background()
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	a := newTelegramAdapter(botRecord{ID: "b-tg-zero"}, BotCredentials{BotToken: "1:A", WebhookSecret: "sec"}, guard)
+
+	for _, body := range []string{
+		`{"update_id":0,"message":{"message_id":1,"from":{"id":42,"first_name":"A"},"chat":{"id":42,"type":"private"},"text":"/start"}}`,
+		`{"update_id":-5,"message":{"message_id":1,"from":{"id":42,"first_name":"A"},"chat":{"id":42,"type":"private"},"text":"/start"}}`,
+		`{"message":{"message_id":1,"from":{"id":42,"first_name":"A"},"chat":{"id":42,"type":"private"},"text":"/start"}}`,
+	} {
+		called := make(chan IncomingEvent, 1)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b-tg-zero", strings.NewReader(body))
+		req.Header.Set("X-Telegram-Bot-Api-Secret-Token", "sec")
+		a.HandleWebhook(ctx, rec, req, func(_ context.Context, ev IncomingEvent) { called <- ev })
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("expected 400 for invalid update_id payload %s, got %d", body, rec.Code)
+		}
+		select {
+		case ev := <-called:
+			t.Fatalf("expected onEvent NOT called for invalid update_id, got %+v", ev)
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
+}
+
+func TestDingTalkEmptyMsgIDFallbackDigestDedup(t *testing.T) {
+	ctx := context.Background()
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	a := newDingTalkAdapter(botRecord{ID: "b-dt-empty"}, BotCredentials{ClientSecret: "dt-sec"}, guard, newMemoryReplayGuard(nil))
+
+	ts := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	mac := b1DingTalkSign(ts, "dt-sec")
+	payload := `{"conversationType":"1","conversationId":"cid","senderStaffId":"u1","msgId":"","text":{"content":"/start"}}`
+
+	got := make(chan IncomingEvent, 4)
+	send := func() int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b-dt-empty", strings.NewReader(payload))
+		req.Header.Set("timestamp", ts)
+		req.Header.Set("sign", mac)
+		a.HandleWebhook(ctx, rec, req, func(_ context.Context, ev IncomingEvent) { got <- ev })
+		return rec.Code
+	}
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected first callback 200, got %d", code)
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first DingTalk event with empty msgId delivered")
+	}
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected duplicate callback 200, got %d", code)
+	}
+	select {
+	case <-got:
+		t.Fatal("replayed DingTalk callback with empty msgId was processed twice")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestWeComEmptyMsgIDFallbackDigestDedup(t *testing.T) {
+	ctx := context.Background()
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	aesKey := strings.Repeat("A", 43)
+	a := newWeComAdapter(botRecord{ID: "b-wc-empty"}, BotCredentials{
+		CorpID:         "corp-1",
+		Token:          "wc-tok",
+		EncodingAESKey: aesKey,
+	}, guard, newMemoryReplayGuard(nil))
+
+	plainXML := `<xml><FromUserName>user1</FromUserName><MsgType>text</MsgType><Content>/help</Content><MsgId></MsgId></xml>`
+	enc, err := wecomEncrypt(aesKey, "corp-1", []byte(plainXML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBody := fmt.Sprintf(`<xml><Encrypt><![CDATA[%s]]></Encrypt></xml>`, enc)
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	nonce := "nonce-empty-1"
+	parts := []string{"wc-tok", ts, nonce, enc}
+	// Compute WeCom SHA1 signature.
+	wecomSign := func() string {
+		p := append([]string(nil), parts...)
+		for i := 0; i < len(p); i++ {
+			for j := i + 1; j < len(p); j++ {
+				if p[j] < p[i] {
+					p[i], p[j] = p[j], p[i]
+				}
+			}
+		}
+		sum := sha1.Sum([]byte(strings.Join(p, "")))
+		return hex.EncodeToString(sum[:])
+	}()
+
+	got := make(chan IncomingEvent, 4)
+	send := func() int {
+		rec := httptest.NewRecorder()
+		u := fmt.Sprintf("/api/v1/im/webhook/b-wc-empty?msg_signature=%s&timestamp=%s&nonce=%s", wecomSign, ts, nonce)
+		req := httptest.NewRequest(http.MethodPost, u, strings.NewReader(rawBody))
+		a.HandleWebhook(ctx, rec, req, func(_ context.Context, ev IncomingEvent) { got <- ev })
+		return rec.Code
+	}
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected first WeCom callback 200, got %d", code)
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first WeCom event with empty MsgId delivered")
+	}
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected duplicate WeCom callback 200, got %d", code)
+	}
+	select {
+	case <-got:
+		t.Fatal("replayed WeCom callback with empty MsgId was processed twice")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+func TestFeishuEmptyEventIDFallbackDigestDedup(t *testing.T) {
+	ctx := context.Background()
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	a := newFeishuAdapter(botRecord{ID: "b-fs-empty"}, BotCredentials{
+		AppID:      "cli",
+		AppSecret:  "sec",
+		EncryptKey: "fs-enc-key",
+	}, guard, newMemoryReplayGuard(nil))
+
+	// Both header.event_id and message.message_id are empty.
+	plain := `{"header":{"event_id":"","event_type":"im.message.receive_v1"},"event":{"sender":{"sender_id":{"open_id":"ou_1"}},"message":{"message_id":"","chat_id":"oc_1","chat_type":"p2p","message_type":"text","content":"{\"text\":\"/start\"}"}}}`
+	body, _ := json.Marshal(map[string]string{"encrypt": b1FeishuEncryptForTest(t, plain, "fs-enc-key")})
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	nonce := "fs-nonce-empty"
+	h := sha256.New()
+	h.Write([]byte(ts))
+	h.Write([]byte(nonce))
+	h.Write([]byte("fs-enc-key"))
+	h.Write(body)
+	sig := hex.EncodeToString(h.Sum(nil))
+
+	got := make(chan IncomingEvent, 4)
+	send := func() int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b-fs-empty", strings.NewReader(string(body)))
+		req.Header.Set("X-Lark-Request-Timestamp", ts)
+		req.Header.Set("X-Lark-Request-Nonce", nonce)
+		req.Header.Set("X-Lark-Signature", sig)
+		a.HandleWebhook(ctx, rec, req, func(_ context.Context, ev IncomingEvent) { got <- ev })
+		return rec.Code
+	}
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected first Feishu callback 200, got %d", code)
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected first Feishu event with empty event_id delivered")
+	}
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("expected duplicate Feishu callback 200, got %d", code)
+	}
+	select {
+	case <-got:
+		t.Fatal("replayed Feishu callback with empty event_id was processed twice")
+	case <-time.After(300 * time.Millisecond):
+	}
+}
+
+// Second review: WeCom fallback replay key must derive only from
+// signature-authenticated fields; changing the unauthenticated outer XML
+// wrapper or Content-Type must not bypass replay deduplication.
+func TestWeComEmptyMsgIDReplayIgnoresUnauthenticatedWrapper(t *testing.T) {
+	ctx := context.Background()
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	aesKey := strings.Repeat("B", 43)
+	a := newWeComAdapter(botRecord{ID: "b-wc-wrapper"}, BotCredentials{
+		CorpID:         "corp-1",
+		Token:          "wc-tok",
+		EncodingAESKey: aesKey,
+	}, guard, newMemoryReplayGuard(nil))
+
+	plainXML := `<xml><FromUserName>user1</FromUserName><MsgType>text</MsgType><Content>/help</Content><MsgId></MsgId></xml>`
+	enc, err := wecomEncrypt(aesKey, "corp-1", []byte(plainXML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	nonce := "nonce-wrapper-1"
+	parts := []string{"wc-tok", ts, nonce, enc}
+	for i := 0; i < len(parts); i++ {
+		for j := i + 1; j < len(parts); j++ {
+			if parts[j] < parts[i] {
+				parts[i], parts[j] = parts[j], parts[i]
+			}
+		}
+	}
+	sum := sha1.Sum([]byte(strings.Join(parts, "")))
+	sig := hex.EncodeToString(sum[:])
+
+	got := make(chan IncomingEvent, 4)
+	send := func(body, contentType string) int {
+		rec := httptest.NewRecorder()
+		u := fmt.Sprintf("/api/v1/im/webhook/b-wc-wrapper?msg_signature=%s&timestamp=%s&nonce=%s", sig, ts, nonce)
+		req := httptest.NewRequest(http.MethodPost, u, strings.NewReader(body))
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		a.HandleWebhook(ctx, rec, req, func(_ context.Context, ev IncomingEvent) { got <- ev })
+		return rec.Code
+	}
+	bodyA := fmt.Sprintf(`<xml><Encrypt><![CDATA[%s]]></Encrypt></xml>`, enc)
+	if code := send(bodyA, "application/xml"); code != http.StatusOK {
+		t.Fatalf("first callback code=%d", code)
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first WeCom event not delivered")
+	}
+	// Same authenticated envelope but different outer whitespace/Content-Type.
+	bodyB := fmt.Sprintf("<xml>\n  <Encrypt><![CDATA[%s]]></Encrypt>\n</xml>", enc)
+	if code := send(bodyB, "text/xml; charset=utf-8"); code != http.StatusOK {
+		t.Fatalf("mutated-wrapper callback code=%d", code)
+	}
+	select {
+	case <-got:
+		t.Fatal("WeCom replay with mutated unauthenticated wrapper/Content-Type was processed twice")
+	case <-time.After(350 * time.Millisecond):
+	}
+}
+
+// Second review: DingTalk signature binds only timestamp+secret, so a captured
+// (ts, sign) must not be reusable with a mutated body/msgId.
+func TestDingTalkSignatureOnceClaimBlocksBodyAndMsgIDMutation(t *testing.T) {
+	ctx := context.Background()
+	guard := delivery.NewGuard(delivery.GuardOptions{})
+	dtNext := time.Now().UnixMilli()
+	ts := strconv.FormatInt(dtNext, 10)
+	sig := b1DingTalkSign(ts, "dt-sec")
+	a := newDingTalkAdapter(botRecord{ID: "b-dt-mut"}, BotCredentials{ClientSecret: "dt-sec"}, guard, newMemoryReplayGuard(nil))
+
+	got := make(chan IncomingEvent, 4)
+	send := func(body string) int {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/im/webhook/b-dt-mut", strings.NewReader(body))
+		req.Header.Set("timestamp", ts)
+		req.Header.Set("sign", sig)
+		a.HandleWebhook(ctx, rec, req, func(_ context.Context, ev IncomingEvent) { got <- ev })
+		return rec.Code
+	}
+	body1 := `{"conversationType":"1","conversationId":"cid","senderStaffId":"u1","msgId":"msg-one","text":{"content":"/start"}}`
+	if code := send(body1); code != http.StatusOK {
+		t.Fatalf("first callback code=%d", code)
+	}
+	select {
+	case <-got:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first DingTalk event not delivered")
+	}
+	// Same (ts, sign) with a different msgId must be rejected.
+	body2 := `{"conversationType":"1","conversationId":"cid","senderStaffId":"u1","msgId":"msg-two","text":{"content":"/start"}}`
+	if code := send(body2); code != http.StatusOK {
+		t.Fatalf("mutated msgId callback code=%d", code)
+	}
+	select {
+	case <-got:
+		t.Fatal("DingTalk reused (ts, sign) with mutated msgId")
+	case <-time.After(300 * time.Millisecond):
+	}
+	// Same (ts, sign, msgId?) with different text must be rejected as well.
+	body3 := `{"conversationType":"1","conversationId":"cid","senderStaffId":"u1","msgId":"msg-one","text":{"content":"/delete"}}`
+	_ = send(body3)
+	select {
+	case <-got:
+		t.Fatal("DingTalk reused (ts, sign) with mutated body")
+	case <-time.After(300 * time.Millisecond):
 	}
 }

@@ -135,9 +135,9 @@ func TestRG07RecordPruneTransactionalUnderConcurrency(t *testing.T) {
 	for i := 1; i <= 30; i++ {
 		go func(n int) {
 			tr := DeliveryTrace{
-				ID:         fmt.Sprintf("conc-%02d", n),
-				Decision:   DecisionProxy,
-				CreatedAt:  base.Add(time.Duration(n)*time.Second).Format(time.RFC3339Nano),
+				ID:             fmt.Sprintf("conc-%02d", n),
+				Decision:       DecisionProxy,
+				CreatedAt:      base.Add(time.Duration(n) * time.Second).Format(time.RFC3339Nano),
 				FallbackReason: "rg07-concurrency",
 			}
 			done <- store.Record(ctx, tr)
@@ -154,5 +154,77 @@ func TestRG07RecordPruneTransactionalUnderConcurrency(t *testing.T) {
 	}
 	if count > 20 {
 		t.Fatalf("delivery_traces exceeded retention cap under concurrency: %d rows", count)
+	}
+}
+
+// TestSQLiteTraceStoreEnsureSchemaUpgradesLegacyDB: EnsureSchema on a pre-R-G07
+// delivery_traces table (without target_ref column) must ALTER the table before
+// creating idx_delivery_traces_target.
+func TestSQLiteTraceStoreEnsureSchemaUpgradesLegacyDB(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	// Seed legacy schema lacking target_ref.
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE delivery_traces (
+			id TEXT PRIMARY KEY,
+			work_id TEXT NOT NULL DEFAULT '',
+			source_id TEXT NOT NULL DEFAULT '',
+			client_name TEXT NOT NULL DEFAULT '',
+			decision TEXT NOT NULL CHECK (decision IN ('direct', 'redirect_302', 'proxy', 'transcode')),
+			device TEXT NOT NULL DEFAULT '',
+			codec TEXT NOT NULL DEFAULT '',
+			fallback_reason TEXT NOT NULL DEFAULT '',
+			upstream_status INTEGER NOT NULL DEFAULT 0,
+			latency_ms INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL
+		)`); err != nil {
+		t.Fatal(err)
+	}
+
+	store := NewSQLiteTraceStore(db)
+	if err := store.EnsureSchema(ctx); err != nil {
+		t.Fatalf("EnsureSchema failed on legacy delivery_traces table: %v", err)
+	}
+	if err := store.Record(ctx, DeliveryTrace{
+		ID:        "legacy-upg-1",
+		TargetRef: "chan-live-1",
+		Decision:  DecisionProxy,
+	}); err != nil {
+		t.Fatalf("Record after legacy upgrade failed: %v", err)
+	}
+	got, err := store.List(ctx, TraceFilter{TargetRef: "chan-live-1"})
+	if err != nil || len(got) != 1 || got[0].ID != "legacy-upg-1" {
+		t.Fatalf("List by TargetRef after legacy upgrade failed: got=%+v err=%v", got, err)
+	}
+}
+
+// TestMemoryTraceStoreListFiltersTargetRef: MemoryTraceStore.List must filter
+// by TargetRef just like SQLiteTraceStore.List.
+func TestMemoryTraceStoreListFiltersTargetRef(t *testing.T) {
+	ctx := context.Background()
+	mem := NewMemoryTraceStore(20)
+	_ = mem.Record(ctx, DeliveryTrace{ID: "m1", TargetRef: "item-1", Decision: DecisionRedirect302})
+	_ = mem.Record(ctx, DeliveryTrace{ID: "m2", TargetRef: "channel-2", Decision: DecisionProxy})
+	_ = mem.Record(ctx, DeliveryTrace{ID: "m3", WorkID: "work-3", Decision: DecisionProxy})
+
+	got, err := mem.List(ctx, TraceFilter{TargetRef: "channel-2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].ID != "m2" || got[0].TargetRef != "channel-2" {
+		t.Fatalf("MemoryTraceStore TargetRef filter mismatch: %+v", got)
+	}
+
+	gotNone, err := mem.List(ctx, TraceFilter{TargetRef: "work-3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gotNone) != 0 {
+		t.Fatalf("expected 0 rows when filtering TargetRef by a WorkID value, got %+v", gotNone)
 	}
 }

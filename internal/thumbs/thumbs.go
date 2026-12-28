@@ -29,7 +29,7 @@ type ThumbnailRecord struct {
 	IntervalSec int    `json:"interval_sec"`
 	IndexNum    int    `json:"index_num"`
 	TimestampMs int64  `json:"timestamp_ms"`
-	ImagePath   string `json:"image_path,omitempty"`
+	ImagePath   string `json:"-"`
 	ImageURL    string `json:"image_url"`
 	Width       int    `json:"width"`
 	Height      int    `json:"height"`

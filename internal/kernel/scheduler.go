@@ -58,8 +58,9 @@ type scheduledJob struct {
 	lastError      string
 	runCount       int64
 	// trigger bookkeeping (guarded by triggerMu, R-M13 debounce)
-	triggerMu     sync.Mutex
-	lastTriggerAt time.Time
+	triggerMu       sync.Mutex
+	lastTriggerAt   time.Time
+	debouncePending bool
 	// runningSince records when the current execution started, for deep health.
 	runningSince time.Time
 }
@@ -242,11 +243,15 @@ func (s *KernelScheduler) startPeriodic(ctx context.Context, job *scheduledJob) 
 				if !job.running.CompareAndSwap(false, true) {
 					continue
 				}
-				s.wg.Add(1)
-				go func() {
-					defer s.wg.Done()
-					_ = s.executeHeld(ctx, job)
-				}()
+				// Periodic execution covers any events queued prior to this start;
+				// events arriving while it executes will be drained by runHeldLoop.
+				job.dirty.Store(false)
+				if job.spec.Debounce > 0 {
+					job.triggerMu.Lock()
+					job.lastTriggerAt = s.nowFn()
+					job.triggerMu.Unlock()
+				}
+				s.launchHeld(ctx, job)
 			}
 		}
 	}()
@@ -277,49 +282,153 @@ func (s *KernelScheduler) startEventTriggers(ctx context.Context, job *scheduled
 	}
 }
 
-// tryTrigger coalesces trigger events without ever dropping them (R-M13):
-// events arriving while a run executes (or inside the debounce window) set a
-// dirty flag; the active runner performs follow-up runs covering all
-// coalesced events. Consecutive reruns are bounded so a pathological event
-// storm degrades gracefully instead of looping forever.
-func (s *KernelScheduler) tryTrigger(ctx context.Context, job *scheduledJob) {
-	const maxDirtyReruns = 8
+const maxDirtyReruns = 8
 
-	if !job.running.CompareAndSwap(false, true) {
-		job.dirty.Store(true)
+// tryTrigger coalesces trigger events without ever dropping or starving them (R-M13):
+// events arriving while a run executes (or inside the debounce window) mark dirty;
+// an active runner drains dirty on completion, and deferred events inside the
+// debounce window are guaranteed to run via a single trailing-edge timer bound
+// to ctx and wg (without extending lastTriggerAt on deferred bursts).
+func (s *KernelScheduler) tryTrigger(ctx context.Context, job *scheduledJob) {
+	if ctx.Err() != nil {
 		return
 	}
-	if debounce := job.spec.Debounce; debounce > 0 {
-		job.triggerMu.Lock()
-		now := s.nowFn()
-		deferred := !job.lastTriggerAt.IsZero() && now.Sub(job.lastTriggerAt) < debounce
-		job.lastTriggerAt = now
-		job.triggerMu.Unlock()
-		if deferred {
-			job.dirty.Store(true)
-			job.running.Store(false)
+	// Mark dirty BEFORE checking running so an exiting runner cannot miss it.
+	job.dirty.Store(true)
+	s.scheduleOrRunDirty(ctx, job)
+}
+
+func (s *KernelScheduler) scheduleOrRunDirty(ctx context.Context, job *scheduledJob) {
+	for {
+		if ctx.Err() != nil || !job.dirty.Load() {
 			return
 		}
+		if !job.running.CompareAndSwap(false, true) {
+			return
+		}
+		if debounce := job.spec.Debounce; debounce > 0 {
+			job.triggerMu.Lock()
+			now := s.nowFn()
+			if !job.lastTriggerAt.IsZero() {
+				if elapsed := now.Sub(job.lastTriggerAt); elapsed >= 0 && elapsed < debounce {
+					// Keep lastTriggerAt anchored to the actual run start so continuous
+					// bursts cannot starve execution; schedule one trailing-edge timer.
+					s.armDebounceTimerLocked(ctx, job, debounce-elapsed)
+					job.running.Store(false)
+					job.triggerMu.Unlock()
+					return
+				}
+			}
+			if !job.dirty.Swap(false) {
+				job.running.Store(false)
+				job.triggerMu.Unlock()
+				continue
+			}
+			job.lastTriggerAt = now
+			job.triggerMu.Unlock()
+			s.launchHeld(ctx, job)
+			return
+		}
+		if !job.dirty.Swap(false) {
+			job.running.Store(false)
+			continue
+		}
+		s.launchHeld(ctx, job)
+		return
 	}
+}
 
+// armDebounceTimerLocked schedules a single trailing-edge timer goroutine bound
+// to ctx and s.wg. Caller must hold job.triggerMu.
+func (s *KernelScheduler) armDebounceTimerLocked(ctx context.Context, job *scheduledJob, delay time.Duration) {
+	if job.debouncePending || ctx.Err() != nil {
+		return
+	}
+	if delay <= 0 {
+		delay = time.Millisecond
+	}
+	job.debouncePending = true
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		for i := 0; ; i++ {
-			s.executeHeld(ctx, job)
-			// Swap (not Store+Load): preserves dirty marks set during the run.
-			if !job.dirty.Swap(false) {
-				return // running guard already released by executeHeld
-			}
-			if i >= maxDirtyReruns {
-				return // bounded degradation: drop further coalescing
-			}
-			if !job.running.CompareAndSwap(false, true) {
-				// Another runner owns the job and will cover our dirty flag.
-				return
-			}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			job.triggerMu.Lock()
+			job.debouncePending = false
+			job.triggerMu.Unlock()
+			return
+		case <-timer.C:
+			job.triggerMu.Lock()
+			job.debouncePending = false
+			job.triggerMu.Unlock()
+			s.scheduleOrRunDirty(ctx, job)
 		}
 	}()
+}
+
+// launchHeld starts a background runner assuming the caller already acquired job.running.
+func (s *KernelScheduler) launchHeld(ctx context.Context, job *scheduledJob) {
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		s.runHeldLoop(ctx, job)
+	}()
+}
+
+// runHeldLoop executes job (while holding job.running) and drains coalesced dirty
+// triggers on completion, respecting ctx cancellation and debounce windows.
+func (s *KernelScheduler) runHeldLoop(ctx context.Context, job *scheduledJob) {
+	for i := 0; ; i++ {
+		if ctx.Err() != nil {
+			job.running.Store(false)
+			return
+		}
+		_ = s.executeHeld(ctx, job)
+		// executeHeld always releases job.running in its defer.
+
+		if ctx.Err() != nil || !job.dirty.Load() {
+			return
+		}
+		if i >= maxDirtyReruns {
+			return // bounded degradation for immediate reruns
+		}
+		if !job.running.CompareAndSwap(false, true) {
+			// Another runner owns the job and will drain dirty.
+			return
+		}
+		if debounce := job.spec.Debounce; debounce > 0 {
+			job.triggerMu.Lock()
+			now := s.nowFn()
+			if !job.lastTriggerAt.IsZero() {
+				if elapsed := now.Sub(job.lastTriggerAt); elapsed >= 0 && elapsed < debounce {
+					s.armDebounceTimerLocked(ctx, job, debounce-elapsed)
+					job.running.Store(false)
+					job.triggerMu.Unlock()
+					return
+				}
+			}
+			if !job.dirty.Swap(false) {
+				job.running.Store(false)
+				job.triggerMu.Unlock()
+				if job.dirty.Load() && ctx.Err() == nil {
+					s.scheduleOrRunDirty(ctx, job)
+				}
+				return
+			}
+			job.lastTriggerAt = now
+			job.triggerMu.Unlock()
+			continue
+		}
+		if !job.dirty.Swap(false) {
+			job.running.Store(false)
+			if job.dirty.Load() && ctx.Err() == nil {
+				s.scheduleOrRunDirty(ctx, job)
+			}
+			return
+		}
+	}
 }
 
 // Stop cancels all scheduled loops, unsubscribes EventBus listeners, and waits for active runs to finish.
@@ -381,8 +490,8 @@ func (s *KernelScheduler) executeHeld(ctx context.Context, job *scheduledJob) (r
 		if job.spec.Interval > 0 {
 			job.nextRunAt = finished.Add(job.spec.Interval)
 		}
-		job.mu.Unlock()
 		job.running.Store(false)
+		job.mu.Unlock()
 	}()
 
 	// R-M15: bound every execution so a hung plugin RPC or scan cannot hold the
