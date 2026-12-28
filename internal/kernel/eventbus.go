@@ -11,6 +11,11 @@ import (
 // EventTopic identifies a typed domain event channel on the kernel EventBus.
 type EventTopic string
 
+// CoreSubscriberBuffer is the minimum channel buffer for core kernel subscribers
+// (Reconciler, Scheduler triggers, Enrichment) so bulk scan bursts do not silently
+// drop state events (R-G16).
+const CoreSubscriberBuffer = 1024
+
 const (
 	TopicWorkUpserted        EventTopic = "work.upserted"
 	TopicSourceMounted       EventTopic = "source.mounted"
@@ -93,12 +98,12 @@ type SourceRemovedEvent struct {
 
 // IntentChangedEvent is published whenever a WorkIntent is created or transitions state.
 type IntentChangedEvent struct {
-	IntentID   string      `json:"intent_id"`
-	UserID     string      `json:"user_id"`
-	WorkID     string      `json:"work_id"`
-	PrevState  IntentState `json:"prev_state,omitempty"`
-	State      IntentState `json:"state"`
-	Reason     string      `json:"reason,omitempty"`
+	IntentID  string      `json:"intent_id"`
+	UserID    string      `json:"user_id"`
+	WorkID    string      `json:"work_id"`
+	PrevState IntentState `json:"prev_state,omitempty"`
+	State     IntentState `json:"state"`
+	Reason    string      `json:"reason,omitempty"`
 }
 
 // AcquisitionUpdatedEvent is published when an AcquisitionTask changes state or progress.
@@ -141,12 +146,14 @@ type busSubscriber struct {
 
 // EventBus provides non-blocking typed in-process publish/subscribe fan-out.
 type EventBus struct {
-	mu      sync.RWMutex
-	subs    map[EventTopic]map[uint64]*busSubscriber
-	nextID  atomic.Uint64
-	dropped atomic.Uint64
-	closed  bool
-	nowFn   func() time.Time
+	mu             sync.RWMutex
+	subs           map[EventTopic]map[uint64]*busSubscriber
+	nextID         atomic.Uint64
+	dropped        atomic.Uint64
+	droppedByTopic sync.Map     // EventTopic -> *atomic.Uint64
+	dropObserver   atomic.Value // func(topic EventTopic, total uint64)
+	closed         bool
+	nowFn          func() time.Time
 }
 
 // NewEventBus creates a new in-process kernel EventBus.
@@ -216,32 +223,84 @@ func (b *EventBus) Publish(topic EventTopic, payload any) Event {
 	}
 
 	b.mu.RLock()
-	defer b.mu.RUnlock()
 	if b.closed {
+		b.mu.RUnlock()
 		return evt
 	}
 
-	b.deliverLocked(topic, evt)
+	droppedTopics := b.deliverLocked(topic, evt)
 	if topic != TopicAll {
-		b.deliverLocked(TopicAll, evt)
+		droppedTopics = append(droppedTopics, b.deliverLocked(TopicAll, evt)...)
+	}
+	b.mu.RUnlock()
+	if len(droppedTopics) > 0 {
+		if cb, _ := b.dropObserver.Load().(func(topic EventTopic, total uint64)); cb != nil {
+			for _, t := range droppedTopics {
+				cb(t, b.TopicDroppedCount(t))
+			}
+		}
 	}
 	return evt
 }
 
-func (b *EventBus) deliverLocked(topic EventTopic, evt Event) {
+func (b *EventBus) topicDropCounter(topic EventTopic) *atomic.Uint64 {
+	if v, ok := b.droppedByTopic.Load(topic); ok {
+		return v.(*atomic.Uint64)
+	}
+	c := &atomic.Uint64{}
+	actual, _ := b.droppedByTopic.LoadOrStore(topic, c)
+	return actual.(*atomic.Uint64)
+}
+
+func (b *EventBus) deliverLocked(topic EventTopic, evt Event) []EventTopic {
 	subs := b.subs[topic]
+	var droppedTopics []EventTopic
 	for _, sub := range subs {
 		select {
 		case sub.ch <- evt:
 		default:
 			b.dropped.Add(1)
+			b.topicDropCounter(topic).Add(1)
+			droppedTopics = append(droppedTopics, topic)
 		}
 	}
+	return droppedTopics
 }
 
 // DroppedCount returns the total number of events dropped due to full subscriber buffers.
 func (b *EventBus) DroppedCount() uint64 {
 	return b.dropped.Load()
+}
+
+// TopicDroppedCount returns the drop count accumulated for one subscribed topic.
+func (b *EventBus) TopicDroppedCount(topic EventTopic) uint64 {
+	if v, ok := b.droppedByTopic.Load(topic); ok {
+		return v.(*atomic.Uint64).Load()
+	}
+	return 0
+}
+
+// DroppedByTopic returns a snapshot of per-topic drop counters (R-G16).
+func (b *EventBus) DroppedByTopic() map[EventTopic]uint64 {
+	out := make(map[EventTopic]uint64)
+	b.droppedByTopic.Range(func(k, v any) bool {
+		if n := v.(*atomic.Uint64).Load(); n > 0 {
+			out[k.(EventTopic)] = n
+		}
+		return true
+	})
+	return out
+}
+
+// SetDropObserver registers a callback invoked (outside the bus lock) whenever
+// an event is dropped due to a full subscriber buffer. Used for alerting and
+// terminal-event reconciliation compensation (R-G16).
+func (b *EventBus) SetDropObserver(fn func(topic EventTopic, total uint64)) {
+	if fn == nil {
+		b.dropObserver.Store((func(EventTopic, uint64))(nil))
+		return
+	}
+	b.dropObserver.Store(fn)
 }
 
 // Close stops the EventBus and closes all active subscriber channels.

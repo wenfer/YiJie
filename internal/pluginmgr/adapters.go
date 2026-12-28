@@ -237,11 +237,22 @@ func (a *TransferSubmitterAdapter) GetTransferStatus(ctx context.Context, transf
 		return nil, wrapRateLimitError(err)
 	}
 
+	state, knownState := mapTransferState(resp.State)
 	out := &kernel.TransferStatusResult{
-		State:       mapTransferState(resp.State),
+		State:       state,
 		ProgressPct: int(resp.ProgressPct),
 	}
-	if out.State == kernel.AcqStateFailed {
+	if !knownState {
+		// R-G09: unknown states must not hang polling as "running" forever.
+		// Treat as a diagnostic failure and surface the raw state.
+		out.State = kernel.AcqStateFailed
+		out.ErrorDetail = fmt.Sprintf("unknown transfer state %q", resp.State)
+		if a.mgr != nil && a.mgr.logger != nil {
+			a.mgr.logger.Warn("unknown plugin transfer state treated as failed",
+				"plugin_id", transferPluginID, "transfer_id", externalTaskID, "state", resp.State)
+		}
+	}
+	if out.State == kernel.AcqStateFailed && out.ErrorDetail == "" {
 		out.ErrorDetail = resp.Message
 		if out.ErrorDetail == "" {
 			out.ErrorDetail = resp.ErrorCode
@@ -379,20 +390,20 @@ func pickTransferPlugin(compatible []PluginRecord, tokenScheme string, preferred
 	return compatible[0].ID
 }
 
-func mapTransferState(st string) kernel.AcquisitionState {
+func mapTransferState(st string) (kernel.AcquisitionState, bool) {
 	switch strings.ToLower(strings.TrimSpace(st)) {
 	case pluginv2.TransferStateQueued:
-		return kernel.AcqStatePending
+		return kernel.AcqStatePending, true
 	case pluginv2.TransferStateRunning:
-		return kernel.AcqStateRunning
+		return kernel.AcqStateRunning, true
 	case pluginv2.TransferStateCompleted:
-		return kernel.AcqStateCompleted
+		return kernel.AcqStateCompleted, true
 	case pluginv2.TransferStateCanceled, "cancelled":
-		return kernel.AcqStateCancelled
+		return kernel.AcqStateCancelled, true
 	case pluginv2.TransferStateFailed:
-		return kernel.AcqStateFailed
+		return kernel.AcqStateFailed, true
 	default:
-		return kernel.AcqStateRunning
+		return kernel.AcqStateFailed, false
 	}
 }
 
@@ -580,9 +591,9 @@ func canonicalKeysFromExternalID(externalID string) pluginv2.CanonicalKeys {
 	case strings.HasPrefix(lower, "plugin:"):
 		// Plugin-scoped slug/canonical key: passed via Extra["external_id"].
 	default:
-		keys.TMDB = id
-		keys.Douban = id
-		keys.Bangumi = id
+		// R-G09: opaque/unknown external IDs must NOT be written into every
+		// external site's canonical key slot (caused cross-site mismatches).
+		// Keep the raw id only in Extra["external_id"].
 	}
 	return keys
 }
@@ -689,18 +700,26 @@ func isRateLimitError(err error) bool {
 	if st, ok := status.FromError(err); ok && st.Code() == codes.ResourceExhausted {
 		return true
 	}
+	// R-G05: structured risk-control/rate-limit tokens only. Bare numeric
+	// substrings like "403" caused false positives on IDs/URLs/messages.
 	lower := strings.ToLower(err.Error())
 	for _, token := range []string{
 		"resourceexhausted",
-		"429",
 		"too many requests",
 		"rate limit",
 		"rate_limit",
 		"ratelimit",
 		"quota exceeded",
+		"quota_exceeded",
+		"risk_control",
+		"risk-control",
+		"captcha",
+		"验证码",
 		"限流",
 		"风控",
 		"请求过于频繁",
+		"操作频繁",
+		"请求频繁",
 	} {
 		if strings.Contains(lower, token) {
 			return true

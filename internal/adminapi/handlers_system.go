@@ -490,6 +490,10 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 		"config_dir":                         s.cfg.ConfigDir(),
 		"data_dir":                           s.cfg.DataDir(),
 		"backups_dir":                        s.cfg.BackupsDir(),
+		"backup_interval_hours":              c.BackupIntervalHours,
+		"backup_retention_count":             c.BackupRetentionCount,
+		"backup_timeout_sec":                 c.BackupTimeoutSec,
+		"backup_export_dir":                  c.BackupExportDir,
 		"transcode_dir":                      s.cfg.TranscodeDir(),
 		"app_name":                           config.AppName,
 		"app_version":                        config.AppVersion,
@@ -889,7 +893,14 @@ func (s *Server) handleGetSystemLogs(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
-	list, err := db.ListBackups(r.Context(), s.cfg.BackupsDir(), true)
+	// R-G15: listing backups must NOT run full PRAGMA integrity_check on every
+	// DB by default (opening the backups page on a multi-GB NAS DB stalled IO).
+	// Full verification is opt-in via ?verify=1 / ?verify=true.
+	verify := false
+	if v := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("verify"))); v == "1" || v == "true" {
+		verify = true
+	}
+	list, err := db.ListBackups(r.Context(), s.cfg.BackupsDir(), verify)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
@@ -900,11 +911,18 @@ func (s *Server) handleListBackups(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleCreateBackup(w http.ResponseWriter, r *http.Request) {
 	ts := time.Now().UTC().Format("20060102-150405")
 	dest := filepath.Join(s.cfg.BackupsDir(), "yijie-backup-"+ts+".db")
+	timeout := time.Duration(s.cfg.Get().BackupTimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = db.DefaultBackupTimeout
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), timeout)
+	defer cancel()
 	escaped := strings.ReplaceAll(dest, "'", "''")
-	if _, err := s.db.ExecContext(r.Context(), "VACUUM INTO '"+escaped+"'"); err != nil {
+	if _, err := s.db.ExecContext(ctx, "VACUUM INTO '"+escaped+"'"); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	_ = os.Chmod(dest, 0o600)
 	writeJSON(w, http.StatusOK, map[string]string{"backup_path": dest})
 }
 
@@ -1153,10 +1171,10 @@ func (s *Server) spoolUnifiedReaderToTempFile(r io.Reader) (string, error) {
 }
 
 type unifiedHTTPUpload struct {
-	path        string
+	path         string
 	validateDirs bool
-	archiveSHA  string
-	refills     map[string]string
+	archiveSHA   string
+	refills      map[string]string
 }
 
 // spoolUnifiedHTTPUpload applies http.MaxBytesReader and streams multipart file parts (via MultipartReader,

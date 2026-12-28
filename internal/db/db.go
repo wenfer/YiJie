@@ -26,11 +26,16 @@ var integrityCheckCounter atomic.Int64
 // IntegrityCheckCount returns how many PRAGMA integrity_check verifications have run in this process.
 func IntegrityCheckCount() int64 { return integrityCheckCounter.Load() }
 
+// DefaultBackupTimeout bounds online VACUUM INTO backups and pre-upgrade verification (R-G15).
+// Slow NAS/spinning-disk hosts need far more than the old hard-coded 30s window.
+const DefaultBackupTimeout = 10 * time.Minute
+
 // DB wraps *sql.DB with SQLite WAL configuration and migration helpers.
 type DB struct {
 	*sql.DB
 	path          string
 	lastMigration MigrationOutcome
+	backupTimeout time.Duration
 }
 
 // MigrationSpec defines one SQL migration step.
@@ -67,12 +72,20 @@ func Open(dbPath string) (*DB, error) {
 
 // OpenWithBackupDir opens SQLite with WAL mode and runs pending migrations, creating an online consistent backup beforehand when backupDir is provided (FR-55).
 func OpenWithBackupDir(dbPath, backupDir string) (*DB, error) {
+	return OpenWithBackupTimeout(dbPath, backupDir, DefaultBackupTimeout)
+}
+
+// OpenWithBackupTimeout opens SQLite like OpenWithBackupDir with a configurable backup/verify timeout (R-G15).
+func OpenWithBackupTimeout(dbPath, backupDir string, backupTimeout time.Duration) (*DB, error) {
 	if _, err := ApplyPendingRestore(dbPath, backupDir); err != nil {
 		return nil, fmt.Errorf("apply pending restore: %w", err)
 	}
 	d, err := openRaw(dbPath)
 	if err != nil {
 		return nil, err
+	}
+	if backupTimeout > 0 {
+		d.backupTimeout = backupTimeout
 	}
 	if _, err := d.MigrateWithBackup(backupDir); err != nil {
 		_ = d.Close()
@@ -101,7 +114,7 @@ func openRaw(dbPath string) (*DB, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("ping sqlite: %w", err)
 	}
-	return &DB{DB: sqlDB, path: dbPath}, nil
+	return &DB{DB: sqlDB, path: dbPath, backupTimeout: DefaultBackupTimeout}, nil
 }
 
 // Path returns the filesystem path of the SQLite database file.
@@ -219,6 +232,19 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 		return outcome, nil
 	}
 
+	// R-G15: refuse to re-run the same failing upgrade that already rolled back
+	// once. Without this fuse a bad migration + restart:unless-stopped loops
+	// backup -> verify -> migrate fail -> rollback -> exit -> restart forever.
+	if fuse, fErr := readMigrationFuse(d.path); fErr == nil && fuse != nil && fuse.ToVersion >= targetVer {
+		return outcome, fmt.Errorf("检测到升级熔断标记 %s（v%d→v%d，%s，%s）：上次迁移失败已回滚，拒绝自动重试以免重启循环；请按 docs/recovery-guide.md 排查后删除该标记或升级到修复版本",
+			migrationFusePath(d.path), fuse.FromVersion, fuse.ToVersion, fuse.FailedStep, fuse.CreatedAt)
+	}
+
+	backupTimeout := d.backupTimeout
+	if backupTimeout <= 0 {
+		backupTimeout = DefaultBackupTimeout
+	}
+
 	// FR-55: create and verify an online consistent backup BEFORE mutating an existing schema; block upgrade if backup fails.
 	if curVer > 0 && strings.TrimSpace(backupDir) != "" {
 		if err := os.MkdirAll(backupDir, 0o750); err != nil {
@@ -226,13 +252,16 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 		}
 		bakName := fmt.Sprintf("pre-upgrade-v%d-to-v%d-%s.db", curVer, targetVer, time.Now().UTC().Format("20060102T150405Z"))
 		bakPath := filepath.Join(backupDir, bakName)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), backupTimeout)
 		bakErr := d.ConsistentBackup(ctx, bakPath)
 		cancel()
 		if bakErr != nil {
 			return outcome, fmt.Errorf("升级前一致性备份失败（已阻止升级）: %w", bakErr)
 		}
-		if vErr := VerifyBackupIntegrity(context.Background(), bakPath); vErr != nil {
+		vCtx, vCancel := context.WithTimeout(context.Background(), backupTimeout)
+		vErr := VerifyBackupIntegrity(vCtx, bakPath)
+		vCancel()
+		if vErr != nil {
 			return outcome, fmt.Errorf("升级前备份校验失败（已阻止升级）: %w", vErr)
 		}
 		outcome.PreUpgradeBackupPath = bakPath
@@ -242,14 +271,14 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 	for _, m := range pending {
 		conn, err := d.Conn(ctx)
 		if err != nil {
-			d.tryRollbackToPreBackup(&outcome)
+			d.tryRollbackToPreBackup(&outcome, fmt.Sprintf("migration %d", m.Version))
 			return outcome, fmt.Errorf("acquire conn for migration %d: %w", m.Version, err)
 		}
 		disableFK := strings.Contains(strings.ToUpper(m.SQL), "PRAGMA FOREIGN_KEYS = OFF") || strings.Contains(strings.ToUpper(m.SQL), "PRAGMA FOREIGN_KEYS=OFF")
 		if disableFK {
 			if _, fkErr := conn.ExecContext(ctx, "PRAGMA foreign_keys = OFF"); fkErr != nil {
 				_ = conn.Close()
-				d.tryRollbackToPreBackup(&outcome)
+				d.tryRollbackToPreBackup(&outcome, fmt.Sprintf("migration %d", m.Version))
 				return outcome, fmt.Errorf("disable foreign_keys for migration %d: %w", m.Version, fkErr)
 			}
 		}
@@ -259,7 +288,7 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
 			}
 			_ = conn.Close()
-			d.tryRollbackToPreBackup(&outcome)
+			d.tryRollbackToPreBackup(&outcome, fmt.Sprintf("migration %d", m.Version))
 			return outcome, fmt.Errorf("begin migration %d: %w", m.Version, err)
 		}
 		if _, err := tx.ExecContext(ctx, m.SQL); err != nil {
@@ -268,7 +297,7 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
 			}
 			_ = conn.Close()
-			d.tryRollbackToPreBackup(&outcome)
+			d.tryRollbackToPreBackup(&outcome, fmt.Sprintf("migration %d", m.Version))
 			return outcome, fmt.Errorf("exec migration %s: %w", m.Name, err)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES(?, ?)`, m.Version, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
@@ -277,7 +306,7 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
 			}
 			_ = conn.Close()
-			d.tryRollbackToPreBackup(&outcome)
+			d.tryRollbackToPreBackup(&outcome, fmt.Sprintf("migration %d", m.Version))
 			return outcome, fmt.Errorf("record migration %d: %w", m.Version, err)
 		}
 		if err := tx.Commit(); err != nil {
@@ -285,7 +314,7 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 				_, _ = conn.ExecContext(ctx, "PRAGMA foreign_keys = ON")
 			}
 			_ = conn.Close()
-			d.tryRollbackToPreBackup(&outcome)
+			d.tryRollbackToPreBackup(&outcome, fmt.Sprintf("migration %d", m.Version))
 			return outcome, fmt.Errorf("commit migration %d: %w", m.Version, err)
 		}
 		if disableFK {
@@ -296,17 +325,32 @@ func (d *DB) ApplyMigrations(specs []MigrationSpec, backupDir string) (Migration
 	}
 
 	d.lastMigration = outcome
+	clearMigrationFuse(d.path)
 	return outcome, nil
 }
 
-func (d *DB) tryRollbackToPreBackup(outcome *MigrationOutcome) {
+func (d *DB) tryRollbackToPreBackup(outcome *MigrationOutcome, failedStep string) {
 	if outcome.PreUpgradeBackupPath == "" {
 		return
 	}
 	_ = d.DB.Close()
-	if err := RestoreFromBackup(context.Background(), outcome.PreUpgradeBackupPath, d.path); err == nil {
+	rollbackErr := RestoreFromBackup(context.Background(), outcome.PreUpgradeBackupPath, d.path)
+	if rollbackErr == nil {
 		outcome.RolledBack = true
 	}
+	// R-G15: persist a fuse marker so a restart:unless-stopped container does
+	// not re-run the same failing upgrade (and re-trigger backup/rollback) forever.
+	rec := MigrationFuseRecord{
+		FromVersion: outcome.FromVersion,
+		ToVersion:   outcome.ToVersion,
+		FailedStep:  failedStep,
+		BackupPath:  outcome.PreUpgradeBackupPath,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+	if rollbackErr != nil {
+		rec.FailedStep = failedStep + " (rollback error: " + rollbackErr.Error() + ")"
+	}
+	_ = writeMigrationFuse(d.path, rec)
 }
 
 // ConsistentBackup writes a consistent online SQLite backup using VACUUM INTO (DEC-07 / FR-55).
@@ -492,10 +536,18 @@ func ApplyPendingRestore(dbPath, backupDir string) (string, error) {
 			return "", err
 		}
 	}
+	// R-G15: pre-swap safety snapshot must be a consistent online snapshot, not a
+	// raw copy (WAL not checkpointed => inconsistent). Failure aborts restore.
 	if _, statErr := os.Stat(dbPath); statErr == nil {
 		ts := time.Now().UTC().Format("20060102-150405")
 		preSwapPath := filepath.Join(backupDir, "pre-swap-"+ts+".db")
-		_ = copyFileSync(dbPath, preSwapPath)
+		pCtx, pCancel := context.WithTimeout(context.Background(), DefaultBackupTimeout)
+		pErr := consistentBackupFile(pCtx, dbPath, preSwapPath)
+		pCancel()
+		if pErr != nil {
+			return "", fmt.Errorf("恢复前在线快照失败（已中止恢复）: %w", pErr)
+		}
+		_ = os.Chmod(preSwapPath, 0o600)
 	}
 	// Already verified integrity once above (or bound by SHA-256 receipt): skip second integrity_check.
 	if err := restoreFromBackup(ctx, stagedPath, dbPath, true); err != nil {
@@ -508,6 +560,24 @@ func ApplyPendingRestore(dbPath, backupDir string) (string, error) {
 	_ = os.Remove(markerPath)
 	_ = os.Remove(filepath.Join(backupDir, pendingRestoreVerifySidecar))
 	return stagedPath, nil
+}
+
+// consistentBackupFile snapshots an arbitrary (not currently opened) SQLite DB
+// file using online VACUUM INTO so WAL content is included consistently (R-G15).
+func consistentBackupFile(ctx context.Context, srcPath, destPath string) error {
+	cleanSrc := filepath.Clean(srcPath)
+	cleanDst := filepath.Clean(destPath)
+	_ = os.Remove(cleanDst)
+	sqlDB, err := sql.Open("sqlite", fmt.Sprintf("file:%s?_pragma=busy_timeout(15000)", cleanSrc))
+	if err != nil {
+		return fmt.Errorf("open source sqlite %s: %w", cleanSrc, err)
+	}
+	defer sqlDB.Close()
+	escaped := strings.ReplaceAll(cleanDst, "'", "''")
+	if _, err := sqlDB.ExecContext(ctx, fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
+		return fmt.Errorf("vacuum into %s: %w", cleanDst, err)
+	}
+	return nil
 }
 
 func copyFileSync(srcPath, dstPath string) error {

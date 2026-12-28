@@ -70,7 +70,7 @@ flowchart TD
 
 ## 3. v2 四槽正交插件契约（`yijie.plugin.v2`）
 
-插件通过 UDS + gRPC/Protobuf 与内核通信，在 `Handshake` 阶段声明所实现的能力槽位集合（单个插件可同时实现多个槽位）及最小权限清单（出站域名白名单、内存/CPU 配额、配置 Schema），由内核强制套用 Linux 5 层 OS 沙箱执行。
+插件通过 UDS + gRPC 与内核通信，**线编解码为 JSON Codec**（而非生成的 Protobuf 二进制）：`proto/yijie/plugin/v2/plugin.proto` 是字段命名契约，`sdk/pluginv2/types.go` 中手写 struct 的 JSON tag 是运行时事实来源，二者字段集合由 `sdk/pluginv2/proto_consistency_test.go` 在 CI 中自动比对防漂移（R-G09）。在 `Handshake` 阶段声明所实现的能力槽位集合（单个插件可同时实现多个槽位）及最小权限清单（出站域名白名单、内存/CPU 配额、配置 Schema），由内核强制套用 Linux 5 层 OS 沙箱执行。
 
 | 能力槽位 | 核心 RPC 接口 | 语义与职责边界 |
 |---|---|---|

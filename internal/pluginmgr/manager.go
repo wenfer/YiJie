@@ -1797,7 +1797,7 @@ func (m *Manager) SearchCatalog(ctx context.Context, pluginID string, req plugin
 	resp, err := cli.SearchCatalog(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityCatalog, "SearchCatalog", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1811,7 +1811,7 @@ func (m *Manager) GetWorkDetail(ctx context.Context, pluginID string, req plugin
 	resp, err := cli.GetWorkDetail(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityCatalog, "GetWorkDetail", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1825,7 +1825,7 @@ func (m *Manager) ListFeed(ctx context.Context, pluginID string, req pluginv2.Li
 	resp, err := cli.ListFeed(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityCatalog, "ListFeed", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1853,6 +1853,19 @@ const marketplaceWaitCap = 10 * time.Second
 // waitRateBudget blocks (bounded) until a request token for pluginID is
 // available. Storage RPCs go through here so sync, playback resolution and
 // manual browsing all share one pacing choke point (R-M14).
+// sanitizeRPCError strips credentials/URLs from plugin RPC errors while preserving
+// the structured kernel.ErrRateLimited sentinel for risk-control/rate-limit errors (R-G05/R-G09).
+func sanitizeRPCError(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := telemetry.RedactURLsInText(err.Error())
+	if isRateLimitError(err) {
+		return fmt.Errorf("%w: %s", kernel.ErrRateLimited, msg)
+	}
+	return errors.New(msg)
+}
+
 func (m *Manager) waitRateBudget(ctx context.Context, pluginID string) error {
 	rb := m.getRateBudget()
 	if rb == nil || strings.TrimSpace(pluginID) == "" {
@@ -1898,7 +1911,7 @@ func (m *Manager) ListDir(ctx context.Context, pluginID string, req pluginv2.Lis
 	resp, err := cli.ListDir(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "ListDir", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1915,7 +1928,7 @@ func (m *Manager) WatchChanges(ctx context.Context, pluginID string, req pluginv
 	resp, err := cli.WatchChanges(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "WatchChanges", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1932,7 +1945,7 @@ func (m *Manager) ResolveStream(ctx context.Context, pluginID string, req plugin
 	resp, err := cli.ResolveStream(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "ResolveStream", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1954,7 +1967,7 @@ func (m *Manager) ResolveCandidates(ctx context.Context, pluginID string, req pl
 	resp, err := cli.ResolveCandidates(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityResolver, "ResolveCandidates", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1970,7 +1983,7 @@ func (m *Manager) SubmitTransfer(ctx context.Context, pluginID string, req plugi
 	resp, err := cli.SubmitTransfer(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityTransfer, "SubmitTransfer", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1984,7 +1997,7 @@ func (m *Manager) GetTransferStatus(ctx context.Context, pluginID string, req pl
 	resp, err := cli.GetTransferStatus(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityTransfer, "GetTransferStatus", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -1998,7 +2011,7 @@ func (m *Manager) CancelTransfer(ctx context.Context, pluginID string, req plugi
 	resp, err := cli.CancelTransfer(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityTransfer, "CancelTransfer", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -2014,7 +2027,7 @@ func (m *Manager) StartQRAuth(ctx context.Context, pluginID, app string) (*plugi
 	resp, err := cli.QRAuthStart(ctx, pluginv2.QRAuthStartRequest{App: app})
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityQRAuth, "QRAuthStart", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 	return resp, nil
 }
@@ -2034,7 +2047,7 @@ func (m *Manager) PollQRAuth(ctx context.Context, pluginID, sessionID string) (*
 	resp, err := cli.QRAuthPoll(ctx, pluginv2.QRAuthPollRequest{SessionID: sessionID})
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityQRAuth, "QRAuthPoll", err == nil, time.Since(start))
 	if err != nil {
-		return nil, errors.New(telemetry.RedactURLsInText(err.Error()))
+		return nil, sanitizeRPCError(err)
 	}
 
 	out := &QRAuthPollResult{

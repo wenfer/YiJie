@@ -590,7 +590,7 @@ func TestStrmSyncScopedCleanupAndIncrementalCollision(t *testing.T) {
 		t.Fatalf("other plugin .strm must NOT be deleted: %v", err)
 	}
 
-	// 2. Incremental sync adds Movie.mp4 -> must NOT overwrite Movie.strm (writes Movie.mp4.strm).
+	// 2. Incremental sync adds Movie.mp4 -> must NOT overwrite Movie.strm (R-G05 stable hash suffix).
 	res2, err := strmSvc.SyncVirtualMountWithMode(ctx, vm.ID, "incremental")
 	if err != nil || res2.Generated != 1 {
 		t.Fatalf("incremental sync failed: res=%+v err=%v", res2, err)
@@ -599,9 +599,10 @@ func TestStrmSyncScopedCleanupAndIncrementalCollision(t *testing.T) {
 	if err != nil || !strings.Contains(string(rawMkv), "ref-mkv") {
 		t.Fatalf("Movie.strm should still point to ref-mkv, got %q err=%v", string(rawMkv), err)
 	}
-	rawMp4, err := os.ReadFile(filepath.Join(vm.LocalStrmDir, "Movie.mp4.strm"))
+	mp4Name := "Movie_" + stableRefHash("ref-mp4") + ".strm"
+	rawMp4, err := os.ReadFile(filepath.Join(vm.LocalStrmDir, mp4Name))
 	if err != nil || !strings.Contains(string(rawMp4), "ref-mp4") {
-		t.Fatalf("Movie.mp4.strm should point to ref-mp4, got %q err=%v", string(rawMp4), err)
+		t.Fatalf("%s should point to ref-mp4, got %q err=%v", mp4Name, string(rawMp4), err)
 	}
 
 	// 3. Remote directory becomes empty -> full sync deletes pan115's 2 .strm files while keeping manual/other.
