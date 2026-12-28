@@ -1488,6 +1488,7 @@ func (s *Server) handleListDeliveryTraces(w http.ResponseWriter, r *http.Request
 	filter := delivery.TraceFilter{
 		WorkID:        strings.TrimSpace(q.Get("work_id")),
 		SourceID:      strings.TrimSpace(q.Get("source_id")),
+		TargetRef:     strings.TrimSpace(q.Get("target_ref")),
 		ClientName:    strings.TrimSpace(q.Get("client_name")),
 		Decision:      strings.TrimSpace(q.Get("decision")),
 		ExcludeDirect: strings.TrimSpace(q.Get("decision")) == "",

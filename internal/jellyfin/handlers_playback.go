@@ -572,11 +572,13 @@ func (s *Server) handlePlaybackInfo(w http.ResponseWriter, r *http.Request, para
 		compatible := make([]MediaSourceInfo, 0, len(sources))
 		for i := range sources {
 			if sources[i].IsRemote {
+				// R-G08: cloud sources cannot transcode (ADR-010), so when the
+				// client disables direct play we still keep the source
+				// advertised as direct-play-only and let the client decide —
+				// ejecting it produced a blanket 400 NoCompatibleStream for
+				// pure-cloud libraries.
 				sources[i].SupportsTranscoding = false
 				sources[i].TranscodingUrl = ""
-				if directDisabled {
-					continue
-				}
 				sources[i].SupportsDirectPlay = true
 				sources[i].SupportsDirectStream = true
 				compatible = append(compatible, sources[i])
@@ -1183,6 +1185,10 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 		ClientIP:   remoteIP,
 		UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 		Container:  src.container,
+		// R-G06: when a 302 direct link fails upstream (e.g. expired link
+		// returning 403), clients re-enter this endpoint with force_proxy=1
+		// and the server proxies the stream instead of redirecting again.
+		ForceProxy: strings.TrimSpace(r.URL.Query().Get("force_proxy")) == "1",
 	}
 
 	switch src.kind {

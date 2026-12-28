@@ -19,7 +19,9 @@ const (
 )
 
 // DefaultMaxDeliveryTraces caps retained delivery_traces rows to prevent unbounded growth.
-const DefaultMaxDeliveryTraces = 5
+// R-G07: raised from 5 to 100 so a handful of playbacks can no longer
+// overwrite the diagnostic failure scene before it is inspected.
+const DefaultMaxDeliveryTraces = 100
 
 // Stream delivery modes returned by virtual storage providers or requested by callers.
 const (
@@ -75,6 +77,7 @@ type StreamResolver interface {
 type DeliveryRequest struct {
 	WorkID           string               `json:"work_id"`
 	SourceID         string               `json:"source_id"`
+	TargetRef        string               `json:"target_ref,omitempty"`
 	ProviderID       string               `json:"provider_id,omitempty"`
 	RemoteRef        string               `json:"remote_ref,omitempty"`
 	ClientName       string               `json:"client_name,omitempty"`
@@ -93,6 +96,7 @@ type DeliveryTrace struct {
 	ID             string `json:"id"`
 	WorkID         string `json:"work_id"`
 	SourceID       string `json:"source_id"`
+	TargetRef      string `json:"target_ref,omitempty"`
 	ClientName     string `json:"client_name"`
 	Decision       string `json:"decision"`
 	Device         string `json:"device,omitempty"`
@@ -107,6 +111,7 @@ type DeliveryTrace struct {
 type TraceFilter struct {
 	WorkID        string `json:"work_id,omitempty"`
 	SourceID      string `json:"source_id,omitempty"`
+	TargetRef     string `json:"target_ref,omitempty"`
 	ClientName    string `json:"client_name,omitempty"`
 	Decision      string `json:"decision,omitempty"`
 	ExcludeDirect bool   `json:"exclude_direct,omitempty"`
@@ -149,12 +154,14 @@ func (s *SQLiteTraceStore) effectiveMaxRows() int {
 }
 
 // EnsureSchema creates the canonical delivery_traces table and indexes if they do not exist yet.
+// Existing databases get the R-G07 target_ref column via an idempotent ALTER.
 func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, `
+	if _, err := s.db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS delivery_traces (
 			id TEXT PRIMARY KEY,
 			work_id TEXT NOT NULL DEFAULT '',
 			source_id TEXT NOT NULL DEFAULT '',
+			target_ref TEXT NOT NULL DEFAULT '',
 			client_name TEXT NOT NULL DEFAULT '',
 			decision TEXT NOT NULL CHECK (decision IN ('direct', 'redirect_302', 'proxy', 'transcode')),
 			device TEXT NOT NULL DEFAULT '',
@@ -166,23 +173,53 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 		);
 		CREATE INDEX IF NOT EXISTS idx_delivery_traces_work ON delivery_traces(work_id, created_at DESC);
 		CREATE INDEX IF NOT EXISTS idx_delivery_traces_source ON delivery_traces(source_id, created_at DESC);
+		CREATE INDEX IF NOT EXISTS idx_delivery_traces_target ON delivery_traces(target_ref, created_at DESC);
 		CREATE INDEX IF NOT EXISTS idx_delivery_traces_created ON delivery_traces(created_at DESC);
-	`)
-	return err
+	`); err != nil {
+		return err
+	}
+	// Idempotent column add for databases created before R-G07.
+	var hasTargetRef int
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM pragma_table_info('delivery_traces') WHERE name = 'target_ref'
+	`).Scan(&hasTargetRef); err != nil {
+		return err
+	}
+	if hasTargetRef == 0 {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE delivery_traces ADD COLUMN target_ref TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// Record inserts a redacted DeliveryTrace row into delivery_traces and immediately prunes older rows
-// so the table never exceeds maxRows (default 5).
+// Record inserts a redacted DeliveryTrace row into delivery_traces and prunes older rows
+// inside the same transaction so the table never exceeds maxRows (R-G07: INSERT and
+// prune are atomic; concurrent writers cannot push the table past the cap).
 func (s *SQLiteTraceStore) Record(ctx context.Context, trace DeliveryTrace) error {
 	trace = normalizeTrace(trace)
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, device, codec, fallback_reason, upstream_status, latency_ms, created_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`, trace.ID, trace.WorkID, trace.SourceID, trace.ClientName, trace.Decision, trace.Device, trace.Codec, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	return s.Prune(ctx)
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO delivery_traces(id, work_id, source_id, target_ref, client_name, decision, device, codec, fallback_reason, upstream_status, latency_ms, created_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, trace.ID, trace.WorkID, trace.SourceID, trace.TargetRef, trace.ClientName, trace.Decision, trace.Device, trace.Codec, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		DELETE FROM delivery_traces
+		WHERE id NOT IN (
+			SELECT id FROM delivery_traces
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ?
+		)
+	`, s.effectiveMaxRows()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Prune deletes older rows from delivery_traces so at most maxRows newest rows remain.
@@ -218,6 +255,10 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 		where = append(where, "client_name = ?")
 		args = append(args, v)
 	}
+	if v := strings.TrimSpace(f.TargetRef); v != "" {
+		where = append(where, "target_ref = ?")
+		args = append(args, v)
+	}
 	if v := strings.TrimSpace(f.Decision); v != "" {
 		where = append(where, "decision = ?")
 		args = append(args, v)
@@ -242,7 +283,7 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, work_id, source_id, client_name, decision, COALESCE(device,''), COALESCE(codec,''), fallback_reason, upstream_status, latency_ms, created_at
+		SELECT id, work_id, source_id, COALESCE(target_ref,''), client_name, decision, COALESCE(device,''), COALESCE(codec,''), fallback_reason, upstream_status, latency_ms, created_at
 		FROM delivery_traces
 		WHERE `+strings.Join(where, " AND ")+`
 		ORDER BY created_at DESC, rowid DESC
@@ -256,7 +297,7 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 	out := make([]DeliveryTrace, 0)
 	for rows.Next() {
 		var t DeliveryTrace
-		if err := rows.Scan(&t.ID, &t.WorkID, &t.SourceID, &t.ClientName, &t.Decision, &t.Device, &t.Codec, &t.FallbackReason, &t.UpstreamStatus, &t.LatencyMs, &t.CreatedAt); err != nil {
+		if err := rows.Scan(&t.ID, &t.WorkID, &t.SourceID, &t.TargetRef, &t.ClientName, &t.Decision, &t.Device, &t.Codec, &t.FallbackReason, &t.UpstreamStatus, &t.LatencyMs, &t.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, t)

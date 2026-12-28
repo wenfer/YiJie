@@ -1192,10 +1192,17 @@ func (m *Manager) pruneDBSessions() {
 	if m.db == nil {
 		return
 	}
+	// R-G07: the retention window must be computed over non-running history
+	// only — running sessions would otherwise occupy the LIMIT slots and let
+	// a few long sessions wipe every non-running history row.
 	_, _ = m.db.Exec(`
 		DELETE FROM transcode_sessions
 		WHERE status != 'running'
-		  AND id NOT IN (SELECT id FROM transcode_sessions ORDER BY started_at DESC LIMIT ?)
+		  AND id NOT IN (
+			SELECT id FROM transcode_sessions
+			WHERE status != 'running'
+			ORDER BY started_at DESC LIMIT ?
+		  )
 	`, MaxRetainedSessions)
 }
 

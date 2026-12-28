@@ -713,7 +713,7 @@ func TestDualModePortalViewerCinemaLiveTVAndConsoleIsolation(t *testing.T) {
 	}
 	// Verify delivery_traces recorded a proxy trace for the Live TV stream.
 	var traceCount int
-	if err := d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM delivery_traces WHERE work_id = ? AND decision = 'proxy'`, cctvID).Scan(&traceCount); err != nil || traceCount < 1 {
+	if err := d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM delivery_traces WHERE target_ref = ? AND decision = 'proxy'`, cctvID).Scan(&traceCount); err != nil || traceCount < 1 {
 		t.Fatalf("expected delivery_traces proxy record for channel %s, got count=%d err=%v", cctvID, traceCount, err)
 	}
 

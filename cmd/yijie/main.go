@@ -166,18 +166,10 @@ func main() {
 			}
 			return time.Duration(sec) * time.Second
 		},
-		OnTrace: func(_ context.Context, tr delivery.DeliveryTrace) {
-			eventBus.Publish(kernel.TopicDeliveryTraced, kernel.DeliveryTracedEvent{
-				TraceID:        tr.ID,
-				WorkID:         tr.WorkID,
-				SourceID:       tr.SourceID,
-				ClientName:     tr.ClientName,
-				Decision:       tr.Decision,
-				FallbackReason: tr.FallbackReason,
-				UpstreamStatus: tr.UpstreamStatus,
-				LatencyMs:      tr.LatencyMs,
-			})
-		},
+		// R-G07: TopicDeliveryTraced had zero subscribers — publishing every
+		// trace onto the EventBus was a dead event. Diagnostics stay in
+		// delivery_traces (Console /adminapi/delivery/traces) until a real
+		// subscriber (e.g. the scheduler) consumes the topic.
 	})
 	defer func() { _ = deliveryEng.Close() }()
 	reconciler := kernel.NewReconciler(database.DB, workGraph, eventBus, kernel.ReconcilerConfig{

@@ -587,14 +587,16 @@ func TestDeliveryTracesStrictFiveRowCap(t *testing.T) {
 	ctx := context.Background()
 	base := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
 
-	// 1. SQLiteTraceStore enforces strict 5-row cap on Record and via Engine.PruneTraces.
+	// 1. SQLiteTraceStore enforces an explicit 5-row cap override on Record and via Engine.PruneTraces.
+	//    (The DEFAULT retention is 100 since R-G07; see TestRG07DefaultTraceRetentionRaisedTo100.)
+	const capOverride = 5
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer db.Close()
 
-	sqlStore := NewSQLiteTraceStore(db)
+	sqlStore := NewSQLiteTraceStoreWithLimit(db, capOverride)
 	if err := sqlStore.EnsureSchema(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -616,16 +618,16 @@ func TestDeliveryTracesStrictFiveRowCap(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM delivery_traces`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if count != DefaultMaxDeliveryTraces {
-		t.Fatalf("expected strictly %d rows in SQLite delivery_traces, got %d", DefaultMaxDeliveryTraces, count)
+	if count != capOverride {
+		t.Fatalf("expected strictly %d rows in SQLite delivery_traces, got %d", capOverride, count)
 	}
 
 	gotSQL, err := sqlStore.List(ctx, TraceFilter{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gotSQL) != DefaultMaxDeliveryTraces {
-		t.Fatalf("expected %d SQLite traces, got %d", DefaultMaxDeliveryTraces, len(gotSQL))
+	if len(gotSQL) != capOverride {
+		t.Fatalf("expected %d SQLite traces, got %d", capOverride, len(gotSQL))
 	}
 	for idx, wantNum := range []int{12, 11, 10, 9, 8} {
 		wantID := fmt.Sprintf("sql-%02d", wantNum)
@@ -634,12 +636,15 @@ func TestDeliveryTracesStrictFiveRowCap(t *testing.T) {
 		}
 	}
 
-	// Simulate pre-existing historical DB with >5 rows and confirm Engine.PruneTraces trims to 5.
-	for i := 13; i <= 16; i++ {
+	// Simulate a pre-existing historical DB grown beyond the Engine's default
+	// retention cap and confirm Engine.PruneTraces trims to it (default 100
+	// since R-G07; the legacy rows use a coarser timestamp so seed rows 13+ all
+	// sort after the 12 seeded above).
+	for i := 13; i <= 116; i++ {
 		if _, err := db.ExecContext(ctx, `
 			INSERT INTO delivery_traces(id, work_id, source_id, client_name, decision, fallback_reason, upstream_status, latency_ms, created_at)
 			VALUES(?, 'w-legacy', 's-legacy', 'Infuse', 'direct', '', 200, 1, ?)
-		`, fmt.Sprintf("sql-%02d", i), base.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano)); err != nil {
+		`, fmt.Sprintf("sql-%03d", i), base.Add(time.Duration(i)*time.Second).Format(time.RFC3339Nano)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -654,12 +659,12 @@ func TestDeliveryTracesStrictFiveRowCap(t *testing.T) {
 		t.Fatalf("expected PruneTraces to trim SQLite table to %d rows, got %d", DefaultMaxDeliveryTraces, count)
 	}
 	gotPruned, err := eng.ListTraces(ctx, TraceFilter{})
-	if err != nil || len(gotPruned) != DefaultMaxDeliveryTraces || gotPruned[0].ID != "sql-16" || gotPruned[4].ID != "sql-12" {
-		t.Fatalf("unexpected traces after PruneTraces: %+v err=%v", gotPruned, err)
+	if err != nil || len(gotPruned) != DefaultMaxDeliveryTraces || gotPruned[0].ID != "sql-116" || gotPruned[99].ID != "sql-017" {
+		t.Fatalf("unexpected traces after PruneTraces: newest=%s oldest=%s len=%d err=%v", gotPruned[0].ID, gotPruned[len(gotPruned)-1].ID, len(gotPruned), err)
 	}
 
-	// 2. MemoryTraceStore enforces the same strict 5-row cap by default.
-	memStore := NewMemoryTraceStore(0)
+	// 2. MemoryTraceStore enforces the same strict 5-row cap when constructed with an explicit limit.
+	memStore := NewMemoryTraceStore(capOverride)
 	for i := 1; i <= 12; i++ {
 		if err := memStore.Record(ctx, DeliveryTrace{
 			ID:             fmt.Sprintf("mem-%02d", i),
@@ -677,8 +682,8 @@ func TestDeliveryTracesStrictFiveRowCap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gotMem) != DefaultMaxDeliveryTraces {
-		t.Fatalf("expected %d Memory traces, got %d", DefaultMaxDeliveryTraces, len(gotMem))
+	if len(gotMem) != capOverride {
+		t.Fatalf("expected %d Memory traces, got %d", capOverride, len(gotMem))
 	}
 	for idx, wantNum := range []int{12, 11, 10, 9, 8} {
 		wantID := fmt.Sprintf("mem-%02d", wantNum)

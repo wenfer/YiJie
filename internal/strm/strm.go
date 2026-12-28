@@ -322,14 +322,14 @@ func (s *Service) getWorkGraph() *kernel.WorkGraph {
 // DeliverHTTPStrm validates scheme and redirects 302 to an http(s) strm target via Delivery Engine.
 func (s *Service) DeliverHTTPStrm(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, targetURL string) error {
 	return s.deliveryEngine().DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
-		WorkID: itemID,
+		TargetRef: itemID,
 	}, targetURL, nil, delivery.ModeRedirect)
 }
 
 // DeliverHTTPStrmProxy validates scheme and streams an http(s) strm target through the server via Delivery Engine.
 func (s *Service) DeliverHTTPStrmProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, targetURL string) error {
 	return s.deliveryEngine().DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
-		WorkID:     itemID,
+		TargetRef: itemID,
 		ForceProxy: true,
 	}, targetURL, nil, delivery.ModeProxy)
 }
@@ -341,7 +341,7 @@ func (s *Service) DeliverVirtualStrmProxy(ctx context.Context, w http.ResponseWr
 		ua = strings.TrimSpace(r.Header.Get("User-Agent"))
 	}
 	return s.deliveryEngine().DeliverVirtual(ctx, w, r, delivery.DeliveryRequest{
-		WorkID:     itemID,
+		TargetRef: itemID,
 		SourceID:   sourceID,
 		ProviderID: pluginID,
 		RemoteRef:  fileID,
@@ -358,7 +358,7 @@ func (s *Service) DeliverVirtualStrm(ctx context.Context, w http.ResponseWriter,
 		ua = strings.TrimSpace(r.Header.Get("User-Agent"))
 	}
 	return s.deliveryEngine().DeliverVirtual(ctx, w, r, delivery.DeliveryRequest{
-		WorkID:     itemID,
+		TargetRef: itemID,
 		SourceID:   sourceID,
 		ProviderID: pluginID,
 		RemoteRef:  fileID,
