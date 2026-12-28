@@ -298,6 +298,7 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 		http.Error(w, "bad body", http.StatusBadRequest)
 		return
 	}
+	rawBody := body
 
 	encKey := strings.TrimSpace(a.creds.EncryptKey)
 	wantTok := strings.TrimSpace(a.creds.VerificationToken)
@@ -373,7 +374,16 @@ func (a *feishuAdapter) HandleWebhook(ctx context.Context, w http.ResponseWriter
 		if eventID != "" {
 			ev.MessageID = eventID
 		}
-		if !a.replay.Claim(ev.Platform, a.botID, ev.MessageID) {
+		dedupID := strings.TrimSpace(ev.MessageID)
+		if dedupID == "" {
+			dedupID = fallbackReplayEventID(
+				rawBody,
+				r.Header.Get("X-Lark-Request-Timestamp"),
+				r.Header.Get("X-Lark-Request-Nonce"),
+				r.Header.Get("X-Lark-Signature"),
+			)
+		}
+		if !a.replay.Claim(ev.Platform, a.botID, dedupID) {
 			return
 		}
 		go func() {

@@ -1,7 +1,10 @@
 package bot
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"strings"
 	"sync"
 	"time"
 )
@@ -43,13 +46,14 @@ func (s *Store) ReplayGuard() *ReplayGuard {
 }
 
 // Claim returns true only for the first occurrence of an event within the replay window.
-// An empty eventID cannot be deduplicated and is allowed through (signature/window checks still apply).
+// Fails closed on empty eventID so callers cannot bypass replay protection.
 func (g *ReplayGuard) Claim(platform, botID, eventID string) bool {
 	if g == nil {
 		return true
 	}
+	eventID = strings.TrimSpace(eventID)
 	if eventID == "" {
-		return true
+		return false
 	}
 	now := g.nowFn().UTC()
 	cutoff := now.Add(-callbackReplayTTL).Unix()
@@ -57,6 +61,19 @@ func (g *ReplayGuard) Claim(platform, botID, eventID string) bool {
 		return g.claimDB(platform, botID, eventID, now.Unix(), cutoff)
 	}
 	return g.claimMemory(platform, botID, eventID, now, cutoff)
+}
+
+// fallbackReplayEventID derives a deterministic SHA-256 deduplication key from
+// request headers/auth parameters and raw body when an IM callback omits an event/message ID.
+func fallbackReplayEventID(rawBody []byte, headerParts ...string) string {
+	h := sha256.New()
+	for _, p := range headerParts {
+		_, _ = h.Write([]byte(strings.TrimSpace(p)))
+		_, _ = h.Write([]byte{0})
+	}
+	_, _ = h.Write([]byte{0xff})
+	_, _ = h.Write(rawBody)
+	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }
 
 func (g *ReplayGuard) claimDB(platform, botID, eventID string, nowUnix, cutoff int64) bool {

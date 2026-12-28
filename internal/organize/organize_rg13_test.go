@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,8 +24,9 @@ import (
 // Query/Exec calls, so tests can assert that steady-state polls no longer
 // issue per-file SQL (R-G13).
 type countingConnector struct {
-	inner   driver.Connector
-	queries *atomic.Int64
+	inner       driver.Connector
+	queries     *atomic.Int64
+	beforeQuery func(string)
 }
 
 func (c countingConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -31,20 +34,24 @@ func (c countingConnector) Connect(ctx context.Context) (driver.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &countingConn{Conn: conn, n: c.queries}, nil
+	return &countingConn{Conn: conn, n: c.queries, beforeQuery: c.beforeQuery}, nil
 }
 
 func (c countingConnector) Driver() driver.Driver { return c.inner.Driver() }
 
 type countingConn struct {
 	driver.Conn
-	n *atomic.Int64
+	n           *atomic.Int64
+	beforeQuery func(string)
 }
 
 func (c *countingConn) n1() { c.n.Add(1) }
 
 func (c *countingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	c.n1()
+	if c.beforeQuery != nil {
+		c.beforeQuery(query)
+	}
 	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
 }
 
@@ -59,14 +66,14 @@ func (c *countingConn) PrepareContext(ctx context.Context, query string) (driver
 
 func (c *countingConn) Close() error { return c.Conn.Close() }
 
-func openCountingDB(t *testing.T, dbPath string) (*countingDBHandle, error) {
+func openCountingDB(t *testing.T, dbPath string, beforeQuery func(string)) (*countingDBHandle, error) {
 	t.Helper()
 	inner, err := sqlitedrv.NewConnector("file:" + dbPath + "?_pragma=busy_timeout(5000)")
 	if err != nil {
 		return nil, err
 	}
 	var queries atomic.Int64
-	sqlDB := sql.OpenDB(countingConnector{inner: inner, queries: &queries})
+	sqlDB := sql.OpenDB(countingConnector{inner: inner, queries: &queries, beforeQuery: beforeQuery})
 	return &countingDBHandle{sqlDB: sqlDB, queries: &queries}, nil
 }
 
@@ -130,7 +137,7 @@ func TestRG13NoPerFileSQLForProcessedFiles(t *testing.T) {
 		t.Fatalf("seed task: %v", err)
 	}
 
-	handle, err := openCountingDB(t, cfg.DBPath())
+	handle, err := openCountingDB(t, cfg.DBPath(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -273,5 +280,147 @@ func TestRG13UnchangedDirSkipStillDetectsBackdatedAdditions(t *testing.T) {
 		video, int64(len(original)+len("+in-place-update"))).Scan(&cntNew)
 	if cntNew == 0 {
 		t.Fatal("periodic full re-scan did not recover the in-place modification")
+	}
+}
+
+func setupRG13Watch(t *testing.T) (*Service, string) {
+	t.Helper()
+	ctx, _, _, _, svc := setupIntakeB1Service(t)
+	root := t.TempDir()
+	_, err := svc.CreateWatchDir(ctx, WatchDir{
+		Name: "nested", SourcePath: root, TargetRootPath: t.TempDir(),
+		MinSizeMB: 1, StableSeconds: 30,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, root
+}
+
+func TestRG13NestedChangesAndPendingAccounting(t *testing.T) {
+	svc, root := setupRG13Watch(t)
+	middle := filepath.Join(root, "show")
+	leaf := filepath.Join(middle, "season")
+	if err := os.MkdirAll(leaf, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	svc.WithClock(func() time.Time { return now })
+	poll := func(wantTasks, pending int) {
+		t.Helper()
+		if n, err := svc.PollOnce(t.Context()); err != nil || n != wantTasks {
+			t.Fatalf("PollOnce = %d, %v, want %d tasks", n, err, wantTasks)
+		}
+		want := map[string]int{}
+		if pending > 0 {
+			want = map[string]int{root: pending, middle: pending, leaf: pending}
+		}
+		if !maps.Equal(svc.pendingDirs, want) {
+			t.Fatalf("pendingDirs = %v, want %v", svc.pendingDirs, want)
+		}
+	}
+	poll(0, 0) // Cache all three directories before a change affecting only the leaf.
+	video := filepath.Join(leaf, "Show.S01E01.mkv")
+	if err := os.WriteFile(video, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const size = 1 << 20
+	for i := int64(0); i < 3; i++ {
+		if err := os.Truncate(video, size+i); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(20 * time.Second)
+		poll(0, 1) // Each write resets stability without adding another pending file.
+	}
+	now = now.Add(30 * time.Second)
+	poll(1, 0)
+
+	// A changed leaf must re-stat processed files despite unchanged ancestors.
+	info, err := os.Stat(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(video, size+3); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(leaf, now, now); err != nil {
+		t.Fatal(err)
+	}
+	poll(0, 1)
+	// Restoring the original version hits the existing SQL task and releases the hold.
+	if err := os.Truncate(video, info.Size()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(video, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	poll(0, 0)
+	if !svc.seen[video].processed {
+		t.Fatal("existing task was not cached")
+	}
+
+	// A disappearing download must not keep the entire ancestor chain pending.
+	other := filepath.Join(leaf, "Show.S01E02.mkv")
+	if err := os.Link(video, other); err != nil {
+		t.Fatal(err)
+	}
+	poll(0, 1)
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
+	poll(0, 0)
+}
+
+func TestRG13ConcurrentPollDiscardsStaleTaskLookup(t *testing.T) {
+	svc, root := setupRG13Watch(t)
+	path := filepath.Join(root, "Concurrent.2026.mkv")
+	if err := os.WriteFile(path, make([]byte, 1<<20), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	resume := make(chan struct{})
+	var blocked atomic.Bool
+	h, err := openCountingDB(t, svc.cfg.DBPath(), func(query string) {
+		if strings.Contains(query, "FROM organize_tasks") && blocked.CompareAndSwap(false, true) {
+			close(started)
+			<-resume
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	svc.db = h.sqlDB
+	done := make(chan error, 1)
+	go func() {
+		_, err := svc.PollOnce(t.Context())
+		done <- err
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		t.Fatalf("first poll returned without task lookup: %v", err)
+	}
+	// Always release the driver and join the first poll before closing the DB.
+	func() {
+		defer func() {
+			close(resume)
+			if err := <-done; err != nil {
+				t.Error(err)
+			}
+		}()
+		if !svc.mu.TryLock() {
+			t.Fatal("task query holds Service.mu")
+		}
+		svc.mu.Unlock()
+		if err := os.Truncate(path, 2<<20); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.PollOnce(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if got := svc.seen[path]; got.size != 2<<20 || got.processed || svc.pendingDirs[root] != 1 {
+		t.Fatalf("stale lookup overwrote newer poll: entry=%+v pending=%v", got, svc.pendingDirs)
 	}
 }

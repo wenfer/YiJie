@@ -1,6 +1,7 @@
 package pluginv2
 
 import (
+	"strings"
 	"testing"
 )
 
@@ -238,5 +239,45 @@ func TestTransferSchemesValidationAndMatching(t *testing.T) {
 	}
 	if !SupportsTransferScheme([]string{"*"}, "thunder") {
 		t.Fatalf("expected wildcard scheme match")
+	}
+}
+
+func TestManifestPermissionPathBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		path    string
+		wantErr string
+	}{
+		{"/", "filesystem root"},
+		{" //./ ", "filesystem root"},
+		{"/var", "ancestor of protected system path"},
+		{"/var/./", "ancestor of protected system path"},
+		{"/etc", "targets protected system path"},
+		{"/var/log", "targets protected system path"},
+		{"/var//log/./app", "targets protected system path"},
+		{"/etc/passwd", "targets protected system path"},
+		{"/etc-backup", ""},
+		{"/var/logs", ""},
+		{"/va", ""},
+		{"/var/lib/media", ""},
+		{"/media/movies", ""},
+		{"media/movies", "absolute path"},
+		{"/media/../movies", "must not contain '..'"},
+	} {
+		for _, field := range []string{"read_paths", "write_paths"} {
+			m := validV2Manifest()
+			if field == "read_paths" {
+				m.Permissions.ReadPaths = []string{tc.path}
+			} else {
+				m.Permissions.WritePaths = []string{tc.path}
+			}
+			err := ValidateManifest(m)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Errorf("%s %q: %v", field, tc.path, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), field) || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("%s %q: got %v, want error containing %q", field, tc.path, err, tc.wantErr)
+			}
+		}
 	}
 }

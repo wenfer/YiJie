@@ -1,6 +1,9 @@
 package cfgpkg
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -290,4 +293,133 @@ func testFileSHA256(t *testing.T, path string) string {
 		t.Fatal(err)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestUnifiedArchiveBombLimits(t *testing.T) {
+	// 1. Entry count limit (including directory entries).
+	origEntries := maxUnifiedTarEntries
+	maxUnifiedTarEntries = 4
+	t.Cleanup(func() { maxUnifiedTarEntries = origEntries })
+
+	var manyBuf bytes.Buffer
+	gw := gzip.NewWriter(&manyBuf)
+	tw := tar.NewWriter(gw)
+	for i := 0; i < 6; i++ {
+		name := fmt.Sprintf("f%d.txt", i)
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: 1})
+		_, _ = tw.Write([]byte("a"))
+	}
+	_ = tw.Close()
+	_ = gw.Close()
+	if _, err := extractUnifiedArchiveToDir(bytes.NewReader(manyBuf.Bytes()), t.TempDir()); err == nil || !strings.Contains(err.Error(), "条目数量超过上限") {
+		t.Fatalf("expected tar entry count limit error, got %v", err)
+	}
+	maxUnifiedTarEntries = origEntries
+
+	// 2. Cumulative extracted bytes limit.
+	origBytes := maxUnifiedExtractedBytes
+	maxUnifiedExtractedBytes = 4096
+	t.Cleanup(func() { maxUnifiedExtractedBytes = origBytes })
+
+	var bigBuf bytes.Buffer
+	gw2 := gzip.NewWriter(&bigBuf)
+	tw2 := tar.NewWriter(gw2)
+	payload := bytes.Repeat([]byte("0"), 8192)
+	_ = tw2.WriteHeader(&tar.Header{Name: "bomb.bin", Mode: 0o600, Size: int64(len(payload))})
+	_, _ = tw2.Write(payload)
+	_ = tw2.Close()
+	_ = gw2.Close()
+	destDir := t.TempDir()
+	if _, err := extractUnifiedArchiveToDir(bytes.NewReader(bigBuf.Bytes()), destDir); err == nil || !strings.Contains(err.Error(), "解压总大小超过上限") {
+		t.Fatalf("expected extracted bytes limit error, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(destDir, "bomb.bin")); !os.IsNotExist(err) {
+		t.Fatalf("expected bomb file not left on disk, stat err=%v", err)
+	}
+	maxUnifiedExtractedBytes = origBytes
+
+	// 3. Trailing gzip bomb after tar EOF.
+	origTrailer := maxUnifiedGzipTrailerBytes
+	maxUnifiedGzipTrailerBytes = 1024
+	t.Cleanup(func() { maxUnifiedGzipTrailerBytes = origTrailer })
+
+	var trailBuf bytes.Buffer
+	gw3 := gzip.NewWriter(&trailBuf)
+	tw3 := tar.NewWriter(gw3)
+	_ = tw3.WriteHeader(&tar.Header{Name: "ok.txt", Mode: 0o600, Size: 2})
+	_, _ = tw3.Write([]byte("ok"))
+	_ = tw3.Close()
+	// Append extra zero padding after tar EOF inside the same gzip stream.
+	_, _ = gw3.Write(bytes.Repeat([]byte{0}, 4096))
+	_ = gw3.Close()
+	if _, err := extractUnifiedArchiveToDir(bytes.NewReader(trailBuf.Bytes()), t.TempDir()); err == nil || !strings.Contains(err.Error(), "尾部冗余数据超过上限") {
+		t.Fatalf("expected gzip trailer bomb error, got %v", err)
+	}
+	maxUnifiedGzipTrailerBytes = origTrailer
+}
+
+func TestUnifiedExportUsesBackupsHiddenTempAndCleansUpOnFailure(t *testing.T) {
+	_, _, svc, _ := b1NewCfgPkgSvc(t, t.TempDir(), "ExpTmpBox", "k")
+	bDir := svc.cfg.BackupsDir()
+	hiddenRoot := filepath.Join(bDir, unifiedExportTmpDirName)
+
+	// Canceled context fails VACUUM INTO and cleans up hidden temp directory.
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var out bytes.Buffer
+	if _, err := svc.WriteUnifiedBackup(cCtx, &out); err == nil {
+		t.Fatalf("expected WriteUnifiedBackup to fail on canceled context")
+	}
+	if entries, err := os.ReadDir(hiddenRoot); err == nil && len(entries) != 0 {
+		t.Fatalf("expected no leftover export temp dirs after failure, got %d", len(entries))
+	}
+
+	// Normal export succeeds and cleans up hidden temp directory too.
+	out.Reset()
+	if _, err := svc.WriteUnifiedBackup(context.Background(), &out); err != nil {
+		t.Fatalf("WriteUnifiedBackup failed: %v", err)
+	}
+	if entries, err := os.ReadDir(hiddenRoot); err == nil && len(entries) != 0 {
+		t.Fatalf("expected no leftover export temp dirs after success, got %d", len(entries))
+	}
+}
+
+func TestUnifiedRestoreStagingFailureCleansUpPlaintextOptsSidecar(t *testing.T) {
+	ctx := context.Background()
+	_, _, srcSvc, _ := b1NewCfgPkgSvc(t, t.TempDir(), "LeakSrc", "src-secret")
+	archive, _, err := srcSvc.ExportUnifiedBackup(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, dstSvc, _ := b1NewCfgPkgSvc(t, t.TempDir(), "LeakDst", "dst-secret")
+	uploadPath := filepath.Join(t.TempDir(), "upload.tar.gz")
+	if err := os.WriteFile(uploadPath, archive, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pre, token, err := dstSvc.PreflightUnifiedBackupFile(ctx, uploadPath, "", false)
+	if err != nil || !pre.Valid || token == "" {
+		t.Fatalf("preflight failed: pre=%+v err=%v", pre, err)
+	}
+
+	// Force SchedulePendingRestoreWithDigest to fail after .opts.json is written by blocking .pending-restore.tmp with a dir.
+	bDir := dstSvc.cfg.BackupsDir()
+	blocker := filepath.Join(bDir, ".pending-restore.tmp")
+	if err := os.MkdirAll(blocker, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = dstSvc.RestoreUnifiedBackupFromStaged(ctx, token, ImportOptions{
+		Refills: map[string]string{"system:tmdb_api_key": "SUPER_SECRET_REFILL_MUST_NOT_LEAK"},
+	})
+	if err == nil {
+		t.Fatalf("expected RestoreUnifiedBackupFromStaged to fail when pending-restore marker write is blocked")
+	}
+
+	// Plaintext .opts.json, .bundle.json, staged-restore-*.db, and pre-restore-*.db MUST all be cleaned up.
+	for _, pat := range []string{"*.opts.json", "*.bundle.json", "staged-restore-*.db", "pre-restore-*.db"} {
+		if matches, _ := filepath.Glob(filepath.Join(bDir, pat)); len(matches) != 0 {
+			t.Fatalf("staging failure leaked %s: %v", pat, matches)
+		}
+	}
 }

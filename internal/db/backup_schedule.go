@@ -127,17 +127,8 @@ func RunScheduledBackupIfDue(ctx context.Context, d *DB, opts ScheduledBackupOpt
 		name = scheduledBackupPrefix + now.Format("20060102-150405") + fmt.Sprintf("-%d.db", now.Nanosecond())
 		dest = filepath.Join(opts.BackupDir, name)
 	}
-	bCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-	if err := d.ConsistentBackup(bCtx, dest); err != nil {
+	if err := d.ConsistentBackupVerified(ctx, dest, timeout); err != nil {
 		return "", fmt.Errorf("定时在线备份失败: %w", err)
-	}
-	_ = os.Chmod(dest, 0o600)
-	vCtx, vCancel := context.WithTimeout(ctx, timeout)
-	defer vCancel()
-	if err := VerifyBackupIntegrity(vCtx, dest); err != nil {
-		_ = os.Remove(dest)
-		return "", fmt.Errorf("定时备份完整性校验失败: %w", err)
 	}
 	keep := opts.Retention
 	if keep <= 0 {
@@ -158,11 +149,12 @@ func mirrorBackupToExportDir(srcPath, exportDir, name string, keep int) error {
 		return err
 	}
 	dst := filepath.Join(exportDir, name)
-	tmp := dst + ".tmp"
+	tmp := filepath.Join(exportDir, "."+name+".tmp")
 	if err := copyFileSync(srcPath, tmp); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
+	_ = os.Chmod(tmp, 0o600)
 	if err := os.Rename(tmp, dst); err != nil {
 		_ = os.Remove(tmp)
 		return err

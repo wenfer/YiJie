@@ -7,12 +7,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -129,6 +129,12 @@ func main() {
 
 	authSvc := auth.NewService(database.DB, cfgMgr)
 	libSvc := library.NewService(database.DB, cfgMgr, events)
+	// The zero-age sweep must finish before any live deletion can start.
+	if err := libSvc.SweepDeleteQuarantine(context.Background()); err != nil {
+		slog.Warn("startup delete quarantine sweep failed", "err", err)
+	} else {
+		slog.Info("startup delete quarantine sweep finished")
+	}
 	orgSvc := organize.NewService(database.DB, cfgMgr, libSvc, events)
 	scrSvc := scraper.NewService(database.DB, cfgMgr, events, nil)
 	discoverSvc := discover.NewService(database.DB, cfgMgr, scrSvc)
@@ -272,71 +278,8 @@ func main() {
 		OnAuthorizeQuickConnect: jfSrv.AuthorizeQuickConnect,
 	})
 
-	webHandler := web.Handler()
-
-	rootHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p := r.URL.Path
-		switch {
-		case strings.HasPrefix(p, "/api/v1/") || p == "/metrics":
-			admSrv.ServeHTTP(w, r)
-		case p == "/" || p == "/index.html" || p == "/favicon.ico" ||
-			p == "/libraries" || strings.HasPrefix(p, "/libraries/") ||
-			p == "/discover" || strings.HasPrefix(p, "/discover/") ||
-			p == "/favorites" || strings.HasPrefix(p, "/favorites/") ||
-			p == "/tv" || strings.HasPrefix(p, "/tv/") ||
-			p == "/admin" || strings.HasPrefix(p, "/admin/") ||
-			strings.HasPrefix(p, "/assets/"):
-			webHandler.ServeHTTP(w, r)
-		default:
-			jfSrv.ServeHTTP(w, r)
-		}
-	})
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-
-	// R-G16: EventBus drops are no longer silent — throttle-log + system alert
-	// per topic and trigger a persisted-state compensating reconcile sweep.
-	dropReconcileCh := make(chan kernel.EventTopic, 1)
-	var dropAlertMu sync.Mutex
-	lastDropAlertAt := make(map[kernel.EventTopic]time.Time)
-	eventBus.SetDropObserver(func(topic kernel.EventTopic, total uint64) {
-		select {
-		case dropReconcileCh <- topic:
-		default:
-		}
-		nowT := time.Now().UTC()
-		dropAlertMu.Lock()
-		fire := nowT.Sub(lastDropAlertAt[topic]) >= time.Minute
-		if fire {
-			lastDropAlertAt[topic] = nowT
-		}
-		dropAlertMu.Unlock()
-		if !fire {
-			return
-		}
-		slog.Warn("eventbus subscriber buffer full, events dropped", "topic", string(topic), "dropped_total", total)
-		if events != nil {
-			aCtx, aCancel := context.WithTimeout(context.Background(), 3*time.Second)
-			events.RecordAlert(aCtx, "warning", "kernel_eventbus", "EVENTBUS_DROPPED",
-				fmt.Sprintf("事件总线订阅 %s 缓冲已满，已丢弃 %d 条事件；已触发补偿对账，请检查负载或订阅消费速度", topic, total))
-			aCancel()
-		}
-	})
-	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case topic := <-dropReconcileCh:
-				slog.Warn("eventbus drop compensation reconcile triggered", "topic", string(topic))
-				cCtx, cCancel := context.WithTimeout(ctx, 30*time.Second)
-				_, _ = reconciler.ReconcileDueSubscriptions(cCtx)
-				_, _ = reconciler.PollActiveAcquisitions(cCtx)
-				cCancel()
-			}
-		}
-	}()
 
 	// Start UDP 7359 Jellyfin LAN discovery (FR-14).
 	if err := jellyfin.StartUDPDiscovery(ctx, cfgMgr, slog); err != nil {
@@ -451,7 +394,7 @@ func main() {
 		},
 	})
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
-		ID:            "reconciler_subscriptions",
+		ID:            reconcileJobID,
 		Name:          "想看与追更自动匹配",
 		Interval:      60 * time.Second,
 		TriggerTopics: []kernel.EventTopic{kernel.TopicIntentChanged, kernel.TopicSourceMounted},
@@ -524,9 +467,10 @@ func main() {
 	// R-G15: scheduled online backup (checked every 10m; actual cadence from
 	// backup_interval_hours) with retention and optional off-volume export.
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
-		ID:       "scheduled_backup",
-		Name:     "定时在线数据库备份",
-		Interval: 10 * time.Minute,
+		ID:          "scheduled_backup",
+		Name:        "定时在线数据库备份",
+		Interval:    10 * time.Minute,
+		ExecTimeout: scheduledBackupExecTimeout,
 		Run: func(jobCtx context.Context) error {
 			c := cfgMgr.Get()
 			if c.BackupIntervalHours <= 0 {
@@ -561,9 +505,16 @@ func main() {
 	scheduler.Start(ctx)
 	defer scheduler.Stop()
 
+	stopDropCompensation := startDropCompensation(ctx, eventBus, scheduler, func(ctx context.Context, topic kernel.EventTopic, total uint64) {
+		slog.Warn("eventbus subscriber buffer full, events dropped", "topic", string(topic), "dropped_total", total)
+		events.RecordAlert(ctx, "warning", "kernel_eventbus", "EVENTBUS_DROPPED",
+			fmt.Sprintf("事件总线订阅 %s 缓冲已满，已丢弃 %d 条事件；已请求补偿对账，请检查负载或订阅消费速度", topic, total))
+	})
+	defer stopDropCompensation()
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
-		Handler:           rootHandler,
+		Handler:           newRootHandler(admSrv, web.Handler(), jfSrv),
 		ReadHeaderTimeout: 15 * time.Second,
 	}
 
@@ -585,6 +536,92 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
+}
+
+const (
+	reconcileJobID = "reconciler_subscriptions"
+	// Backup and integrity verification each get up to 7200s, even after a
+	// live config update. Leave additional time for retention and export.
+	scheduledBackupExecTimeout = 2*(2*time.Hour) + 10*time.Minute
+)
+
+// R-G16: Publish only signals the worker. The bus counters retain per-topic
+// totals even when multiple drops coalesce during an alert or reconcile run.
+func startDropCompensation(parent context.Context, bus *kernel.EventBus, scheduler *kernel.KernelScheduler,
+	alert func(context.Context, kernel.EventTopic, uint64)) func() {
+	ctx, cancel := context.WithCancel(parent)
+	wake := make(chan struct{}, 1)
+	done := make(chan struct{})
+	signal := func() {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+	bus.SetDropObserver(func(kernel.EventTopic, uint64) { signal() })
+	// Include startup drops before the scheduler was ready.
+	if bus.DroppedCount() > 0 {
+		signal()
+	}
+	go func() {
+		defer close(done)
+		lastAlert := make(map[kernel.EventTopic]time.Time)
+		var previous map[kernel.EventTopic]uint64
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			current := bus.DroppedByTopic()
+			if maps.Equal(previous, current) {
+				continue
+			}
+			for topic, total := range current {
+				if total == previous[topic] || time.Since(lastAlert[topic]) < time.Minute {
+					continue
+				}
+				lastAlert[topic] = time.Now()
+				alertCtx, stop := context.WithTimeout(ctx, 3*time.Second)
+				alert(alertCtx, topic, total)
+				stop()
+			}
+			previous = current
+			if ctx.Err() != nil {
+				return
+			}
+			// RunNow shares the periodic/event job guard. If busy, the next
+			// periodic run will pick up remaining persisted state.
+			runCtx, stop := context.WithTimeout(ctx, 30*time.Second)
+			_ = scheduler.RunNow(runCtx, reconcileJobID)
+			stop()
+		}
+	}()
+	return func() {
+		bus.SetDropObserver(nil)
+		cancel()
+		<-done
+	}
+}
+
+func newRootHandler(admSrv, webHandler, jfSrv http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		p := r.URL.Path
+		switch {
+		case strings.HasPrefix(p, "/api/v1/") || p == "/metrics" || p == "/health/deep":
+			admSrv.ServeHTTP(w, r)
+		case p == "/" || p == "/index.html" || p == "/favicon.ico" ||
+			p == "/libraries" || strings.HasPrefix(p, "/libraries/") ||
+			p == "/discover" || strings.HasPrefix(p, "/discover/") ||
+			p == "/favorites" || strings.HasPrefix(p, "/favorites/") ||
+			p == "/tv" || strings.HasPrefix(p, "/tv/") ||
+			p == "/admin" || strings.HasPrefix(p, "/admin/") ||
+			strings.HasPrefix(p, "/assets/"):
+			webHandler.ServeHTTP(w, r)
+		default:
+			jfSrv.ServeHTTP(w, r)
+		}
+	})
 }
 
 type scraperMetadataEnricher struct {

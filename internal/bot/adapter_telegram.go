@@ -280,9 +280,13 @@ func (a *telegramAdapter) HandleWebhook(ctx context.Context, w http.ResponseWrit
 		http.Error(w, "invalid json", http.StatusBadRequest)
 		return
 	}
+	if upd.UpdateID <= 0 {
+		http.Error(w, "invalid update_id", http.StatusBadRequest)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_, _ = w.Write([]byte(`{"ok":true}`))
-	if upd.UpdateID > 0 && !a.replay.Claim(PlatformTelegram, a.botID, strconv.FormatInt(upd.UpdateID, 10)) {
+	if !a.replay.Claim(PlatformTelegram, a.botID, strconv.FormatInt(upd.UpdateID, 10)) {
 		return
 	}
 	if ev, ok := a.updateToEvent(upd); ok {

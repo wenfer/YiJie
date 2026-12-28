@@ -23,6 +23,13 @@ import (
 	"yijie/internal/transcode"
 )
 
+// strmProxyDeliverer is an optional extension of StrmDeliverer implemented by
+// *strm.Service to honor ?force_proxy=1 when Server.delivery is nil (R-G06).
+type strmProxyDeliverer interface {
+	DeliverHTTPStrmProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, targetURL string) error
+	DeliverVirtualStrmProxy(ctx context.Context, w http.ResponseWriter, r *http.Request, itemID, sourceID, pluginID, fileID, clientName string) error
+}
+
 type mediaSourceRow struct {
 	id              string
 	itemID          string
@@ -1212,14 +1219,27 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 	case "http_strm":
 		targetURL := src.effectiveTargetURL()
 		if s.delivery == nil && s.strm != nil {
-			if err := s.strm.DeliverHTTPStrm(r.Context(), w, r, itemID, targetURL); err != nil {
-				if s.logger != nil {
-					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(err.Error()))
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			var dErr error
+			if dreq.ForceProxy {
+				if pd, ok := s.strm.(strmProxyDeliverer); ok {
+					dErr = pd.DeliverHTTPStrmProxy(r.Context(), sw, r, itemID, targetURL)
+				} else {
+					dErr = s.deliveryEngine().DeliverRemoteStream(r.Context(), sw, r, dreq, targetURL, nil, delivery.ModeProxy)
 				}
-				http.Error(w, "upstream stream delivery failed", http.StatusBadGateway)
+			} else {
+				dErr = s.strm.DeliverHTTPStrm(r.Context(), sw, r, itemID, targetURL)
+			}
+			if dErr != nil {
+				if s.logger != nil {
+					s.logger.Warn("http strm delivery failed", "item_id", itemID, "err", telemetry.RedactURLsInText(dErr.Error()))
+				}
+				if !sw.wroteHeader {
+					http.Error(w, "upstream stream delivery failed", http.StatusBadGateway)
+				}
 				statusCode = http.StatusBadGateway
 			} else {
-				statusCode = http.StatusFound
+				statusCode = sw.status
 			}
 		} else {
 			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
@@ -1258,12 +1278,22 @@ func (s *Server) handleVideoStream(w http.ResponseWriter, r *http.Request, param
 			statusCode = http.StatusBadGateway
 		} else {
 			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
-			if err := s.strm.DeliverVirtualStrm(r.Context(), sw, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, clientName); err != nil {
+			var dErr error
+			if dreq.ForceProxy {
+				if pd, ok := s.strm.(strmProxyDeliverer); ok {
+					dErr = pd.DeliverVirtualStrmProxy(r.Context(), sw, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, clientName)
+				} else {
+					dErr = errors.New("strm deliverer does not support force_proxy")
+				}
+			} else {
+				dErr = s.strm.DeliverVirtualStrm(r.Context(), sw, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, clientName)
+			}
+			if dErr != nil {
 				if s.logger != nil {
-					s.logger.Warn("virtual strm delivery failed", "item_id", itemID, "plugin_id", dreq.ProviderID, "err", telemetry.RedactURLsInText(err.Error()))
+					s.logger.Warn("virtual strm delivery failed", "item_id", itemID, "plugin_id", dreq.ProviderID, "err", telemetry.RedactURLsInText(dErr.Error()))
 				}
 				statusCode = http.StatusBadGateway
-				if errors.Is(err, os.ErrNotExist) {
+				if errors.Is(dErr, os.ErrNotExist) {
 					statusCode = http.StatusNotFound
 				}
 				if !sw.wroteHeader {
@@ -1370,6 +1400,7 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 		ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
 		UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 		Container:  src.container,
+		ForceProxy: strings.TrimSpace(r.URL.Query().Get("force_proxy")) == "1",
 	}
 	switch src.kind {
 	case "local":
@@ -1399,7 +1430,20 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, params m
 			return
 		}
 		if s.strm != nil {
-			_ = s.strm.DeliverVirtualStrm(r.Context(), w, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, "download")
+			sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+			var dErr error
+			if dreq.ForceProxy {
+				if pd, ok := s.strm.(strmProxyDeliverer); ok {
+					dErr = pd.DeliverVirtualStrmProxy(r.Context(), sw, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, "download")
+				} else {
+					dErr = errors.New("strm deliverer does not support force_proxy")
+				}
+			} else {
+				dErr = s.strm.DeliverVirtualStrm(r.Context(), sw, r, itemID, src.id, dreq.ProviderID, dreq.RemoteRef, "download")
+			}
+			if dErr != nil && !sw.wroteHeader {
+				http.Error(w, "download unavailable for strm source", http.StatusBadGateway)
+			}
 			return
 		}
 		http.Error(w, "download unavailable for strm source", http.StatusBadGateway)
@@ -1516,10 +1560,6 @@ func (s *Server) handleSessionPlaying(w http.ResponseWriter, r *http.Request, _ 
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
-		writePlaybackCheckFailure(w, code, msg)
-		return
-	}
 	psID := req.PlaySessionId
 	if psID == "" {
 		psID = crypto.RandomGUID()
@@ -1530,7 +1570,11 @@ func (s *Server) handleSessionPlaying(w http.ResponseWriter, r *http.Request, _ 
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.playMu.Lock()
-	defer s.playMu.Unlock()
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
+		s.playMu.Unlock()
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 
 	_, _ = s.db.ExecContext(r.Context(), `
 		INSERT INTO playback_sessions(play_session_id, user_id, item_id, media_source_id, client_name, device_name, device_id, remote_ip, play_method, position_ticks, is_paused, state, seq_no, started_at, last_activity_at)
@@ -1546,6 +1590,7 @@ func (s *Server) handleSessionPlaying(w http.ResponseWriter, r *http.Request, _ 
 	`, psID, sess.User.ID, req.ItemId, req.MediaSourceId, sess.Client.ClientName, sess.Client.DeviceName, sess.Client.DeviceID, sess.Client.RemoteIP, req.PlayMethod, req.PositionTicks, boolToInt(req.IsPaused), now, now)
 
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, req.ItemId, req.PositionTicks, false)
+	s.playMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 	go func(uid, iid string) {
 		s.NotifySessions(uid)
@@ -1561,14 +1606,14 @@ func (s *Server) handleSessionProgress(w http.ResponseWriter, r *http.Request, _
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
-	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
-		writePlaybackCheckFailure(w, code, msg)
-		return
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.playMu.Lock()
-	defer s.playMu.Unlock()
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
+		s.playMu.Unlock()
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 
 	if req.PlaySessionId != "" {
 		// Prevent stale/stopped session or cross-user session from overwriting newer progress (FR-21).
@@ -1576,11 +1621,13 @@ func (s *Server) handleSessionProgress(w http.ResponseWriter, r *http.Request, _
 		err := s.db.QueryRowContext(r.Context(), `SELECT user_id, state FROM playback_sessions WHERE play_session_id = ?`, req.PlaySessionId).Scan(&ownerID, &state)
 		if err == nil {
 			if ownerID != sess.User.ID {
+				s.playMu.Unlock()
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
 			if state == "stopped" {
 				// Ignore late progress after explicit stop.
+				s.playMu.Unlock()
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -1596,6 +1643,7 @@ func (s *Server) handleSessionProgress(w http.ResponseWriter, r *http.Request, _
 	}
 
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, req.ItemId, req.PositionTicks, false)
+	s.playMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 	go func(uid, iid string) {
 		s.NotifySessions(uid)
@@ -1607,25 +1655,27 @@ func (s *Server) handleSessionStopped(w http.ResponseWriter, r *http.Request, _ 
 	sess := sessionFromReq(r)
 	var req playbackProgressReq
 	_ = json.NewDecoder(r.Body).Decode(&req)
-	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
-		writePlaybackCheckFailure(w, code, msg)
-		return
-	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.playMu.Lock()
-	defer s.playMu.Unlock()
+	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, req.ItemId, req.PlaySessionId); code != 0 {
+		s.playMu.Unlock()
+		writePlaybackCheckFailure(w, code, msg)
+		return
+	}
 
 	if req.PlaySessionId != "" {
 		var ownerID, state string
 		err := s.db.QueryRowContext(r.Context(), `SELECT user_id, state FROM playback_sessions WHERE play_session_id = ?`, req.PlaySessionId).Scan(&ownerID, &state)
 		if err == nil {
 			if ownerID != sess.User.ID {
+				s.playMu.Unlock()
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
 			if state == "stopped" {
 				// Idempotent repeated stop (FR-21).
+				s.playMu.Unlock()
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -1637,6 +1687,7 @@ func (s *Server) handleSessionStopped(w http.ResponseWriter, r *http.Request, _ 
 	if req.ItemId != "" {
 		s.updateUserProgressLocked(r.Context(), sess.User.ID, req.ItemId, req.PositionTicks, true)
 	}
+	s.playMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 	go func(uid, iid string) {
 		s.NotifySessions(uid)
@@ -1670,6 +1721,8 @@ func (s *Server) reapStalePlaybackSessions(ctx context.Context, maxIdle time.Dur
 	if maxIdle <= 0 {
 		maxIdle = DefaultPlaybackSessionIdleTimeout
 	}
+	s.playMu.Lock()
+	defer s.playMu.Unlock()
 	now := time.Now().UTC()
 	cutoff := now.Add(-maxIdle).Format(time.RFC3339Nano)
 	nowStr := now.Format(time.RFC3339Nano)
@@ -1697,42 +1750,45 @@ func (s *Server) ReapStalePlaybackSessions(ctx context.Context, maxIdle time.Dur
 func (s *Server) handleLegacyPlayingStart(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
+	s.playMu.Lock()
 	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, r.URL.Query().Get("playSessionId")); code != 0 {
+		s.playMu.Unlock()
 		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
-	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
-	s.playMu.Lock()
-	defer s.playMu.Unlock()
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, itemID, pos, false)
+	s.playMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleLegacyPlayingProgress(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
+	s.playMu.Lock()
 	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, r.URL.Query().Get("playSessionId")); code != 0 {
+		s.playMu.Unlock()
 		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
-	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
-	s.playMu.Lock()
-	defer s.playMu.Unlock()
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, itemID, pos, false)
+	s.playMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleLegacyPlayingStop(w http.ResponseWriter, r *http.Request, params map[string]string) {
 	sess := sessionFromReq(r)
 	itemID := params["itemId"]
+	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
+	s.playMu.Lock()
 	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, r.URL.Query().Get("playSessionId")); code != 0 {
+		s.playMu.Unlock()
 		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
-	pos := parseInt64Default(r.URL.Query().Get("positionTicks"), 0)
-	s.playMu.Lock()
-	defer s.playMu.Unlock()
 	s.updateUserProgressLocked(r.Context(), sess.User.ID, itemID, pos, true)
+	s.playMu.Unlock()
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -1861,7 +1917,9 @@ func (s *Server) handleUnmarkPlayed(w http.ResponseWriter, r *http.Request, para
 
 func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID string, played bool) {
 	sess := sessionFromReq(r)
+	s.playMu.Lock()
 	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, ""); code != 0 {
+		s.playMu.Unlock()
 		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
@@ -1880,6 +1938,7 @@ func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID st
 			patch.IncrementPlayCount = 1
 		}
 		if _, err := s.workGraph.PatchUserWorkState(r.Context(), patch); err != nil {
+			s.playMu.Unlock()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -1895,11 +1954,14 @@ func (s *Server) setPlayedFlag(w http.ResponseWriter, r *http.Request, itemID st
 				updated_at = excluded.updated_at
 		`, sess.User.ID, itemID, p, p, now, now)
 		if err != nil {
+			s.playMu.Unlock()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
+	dto := s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID)
+	s.playMu.Unlock()
+	writeJSON(w, http.StatusOK, dto)
 	go s.NotifyUserDataChanged(sess.User.ID, itemID)
 }
 
@@ -1913,7 +1975,9 @@ func (s *Server) handleUnmarkFavorite(w http.ResponseWriter, r *http.Request, pa
 
 func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID string, fav bool) {
 	sess := sessionFromReq(r)
+	s.playMu.Lock()
 	if code, msg := s.checkPlaybackWriteAccess(r.Context(), sess, itemID, ""); code != 0 {
+		s.playMu.Unlock()
 		writePlaybackCheckFailure(w, code, msg)
 		return
 	}
@@ -1926,6 +1990,7 @@ func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID 
 			UserID: sess.User.ID, WorkID: workID,
 			IsFavorite: &fav, UpdatedAt: &now,
 		}); err != nil {
+			s.playMu.Unlock()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -1938,11 +2003,14 @@ func (s *Server) setFavoriteFlag(w http.ResponseWriter, r *http.Request, itemID 
 				updated_at = excluded.updated_at
 		`, sess.User.ID, itemID, f, now)
 		if err != nil {
+			s.playMu.Unlock()
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID))
+	dto := s.getUserItemDataDTO(r.Context(), sess.User.ID, itemID)
+	s.playMu.Unlock()
+	writeJSON(w, http.StatusOK, dto)
 	go s.NotifyUserDataChanged(sess.User.ID, itemID)
 }
 

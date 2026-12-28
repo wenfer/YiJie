@@ -3,7 +3,6 @@ package library
 import (
 	"context"
 	"strings"
-	"time"
 
 	"yijie/internal/kernel"
 )
@@ -109,8 +108,7 @@ func (s *Service) SyncItemToWorkGraphWithOptions(ctx context.Context, itemID str
 		}
 		workID = work.ID
 
-		now := time.Now().UTC().Format(time.RFC3339Nano)
-		if _, err := s.db.ExecContext(ctx, `UPDATE media_items SET work_id = ?, updated_at = ? WHERE id = ?`, workID, now, itemID); err != nil {
+		if err := wg.BindItemToWork(ctx, itemID, workID); err != nil {
 			return workID, err
 		}
 	}
@@ -202,18 +200,19 @@ func (s *Service) SyncItemToWorkGraphWithOptions(ctx context.Context, itemID str
 		// (R-M08): no parallel SQL patch that force-revives health_state or swallows errors.
 		if workID != "" && wg != nil {
 			if _, mErr := wg.MountSource(ctx, kernel.MountSourceInput{
-				ID:            src.id,
-				WorkID:        workID,
-				LibraryID:     libraryID,
-				ProviderID:    providerID,
-				SourceKind:    srcKind,
-				RemoteRef:     remoteRef,
-				FilePath:      src.filePath,
-				StrmTarget:    src.strmTarget,
-				TechProfile:   tp,
-				Priority:      priority,
-				HealthState:   kernel.HealthHealthy,
-				SuppressEvent: true,
+				ID:              src.id,
+				WorkID:          workID,
+				PreferredItemID: itemID,
+				LibraryID:       libraryID,
+				ProviderID:      providerID,
+				SourceKind:      srcKind,
+				RemoteRef:       remoteRef,
+				FilePath:        src.filePath,
+				StrmTarget:      src.strmTarget,
+				TechProfile:     tp,
+				Priority:        priority,
+				HealthState:     kernel.HealthHealthy,
+				SuppressEvent:   true,
 			}); mErr != nil {
 				return workID, mErr
 			}
@@ -287,8 +286,9 @@ func (s *Service) ensureSeriesWork(ctx context.Context, wg *kernel.WorkGraph, se
 	if err != nil {
 		return "", err
 	}
-	_, _ = s.db.ExecContext(ctx, `UPDATE media_items SET work_id = ?, updated_at = ? WHERE id = ?`,
-		work.ID, time.Now().UTC().Format(time.RFC3339Nano), seriesID)
+	if err := wg.BindItemToWork(ctx, seriesID, work.ID); err != nil {
+		return "", err
+	}
 	return work.ID, nil
 }
 

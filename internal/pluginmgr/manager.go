@@ -1866,6 +1866,12 @@ func sanitizeRPCError(err error) error {
 	return errors.New(msg)
 }
 
+// ErrRateBudgetWaitTimeout indicates that a local per-plugin pacing queue wait
+// exceeded its deadline without contacting upstream. It is intentionally distinct
+// from kernel.ErrRateLimited so callers do not escalate local queueing into a
+// global 15m~24h upstream risk-control circuit breaker.
+var ErrRateBudgetWaitTimeout = errors.New("pluginmgr: local pacing queue wait timed out")
+
 func (m *Manager) waitRateBudget(ctx context.Context, pluginID string) error {
 	rb := m.getRateBudget()
 	if rb == nil || strings.TrimSpace(pluginID) == "" {
@@ -1878,10 +1884,18 @@ func (m *Manager) waitRateBudget(ctx context.Context, pluginID string) error {
 		defer cancel()
 	}
 	if err := rb.Wait(wctx, pluginID); err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			return fmt.Errorf("%w: plugin %s rate budget wait timed out", kernel.ErrRateLimited, pluginID)
+		// Preserve caller cancellation as a plain context error so manual aborts
+		// are never misclassified as upstream risk-control / rate limiting.
+		if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
 		}
-		return fmt.Errorf("%w: plugin %s rate limited: %v", kernel.ErrRateLimited, pluginID, err)
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: plugin %s (%w)", ErrRateBudgetWaitTimeout, pluginID, context.DeadlineExceeded)
+		}
+		return err
 	}
 	return nil
 }
@@ -1897,6 +1911,16 @@ func (m *Manager) allowRateBudget(pluginID string) error {
 		return fmt.Errorf("%w: plugin %s rate limited, retry after %s", kernel.ErrRateLimited, pluginID, retryAfter)
 	}
 	return nil
+}
+
+// recordRateBudgetSuccess clears accumulated rate-limit backoff/failures for pluginID
+// after a successful upstream RPC.
+func (m *Manager) recordRateBudgetSuccess(pluginID string) {
+	rb := m.getRateBudget()
+	if rb == nil || strings.TrimSpace(pluginID) == "" {
+		return
+	}
+	rb.RecordSuccess(pluginID)
 }
 
 func (m *Manager) ListDir(ctx context.Context, pluginID string, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
@@ -1969,6 +1993,9 @@ func (m *Manager) ResolveCandidates(ctx context.Context, pluginID string, req pl
 	if err != nil {
 		return nil, sanitizeRPCError(err)
 	}
+	// A successful resolver call must clear cumulative failure counter so
+	// ConsecutiveFailures does not grow forever across intermittent 429s.
+	m.recordRateBudgetSuccess(pluginID)
 	return resp, nil
 }
 

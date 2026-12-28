@@ -201,3 +201,122 @@ func TestRG08CloudSourceKeptWhenDirectDisabled(t *testing.T) {
 		t.Fatalf("cloud source must stay direct-play-only (SupportsTranscoding=false), got %+v", src)
 	}
 }
+
+type stubProxyCapableStrm struct {
+	httpRedirectCalls    int
+	httpProxyCalls       int
+	virtualRedirectCalls int
+	virtualProxyCalls    int
+}
+
+func (s *stubProxyCapableStrm) DeliverHTTPStrm(_ context.Context, w http.ResponseWriter, _ *http.Request, _, targetURL string) error {
+	s.httpRedirectCalls++
+	w.Header().Set("Location", targetURL)
+	w.WriteHeader(http.StatusFound)
+	return nil
+}
+
+func (s *stubProxyCapableStrm) DeliverHTTPStrmProxy(_ context.Context, w http.ResponseWriter, _ *http.Request, _, _ string) error {
+	s.httpProxyCalls++
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("HTTP_STRM_PROXIED"))
+	return nil
+}
+
+func (s *stubProxyCapableStrm) DeliverVirtualStrm(_ context.Context, w http.ResponseWriter, _ *http.Request, _, _, _, _, _ string) error {
+	s.virtualRedirectCalls++
+	w.Header().Set("Location", "https://cdn.example.com/v.mp4")
+	w.WriteHeader(http.StatusFound)
+	return nil
+}
+
+func (s *stubProxyCapableStrm) DeliverVirtualStrmProxy(_ context.Context, w http.ResponseWriter, _ *http.Request, _, _, _, _, _ string) error {
+	s.virtualProxyCalls++
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte("VIRTUAL_STRM_PROXIED"))
+	return nil
+}
+
+// TestRG06StrmFallbackHonorsForceProxy verifies that when Server.delivery is nil
+// and Server falls back to s.strm, ?force_proxy=1 routes to DeliverHTTPStrmProxy
+// and DeliverVirtualStrmProxy instead of dropping ForceProxy.
+func TestRG06StrmFallbackHonorsForceProxy(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	authSvc := auth.NewService(d.DB, cfg)
+	jf := NewServer(d.DB, cfg, authSvc, events, nil)
+	stub := &stubProxyCapableStrm{}
+	jf.SetStrmDeliverer(stub)
+
+	if _, err := authSvc.CreateUser(ctx, "admin", "pass1234", auth.RoleAdmin); err != nil {
+		t.Fatal(err)
+	}
+	_, tok, err := authSvc.Authenticate(ctx, "admin", "pass1234", "jellyfin", auth.ClientInfo{ClientName: "VidHub"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = d.DB.ExecContext(ctx, `INSERT INTO libraries(id, name, type, paths_json, created_at, updated_at) VALUES('lib-strm','Strm','movie','[]',?,?)`, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_items(id, library_id, type, title, created_at, updated_at) VALUES
+		('itm-http','lib-strm','Movie','HttpStrm',?,?),
+		('itm-virt','lib-strm','Movie','VirtStrm',?,?)
+	`, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = d.DB.ExecContext(ctx, `
+		INSERT INTO media_sources(id, item_id, library_id, work_id, provider_id, source_kind, remote_ref, file_path, kind, strm_target, plugin_id, plugin_file_id, container, priority, health_state, missing, created_at, updated_at) VALUES
+		('src-http','itm-http','lib-strm',NULL,'http','virtual','https://cdn.example.com/a.mp4','/a.strm','http_strm','https://cdn.example.com/a.mp4','','','mp4',100,'healthy',0,?,?),
+		('src-virt','itm-virt','lib-strm',NULL,'pan115','virtual','fid-1','/b.strm','virtual_strm','','pan115','fid-1','mp4',100,'healthy',0,?,?)
+	`, now, now, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ts := httptest.NewServer(jf)
+	defer ts.Close()
+
+	// 1. http_strm default -> 302 redirect; ?force_proxy=1 -> proxy
+	r1 := rg06Do(t, ts, tok, "/Videos/itm-http/stream?Static=true", false)
+	r1.Body.Close()
+	if r1.StatusCode != http.StatusFound || stub.httpRedirectCalls != 1 {
+		t.Fatalf("http_strm default: code=%d redirectCalls=%d", r1.StatusCode, stub.httpRedirectCalls)
+	}
+	r2 := rg06Do(t, ts, tok, "/Videos/itm-http/stream?Static=true&force_proxy=1", false)
+	var b2 bytes.Buffer
+	_, _ = b2.ReadFrom(r2.Body)
+	r2.Body.Close()
+	if r2.StatusCode != http.StatusOK || b2.String() != "HTTP_STRM_PROXIED" || stub.httpProxyCalls != 1 {
+		t.Fatalf("http_strm force_proxy=1: code=%d body=%q proxyCalls=%d", r2.StatusCode, b2.String(), stub.httpProxyCalls)
+	}
+
+	// 2. virtual_strm default -> 302 redirect; ?force_proxy=1 -> proxy
+	r3 := rg06Do(t, ts, tok, "/Videos/itm-virt/stream?Static=true", false)
+	r3.Body.Close()
+	if r3.StatusCode != http.StatusFound || stub.virtualRedirectCalls != 1 {
+		t.Fatalf("virtual_strm default: code=%d redirectCalls=%d", r3.StatusCode, stub.virtualRedirectCalls)
+	}
+	r4 := rg06Do(t, ts, tok, "/Videos/itm-virt/stream?Static=true&force_proxy=1", false)
+	var b4 bytes.Buffer
+	_, _ = b4.ReadFrom(r4.Body)
+	r4.Body.Close()
+	if r4.StatusCode != http.StatusOK || b4.String() != "VIRTUAL_STRM_PROXIED" || stub.virtualProxyCalls != 1 {
+		t.Fatalf("virtual_strm force_proxy=1: code=%d body=%q proxyCalls=%d", r4.StatusCode, b4.String(), stub.virtualProxyCalls)
+	}
+}

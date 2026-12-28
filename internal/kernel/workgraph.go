@@ -886,6 +886,7 @@ func (g *WorkGraph) cleanupOrphanedStubAfterReassignTx(ctx context.Context, tx *
 					updated_at = excluded.updated_at
 			`, newWorkID, now, oldWorkID)
 			_, _ = tx.ExecContext(ctx, `DELETE FROM media_works WHERE id = ?`, oldWorkID)
+			_ = g.backfillUserItemDataForWorkTx(ctx, tx, newWorkID)
 		}
 	}
 }
@@ -961,6 +962,9 @@ func (g *WorkGraph) ensureProjectedItemTx(ctx context.Context, tx *sql.Tx, work 
 	}
 
 	if itemID != "" {
+		var prevWorkID string
+		_ = tx.QueryRowContext(ctx, `SELECT COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&prevWorkID)
+
 		// Preserve the scanned item (poster/NFO/hierarchy/tech params) and repair stale hierarchy
 		// columns on every mount, never overwriting them with libraryID (R-M07 / R-M08).
 		set := []string{
@@ -991,8 +995,13 @@ func (g *WorkGraph) ensureProjectedItemTx(ctx context.Context, tx *sql.Tx, work 
 			set = append(set, "season_id = NULL")
 		}
 		args = append(args, itemID)
-		_, err = tx.ExecContext(ctx, `UPDATE media_items SET `+strings.Join(set, ", ")+` WHERE id = ?`, args...)
-		return itemID, err
+		if _, err = tx.ExecContext(ctx, `UPDATE media_items SET `+strings.Join(set, ", ")+` WHERE id = ?`, args...); err != nil {
+			return "", err
+		}
+		if err = g.backfillUserItemDataTx(ctx, tx, itemID, prevWorkID, work.ID); err != nil {
+			return "", err
+		}
+		return itemID, nil
 	}
 
 	itemType := workKindToJellyfinType(work.Kind)
@@ -1039,7 +1048,109 @@ func (g *WorkGraph) ensureProjectedItemTx(ctx context.Context, tx *sql.Tx, work 
 	if err != nil {
 		return "", fmt.Errorf("project media_items: %w", err)
 	}
+	if err = g.backfillUserItemDataTx(ctx, tx, itemID, "", work.ID); err != nil {
+		return "", err
+	}
 	return itemID, nil
+}
+
+// BindItemToWork binds or rebinds a media_items row to workID and synchronously
+// backfills its user_item_data read-only projection from authoritative
+// user_work_state in the same transaction.
+func (g *WorkGraph) BindItemToWork(ctx context.Context, itemID, workID string) error {
+	itemID = strings.TrimSpace(itemID)
+	workID = strings.TrimSpace(workID)
+	if itemID == "" || workID == "" {
+		return fmt.Errorf("%w: item_id and work_id are required", ErrInvalidInput)
+	}
+	tx, err := g.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var prevWorkID string
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&prevWorkID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: item %s", ErrNotFound, itemID)
+		}
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE media_items SET work_id = ?, updated_at = ? WHERE id = ?`, workID, g.nowRFC3339(), itemID); err != nil {
+		return fmt.Errorf("bind media_items.work_id: %w", err)
+	}
+	if err := g.backfillUserItemDataTx(ctx, tx, itemID, prevWorkID, workID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// backfillUserItemDataTx converges user_item_data for itemID from authoritative
+// user_work_state in the same transaction that creates or (re)binds media_items.work_id.
+func (g *WorkGraph) backfillUserItemDataTx(ctx context.Context, tx *sql.Tx, itemID, oldWorkID, newWorkID string) error {
+	if itemID == "" || newWorkID == "" {
+		return nil
+	}
+	if oldWorkID == "" {
+		// Promote any pre-link unattached item state only when user_work_state
+		// has no authoritative row yet; existing user_work_state always wins.
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO user_work_state(user_id, work_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+			SELECT user_id, ?, position_ticks, played, play_count, is_favorite, last_played_at, updated_at
+			FROM user_item_data
+			WHERE item_id = ?
+		`, newWorkID, itemID); err != nil {
+			return fmt.Errorf("promote unlinked user_item_data: %w", err)
+		}
+	} else if oldWorkID != newWorkID {
+		// Item rebound to a different Work: clear stale projections for users
+		// that have no authoritative state on the new Work.
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM user_item_data
+			WHERE item_id = ?
+			  AND user_id NOT IN (SELECT user_id FROM user_work_state WHERE work_id = ?)
+		`, itemID, newWorkID); err != nil {
+			return fmt.Errorf("clear stale user_item_data on rebind: %w", err)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+		SELECT user_id, ?, position_ticks, played, play_count, is_favorite, last_played_at, updated_at
+		FROM user_work_state
+		WHERE work_id = ?
+		ON CONFLICT(user_id, item_id) DO UPDATE SET
+			position_ticks = excluded.position_ticks,
+			played = excluded.played,
+			play_count = excluded.play_count,
+			is_favorite = excluded.is_favorite,
+			last_played_at = excluded.last_played_at,
+			updated_at = excluded.updated_at
+	`, itemID, newWorkID); err != nil {
+		return fmt.Errorf("backfill user_item_data: %w", err)
+	}
+	return nil
+}
+
+func (g *WorkGraph) backfillUserItemDataForWorkTx(ctx context.Context, tx *sql.Tx, workID string) error {
+	if workID == "" {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, `
+		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
+		SELECT u.user_id, m.id, u.position_ticks, u.played, u.play_count, u.is_favorite, u.last_played_at, u.updated_at
+		FROM user_work_state u
+		JOIN media_items m ON m.work_id = u.work_id
+		WHERE u.work_id = ?
+		ON CONFLICT(user_id, item_id) DO UPDATE SET
+			position_ticks = excluded.position_ticks,
+			played = excluded.played,
+			play_count = excluded.play_count,
+			is_favorite = excluded.is_favorite,
+			last_played_at = excluded.last_played_at,
+			updated_at = excluded.updated_at
+	`, workID)
+	return err
 }
 
 // mergeTechProfileJSON keeps previously probed fields when a later mount supplies only a

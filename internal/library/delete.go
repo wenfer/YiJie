@@ -378,39 +378,65 @@ func (s *Service) loadThumbPaths(ctx context.Context, itemIDs []string) ([]strin
 }
 
 func (s *Service) loadProtectedRoots(ctx context.Context) ([]string, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("database uninitialized")
+	}
 	var roots []string
 	lRows, err := s.db.QueryContext(ctx, `SELECT paths_json FROM libraries`)
-	if err == nil {
-		for lRows.Next() {
-			var raw string
-			if lRows.Scan(&raw) == nil {
-				var ps []string
-				if json.Unmarshal([]byte(raw), &ps) == nil {
-					for _, p := range ps {
-						if cp := filepath.Clean(strings.TrimSpace(p)); cp != "" {
-							roots = append(roots, cp)
-						}
-					}
+	if err != nil {
+		return nil, fmt.Errorf("load protected library roots: %w", err)
+	}
+	for lRows.Next() {
+		var raw string
+		if scanErr := lRows.Scan(&raw); scanErr != nil {
+			_ = lRows.Close()
+			return nil, fmt.Errorf("scan protected library roots: %w", scanErr)
+		}
+		var ps []string
+		if json.Unmarshal([]byte(raw), &ps) == nil {
+			for _, p := range ps {
+				trimmed := strings.TrimSpace(p)
+				if trimmed == "" {
+					continue
+				}
+				if cp := filepath.Clean(trimmed); cp != "" && cp != "." {
+					roots = append(roots, cp)
 				}
 			}
 		}
+	}
+	if err := lRows.Err(); err != nil {
 		_ = lRows.Close()
+		return nil, fmt.Errorf("iterate protected library roots: %w", err)
 	}
+	_ = lRows.Close()
+
 	wRows, err := s.db.QueryContext(ctx, `SELECT source_path, target_root_path FROM watch_dirs`)
-	if err == nil {
-		for wRows.Next() {
-			var sp, tp string
-			if wRows.Scan(&sp, &tp) == nil {
-				if cp := filepath.Clean(strings.TrimSpace(sp)); cp != "" {
-					roots = append(roots, cp)
-				}
-				if cp := filepath.Clean(strings.TrimSpace(tp)); cp != "" {
-					roots = append(roots, cp)
-				}
+	if err != nil {
+		return nil, fmt.Errorf("load protected watch roots: %w", err)
+	}
+	for wRows.Next() {
+		var sp, tp string
+		if scanErr := wRows.Scan(&sp, &tp); scanErr != nil {
+			_ = wRows.Close()
+			return nil, fmt.Errorf("scan protected watch roots: %w", scanErr)
+		}
+		if trimmed := strings.TrimSpace(sp); trimmed != "" {
+			if cp := filepath.Clean(trimmed); cp != "" && cp != "." {
+				roots = append(roots, cp)
 			}
 		}
-		_ = wRows.Close()
+		if trimmed := strings.TrimSpace(tp); trimmed != "" {
+			if cp := filepath.Clean(trimmed); cp != "" && cp != "." {
+				roots = append(roots, cp)
+			}
+		}
 	}
+	if err := wRows.Err(); err != nil {
+		_ = wRows.Close()
+		return nil, fmt.Errorf("iterate protected watch roots: %w", err)
+	}
+	_ = wRows.Close()
 	return roots, nil
 }
 
@@ -508,25 +534,35 @@ func (s *Service) validateDedicatedFolder(ctx context.Context, dir, rootPath str
 		return "符号链接越界，拒绝删除目录: " + cleanDir
 	}
 
-	// Refuse RemoveAll if any OTHER active media_sources live inside this directory.
+	// Refuse folder deletion if DB lookup fails (fail-closed) or any OTHER active media_sources live inside this directory.
+	if s == nil || s.db == nil {
+		return "数据库未就绪，拒绝整目录删除: " + cleanDir
+	}
 	prefix := cleanDir + string(filepath.Separator)
-	rows, err := s.db.QueryContext(ctx, `SELECT item_id, file_path FROM media_sources WHERE missing = 0 AND file_path LIKE ? AND file_path NOT LIKE '%/.yijie-trash/%'`, prefix+"%")
-	if err == nil {
-		shared := false
-		for rows.Next() {
-			var otherItemID, fp string
-			if rows.Scan(&otherItemID, &fp) == nil && !targetIDSet[otherItemID] {
-				shared = true
-				break
-			}
+	rows, err := s.db.QueryContext(ctx, `SELECT item_id, file_path FROM media_sources WHERE missing = 0 AND file_path LIKE ? ESCAPE '\' AND file_path NOT LIKE '%/.yijie-trash/%'`, escapeSQLLike(prefix)+"%")
+	if err != nil {
+		return fmt.Sprintf("查询目录内其他媒体失败，拒绝整目录删除（%s）: %v", cleanDir, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherItemID, fp string
+		if err := rows.Scan(&otherItemID, &fp); err != nil {
+			return fmt.Sprintf("读取目录归属记录失败，拒绝整目录删除（%s）: %v", cleanDir, err)
 		}
-		_ = rows.Close()
-		if shared {
+		if !targetIDSet[otherItemID] {
 			return "目录内存在其他媒体文件，保留目录仅删除目标媒体: " + cleanDir
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return fmt.Sprintf("遍历目录归属记录失败，拒绝整目录删除（%s）: %v", cleanDir, err)
+	}
 
 	return ""
+}
+
+func escapeSQLLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(s)
 }
 
 func (s *Service) validateFileWithinRoot(filePath, rootPath string, protectedRoots []string) bool {

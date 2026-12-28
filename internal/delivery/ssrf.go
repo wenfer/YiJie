@@ -26,6 +26,9 @@ type GuardOptions struct {
 	AllowedLANHosts func() []string
 	// ProxyURL optionally returns an upstream HTTP/HTTPS/SOCKS5 proxy URL (e.g. ScrapeProxyURL).
 	ProxyURL func() string
+	// TrustProxyDNS allows HTTP proxy mode to proceed when local DNS lookup fails.
+	// Default false (fail-closed) to prevent proxy-side SSRF via unresolved internal domains.
+	TrustProxyDNS bool
 	// DialTimeout bounds TCP connection establishment (default 10s).
 	DialTimeout time.Duration
 	// TLSHandshakeTimeout bounds TLS handshakes (default 10s).
@@ -42,6 +45,7 @@ type GuardOptions struct {
 type Guard struct {
 	allowedLANFn          func() []string
 	proxyURLFn            func() string
+	trustProxyDNS         bool
 	dialTimeout           time.Duration
 	tlsHandshakeTimeout   time.Duration
 	responseHeaderTimeout time.Duration
@@ -86,6 +90,7 @@ func NewGuard(opts GuardOptions) *Guard {
 	return &Guard{
 		allowedLANFn:          opts.AllowedLANHosts,
 		proxyURLFn:            opts.ProxyURL,
+		trustProxyDNS:         opts.TrustProxyDNS,
 		dialTimeout:           dialTimeout,
 		tlsHandshakeTimeout:   tlsTimeout,
 		responseHeaderTimeout: respHdrTimeout,
@@ -143,6 +148,12 @@ func (g *Guard) validateURLWithSchemes(rawURL string, allowedSchemes map[string]
 	if isCloudMetadataHost(host) {
 		return errors.New("blocked cloud metadata endpoint (SSRF guard)")
 	}
+	if isNonStandardIPv4Host(host) {
+		return errors.New("blocked non-standard IPv4 host (SSRF guard)")
+	}
+	if isMalformedIPLikeHost(host) {
+		return errors.New("blocked malformed IPv6/IP host (SSRF guard)")
+	}
 	allowed := g.allowedLAN()
 	if ip := net.ParseIP(host); ip != nil {
 		return CheckRemoteIP(host, ip, allowed)
@@ -173,6 +184,12 @@ func (g *Guard) safeDialWithDialer(ctx context.Context, dialer *net.Dialer, netw
 	normHost := normalizeHost(host)
 	if isCloudMetadataHost(normHost) {
 		return nil, errors.New("blocked cloud metadata endpoint (SSRF guard)")
+	}
+	if isNonStandardIPv4Host(normHost) {
+		return nil, errors.New("blocked non-standard IPv4 host (SSRF guard)")
+	}
+	if isMalformedIPLikeHost(normHost) {
+		return nil, errors.New("blocked malformed IPv6/IP host (SSRF guard)")
 	}
 	allowed := g.allowedLAN()
 	if ip := net.ParseIP(normHost); ip != nil {
@@ -258,8 +275,15 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 					if u, err := parseProxyURL(raw); err == nil {
 						sc := strings.ToLower(u.Scheme)
 						if sc == "socks5" || sc == "socks5h" {
-							if isCloudMetadataHost(normalizeHost(u.Hostname())) {
+							proxyHost := normalizeHost(u.Hostname())
+							if isCloudMetadataHost(proxyHost) {
 								return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+							}
+							if isNonStandardIPv4Host(proxyHost) {
+								return nil, errors.New("blocked non-standard IPv4 proxy endpoint (SSRF guard)")
+							}
+							if isMalformedIPLikeHost(proxyHost) {
+								return nil, errors.New("blocked malformed IPv6/IP proxy endpoint (SSRF guard)")
 							}
 							host, port, splitErr := net.SplitHostPort(addr)
 							if splitErr != nil {
@@ -268,6 +292,12 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 							normHost := normalizeHost(host)
 							if isCloudMetadataHost(normHost) {
 								return nil, errors.New("blocked cloud metadata endpoint (SSRF guard)")
+							}
+							if isNonStandardIPv4Host(normHost) {
+								return nil, errors.New("blocked non-standard IPv4 host (SSRF guard)")
+							}
+							if isMalformedIPLikeHost(normHost) {
+								return nil, errors.New("blocked malformed IPv6/IP host (SSRF guard)")
 							}
 							allowed := g.allowedLAN()
 							if isInternalHostname(normHost) && !HostInAllowlist(normHost, allowed) {
@@ -278,10 +308,13 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 								if err := CheckRemoteIP(normHost, ip, allowed); err != nil {
 									return nil, err
 								}
-							} else if sc == "socks5" {
+								dialTarget = net.JoinHostPort(ip.String(), port)
+							} else {
+								// Both socks5 and socks5h must resolve and validate target IPs
+								// before dialing through the proxy (fail-closed on lookup failure).
 								ips, rErr := g.resolver(ctx, normHost)
 								if rErr != nil || len(ips) == 0 {
-									return nil, fmt.Errorf("DNS lookup failed for %s", normHost)
+									return nil, fmt.Errorf("DNS lookup failed for %s (SSRF guard)", normHost)
 								}
 								for _, ipa := range ips {
 									if err := CheckRemoteIP(normHost, ipa.IP, allowed); err != nil {
@@ -335,8 +368,15 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 					if sc == "socks5" || sc == "socks5h" {
 						return nil, nil
 					}
-					if isCloudMetadataHost(normalizeHost(u.Hostname())) {
+					proxyHost := normalizeHost(u.Hostname())
+					if isCloudMetadataHost(proxyHost) {
 						return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+					}
+					if isNonStandardIPv4Host(proxyHost) {
+						return nil, errors.New("blocked non-standard IPv4 proxy endpoint (SSRF guard)")
+					}
+					if isMalformedIPLikeHost(proxyHost) {
+						return nil, errors.New("blocked malformed IPv6/IP proxy endpoint (SSRF guard)")
 					}
 					proxyURL = u
 				}
@@ -346,8 +386,17 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 				if err != nil {
 					return nil, err
 				}
-				if u != nil && isCloudMetadataHost(normalizeHost(u.Hostname())) {
-					return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+				if u != nil {
+					proxyHost := normalizeHost(u.Hostname())
+					if isCloudMetadataHost(proxyHost) {
+						return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+					}
+					if isNonStandardIPv4Host(proxyHost) {
+						return nil, errors.New("blocked non-standard IPv4 proxy endpoint (SSRF guard)")
+					}
+					if isMalformedIPLikeHost(proxyHost) {
+						return nil, errors.New("blocked malformed IPv6/IP proxy endpoint (SSRF guard)")
+					}
 				}
 				proxyURL = u
 			}
@@ -376,11 +425,13 @@ func (g *Guard) HTTPClientWithTimeouts(timeout, dialTimeout, tlsTimeout, respHea
 			if err := g.ValidateHTTPURL(req.URL.String()); err != nil {
 				return err
 			}
-			// Strip sensitive headers whenever a redirect crosses host:port boundaries.
+			// Strip sensitive headers whenever a redirect crosses origin boundaries
+			// (scheme, host, or port, with default ports normalized).
 			if len(via) > 0 {
-				origHost := via[0].URL.Host
-				prevHost := via[len(via)-1].URL.Host
-				if !strings.EqualFold(req.URL.Host, origHost) || !strings.EqualFold(req.URL.Host, prevHost) {
+				nextURL := req.URL.String()
+				origURL := via[0].URL.String()
+				prevURL := via[len(via)-1].URL.String()
+				if !SameHTTPOrigin(nextURL, origURL) || !SameHTTPOrigin(nextURL, prevURL) {
 					StripSensitiveHeaders(req.Header)
 				}
 			}
@@ -398,7 +449,7 @@ const CredentialOriginHeader = "__yijie_credential_origin"
 func SameHTTPOrigin(a, b string) bool {
 	ua, errA := url.Parse(strings.TrimSpace(a))
 	ub, errB := url.Parse(strings.TrimSpace(b))
-	if errA != nil || errB != nil || ua.Host == "" || ub.Host == "" {
+	if errA != nil || errB != nil || ua.Hostname() == "" || ub.Hostname() == "" {
 		return false
 	}
 	sa := strings.ToLower(strings.TrimSpace(ua.Scheme))
@@ -412,16 +463,15 @@ func SameHTTPOrigin(a, b string) bool {
 	if sa != sb {
 		return false
 	}
-	return canonicalHTTPHostPort(sa, ua.Host) == canonicalHTTPHostPort(sb, ub.Host)
+	return canonicalHTTPHostPort(sa, ua) == canonicalHTTPHostPort(sb, ub)
 }
 
-func canonicalHTTPHostPort(scheme, hostPort string) string {
-	host, port, err := net.SplitHostPort(hostPort)
-	if err != nil {
-		host, port = normalizeHost(hostPort), ""
-	} else {
-		host = normalizeHost(host)
+func canonicalHTTPHostPort(scheme string, u *url.URL) string {
+	host := normalizeHost(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil {
+		host = ip.String()
 	}
+	port := strings.TrimSpace(u.Port())
 	if port == "" {
 		if scheme == "https" {
 			port = "443"
@@ -441,6 +491,7 @@ func StripSensitiveHeaders(h http.Header) {
 	h.Del("Authorization")
 	h.Del("Proxy-Authorization")
 	h.Del("X-Emby-Token")
+	h.Del("Referer")
 }
 
 // IsCGNAT reports whether ip lies in the Carrier-Grade NAT range 100.64.0.0/10 (RFC 6598).
@@ -544,25 +595,40 @@ func RedactText(s string) string {
 	return telemetry.RedactURLsInText(s)
 }
 
-// validateHTTPProxyTarget closes the HTTP-proxy DNS blind spot: literal IPs are already
-// checked by ValidateHTTPURL, internal suffixes/single-label names are rejected there unless
-// explicitly allowlisted, and all other resolved IPs must pass CheckRemoteIP before proxying.
+// validateHTTPProxyTarget closes the HTTP-proxy DNS blind spot: literal IPs are checked
+// against CheckRemoteIP, non-standard IPv4 pseudo-hostnames are unconditionally rejected,
+// internal suffixes/single-label names require explicit allowlisting, and all other
+// hostnames are resolved locally and verified with CheckRemoteIP (fail-closed on DNS
+// failure unless GuardOptions.TrustProxyDNS is explicitly enabled).
 func (g *Guard) validateHTTPProxyTarget(host string) error {
 	normHost := normalizeHost(host)
-	if normHost == "" || isCloudMetadataHost(normHost) || net.ParseIP(normHost) != nil {
-		return nil
+	if normHost == "" {
+		return errors.New("missing remote host")
+	}
+	if isCloudMetadataHost(normHost) {
+		return errors.New("blocked cloud metadata endpoint (SSRF guard)")
+	}
+	if isNonStandardIPv4Host(normHost) {
+		return errors.New("blocked non-standard IPv4 host (SSRF guard)")
+	}
+	if isMalformedIPLikeHost(normHost) {
+		return errors.New("blocked malformed IPv6/IP host (SSRF guard)")
 	}
 	allowed := g.allowedLAN()
-	if isInternalHostname(normHost) && HostInAllowlist(normHost, allowed) {
-		return nil
+	if ip := net.ParseIP(normHost); ip != nil {
+		return CheckRemoteIP(normHost, ip, allowed)
+	}
+	if isInternalHostname(normHost) && !HostInAllowlist(normHost, allowed) {
+		return errors.New("blocked unauthorized loopback or internal hostname (SSRF guard)")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	ips, err := g.resolver(ctx, normHost)
 	if err != nil || len(ips) == 0 {
-		// Local DNS is best-effort for public domains; restricted internal names were
-		// already denied by ValidateHTTPURL unless explicitly allowlisted.
-		return nil
+		if g.trustProxyDNS {
+			return nil
+		}
+		return fmt.Errorf("DNS lookup failed for %s (SSRF guard)", normHost)
 	}
 	for _, ipa := range ips {
 		if err := CheckRemoteIP(normHost, ipa.IP, allowed); err != nil {
@@ -570,6 +636,64 @@ func (g *Guard) validateHTTPProxyTarget(host string) error {
 		}
 	}
 	return nil
+}
+
+// isNonStandardIPv4Host detects non-canonical numeric/octal/hexadecimal IPv4 pseudo-hostnames
+// (e.g. 127.1, 127.0.1, 0177.0.0.1, 0x7f000001, 2130706433, 0x7f.0.0.1, 169.254.43518)
+// that net.ParseIP rejects as non-IPs while inet_aton / upstream proxies may interpret as IPv4.
+// Standard dotted-quad IPv4 addresses are parsed by net.ParseIP and return false here.
+// isMalformedIPLikeHost rejects host literals containing ':' or '%' that net.ParseIP
+// cannot parse (e.g. [::ffff:0177.0.0.1], [::ffff:169.254.169.254%25eth0], zone-scoped
+// IPv6). Such forms are not valid DNS hostnames and upstream proxies/OS resolvers may
+// still interpret them as IPv4/IPv6 addresses, so they are rejected fail-closed.
+func isMalformedIPLikeHost(normHost string) bool {
+	if normHost == "" || !strings.ContainsAny(normHost, ":%") {
+		return false
+	}
+	return net.ParseIP(normHost) == nil
+}
+
+func isNonStandardIPv4Host(normHost string) bool {
+	if normHost == "" || strings.Contains(normHost, ":") {
+		return false
+	}
+	if net.ParseIP(normHost) != nil {
+		return false
+	}
+	parts := strings.Split(normHost, ".")
+	if len(parts) < 1 || len(parts) > 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !isIPv4NumericComponent(p) {
+			return false
+		}
+	}
+	return true
+}
+
+func isIPv4NumericComponent(s string) bool {
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, "0x") {
+		if len(s) <= 2 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			c := s[i]
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeHost(host string) string {
@@ -687,6 +811,12 @@ func (g *Guard) dialProxyWithDialer(ctx context.Context, dialer *net.Dialer, net
 	normHost := normalizeHost(host)
 	if isCloudMetadataHost(normHost) {
 		return nil, errors.New("blocked cloud metadata proxy endpoint (SSRF guard)")
+	}
+	if isNonStandardIPv4Host(normHost) {
+		return nil, errors.New("blocked non-standard IPv4 proxy endpoint (SSRF guard)")
+	}
+	if isMalformedIPLikeHost(normHost) {
+		return nil, errors.New("blocked malformed IPv6/IP proxy endpoint (SSRF guard)")
 	}
 	if ip := net.ParseIP(normHost); ip != nil {
 		if isProxyIPBlocked(ip) {

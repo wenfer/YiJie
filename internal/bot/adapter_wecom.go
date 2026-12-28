@@ -233,8 +233,11 @@ func (a *wecomAdapter) HandleWebhook(_ context.Context, w http.ResponseWriter, r
 		}
 
 		eventID := strings.TrimSpace(ev.MessageID)
-		if eventID == "" && strings.TrimSpace(ev.ActionToken) != "" {
-			eventID = "event|" + ts + "|" + nonce + "|" + ev.ActionToken
+		if eventID == "" {
+			// Derive the fallback key only from signature-authenticated fields
+			// (encrypted envelope + ts/nonce/msg_signature). The unauthenticated
+			// outer XML wrapper and Content-Type header must not change the key.
+			eventID = fallbackReplayEventID([]byte(strings.TrimSpace(encEnvelope.Encrypt)), ts, nonce, msgSig)
 		}
 		if !a.replay.Claim(ev.Platform, a.botID, eventID) {
 			return

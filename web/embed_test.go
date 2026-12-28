@@ -84,3 +84,114 @@ func TestSPAHandlerServesPrecompressedAndLegacyFallback(t *testing.T) {
 		t.Fatalf("missing asset: code=%d want 404", rec.Code)
 	}
 }
+
+func TestSPAHandlerSecurityHeadersCachingAndAcceptEncodingQZero(t *testing.T) {
+	js := "console.log('cache-test')\n"
+	html := "<html><body>yijie</body></html>"
+	sub := fstest.MapFS{
+		"index.html":          {Data: []byte(html)},
+		"index.html.gz":       {Data: gzBytes(t, html)},
+		"assets/app.js.gz":    {Data: gzBytes(t, js)},
+		"assets/sub/chunk.js": {Data: []byte("export default 1")},
+		"assets/logo.png":     {Data: []byte("PNGDATA")},
+	}
+	h := newSPAHandler(sub)
+
+	// 1. Directory paths under /assets must never expose directory listings (always 404).
+	for _, p := range []string{"/assets", "/assets/", "/assets/sub", "/assets/sub/"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound {
+			t.Fatalf("directory path %q: code=%d want 404 (body=%q)", p, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Accept-Encoding with gzip;q=0 must NOT send gzip.
+	for _, ae := range []string{
+		"gzip;q=0",
+		"gzip;q=0.0",
+		"gzip;q=0.000",
+		"br, gzip;q=0",
+		"gzip;q=0, *;q=1",
+		"*;q=0",
+		"br, deflate",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+		req.Header.Set("Accept-Encoding", ae)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("Accept-Encoding=%q: code=%d want 200", ae, rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("Accept-Encoding=%q unexpectedly received Content-Encoding=%q", ae, rec.Header().Get("Content-Encoding"))
+		}
+		if rec.Body.String() != js {
+			t.Fatalf("Accept-Encoding=%q body mismatch: %q", ae, rec.Body.String())
+		}
+		if rec.Header().Get("Vary") != "Accept-Encoding" {
+			t.Fatalf("Accept-Encoding=%q missing Vary: Accept-Encoding (got %q)", ae, rec.Header().Get("Vary"))
+		}
+	}
+
+	// 3. Non-gzip variant of raw files (index.html, logo.png) must include Vary: Accept-Encoding.
+	for _, p := range []string{"/", "/index.html", "/assets/logo.png"} {
+		req := httptest.NewRequest(http.MethodGet, p, nil)
+		req.Header.Set("Accept-Encoding", "gzip;q=0")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("non-gzip raw %q: code=%d want 200", p, rec.Code)
+		}
+		if rec.Header().Get("Content-Encoding") != "" {
+			t.Fatalf("non-gzip raw %q unexpectedly gzip-encoded", p)
+		}
+		if rec.Header().Get("Vary") != "Accept-Encoding" {
+			t.Fatalf("non-gzip raw %q missing Vary: Accept-Encoding", p)
+		}
+		if rec.Header().Get("ETag") == "" {
+			t.Fatalf("non-gzip raw %q missing ETag", p)
+		}
+	}
+
+	// 4. ETag & 304 Not Modified for both gzip and non-gzip variants, with distinct ETags.
+	reqGz := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	reqGz.Header.Set("Accept-Encoding", "GZIP;q=0.8")
+	recGz := httptest.NewRecorder()
+	h.ServeHTTP(recGz, reqGz)
+	etagGz := recGz.Header().Get("ETag")
+	if recGz.Code != http.StatusOK || recGz.Header().Get("Content-Encoding") != "gzip" || etagGz == "" {
+		t.Fatalf("gzip request failed: code=%d enc=%q etag=%q", recGz.Code, recGz.Header().Get("Content-Encoding"), etagGz)
+	}
+
+	reqPlain := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	recPlain := httptest.NewRecorder()
+	h.ServeHTTP(recPlain, reqPlain)
+	etagPlain := recPlain.Header().Get("ETag")
+	if recPlain.Code != http.StatusOK || etagPlain == "" || etagPlain == etagGz {
+		t.Fatalf("plain ETag must be non-empty and distinct from gzip ETag: plain=%q gz=%q", etagPlain, etagGz)
+	}
+
+	// Conditional GET with matching gzip ETag -> 304 Not Modified.
+	req304Gz := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	req304Gz.Header.Set("Accept-Encoding", "gzip")
+	req304Gz.Header.Set("If-None-Match", etagGz)
+	rec304Gz := httptest.NewRecorder()
+	h.ServeHTTP(rec304Gz, req304Gz)
+	if rec304Gz.Code != http.StatusNotModified || rec304Gz.Body.Len() != 0 {
+		t.Fatalf("expected 304 Not Modified for gzip ETag, got code=%d len=%d", rec304Gz.Code, rec304Gz.Body.Len())
+	}
+	if rec304Gz.Header().Get("ETag") != etagGz || rec304Gz.Header().Get("Vary") != "Accept-Encoding" {
+		t.Fatalf("304 response missing ETag/Vary: etag=%q vary=%q", rec304Gz.Header().Get("ETag"), rec304Gz.Header().Get("Vary"))
+	}
+
+	// Conditional GET with matching plain ETag -> 304 Not Modified.
+	req304Plain := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
+	req304Plain.Header.Set("If-None-Match", etagPlain)
+	rec304Plain := httptest.NewRecorder()
+	h.ServeHTTP(rec304Plain, req304Plain)
+	if rec304Plain.Code != http.StatusNotModified || rec304Plain.Body.Len() != 0 {
+		t.Fatalf("expected 304 Not Modified for plain ETag, got code=%d len=%d", rec304Plain.Code, rec304Plain.Body.Len())
+	}
+}

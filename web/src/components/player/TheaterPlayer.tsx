@@ -50,6 +50,17 @@ type SubMode = 'off' | 'vtt' | 'burn'
 
 const SPEED_OPTIONS = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
+function appendForceProxyParam(rawUrl: string): string {
+  try {
+    const base = typeof window !== 'undefined' ? window.location.origin : 'http://localhost'
+    const u = new URL(rawUrl, base)
+    u.searchParams.set('force_proxy', '1')
+    return `${u.pathname}${u.search}${u.hash}`
+  } catch {
+    return rawUrl.includes('?') ? `${rawUrl}&force_proxy=1` : `${rawUrl}?force_proxy=1`
+  }
+}
+
 function sourceOriginText(src: PlayerSource): { text: string; isLocal: boolean } {
   const sk = src.source_kind || (src.kind === 'local' ? 'local' : src.kind === 'live' ? 'live' : 'virtual')
   if (sk === 'local') return { text: '本地', isLocal: true }
@@ -122,6 +133,7 @@ export default function TheaterPlayer({
   const [subOffsetSec, setSubOffsetSec] = useState(0)
   const [vttCues, setVttCues] = useState<VttCue[]>([])
   const [autoFallbackHls, setAutoFallbackHls] = useState(false)
+  const [forceProxyRetry, setForceProxyRetry] = useState(false)
 
   const [hlsStartOffsetSec, setHlsStartOffsetSec] = useState(0)
   const [hlsStartTicks, setHlsStartTicks] = useState(0)
@@ -260,6 +272,7 @@ export default function TheaterPlayer({
     setLoading(true)
     setErrorMsg('')
     setAutoFallbackHls(false)
+    setForceProxyRetry(false)
     setHlsStartOffsetSec(0)
     setHlsStartTicks(0)
     setHlsBackend('')
@@ -340,6 +353,10 @@ export default function TheaterPlayer({
       (activeSource.source_kind === 'virtual' ||
         (activeSource.kind !== 'local' && activeSource.kind !== 'live'))
   )
+  const isRemoteSource = Boolean(
+    activeSource &&
+      (isCloudSource || activeSource.source_kind === 'live' || activeSource.kind === 'live')
+  )
 
   // Decide DirectPlay vs HLS Transcode
   const playbackMode: 'direct' | 'hls' = useMemo(() => {
@@ -417,7 +434,7 @@ export default function TheaterPlayer({
         void video.play().catch(() => {})
       }
       video.addEventListener('loadedmetadata', onLoadedMeta, { once: true })
-      video.src = session.stream_url
+      video.src = forceProxyRetry ? appendForceProxyParam(session.stream_url) : session.stream_url
       video.load()
       return () => {
         cancelled = true
@@ -513,7 +530,7 @@ export default function TheaterPlayer({
       cancelled = true
       destroyHls()
     }
-  }, [audioIndex, destroyHls, hlsStartTicks, playbackMode, quality, selectedSubTrack, session, subMode])
+  }, [audioIndex, destroyHls, forceProxyRetry, hlsStartTicks, playbackMode, quality, selectedSubTrack, session, subMode])
 
   // Sync volume/mute/speed to video element cleanly
   useEffect(() => {
@@ -915,6 +932,14 @@ export default function TheaterPlayer({
             }
           }}
           onError={() => {
+            // R-G06 302 -> ?force_proxy=1 client re-entry loop: when a remote/cloud 302 direct
+            // link fails upstream (e.g. 403/CORS/expired URL), retry once through server proxy.
+            if (session && playbackMode === 'direct' && isRemoteSource && !forceProxyRetry) {
+              desiredTimeRef.current = displayTimeRef.current
+              setBuffering(true)
+              setForceProxyRetry(true)
+              return
+            }
             if (session && playbackMode === 'direct' && session.transcode_allowed && !isCloudSource && !autoFallbackHls) {
               desiredTimeRef.current = displayTimeRef.current
               setHlsStartTicks(Math.round(displayTimeRef.current * 10_000_000))
@@ -1014,7 +1039,9 @@ export default function TheaterPlayer({
           <dl className="theater-stats-overlay" onClick={(e) => e.stopPropagation()}>
             <div className="theater-stats-row">
               <dt className="theater-stats-label">播放方式</dt>
-              <dd className="theater-stats-val">{playbackMode === 'hls' ? 'HLS 转码' : '原画直放'}</dd>
+              <dd className="theater-stats-val">
+                {playbackMode === 'hls' ? 'HLS 转码' : forceProxyRetry ? '服务端中转' : '原画直放'}
+              </dd>
             </div>
             <div className="theater-stats-row">
               <dt className="theater-stats-label">编码器</dt>

@@ -25,11 +25,12 @@ SET local_key = (
         ELSE media_works.canonical_keys_json
     END
 WHERE kind = 'episode'
-  AND parent_work_id != ''
+  AND COALESCE(parent_work_id, '') != ''
+  AND EXISTS (SELECT 1 FROM media_works p WHERE p.id = media_works.parent_work_id)
   AND episode_number > 0
   AND (
       COALESCE(local_key, '') = (SELECT COALESCE(p.local_key, '') FROM media_works p WHERE p.id = media_works.parent_work_id)
-      OR COALESCE(local_key, '') NOT LIKE '%:S__E__'
+      OR COALESCE(local_key, '') NOT LIKE ('%:S' || printf('%02d', COALESCE(media_works.season_number, 0)) || 'E' || printf('%02d', COALESCE(media_works.episode_number, 0)))
   );
 
 -- Repair projected Episode media_items hierarchy: series_id must reference the Series item,

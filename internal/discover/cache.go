@@ -131,6 +131,9 @@ func (m *memLRU) Set(key string, payload []byte, fetchedAt, expiresAt time.Time)
 	// R-M16: reject oversized payloads and enforce a total byte budget so the
 	// 512-entry LRU cannot balloon past its resident-memory share.
 	if len(payload) > m.maxPayload {
+		if elem, exists := m.items[key]; exists {
+			m.removeLocked(elem)
+		}
 		return
 	}
 	cp := append([]byte(nil), payload...)

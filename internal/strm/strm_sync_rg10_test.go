@@ -49,3 +49,72 @@ func TestRG10StrmContentSanitizesPluginID(t *testing.T) {
 		t.Fatalf("plugin id must be sanitized, got %q", lines[0])
 	}
 }
+
+func TestRG10StrmContentSanitizesContainer(t *testing.T) {
+	cases := []struct {
+		name          string
+		entry         pluginv2.StorageEntry
+		wantContainer string
+	}{
+		{
+			name: "tech profile container newline injection falls back to clean ext",
+			entry: pluginv2.StorageEntry{
+				Name:        "movie.mkv",
+				RemoteRef:   "movies/a.mkv",
+				TechProfile: &pluginv2.TechProfile{Container: "mkv\nhttp://evil.example/pwn.mp4"},
+			},
+			wantContainer: "mkv",
+		},
+		{
+			name: "both container and extension crafted fall back to mp4",
+			entry: pluginv2.StorageEntry{
+				Name:        "movie.mkv\r\n#injected",
+				RemoteRef:   "movies/b.mkv",
+				TechProfile: &pluginv2.TechProfile{Container: "mp4; size=0\nhttp://evil.example"},
+			},
+			wantContainer: "mp4",
+		},
+		{
+			name: "uppercase alphanumeric container with leading dot is normalized",
+			entry: pluginv2.StorageEntry{
+				Name:        "movie.bin",
+				RemoteRef:   "movies/c.m2ts",
+				TechProfile: &pluginv2.TechProfile{Container: " .M2TS "},
+			},
+			wantContainer: "m2ts",
+		},
+		{
+			name: "strm extension falls back to mp4",
+			entry: pluginv2.StorageEntry{
+				Name:      "movie.strm",
+				RemoteRef: "movies/d.strm",
+			},
+			wantContainer: "mp4",
+		},
+		{
+			name: "empty container and no ext falls back to mp4",
+			entry: pluginv2.StorageEntry{
+				Name:      "movie",
+				RemoteRef: "movies/e",
+			},
+			wantContainer: "mp4",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := buildStrmContent("pan115", tc.entry)
+			if strings.Count(content, "\n") != 2 {
+				t.Fatalf("strm content must be exactly two lines, got %q", content)
+			}
+			if strings.Contains(content, "\r") {
+				t.Fatalf("strm content must not contain CR, got %q", content)
+			}
+			lines := strings.Split(strings.TrimSuffix(content, "\n"), "\n")
+			wantPrefix := "# yijie-meta: container=" + tc.wantContainer + " "
+			if !strings.HasPrefix(lines[1], wantPrefix) {
+				t.Fatalf("meta line = %q, want prefix %q", lines[1], wantPrefix)
+			}
+		})
+	}
+}

@@ -44,11 +44,14 @@ func buildOutboundPayload(kind, endpoint, secret, eventName, title, body string,
 			return nil, err
 		}
 		headers["X-YiJie-Event"] = eventName
-		// R-O3: 显式时间戳头便于接收方在验签前做 ±5min 新鲜度检查与重放去重，
-		// 无需先解析 JSON body；与 body.timestamp 使用同一 RFC3339 值。
+		// R-O3 / V2: 显式时间戳头便于接收方做 ±5min 新鲜度检查与重放去重，与 body.timestamp 使用同一 RFC3339 值。
+		// X-YiJie-Signature-V2 将 ts 与 rawBody 共同入签（HMAC-SHA256(secret, ts + "." + rawBody)），
+		// 接收方必须优先校验 V2 签名并在验签后强制核对 body.timestamp == X-YiJie-Timestamp；
+		// 保留 X-YiJie-Signature（V1，仅签 rawBody）用于向后兼容旧接收方。
 		headers["X-YiJie-Timestamp"] = ts
 		if secret != "" {
 			headers["X-YiJie-Signature"] = "sha256=" + computeWebhookHMAC(secret, raw)
+			headers["X-YiJie-Signature-V2"] = "sha256=" + computeWebhookHMACV2(secret, ts, raw)
 		}
 		return &outboundPayload{
 			targetURL: endpoint,
@@ -173,6 +176,14 @@ func buildOutboundPayload(kind, endpoint, secret, eventName, title, body string,
 
 func computeWebhookHMAC(secret string, body []byte) string {
 	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write(body)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func computeWebhookHMACV2(secret, timestamp string, body []byte) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(timestamp))
+	_, _ = mac.Write([]byte("."))
 	_, _ = mac.Write(body)
 	return hex.EncodeToString(mac.Sum(nil))
 }

@@ -17,8 +17,14 @@ import (
 const (
 	// DefaultUnifiedBackupRetention keeps the newest N managed unified .tar.gz exports in backups_dir.
 	DefaultUnifiedBackupRetention = 10
-	pendingRestoreVerifySidecar   = ".pending-restore-verify.json"
-	postRestoreConfigMarker       = ".pending-post-restore.json"
+	// DefaultMaxUnifiedTarEntries bounds tar header count (including dirs) during unified archive extraction.
+	DefaultMaxUnifiedTarEntries = 32
+	// DefaultMaxUnifiedExtractedBytes bounds cumulative bytes extracted to disk from a unified archive (20 GiB).
+	DefaultMaxUnifiedExtractedBytes int64 = 20 << 30
+	// DefaultMaxUnifiedGzipTrailerBytes bounds trailing bytes drained after tar EOF to validate gzip CRC/ISIZE.
+	DefaultMaxUnifiedGzipTrailerBytes int64 = 1 << 20
+	pendingRestoreVerifySidecar             = ".pending-restore-verify.json"
+	postRestoreConfigMarker                 = ".pending-post-restore.json"
 )
 
 func sha256AndSize(path string) (string, int64, error) {
@@ -58,17 +64,39 @@ func checkGzipHeader(path string, size int64) error {
 	return nil
 }
 
+func writePrivateFileAtomicSync(path string, raw []byte) error {
+	tmp := path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
 func writePendingRestoreVerifySidecar(backupDir, name, digest string) error {
 	raw, err := json.Marshal(map[string]string{"name": name, "sha256": digest})
 	if err != nil {
 		return err
 	}
-	p := filepath.Join(backupDir, pendingRestoreVerifySidecar)
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writePrivateFileAtomicSync(filepath.Join(backupDir, pendingRestoreVerifySidecar), raw)
 }
 
 func readPendingRestoreVerifyDigest(backupDir, name string) string {
@@ -88,12 +116,7 @@ func writePostRestoreConfigMarker(backupDir, base string) error {
 	if err != nil {
 		return err
 	}
-	p := filepath.Join(backupDir, postRestoreConfigMarker)
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writePrivateFileAtomicSync(filepath.Join(backupDir, postRestoreConfigMarker), raw)
 }
 
 func validRestoreBase(base string) bool {

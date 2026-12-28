@@ -15,7 +15,10 @@ import (
 	"yijie/sdk/pluginv2"
 )
 
-const upgradeConfirmationTTL = 15 * time.Minute
+const (
+	upgradeConfirmationTTL         = 15 * time.Minute
+	maxPendingUpgradeConfirmations = 128
+)
 
 // MarketplaceUpgradePreview reports the exact sandbox permission delta before a manual
 // marketplace upgrade and carries a short-lived, single-use confirmation token (R-M02).
@@ -41,6 +44,14 @@ func upgradeDiffKey(pluginID, assetSHA string, added []string) string {
 	return pluginID + "|" + strings.ToLower(strings.TrimSpace(assetSHA)) + "|" + strings.Join(added, ",")
 }
 
+func (m *Manager) pruneUpgradeConfirmationsLocked(now time.Time) {
+	for tok, c := range m.upgradeConfirmations {
+		if !now.Before(c.ExpiresAt) {
+			delete(m.upgradeConfirmations, tok)
+		}
+	}
+}
+
 func (m *Manager) issueUpgradeConfirmation(pluginID, assetSHA string, added []string, now time.Time) (string, time.Time) {
 	var raw [32]byte
 	_, _ = rand.Read(raw[:])
@@ -49,6 +60,23 @@ func (m *Manager) issueUpgradeConfirmation(pluginID, assetSHA string, added []st
 	m.marketMu.Lock()
 	if m.upgradeConfirmations == nil {
 		m.upgradeConfirmations = make(map[string]upgradeConfirmation)
+	}
+	m.pruneUpgradeConfirmationsLocked(now)
+	for len(m.upgradeConfirmations) >= maxPendingUpgradeConfirmations {
+		var oldestTok string
+		var oldestExp time.Time
+		first := true
+		for tok, c := range m.upgradeConfirmations {
+			if first || c.ExpiresAt.Before(oldestExp) {
+				oldestTok = tok
+				oldestExp = c.ExpiresAt
+				first = false
+			}
+		}
+		if oldestTok == "" {
+			break
+		}
+		delete(m.upgradeConfirmations, oldestTok)
 	}
 	m.upgradeConfirmations[token] = upgradeConfirmation{
 		PluginID:         pluginID,
@@ -67,8 +95,10 @@ func (m *Manager) consumeUpgradeConfirmation(pluginID, assetSHA string, added []
 	if token == "" {
 		return false
 	}
+	now := m.now()
 	m.marketMu.Lock()
 	defer m.marketMu.Unlock()
+	m.pruneUpgradeConfirmationsLocked(now)
 	confirm, ok := m.upgradeConfirmations[token]
 	delete(m.upgradeConfirmations, token)
 	if !ok {
@@ -77,7 +107,7 @@ func (m *Manager) consumeUpgradeConfirmation(pluginID, assetSHA string, added []
 	if confirm.PluginID != pluginID ||
 		confirm.AssetSHA256 != strings.ToLower(strings.TrimSpace(assetSHA)) ||
 		confirm.AddedPermissions != strings.Join(added, ",") ||
-		!m.now().Before(confirm.ExpiresAt) {
+		!now.Before(confirm.ExpiresAt) {
 		return false
 	}
 	return true

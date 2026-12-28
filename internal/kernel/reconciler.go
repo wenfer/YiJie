@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -52,6 +53,50 @@ const (
 
 // ErrRateLimited indicates a provider budget cooldown prevented immediate upstream execution.
 var ErrRateLimited = errors.New("kernel: provider rate limited")
+
+// ProviderRateLimitError associates a rate-limit error with the exact RateBudget
+// key (such as a resolver plugin ID or transfer provider ID) so Reconciler
+// records backoff on the offending key rather than cross-contaminating another provider.
+type ProviderRateLimitError struct {
+	ProviderID        string
+	RetryAfter        time.Duration
+	LocalBudgetDenial bool
+	Err               error
+}
+
+func (e *ProviderRateLimitError) Error() string {
+	if e == nil {
+		return ErrRateLimited.Error()
+	}
+	if e.Err != nil {
+		if e.ProviderID != "" {
+			return fmt.Sprintf("%s: provider %s: %v", ErrRateLimited.Error(), e.ProviderID, e.Err)
+		}
+		return fmt.Sprintf("%s: %v", ErrRateLimited.Error(), e.Err)
+	}
+	if e.ProviderID != "" {
+		return fmt.Sprintf("%s: provider %s", ErrRateLimited.Error(), e.ProviderID)
+	}
+	return ErrRateLimited.Error()
+}
+
+func (e *ProviderRateLimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *ProviderRateLimitError) Is(target error) bool {
+	return target == ErrRateLimited
+}
+
+// ResolverKeyProvider is an optional interface that a CandidateResolver may
+// implement to declare the RateBudget key (typically resolverPluginID) used for
+// both admission gating and rate-limit backoff recording.
+type ResolverKeyProvider interface {
+	ResolverRateLimitKey() string
+}
 
 // WorkIntent stores a user's declarative desired state for a canonical Work.
 type WorkIntent struct {
@@ -610,7 +655,13 @@ func (r *Reconciler) ReconcileIntent(ctx context.Context, intentID string) (*Rec
 		profile = &def
 	}
 
-	// Step 2: Transition to resolving and fetch candidates.
+	// Step 2: Gate resolver budget before transitioning to resolving, then fetch candidates.
+	resolverKey, rlErr := r.allowResolverBudget()
+	if rlErr != nil {
+		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, IntentStateWanted, "resolver rate limited: "+rlErr.Error(), nil)
+		return nil, rlErr
+	}
+
 	prevState := intent.State
 	if err := r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, prevState, IntentStateResolving, "resolving candidates", nil); err != nil {
 		return nil, err
@@ -623,12 +674,15 @@ func (r *Reconciler) ReconcileIntent(ctx context.Context, intentID string) (*Rec
 		Quality:       *profile,
 	})
 	if err != nil {
-		if r.recordIfRateLimited(intent.TargetProviderID, err) {
+		if r.recordResolverRateLimited(err) {
 			_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateWanted, "resolver rate limited: "+err.Error(), nil)
 			return nil, fmt.Errorf("%w: %v", ErrRateLimited, err)
 		}
 		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, IntentStateResolving, IntentStateFailed, "resolve failed: "+err.Error(), nil)
 		return nil, err
+	}
+	if r.budget != nil && resolverKey != "" {
+		r.budget.RecordSuccess(resolverKey)
 	}
 
 	ranked := RankCandidates(*profile, candidates)
@@ -1155,22 +1209,104 @@ func (r *Reconciler) completeAcquisitionArtifacts(ctx context.Context, taskID st
 	return updatedTask, mounted, nil
 }
 
+func (r *Reconciler) resolverBudgetKey() string {
+	if r.resolver != nil {
+		if kp, ok := r.resolver.(ResolverKeyProvider); ok {
+			if k := strings.TrimSpace(kp.ResolverRateLimitKey()); k != "" {
+				return k
+			}
+		}
+	}
+	return "resolver"
+}
+
+func (r *Reconciler) allowResolverBudget() (string, error) {
+	key := r.resolverBudgetKey()
+	if r.budget == nil || key == "" {
+		return key, nil
+	}
+	if ok, retryAfter := r.budget.Allow(key); !ok {
+		return key, fmt.Errorf("%w: resolver %s retry after %s", ErrRateLimited, key, retryAfter)
+	}
+	return key, nil
+}
+
+// recordResolverRateLimited records backoff strictly against the resolver's
+// RateBudget key (preferring an explicit plugin/provider key carried in err,
+// then ResolverKeyProvider, else "resolver") — never against TargetProviderID.
+func (r *Reconciler) recordResolverRateLimited(err error) bool {
+	return r.recordIfRateLimited(r.resolverBudgetKey(), err)
+}
+
+func extractRateLimitPluginID(err error) string {
+	if err == nil {
+		return ""
+	}
+	var pErr *ProviderRateLimitError
+	if errors.As(err, &pErr) && strings.TrimSpace(pErr.ProviderID) != "" {
+		return strings.TrimSpace(pErr.ProviderID)
+	}
+	// Match pluginmgr's local budget denial format: "plugin <id> rate ..."
+	msg := err.Error()
+	const marker = "plugin "
+	if idx := strings.Index(msg, marker); idx >= 0 {
+		rest := msg[idx+len(marker):]
+		if sp := strings.IndexByte(rest, ' '); sp > 0 {
+			after := strings.ToLower(strings.TrimSpace(rest[sp+1:]))
+			if strings.HasPrefix(after, "rate ") {
+				return strings.TrimSpace(rest[:sp])
+			}
+		}
+	}
+	return ""
+}
+
+func isLocalRateBudgetDenial(err error) bool {
+	if err == nil {
+		return false
+	}
+	var pErr *ProviderRateLimitError
+	if errors.As(err, &pErr) && pErr.LocalBudgetDenial {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "rate limited, retry after") ||
+		strings.Contains(lower, "rate budget wait timed out")
+}
+
+// rateLimitHTTP429Pattern matches an HTTP 429 status code only when it appears in
+// a status/error context (or directly followed by 429 phrasing), so unrelated
+// numeric IDs containing "429" are never misclassified as rate limits.
+var rateLimitHTTP429Pattern = regexp.MustCompile(`(?i)(?:(?:^|\b(?:http(?:\s+status)?|status(?:\s+code)?|upstream|error|code|desc)\s*[:=]?\s*)429\b|\b429\s+(?:too\s+many\s+requests|rate\s+limit(?:ed)?)\b)`)
+
+func isHTTP429RateLimitMessage(msg string) bool {
+	return rateLimitHTTP429Pattern.MatchString(msg)
+}
+
 func (r *Reconciler) recordIfRateLimited(providerID string, err error) bool {
 	if err == nil {
 		return false
 	}
 	msg := strings.ToLower(err.Error())
 	isRL := errors.Is(err, ErrRateLimited) ||
-		strings.Contains(msg, "429") ||
+		isHTTP429RateLimitMessage(msg) ||
 		strings.Contains(msg, "rate limit") ||
 		strings.Contains(msg, "too many requests") ||
 		strings.Contains(msg, "resourceexhausted")
-	if isRL && r.budget != nil {
-		prov := strings.TrimSpace(providerID)
+	if isRL && r.budget != nil && !isLocalRateBudgetDenial(err) {
+		var retryAfter time.Duration
+		var pErr *ProviderRateLimitError
+		if errors.As(err, &pErr) {
+			retryAfter = pErr.RetryAfter
+		}
+		prov := extractRateLimitPluginID(err)
+		if prov == "" {
+			prov = strings.TrimSpace(providerID)
+		}
 		if prov == "" {
 			prov = "resolver"
 		}
-		r.budget.RecordRateLimit(prov, 0)
+		r.budget.RecordRateLimit(prov, retryAfter)
 	}
 	return isRL
 }
