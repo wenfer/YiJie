@@ -183,7 +183,10 @@ func (p *EnrichmentPipeline) EnrichWorkByID(ctx context.Context, workID string) 
 				}
 				continue
 			}
-			if needsBudget {
+			// R-M14: a nil profile means the prober made no real upstream
+			// request (e.g. virtual sources are probed elsewhere). Recording
+			// success here would wipe genuine risk-control backoff state.
+			if needsBudget && tp != nil {
 				p.budget.RecordSuccess(src.ProviderID)
 			}
 			if tp != nil {

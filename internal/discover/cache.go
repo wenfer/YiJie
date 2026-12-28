@@ -11,10 +11,13 @@ import (
 
 const (
 	defaultMemCacheCapacity = 512
-	maxSQLiteCacheRows      = 1000
-	seenRingCapacity        = 60
-	seenRingTTL             = 30 * time.Minute
-	profileCacheTTL         = 5 * time.Minute
+	// R-M16: byte budgets keep the in-memory LRU bounded regardless of entry sizes.
+	defaultMemCacheMaxBytes   = 32 << 20 // 32 MiB total
+	defaultMemCacheMaxPayload = 4 << 20  // 4 MiB per entry
+	maxSQLiteCacheRows        = 1000
+	seenRingCapacity          = 60
+	seenRingTTL               = 30 * time.Minute
+	profileCacheTTL           = 5 * time.Minute
 
 	ttlGenres       = 7 * 24 * time.Hour
 	ttlTrending     = 6 * time.Hour
@@ -74,10 +77,13 @@ type memEntry struct {
 
 // memLRU is a thread-safe fixed-capacity LRU cache with per-entry TTL.
 type memLRU struct {
-	mu    sync.Mutex
-	cap   int
-	ll    *list.List
-	items map[string]*list.Element
+	mu         sync.Mutex
+	cap        int
+	bytes      int
+	maxBytes   int
+	maxPayload int
+	ll         *list.List
+	items      map[string]*list.Element
 }
 
 func newMemLRU(capacity int) *memLRU {
@@ -85,9 +91,11 @@ func newMemLRU(capacity int) *memLRU {
 		capacity = defaultMemCacheCapacity
 	}
 	return &memLRU{
-		cap:   capacity,
-		ll:    list.New(),
-		items: make(map[string]*list.Element, capacity),
+		cap:        capacity,
+		maxBytes:   defaultMemCacheMaxBytes,
+		maxPayload: defaultMemCacheMaxPayload,
+		ll:         list.New(),
+		items:      make(map[string]*list.Element, capacity),
 	}
 }
 
@@ -106,33 +114,46 @@ func (m *memLRU) Get(key string, now time.Time) (payload []byte, fresh bool, ok 
 	if now.Sub(ent.expiresAt) <= staleGraceLimit {
 		return append([]byte(nil), ent.payload...), false, true
 	}
-	m.ll.Remove(elem)
-	delete(m.items, key)
+	m.removeLocked(elem)
 	return nil, false, false
+}
+
+func (m *memLRU) removeLocked(elem *list.Element) {
+	ent := elem.Value.(*memEntry)
+	m.bytes -= len(ent.payload) + len(ent.key)
+	m.ll.Remove(elem)
+	delete(m.items, ent.key)
 }
 
 func (m *memLRU) Set(key string, payload []byte, fetchedAt, expiresAt time.Time) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// R-M16: reject oversized payloads and enforce a total byte budget so the
+	// 512-entry LRU cannot balloon past its resident-memory share.
+	if len(payload) > m.maxPayload {
+		return
+	}
 	cp := append([]byte(nil), payload...)
+	entrySize := len(cp) + len(key)
 	if elem, exists := m.items[key]; exists {
 		m.ll.MoveToFront(elem)
 		ent := elem.Value.(*memEntry)
+		m.bytes += entrySize - (len(ent.payload) + len(ent.key))
 		ent.payload = cp
 		ent.fetchedAt = fetchedAt
 		ent.expiresAt = expiresAt
-		return
+	} else {
+		m.bytes += entrySize
+		ent := &memEntry{key: key, payload: cp, fetchedAt: fetchedAt, expiresAt: expiresAt}
+		elem := m.ll.PushFront(ent)
+		m.items[key] = elem
 	}
-	ent := &memEntry{key: key, payload: cp, fetchedAt: fetchedAt, expiresAt: expiresAt}
-	elem := m.ll.PushFront(ent)
-	m.items[key] = elem
-	for m.ll.Len() > m.cap {
+	for m.ll.Len() > m.cap || (m.maxBytes > 0 && m.bytes > m.maxBytes) {
 		back := m.ll.Back()
 		if back == nil {
 			break
 		}
-		m.ll.Remove(back)
-		delete(m.items, back.Value.(*memEntry).key)
+		m.removeLocked(back)
 	}
 }
 
@@ -141,6 +162,7 @@ func (m *memLRU) Clear() {
 	defer m.mu.Unlock()
 	m.ll.Init()
 	m.items = make(map[string]*list.Element, m.cap)
+	m.bytes = 0
 }
 
 // IDMapRecord caches cross-provider TMDB <-> Douban <-> IMDB mapping and Douban rating.

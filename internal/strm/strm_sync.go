@@ -455,9 +455,9 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 				})
 				return res, ctx.Err()
 			}
-			if wErr := s.waitBudget(ctx, mount.PluginID); wErr != nil {
-				return res, wErr
-			}
+			// R-M14: per-RPC pacing now happens inside Manager.ListDir /
+			// WatchChanges so sync, playback and manual browsing share one
+			// RateBudget choke point without double token consumption.
 			wc, wErr := browser.WatchChanges(ctx, mount.PluginID, pluginv2.WatchChangesRequest{
 				RootPath: mount.RemotePath,
 				Cursor:   cursor,
@@ -639,19 +639,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 				})
 				return res, nil
 			}
-			if wErr := s.waitBudget(ctx, mount.PluginID); wErr != nil {
-				pending := append([]bfsDirNode{cur}, restQueue...)
-				s.persistMountOutcome(context.Background(), mountOutcome{
-					mountID:        mount.ID,
-					status:         "cancelled",
-					errMsg:         wErr.Error(),
-					syncCursor:     mount.SyncCursor,
-					checkpointJSON: buildCP(pending),
-					initialDone:    mount.InitialSyncCompleted,
-				})
-				return res, wErr
-			}
-
+			// R-M14: pacing moved into Manager.ListDir (single RateBudget choke point).
 			resp, lErr := browser.ListDir(ctx, mount.PluginID, pluginv2.ListDirRequest{
 				Path:      cur.RemotePath,
 				RemoteRef: cur.RemoteRef,

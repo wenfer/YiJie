@@ -405,6 +405,11 @@ func (s *Server) verifySameOriginForCookieWrite(r *http.Request) bool {
 }
 
 func (s *Server) registerRoutes() {
+	// Deep health probe for Docker HEALTHCHECK (R-M15): reports scheduler
+	// heartbeat and plugin sync-lock backlog. Unauthenticated and side-effect
+	// free; returns 503 when the process needs attention.
+	s.mux.HandleFunc("GET /health/deep", s.handleDeepHealth)
+
 	// Setup Wizard (FR-39 / FR-54)
 	s.mux.HandleFunc("GET /api/v1/setup/status", s.handleSetupStatus)
 	s.mux.HandleFunc("GET /api/v1/setup/browse-dirs", s.handleSetupBrowseDirs)

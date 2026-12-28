@@ -209,6 +209,60 @@ func (rb *RateBudget) Wait(ctx context.Context, providerID string) error {
 	}
 }
 
+// retryAfterLocked reports how long the caller must wait before a request to
+// providerID would be admitted (0 when immediately allowed). It neither
+// consumes a token nor mutates refill state.
+func (rb *RateBudget) retryAfterLocked(providerID string, now time.Time) time.Duration {
+	b := rb.getOrCreateLocked(providerID, now)
+	if now.Before(b.backoffUntil) {
+		return b.backoffUntil.Sub(now)
+	}
+	b.refill(now)
+	if b.tokens >= 1.0 {
+		return 0
+	}
+	missing := 1.0 - b.tokens
+	waitSec := missing / b.cfg.RatePerSec
+	d := time.Duration(math.Ceil(waitSec * float64(time.Second)))
+	if d <= 0 {
+		d = time.Millisecond
+	}
+	return d
+}
+
+// WaitAvailable blocks until a token for providerID would be admitted WITHOUT
+// consuming it, or until maxWait elapses / ctx is cancelled (R-M14). Use it to
+// pace batch loops whose real consumption happens in the callee's own Allow.
+func (rb *RateBudget) WaitAvailable(ctx context.Context, providerID string, maxWait time.Duration) error {
+	deadline := time.Time{}
+	if maxWait > 0 {
+		deadline = rb.nowFn().Add(maxWait)
+	}
+	for {
+		rb.mu.Lock()
+		now := rb.nowFn()
+		wait := rb.retryAfterLocked(providerID, now)
+		rb.mu.Unlock()
+		if wait <= 0 {
+			return nil
+		}
+		if !deadline.IsZero() {
+			if remaining := deadline.Sub(now); remaining <= 0 {
+				return ErrRateLimited
+			} else if wait > remaining {
+				wait = remaining
+			}
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
 // WaitWithJitter acquires a token for providerID and adds bounded random jitter (up to ±jitterFrac of one token interval)
 // to break predictable periodic request bursts. Skips extra jitter for high-rate budgets (>= 100 req/s).
 func (rb *RateBudget) WaitWithJitter(ctx context.Context, providerID string, jitterFrac float64) error {

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // SeriesReconcileResult reports episode-gap reconciliation outcomes for a series subscription.
@@ -20,8 +21,37 @@ type SeriesReconcileResult struct {
 	AwaitingEpisodes  []int              `json:"awaiting_episodes,omitempty"`
 }
 
-// ReconcileSeriesSubscription detects missing (season, episode) slots under a subscribed series Work,
-// upserts missing child episode Works, and resolves/scores/transfers only the missing episodes.
+// awaitingConfirmResolveTTL bounds how long a manual-awaiting-confirmation
+// subscription is left untouched before reconcile may re-resolve it (R-M13).
+const awaitingConfirmResolveTTL = 30 * time.Minute
+
+func (r *Reconciler) awaitingConfirmStillFresh(intent *WorkIntent, now time.Time) bool {
+	if intent.State != IntentStateAwaitingConfirm {
+		return false
+	}
+	updated, err := time.Parse(time.RFC3339Nano, intent.UpdatedAt)
+	if err != nil {
+		if updated, err = time.Parse(time.RFC3339, intent.UpdatedAt); err != nil {
+			return false
+		}
+	}
+	return now.Sub(updated) < awaitingConfirmResolveTTL
+}
+
+// requestSeriesMetadataEnrichment resets a series Work back to the basic
+// enrichment state so the lazy enrichment pipeline re-resolves its metadata
+// (and ideally the total episode count) on the next batch.
+func (r *Reconciler) requestSeriesMetadataEnrichment(ctx context.Context, seriesWork *Work) {
+	if seriesWork == nil || seriesWork.ID == "" {
+		return
+	}
+	if seriesWork.EnrichmentState == EnrichmentEnriched || seriesWork.EnrichmentState == EnrichmentEnriching {
+		_, _ = r.db.ExecContext(ctx,
+			`UPDATE media_works SET enrichment_state = ?, updated_at = ? WHERE id = ?`,
+			string(EnrichmentBasic), r.nowRFC3339(), seriesWork.ID)
+	}
+}
+
 func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID string) (*SeriesReconcileResult, error) {
 	intent, err := r.GetIntent(ctx, intentID)
 	if err != nil {
@@ -33,6 +63,21 @@ func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID s
 	}
 	if intent.IntentType != IntentSubscribe || seriesWork.Kind != WorkKindSeries {
 		return nil, fmt.Errorf("%w: intent %s is not a series subscription", ErrInvalidInput, intentID)
+	}
+
+	// R-M13: never flip a manual candidate the user is still confirming back to
+	// resolving (which re-fans-out every resolver); wait for its TTL to expire.
+	if r.awaitingConfirmStillFresh(intent, r.nowFn()) {
+		updated, gErr := r.GetIntent(ctx, intent.ID)
+		if gErr != nil {
+			return nil, gErr
+		}
+		return &SeriesReconcileResult{
+			Intent:            updated,
+			Season:            intent.TargetSeason,
+			TotalEpisodes:     intent.TotalEpisodes,
+			FulfilledEpisodes: intent.FulfilledEpisodes,
+		}, nil
 	}
 
 	season := intent.TargetSeason
@@ -62,6 +107,24 @@ func (r *Reconciler) ReconcileSeriesSubscription(ctx context.Context, intentID s
 
 	if err := r.persistSeriesProgress(ctx, intent.ID, season, targetEps, fulfilledCount, totalCount); err != nil {
 		return nil, err
+	}
+
+	// R-M13: unknown episode count — no metadata, no child episodes, no user
+	// hint. Trigger metadata enrichment instead of the old `[1]` fallback that
+	// permanently limited tracking to episode one.
+	if totalCount == 0 {
+		r.requestSeriesMetadataEnrichment(ctx, seriesWork)
+		_ = r.updateIntentState(ctx, intent.ID, intent.UserID, intent.WorkID, intent.State, intent.State,
+			"awaiting series metadata enrichment to determine episode count", nil)
+		updated, gErr := r.GetIntent(ctx, intent.ID)
+		if gErr != nil {
+			return nil, gErr
+		}
+		return &SeriesReconcileResult{
+			Intent:        updated,
+			Season:        season,
+			TotalEpisodes: 0,
+		}, nil
 	}
 
 	// All target episodes are already playable!
@@ -347,11 +410,15 @@ func (r *Reconciler) ReconcileDueSubscriptions(ctx context.Context) (int, error)
 	return reconciled, firstErr
 }
 
+// pollWaitCap bounds how long PollActiveAcquisitions blocks waiting for one
+// provider token before skipping to the next task (R-M14).
+const pollWaitCap = 30 * time.Second
+
 // PollActiveAcquisitions polls all pending/running acquisition tasks, mounting completed assets
 // and respecting per-provider RateBudget cooldowns. Designed for KernelScheduler.
 func (r *Reconciler) PollActiveAcquisitions(ctx context.Context) (int, error) {
 	rows, err := r.db.QueryContext(ctx, `
-		SELECT id FROM acquisition_tasks
+		SELECT id, COALESCE(target_provider_id, '') FROM acquisition_tasks
 		WHERE state IN ('pending', 'running')
 		ORDER BY updated_at ASC
 		LIMIT 100
@@ -359,22 +426,37 @@ func (r *Reconciler) PollActiveAcquisitions(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	var taskIDs []string
+	type taskRef struct {
+		id       string
+		provider string
+	}
+	var refs []taskRef
 	for rows.Next() {
-		var id string
-		if rows.Scan(&id) == nil && id != "" {
-			taskIDs = append(taskIDs, id)
+		var tr taskRef
+		if rows.Scan(&tr.id, &tr.provider) == nil && tr.id != "" {
+			refs = append(refs, tr)
 		}
 	}
 	_ = rows.Close()
 
 	polled := 0
 	var firstErr error
-	for _, id := range taskIDs {
+	for _, ref := range refs {
 		if ctx.Err() != nil {
 			return polled, ctx.Err()
 		}
-		if _, err := r.PollAcquisition(ctx, id); err != nil {
+		// R-M14: block (bounded) for a provider token instead of burning
+		// through the whole task list with non-blocking Allow denials, which
+		// collapsed poll throughput to roughly one task per job interval.
+		if r.budget != nil && ref.provider != "" {
+			if err := r.budget.WaitAvailable(ctx, ref.provider, pollWaitCap); err != nil {
+				if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrRateLimited) {
+					continue
+				}
+				return polled, err
+			}
+		}
+		if _, err := r.PollAcquisition(ctx, ref.id); err != nil {
 			if errors.Is(err, ErrRateLimited) {
 				continue
 			}
@@ -425,7 +507,9 @@ func (r *Reconciler) resolveTargetEpisodeNumbers(ctx context.Context, seriesWork
 	if maxEp > 0 {
 		return makeEpisodeRange(1, maxEp), nil
 	}
-	return []int{1}, nil
+	// R-M13: never fall back to tracking only episode one. The caller triggers
+	// metadata enrichment when the target list is empty.
+	return []int{}, nil
 }
 
 func (r *Reconciler) listPlayableSeriesEpisodes(ctx context.Context, seriesWorkID string, season int) (map[int]string, error) {

@@ -3,6 +3,7 @@ package delivery
 import (
 	"bufio"
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -116,12 +117,14 @@ type Engine struct {
 	nowFn                func() time.Time
 	onTrace              func(context.Context, DeliveryTrace)
 
-	mu       sync.RWMutex
-	cache    map[string]*cachedEntry
-	sfMu     sync.Mutex
-	flights  map[string]*resolveFlight
-	resMu    sync.RWMutex
-	clockMu  sync.RWMutex
+	mu        sync.RWMutex
+	cache     map[string]*cachedEntry
+	cacheLRU  *list.List               // front = most recently used (R-M16 bounded cache)
+	cacheElem map[string]*list.Element // cacheKey -> LRU element
+	sfMu      sync.Mutex
+	flights   map[string]*resolveFlight
+	resMu     sync.RWMutex
+	clockMu   sync.RWMutex
 
 	tcSecret  [16]byte
 	tcMu      sync.Mutex
@@ -193,6 +196,8 @@ func NewEngine(opts Options) *Engine {
 		nowFn:                nowFn,
 		onTrace:              opts.OnTrace,
 		cache:                make(map[string]*cachedEntry),
+		cacheLRU:             list.New(),
+		cacheElem:            make(map[string]*list.Element),
 		flights:              make(map[string]*resolveFlight),
 		tcEntries:            make(map[string]*transcodeInputEntry),
 	}
@@ -276,7 +281,7 @@ func (e *Engine) InvalidateCache(providerID, remoteRef, clientName string) {
 	e.mu.Lock()
 	for k := range e.cache {
 		if k == prefix || strings.HasPrefix(k, prefix+"\x00") {
-			delete(e.cache, k)
+			e.removeCacheKeyLocked(k)
 		}
 	}
 	e.mu.Unlock()
@@ -284,8 +289,21 @@ func (e *Engine) InvalidateCache(providerID, remoteRef, clientName string) {
 
 func (e *Engine) invalidateCacheKey(cacheKey string) {
 	e.mu.Lock()
-	delete(e.cache, cacheKey)
+	e.removeCacheKeyLocked(cacheKey)
 	e.mu.Unlock()
+}
+
+// removeCacheKeyLocked deletes one cache entry and its LRU bookkeeping.
+// Caller must hold e.mu.
+func (e *Engine) removeCacheKeyLocked(key string) {
+	if _, ok := e.cache[key]; !ok {
+		return
+	}
+	delete(e.cache, key)
+	if elem := e.cacheElem[key]; elem != nil {
+		e.cacheLRU.Remove(elem)
+		delete(e.cacheElem, key)
+	}
 }
 
 // ListCacheEntries returns safe, redacted snapshots of all in-memory cached direct links ordered newest-first.
@@ -330,6 +348,8 @@ func (e *Engine) ClearCache() int {
 	e.mu.Lock()
 	n := len(e.cache)
 	clear(e.cache)
+	e.cacheLRU.Init()
+	clear(e.cacheElem)
 	e.mu.Unlock()
 	return n
 }
@@ -918,12 +938,21 @@ func (e *Engine) effectiveRefreshWindow(ttl time.Duration) time.Duration {
 	return e.preExpiryWindow
 }
 
+// maxDeliveryCacheEntries bounds the in-memory direct-link cache (R-M16).
+// Keys embed the client UA, so an unbounded map grows without limit across
+// heterogeneous clients; entries are small (~1KB) so a cap keeps the
+// resident footprint well under a megabyte.
+const maxDeliveryCacheEntries = 1024
+
 func (e *Engine) getCachedEntry(cacheKey string) (*cachedEntry, bool) {
-	e.mu.RLock()
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	entry, ok := e.cache[cacheKey]
-	e.mu.RUnlock()
 	if !ok || entry == nil {
 		return nil, false
+	}
+	if elem := e.cacheElem[cacheKey]; elem != nil {
+		e.cacheLRU.MoveToFront(elem)
 	}
 	return &cachedEntry{
 		ProviderID: entry.ProviderID,
@@ -941,6 +970,20 @@ func (e *Engine) getCachedEntry(cacheKey string) (*cachedEntry, bool) {
 
 func (e *Engine) setCachedEntry(cacheKey string, entry *cachedEntry) {
 	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, exists := e.cache[cacheKey]; !exists && len(e.cache) >= maxDeliveryCacheEntries {
+		// R-M16: evict least-recently-used entries to stay bounded.
+		for e.cacheLRU.Len() > 0 && len(e.cache) >= maxDeliveryCacheEntries {
+			back := e.cacheLRU.Back()
+			if back == nil {
+				break
+			}
+			key := back.Value.(string)
+			e.cacheLRU.Remove(back)
+			delete(e.cacheElem, key)
+			delete(e.cache, key)
+		}
+	}
 	e.cache[cacheKey] = &cachedEntry{
 		ProviderID: entry.ProviderID,
 		RemoteRef:  entry.RemoteRef,
@@ -953,7 +996,12 @@ func (e *Engine) setCachedEntry(cacheKey string, entry *cachedEntry) {
 		UpdatedAt:  entry.UpdatedAt,
 		TTL:        entry.TTL,
 	}
-	e.mu.Unlock()
+	if elem, exists := e.cacheElem[cacheKey]; exists {
+		e.cacheLRU.MoveToFront(elem)
+		elem.Value = cacheKey
+	} else {
+		e.cacheElem[cacheKey] = e.cacheLRU.PushFront(cacheKey)
+	}
 }
 
 func (e *Engine) proxyHTTPStream(ctx context.Context, w http.ResponseWriter, r *http.Request, targetURL string, headers map[string]string, isLive bool, containerHint string, m3u8Rewriter func(string) string) (int, bool, error) {

@@ -49,7 +49,7 @@ EXPOSE 8096 7359/udp
 VOLUME ["/config", "/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD PORT="${YIJIE_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${PORT:-8096}/System/Ping" >/dev/null || exit 1
+  CMD PORT="${YIJIE_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${PORT:-8096}/health/deep" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
 CMD ["serve"]

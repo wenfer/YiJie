@@ -82,13 +82,19 @@ func OpenWithBackupDir(dbPath, backupDir string) (*DB, error) {
 }
 
 func openRaw(dbPath string) (*DB, error) {
-	dsn := fmt.Sprintf("file:%s?_txlock=immediate&_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=cache_size(-32000)&_pragma=temp_store(MEMORY)", dbPath)
+	// R-M16: cache_size -8192 = 8 MiB per-connection private page cache.
+	// The previous -32000 (31.25 MiB) with 16 connections implied up to
+	// 500 MiB of page cache alone, breaching the 100 MB-class resident
+	// budget for 1-2 GB NAS hosts.
+	dsn := fmt.Sprintf("file:%s?_txlock=immediate&_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=cache_size(-8192)&_pragma=temp_store(MEMORY)", dbPath)
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite %s: %w", dbPath, err)
 	}
 	sqlDB.SetMaxOpenConns(16)
-	sqlDB.SetMaxIdleConns(8)
+	// R-M16: cap idle connections so the warm cache footprint stays bounded
+	// (4 idle × 8 MiB = 32 MiB instead of 8 × 8 MiB = 64 MiB).
+	sqlDB.SetMaxIdleConns(4)
 	sqlDB.SetConnMaxLifetime(30 * time.Minute)
 
 	if err := sqlDB.Ping(); err != nil {

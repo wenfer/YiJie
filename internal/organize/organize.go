@@ -98,6 +98,10 @@ type stabilityEntry struct {
 	firstSeen time.Time
 }
 
+// maxStabilitySeenEntries bounds the in-memory stability watch map (R-M16).
+// 50k watched paths × ~100 bytes ≈ 5 MiB, far below the old unbounded growth.
+const maxStabilitySeenEntries = 50_000
+
 // Service implements directory watching, stability detection, preview, execution, and single-item rollback (D05).
 type Service struct {
 	db         *sql.DB
@@ -333,6 +337,24 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 			s.mu.Lock()
 			st, ok := s.seen[path]
 			if !ok || st.size != info.Size() || st.mtime != info.ModTime().Unix() {
+				// R-M16: the seen map only grew before; cap it and evict the
+				// oldest firstSeen entries so long-lived NAS libraries cannot
+				// balloon resident memory.
+				if _, exists := s.seen[path]; !exists && len(s.seen) >= maxStabilitySeenEntries {
+					var oldestPath string
+					var oldestSeen time.Time
+					first := true
+					for p, e := range s.seen {
+						if first || e.firstSeen.Before(oldestSeen) {
+							oldestPath = p
+							oldestSeen = e.firstSeen
+							first = false
+						}
+					}
+					if oldestPath != "" {
+						delete(s.seen, oldestPath)
+					}
+				}
 				s.seen[path] = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now}
 				s.mu.Unlock()
 				return nil

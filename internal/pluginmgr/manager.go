@@ -26,6 +26,7 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/crypto"
+	"yijie/internal/kernel"
 	"yijie/internal/sandbox"
 	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
@@ -103,6 +104,7 @@ type Manager struct {
 	upgradeConfirmations   map[string]upgradeConfirmation
 	marketPlatform         string
 	marketReadStallTimeout time.Duration
+	rateBudget             *kernel.RateBudget // per-plugin request pacing for storage/resolver RPCs (R-M14)
 }
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
@@ -1830,9 +1832,66 @@ func (m *Manager) ListFeed(ctx context.Context, pluginID string, req pluginv2.Li
 
 // --- Storage Slot (yijie.plugin.v2.StoragePlugin) ---
 
+// SetRateBudget attaches the shared per-provider RateBudget so every storage
+// and resolver RPC entry point is paced against cloud risk-control (R-M14).
+func (m *Manager) SetRateBudget(rb *kernel.RateBudget) {
+	m.mu.Lock()
+	m.rateBudget = rb
+	m.mu.Unlock()
+}
+
+func (m *Manager) getRateBudget() *kernel.RateBudget {
+	m.mu.Lock()
+	rb := m.rateBudget
+	m.mu.Unlock()
+	return rb
+}
+
+// marketplaceWaitCap bounds blocking budget waits for interactive RPC entries.
+const marketplaceWaitCap = 10 * time.Second
+
+// waitRateBudget blocks (bounded) until a request token for pluginID is
+// available. Storage RPCs go through here so sync, playback resolution and
+// manual browsing all share one pacing choke point (R-M14).
+func (m *Manager) waitRateBudget(ctx context.Context, pluginID string) error {
+	rb := m.getRateBudget()
+	if rb == nil || strings.TrimSpace(pluginID) == "" {
+		return nil
+	}
+	wctx := ctx
+	var cancel context.CancelFunc
+	if _, ok := ctx.Deadline(); !ok {
+		wctx, cancel = context.WithTimeout(ctx, marketplaceWaitCap)
+		defer cancel()
+	}
+	if err := rb.Wait(wctx, pluginID); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return fmt.Errorf("%w: plugin %s rate budget wait timed out", kernel.ErrRateLimited, pluginID)
+		}
+		return fmt.Errorf("%w: plugin %s rate limited: %v", kernel.ErrRateLimited, pluginID, err)
+	}
+	return nil
+}
+
+// allowRateBudget consumes one token without blocking; returns a
+// kernel.ErrRateLimited error when the provider is paced or cooling down.
+func (m *Manager) allowRateBudget(pluginID string) error {
+	rb := m.getRateBudget()
+	if rb == nil || strings.TrimSpace(pluginID) == "" {
+		return nil
+	}
+	if ok, retryAfter := rb.Allow(pluginID); !ok {
+		return fmt.Errorf("%w: plugin %s rate limited, retry after %s", kernel.ErrRateLimited, pluginID, retryAfter)
+	}
+	return nil
+}
+
 func (m *Manager) ListDir(ctx context.Context, pluginID string, req pluginv2.ListDirRequest) (*pluginv2.ListDirResponse, error) {
 	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityStorage)
 	if err != nil {
+		return nil, err
+	}
+	if err := m.waitRateBudget(ctx, pluginID); err != nil {
 		return nil, err
 	}
 	start := time.Now()
@@ -1849,6 +1908,9 @@ func (m *Manager) WatchChanges(ctx context.Context, pluginID string, req pluginv
 	if err != nil {
 		return nil, err
 	}
+	if err := m.waitRateBudget(ctx, pluginID); err != nil {
+		return nil, err
+	}
 	start := time.Now()
 	resp, err := cli.WatchChanges(ctx, req)
 	m.RecordPluginCall(ctx, pluginID, pluginv2.CapabilityStorage, "WatchChanges", err == nil, time.Since(start))
@@ -1861,6 +1923,9 @@ func (m *Manager) WatchChanges(ctx context.Context, pluginID string, req pluginv
 func (m *Manager) ResolveStream(ctx context.Context, pluginID string, req pluginv2.ResolveStreamRequest) (*pluginv2.ResolveStreamResponse, error) {
 	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityStorage)
 	if err != nil {
+		return nil, err
+	}
+	if err := m.waitRateBudget(ctx, pluginID); err != nil {
 		return nil, err
 	}
 	start := time.Now()
@@ -1877,6 +1942,12 @@ func (m *Manager) ResolveStream(ctx context.Context, pluginID string, req plugin
 func (m *Manager) ResolveCandidates(ctx context.Context, pluginID string, req pluginv2.ResolveCandidatesRequest) (*pluginv2.ResolveCandidatesResponse, error) {
 	cli, err := m.requireRunningCapability(ctx, pluginID, pluginv2.CapabilityResolver)
 	if err != nil {
+		return nil, err
+	}
+	// R-M14: resolver fan-out previously bypassed the RateBudget entirely.
+	// Non-blocking admission keeps search interactive while stormy
+	// subscription re-resolves get paced and surfaced as ErrRateLimited.
+	if err := m.allowRateBudget(pluginID); err != nil {
 		return nil, err
 	}
 	start := time.Now()
