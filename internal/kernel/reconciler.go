@@ -266,8 +266,8 @@ func (r *Reconciler) StartEventListener(ctx context.Context) func() {
 	if r.bus == nil {
 		return func() {}
 	}
-	mountedCh, unsubMounted := r.bus.Subscribe(TopicSourceMounted, 64)
-	removedCh, unsubRemoved := r.bus.Subscribe(TopicSourceRemoved, 64)
+	mountedCh, unsubMounted := r.bus.Subscribe(TopicSourceMounted, CoreSubscriberBuffer)
+	removedCh, unsubRemoved := r.bus.Subscribe(TopicSourceRemoved, CoreSubscriberBuffer)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

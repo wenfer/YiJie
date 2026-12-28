@@ -24,20 +24,20 @@ import (
 )
 
 type workIntentView struct {
-	ID               string                   `json:"id"`
-	UserID           string                   `json:"user_id"`
-	WorkID           string                   `json:"work_id"`
-	WorkTitle        string                   `json:"work_title,omitempty"`
-	WorkKind         string                   `json:"work_kind,omitempty"`
-	PosterURL        string                   `json:"poster_url,omitempty"`
-	ProjectedItemID  string                   `json:"projected_item_id,omitempty"`
-	TMDBID           string                   `json:"tmdb_id,omitempty"`
-	DoubanID         string                   `json:"douban_id,omitempty"`
-	IMDBID           string                   `json:"imdb_id,omitempty"`
-	BangumiID        string                   `json:"bangumi_id,omitempty"`
-	IntentType       kernel.IntentType        `json:"intent_type"`
-	AutonomyMode     kernel.AutonomyMode      `json:"autonomy_mode"`
-	QualityProfileID string                   `json:"quality_profile_id"`
+	ID                string                   `json:"id"`
+	UserID            string                   `json:"user_id"`
+	WorkID            string                   `json:"work_id"`
+	WorkTitle         string                   `json:"work_title,omitempty"`
+	WorkKind          string                   `json:"work_kind,omitempty"`
+	PosterURL         string                   `json:"poster_url,omitempty"`
+	ProjectedItemID   string                   `json:"projected_item_id,omitempty"`
+	TMDBID            string                   `json:"tmdb_id,omitempty"`
+	DoubanID          string                   `json:"douban_id,omitempty"`
+	IMDBID            string                   `json:"imdb_id,omitempty"`
+	BangumiID         string                   `json:"bangumi_id,omitempty"`
+	IntentType        kernel.IntentType        `json:"intent_type"`
+	AutonomyMode      kernel.AutonomyMode      `json:"autonomy_mode"`
+	QualityProfileID  string                   `json:"quality_profile_id"`
 	TargetProviderID  string                   `json:"target_provider_id,omitempty"`
 	TargetLibraryID   string                   `json:"target_library_id,omitempty"`
 	TargetSeason      int                      `json:"target_season,omitempty"`
@@ -45,10 +45,10 @@ type workIntentView struct {
 	FulfilledEpisodes int                      `json:"fulfilled_episodes,omitempty"`
 	TotalEpisodes     int                      `json:"total_episodes,omitempty"`
 	State             kernel.IntentState       `json:"state"`
-	LastReason       string                   `json:"last_reason,omitempty"`
-	Candidates       []kernel.ScoredCandidate `json:"candidates,omitempty"`
-	CreatedAt        string                   `json:"created_at"`
-	UpdatedAt        string                   `json:"updated_at"`
+	LastReason        string                   `json:"last_reason,omitempty"`
+	Candidates        []kernel.ScoredCandidate `json:"candidates,omitempty"`
+	CreatedAt         string                   `json:"created_at"`
+	UpdatedAt         string                   `json:"updated_at"`
 }
 
 type acquisitionTaskView struct {
@@ -179,6 +179,7 @@ type virtualMountView struct {
 	Enabled              bool   `json:"enabled"`
 	SyncCursor           string `json:"sync_cursor,omitempty"`
 	LastSyncAt           string `json:"last_sync_at,omitempty"`
+	LastAttemptAt        string `json:"last_attempt_at,omitempty"`
 	LastFullSyncAt       string `json:"last_full_sync_at,omitempty"`
 	NextRetryAt          string `json:"next_retry_at,omitempty"`
 	ConsecutiveErrors    int    `json:"consecutive_errors"`
@@ -193,12 +194,12 @@ type virtualMountView struct {
 
 func (s *Server) hydrateIntentView(ctx context.Context, it kernel.WorkIntent) workIntentView {
 	v := workIntentView{
-		ID:               it.ID,
-		UserID:           it.UserID,
-		WorkID:           it.WorkID,
-		IntentType:       it.IntentType,
-		AutonomyMode:     it.AutonomyMode,
-		QualityProfileID: it.QualityProfileID,
+		ID:                it.ID,
+		UserID:            it.UserID,
+		WorkID:            it.WorkID,
+		IntentType:        it.IntentType,
+		AutonomyMode:      it.AutonomyMode,
+		QualityProfileID:  it.QualityProfileID,
 		TargetProviderID:  it.TargetProviderID,
 		TargetLibraryID:   it.TargetLibraryID,
 		TargetSeason:      it.TargetSeason,
@@ -206,10 +207,10 @@ func (s *Server) hydrateIntentView(ctx context.Context, it kernel.WorkIntent) wo
 		FulfilledEpisodes: it.FulfilledEpisodes,
 		TotalEpisodes:     it.TotalEpisodes,
 		State:             it.State,
-		LastReason:       it.LastReason,
-		Candidates:       it.Candidates,
-		CreatedAt:        it.CreatedAt,
-		UpdatedAt:        it.UpdatedAt,
+		LastReason:        it.LastReason,
+		Candidates:        it.Candidates,
+		CreatedAt:         it.CreatedAt,
+		UpdatedAt:         it.UpdatedAt,
 	}
 	if v.Candidates == nil {
 		v.Candidates = []kernel.ScoredCandidate{}
@@ -1071,6 +1072,7 @@ func toVirtualMountView(m strm.VirtualMount) virtualMountView {
 		Enabled:              m.Enabled,
 		SyncCursor:           m.SyncCursor,
 		LastSyncAt:           m.LastSyncAt,
+		LastAttemptAt:        m.LastAttemptAt,
 		LastFullSyncAt:       m.LastFullSyncAt,
 		NextRetryAt:          m.NextRetryAt,
 		ConsecutiveErrors:    m.ConsecutiveErrors,
@@ -1121,7 +1123,7 @@ func (s *Server) handleListVirtualMounts(w http.ResponseWriter, r *http.Request)
 	rows, err := s.db.QueryContext(r.Context(), `
 		SELECT id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled,
 		       COALESCE(sync_mode, 'virtual'), COALESCE(local_strm_dir, ''), COALESCE(sync_interval_mins, 0),
-		       sync_cursor, COALESCE(last_sync_at, ''), COALESCE(last_full_sync_at, ''), COALESCE(next_retry_at, ''),
+		       sync_cursor, COALESCE(last_sync_at, ''), COALESCE(last_attempt_at, ''), COALESCE(last_full_sync_at, ''), COALESCE(next_retry_at, ''),
 		       COALESCE(consecutive_errors, 0), COALESCE(sync_checkpoint_json, ''), COALESCE(initial_sync_completed, 0),
 		       last_status, last_error, mounted_count, created_at, updated_at
 		FROM virtual_mounts
@@ -1140,7 +1142,7 @@ func (s *Server) handleListVirtualMounts(w http.ResponseWriter, r *http.Request)
 		var cpRaw string
 		if err := rows.Scan(&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en,
 			&m.SyncMode, &m.LocalStrmDir, &m.SyncIntervalMins,
-			&m.SyncCursor, &m.LastSyncAt, &m.LastFullSyncAt, &m.NextRetryAt,
+			&m.SyncCursor, &m.LastSyncAt, &m.LastAttemptAt, &m.LastFullSyncAt, &m.NextRetryAt,
 			&m.ConsecutiveErrors, &cpRaw, &initDone,
 			&m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt); err != nil {
 			continue
@@ -1453,6 +1455,21 @@ func (s *Server) handleSyncVirtualMount(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) || errors.Is(err, kernel.ErrNotFound) {
 			writeErr(w, http.StatusNotFound, "网盘目录不存在")
+			return
+		}
+		var cdErr *strm.RetryCooldownError
+		if errors.As(err, &cdErr) {
+			retrySec := int(cdErr.RetryAfter.Seconds())
+			if retrySec < 1 {
+				retrySec = 1
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retrySec))
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":       err.Error(),
+				"cooldown":    true,
+				"retry_after": retrySec,
+				"retry_at":    cdErr.RetryAt.UTC().Format(time.RFC3339),
+			})
 			return
 		}
 		if res != nil && res.RateLimited {

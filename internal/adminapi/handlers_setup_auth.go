@@ -16,6 +16,7 @@ import (
 
 	"yijie/internal/auth"
 	"yijie/internal/config"
+	"yijie/internal/kernel"
 	"yijie/internal/library"
 	"yijie/internal/probe"
 	"yijie/internal/telemetry"
@@ -361,22 +362,22 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 // --- Dashboard (FR-40) ---
 
 type dashboardMetrics struct {
-	MovieCount           int
-	SeriesCount          int
-	EpisodeCount         int
-	MissingCount         int
-	NeedsConfirmCount    int
-	ScrapeCompleteRate   float64
-	OrganizeSuccessRate  float64
-	FirstByteP50Ms       int64
-	ActivePlaybackCount  int
-	UnackAlertsCount     int
-	PluginAlerts         int
-	TranscodeStatus      string
-	ActiveTranscodes     int
-	TranscodeFallbacks   int
-	PluginStats          telemetry.PluginStatsSummary
-	StaleCutoff          string
+	MovieCount          int
+	SeriesCount         int
+	EpisodeCount        int
+	MissingCount        int
+	NeedsConfirmCount   int
+	ScrapeCompleteRate  float64
+	OrganizeSuccessRate float64
+	FirstByteP50Ms      int64
+	ActivePlaybackCount int
+	UnackAlertsCount    int
+	PluginAlerts        int
+	TranscodeStatus     string
+	ActiveTranscodes    int
+	TranscodeFallbacks  int
+	PluginStats         telemetry.PluginStatsSummary
+	StaleCutoff         string
 }
 
 func (s *Server) collectDashboardMetrics(ctx context.Context) dashboardMetrics {
@@ -562,6 +563,20 @@ func (s *Server) handlePrometheusMetrics(w http.ResponseWriter, r *http.Request)
 	b.WriteString("# HELP yijie_process_heap_alloc_bytes Current Go heap allocated bytes.\n")
 	b.WriteString("# TYPE yijie_process_heap_alloc_bytes gauge\n")
 	fmt.Fprintf(&b, "yijie_process_heap_alloc_bytes %d\n", ms.HeapAlloc)
+	// R-G16: export per-topic EventBus dropped counters so silent loss is observable.
+	if s.eventBus != nil {
+		b.WriteString("# HELP yijie_eventbus_dropped_total Events dropped because a subscriber buffer was full.\n")
+		b.WriteString("# TYPE yijie_eventbus_dropped_total counter\n")
+		drops := s.eventBus.DroppedByTopic()
+		topics := make([]string, 0, len(drops))
+		for t := range drops {
+			topics = append(topics, string(t))
+		}
+		sort.Strings(topics)
+		for _, t := range topics {
+			fmt.Fprintf(&b, "yijie_eventbus_dropped_total{topic=%q} %d\n", t, drops[kernel.EventTopic(t)])
+		}
+	}
 	b.WriteString(telemetry.RenderKernelMetricsPrometheus(telemetry.CollectKernelMetrics(r.Context(), s.db)))
 	_, _ = io.WriteString(w, b.String())
 }
@@ -598,4 +613,3 @@ func (s *Server) handleAckAlert(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- Libraries & Media Items ---
-

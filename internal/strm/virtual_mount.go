@@ -39,6 +39,7 @@ type VirtualMount struct {
 	Enabled              bool   `json:"enabled"`
 	SyncCursor           string `json:"sync_cursor,omitempty"`
 	LastSyncAt           string `json:"last_sync_at,omitempty"`
+	LastAttemptAt        string `json:"last_attempt_at,omitempty"`
 	LastFullSyncAt       string `json:"last_full_sync_at,omitempty"`
 	NextRetryAt          string `json:"next_retry_at,omitempty"`
 	ConsecutiveErrors    int    `json:"consecutive_errors"`
@@ -60,6 +61,23 @@ type VirtualMountPatch struct {
 	SyncIntervalMins *int    `json:"sync_interval_mins,omitempty"`
 	Enabled          *bool   `json:"enabled,omitempty"`
 }
+
+// RetryCooldownError reports a sync attempt inside a persistent risk-control /
+// rate-limit cooldown. Manual sync handlers surface it as HTTP 409 with
+// retry_after instead of blocking the request on rb.Wait (R-G05).
+type RetryCooldownError struct {
+	MountID    string
+	RetryAt    time.Time
+	RetryAfter time.Duration
+}
+
+func (e *RetryCooldownError) Error() string {
+	return fmt.Sprintf("网盘目录同步处于冷却退避中，请于 %s 后重试（剩余 %s）",
+		e.RetryAt.UTC().Format(time.RFC3339), e.RetryAfter.Round(time.Second))
+}
+
+// Unwrap lets callers treat cooldown rejection as rate-limited.
+func (e *RetryCooldownError) Unwrap() error { return kernel.ErrRateLimited }
 
 // VirtualMountSyncResult reports counts produced by SyncVirtualMount / SyncVirtualMountWithMode.
 type VirtualMountSyncResult struct {
@@ -308,7 +326,7 @@ func (s *Service) RebindOrphanVirtualMount(ctx context.Context, id string, m Vir
 const selectVirtualMountColumns = `
 	id, name, plugin_id, remote_path, COALESCE(target_library_id, ''), enabled,
 	COALESCE(sync_mode, 'virtual'), COALESCE(local_strm_dir, ''), COALESCE(sync_interval_mins, 0),
-	sync_cursor, COALESCE(last_sync_at, ''), COALESCE(last_full_sync_at, ''), COALESCE(next_retry_at, ''),
+	sync_cursor, COALESCE(last_sync_at, ''), COALESCE(last_attempt_at, ''), COALESCE(last_full_sync_at, ''), COALESCE(next_retry_at, ''),
 	COALESCE(consecutive_errors, 0), COALESCE(sync_checkpoint_json, ''), COALESCE(initial_sync_completed, 0),
 	last_status, last_error, mounted_count, created_at, updated_at
 `
@@ -319,7 +337,7 @@ func scanVirtualMountRow(row interface{ Scan(dest ...any) error }) (VirtualMount
 	err := row.Scan(
 		&m.ID, &m.Name, &m.PluginID, &m.RemotePath, &m.TargetLibraryID, &en,
 		&m.SyncMode, &m.LocalStrmDir, &m.SyncIntervalMins,
-		&m.SyncCursor, &m.LastSyncAt, &m.LastFullSyncAt, &m.NextRetryAt,
+		&m.SyncCursor, &m.LastSyncAt, &m.LastAttemptAt, &m.LastFullSyncAt, &m.NextRetryAt,
 		&m.ConsecutiveErrors, &m.SyncCheckpointJSON, &initDone,
 		&m.LastStatus, &m.LastError, &m.MountedCount, &m.CreatedAt, &m.UpdatedAt,
 	)
@@ -413,12 +431,26 @@ func (s *Service) SyncVirtualMountWithMode(ctx context.Context, mountID, mode st
 		return nil, err
 	}
 
+	// R-G05: reject manual syncs inside an active cooldown immediately (409 +
+	// retry_after) instead of letting the request block on RateBudget.Wait.
+	nowUTC := s.now().UTC()
+	var cooldownUntil time.Time
 	if mount.NextRetryAt != "" {
-		if retryAt, pErr := time.Parse(time.RFC3339Nano, mount.NextRetryAt); pErr == nil {
-			if rb := s.getRateBudget(); rb != nil && s.now().UTC().Before(retryAt) {
-				rb.SetBackoffUntil(mount.PluginID, retryAt, mount.ConsecutiveErrors)
-			}
+		if retryAt, pErr := time.Parse(time.RFC3339Nano, mount.NextRetryAt); pErr == nil && retryAt.After(nowUTC) {
+			cooldownUntil = retryAt
 		}
+	}
+	if rb := s.getRateBudget(); rb != nil {
+		st := rb.Status(mount.PluginID)
+		if st.InBackoff && st.BackoffUntil.After(nowUTC) && st.BackoffUntil.After(cooldownUntil) {
+			cooldownUntil = st.BackoffUntil
+		}
+		if !cooldownUntil.IsZero() {
+			rb.SetBackoffUntil(mount.PluginID, cooldownUntil, mount.ConsecutiveErrors)
+		}
+	}
+	if !cooldownUntil.IsZero() {
+		return nil, &RetryCooldownError{MountID: mountID, RetryAt: cooldownUntil, RetryAfter: cooldownUntil.Sub(nowUTC)}
 	}
 
 	unlock := s.lockPlugin(mount.PluginID)
@@ -460,6 +492,7 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 					s.persistMountOutcome(ctx, mountOutcome{
 						mountID:     mount.ID,
 						status:      "completed",
+						success:     true,
 						errMsg:      "插件未实现增量监听，已跳过增量同步",
 						syncCursor:  mount.SyncCursor,
 						initialDone: true,
@@ -510,6 +543,7 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 			s.persistMountOutcome(ctx, mountOutcome{
 				mountID:     mount.ID,
 				status:      "completed",
+				success:     true,
 				syncCursor:  res.SyncCursor,
 				initialDone: true,
 			})
@@ -663,6 +697,7 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 	s.persistMountOutcome(ctx, mountOutcome{
 		mountID:        mount.ID,
 		status:         "completed",
+		success:        true,
 		syncCursor:     res.SyncCursor,
 		lastFullSyncAt: nowStr,
 		checkpointJSON: "",
@@ -904,6 +939,9 @@ type mountOutcome struct {
 	consecutiveErrors int
 	checkpointJSON    string
 	initialDone       bool
+	// success marks a completed pass: only then is last_sync_at advanced.
+	// Failed/rate-limited/paused/cancelled attempts only record last_attempt_at (R-G05).
+	success bool
 }
 
 // maxCheckpointIntervalDirs spaces resumable BFS checkpoint writes far enough
@@ -966,12 +1004,15 @@ func (s *Service) persistMountOutcome(ctx context.Context, o mountOutcome) {
 			).Scan(&mountedCount)
 		}
 	}
-	var nextRetryArg, lastFullArg any
+	var nextRetryArg, lastFullArg, lastSyncArg any
 	if strings.TrimSpace(o.nextRetryAt) != "" {
 		nextRetryArg = o.nextRetryAt
 	}
 	if strings.TrimSpace(o.lastFullSyncAt) != "" {
 		lastFullArg = o.lastFullSyncAt
+	}
+	if o.success {
+		lastSyncArg = now
 	}
 	initVal := 0
 	if o.initialDone {
@@ -980,7 +1021,8 @@ func (s *Service) persistMountOutcome(ctx context.Context, o mountOutcome) {
 	_, _ = s.db.ExecContext(ctx, `
 		UPDATE virtual_mounts
 		SET sync_cursor = ?,
-		    last_sync_at = ?,
+		    last_sync_at = COALESCE(?, last_sync_at),
+		    last_attempt_at = ?,
 		    last_full_sync_at = COALESCE(?, last_full_sync_at),
 		    next_retry_at = ?,
 		    consecutive_errors = ?,
@@ -991,7 +1033,7 @@ func (s *Service) persistMountOutcome(ctx context.Context, o mountOutcome) {
 		    mounted_count = ?,
 		    updated_at = ?
 		WHERE id = ?
-	`, o.syncCursor, now, lastFullArg, nextRetryArg, o.consecutiveErrors, o.checkpointJSON, initVal,
+	`, o.syncCursor, lastSyncArg, now, lastFullArg, nextRetryArg, o.consecutiveErrors, o.checkpointJSON, initVal,
 		o.status, telemetry.RedactSensitive(o.errMsg), mountedCount, now, o.mountID)
 }
 

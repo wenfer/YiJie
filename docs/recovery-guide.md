@@ -9,18 +9,22 @@
 1. **自动备份目录与命名**：
    - 默认路径：`<data_dir>/backups/`（容器内默认 `/data/backups/`）。
    - 命名格式：`pre-upgrade-v<旧版本>-to-v<新版本>-<UTC时间戳>.db`（例如 `pre-upgrade-v2-to-v3-20261201T085000Z.db`）。
-   - 备份方式：通过 SQLite 在线 `VACUUM INTO` 生成完整单文件副本，并在任何 schema 变更前执行 `PRAGMA integrity_check` 验证。
+   - 备份方式：通过 SQLite 在线 `VACUUM INTO` 生成完整单文件副本，并在任何 schema 变更前执行 `PRAGMA integrity_check` 验证；备份与校验共用 `backup_timeout_sec`（默认 600 秒，可配 10～7200）。
 2. **故障阻塞与自动回滚规则**：
    - **备份或校验失败**：立即中止本次升级并报错退出，数据库保持原版本不被修改。
-   - **迁移 SQL 执行失败**：回滚当前事务，自动清理 `-wal` / `-shm` 并用校验通过的 `pre-upgrade-*.db` 原子还原 `<data_dir>/yijie.db`，同时服务报错退出、不对外置为就绪。
-3. **手动触发、配置迁移包（v2.0）与检查**：
-   - Web 控制台「系统设置 -> 备份与恢复」可查看 `<data_dir>/backups/` 中全部备份文件名、大小及 `integrity_check` 状态，或点击「执行数据库一致性备份」手动触发。
+   - **迁移 SQL 执行失败**：回滚当前事务，自动清理 `-wal` / `-shm` 并用校验通过的 `pre-upgrade-*.db` 原子还原 `<data_dir>/yijie.db`，同时写入升级熔断标记 `<data_dir>/yijie.db.migration-fuse.json` 并退出。
+   - **升级熔断（防重启循环）**：容器 `restart: unless-stopped` 再次启动时，若待迁移目标版本不高于熔断记录版本，启动直接拒绝自动重试（不会重复备份/回滚）；升级到修复后的更高目标版本构建可尝试一次，成功后自动清除标记。管理员确认可重试时，先按第 2 节修复/还原数据库，再删除该熔断标记。
+3. **定时在线备份与异盘导出**：
+   - 默认每 `backup_interval_hours`（24 小时，`0` 关闭）执行一次在线 `VACUUM INTO` 定时备份，写入 `<data_dir>/backups/scheduled-backup-<UTC时间>.db`，校验通过后保留最新 `backup_retention_count`（默认 7）份。
+   - 配置 `backup_export_dir` 可指定另一块磁盘/挂载目录，每次定时备份完成后原子镜像一份到该目录并按同样保留数清理，用于抵御主数据盘损坏。
+4. **手动触发、配置迁移包（v2.0）与检查**：
+   - Web 控制台「系统设置 -> 备份与恢复」可查看 `<data_dir>/backups/` 中全部备份文件名与大小；**列表默认不执行全库 `integrity_check`**（避免打开页面卡死 IO），需要校验时调用 `GET /api/v1/system/backups?verify=1` 或对单个文件手动 `sqlite3 ... "PRAGMA integrity_check;"`。手动「执行数据库一致性备份」同样使用 `backup_timeout_sec` 超时。
    - **配置迁移包（`yijie.config.bundle` v2.0，兼容 v1.0 导入）**：支持导出与预检导入系统设置、媒体库（含定时扫描间隔）、监控整理目录、画质策略（`quality_profiles`）、云端挂载配置（`virtual_mounts`；本地 `.strm` 镜像目录不随配置包导出，恢复后同步即可重建）、直播源与非敏感插件配置。遵循零信任原则，TMDB API Key、豆瓣 Cookie、插件密钥与事件通知渠道（`notification_channels`）的推送地址及签名密钥**绝不随导出包明文或密文输出**，导入预检会提示管理员在目标实例中重新填写。
    - **统一备份包（Unified Backup，`yijie.unified.backup`）**：打包经 `VACUUM INTO` 与一次 `integrity_check` 校验的 SQLite 快照、脱敏配置包及 SHA-256 清单为 `.tar.gz`。
      - **流式导出与磁盘暂存**：导出走流式 tar.gz 管道（HTTP 下载直接流式写响应并同步保存至 `backups_dir/yijie-unified-*.tar.gz`），不在内存中驻留整库；取消原 256MB 硬上限（HTTP 上传保留 20GiB `http.MaxBytesReader` 磁盘保护阈值）。
      - **预检与恢复流程（仅「暂存 → 重启原子替换」一条路径）**：
        1. Web 端选择 `.tar.gz` 文件后以 `multipart/form-data` 流式上传至 `/api/v1/system/unified-backup/preflight`（同时兼容原始 gzip body 与旧 JSON `archive_base64`），服务端解包到 `backups_dir/.unified-staging/<token>/`，对暂存 DB 执行**唯一一次** `PRAGMA integrity_check` 并落盘 `receipt.json`，返回 `preflight_token` 与 `archive_sha256`。
-       2. 管理员点击「确认恢复（需重启生效）」仅需提交 `{preflight_token, archive_sha256, validate_dirs, refills}`（无需重复上传文件）；服务端核对暂存 DB 的 SHA-256 与预检回执完全一致（防篡改，免重复全库 `integrity_check`），生成 `pre-restore-*.db` 安全快照，移动暂存快照为 `staged-restore-*.db` 并写 `.pending-restore` 标记与 SHA-256 校验 sidecar，同时将配置包和 refills 写入 `0600` sidecar 文件。
+       2. 管理员点击「确认恢复（需重启生效）」仅需提交 `{preflight_token, archive_sha256, validate_dirs, refills}`（无需重复上传文件）；服务端核对暂存 DB 的 SHA-256 与预检回执完全一致（防篡改，免重复全库 `integrity_check`），生成 `pre-restore-*.db` 安全快照、对当前库执行在线 `VACUUM INTO` 生成 `pre-swap-*.db` 一致性快照（失败即中止恢复），移动暂存快照为 `staged-restore-*.db` 并写 `.pending-restore` 标记与 SHA-256 校验 sidecar，同时将配置包和 refills 写入 `0600` sidecar 文件。
        3. **恢复不会在线执行配置/库导入，也不会实时修改 `config.json`**；返回提示明确要求重启。下次重启进程时，在打开 SQLite 前原子替换数据库（按 SHA-256 核验跳过重复 `integrity_check`），随后在服务监听前自动一次性应用延后的配置与凭据回填并删除含敏感信息的 sidecar。
      - **列表与保留**：`GET /api/v1/system/backups` 同时返回 `.db`（`kind=sqlite`）与 `.tar.gz`（`kind=unified`）备份；托管的 `yijie-unified-*.tar.gz` 自动保留最新 10 份，`.unified-staging` 预检暂存超过 24 小时自动清理。
      - **密钥提醒**：数据库快照与脱敏配置包不含 `.master.key` 明文；跨机器恢复若需解密源库内加密字段，仍须确保 `.master.key` 已离线妥善备份（参见下文）。

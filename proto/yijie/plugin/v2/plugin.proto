@@ -236,6 +236,7 @@ message ResolveStreamRequest {
   string client_name = 2;
   string remote_ip = 3;
   string preferred_mode = 4; // optional: "redirect" or "proxy"
+  string user_agent = 5;
 }
 
 message ResolveStreamResponse {
@@ -314,6 +315,8 @@ message BoundArtifact {
   string name = 3;
   int64 size_bytes = 4;
   TechProfile tech_profile = 5;
+  string storage_kind = 6; // "virtual" (default) | "local"
+  string local_path = 7;   // host filesystem path when storage_kind == "local"
 }
 
 message GetTransferStatusResponse {
@@ -326,6 +329,8 @@ message GetTransferStatusResponse {
   string target_provider_id = 7;
   repeated BoundArtifact artifacts = 8;
   string error_code = 9;
+  string storage_kind = 10; // "virtual" (default) | "local"
+  string local_path = 11;   // host filesystem path when storage_kind == "local"
 }
 
 message CancelTransferRequest {

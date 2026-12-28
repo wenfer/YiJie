@@ -3,6 +3,8 @@ package strm
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -81,14 +83,19 @@ func isRiskControlError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if status.Code(err) == codes.ResourceExhausted {
+	// R-G05: structured signals first: kernel sentinel (preserved by pluginmgr
+	// sanitizeRPCError) and gRPC ResourceExhausted.
+	if errors.Is(err, kernel.ErrRateLimited) || status.Code(err) == codes.ResourceExhausted {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
+	// Keep only explicit risk-control / rate-limit tokens. Broad substrings such
+	// as "403"/"405"/"验证" misclassified ordinary errors (bad file ids, partial
+	// auth messages) into a 24h circuit breaker.
 	for _, kw := range []string{
-		"429", "403", "405", "rate limit", "rate_limit", "ratelimit",
-		"too many requests", "quota exceeded", "风控", "频繁",
-		"captcha", "验证码", "验证", "被限制", "访问受限",
+		"too many requests", "rate limit", "rate_limit", "ratelimit",
+		"quota exceeded", "quota_exceeded", "risk_control", "risk-control",
+		"captcha", "验证码", "风控", "限流", "频繁",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
@@ -133,14 +140,30 @@ func isPathWithinDir(target, root string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+func stableRefHash(ref string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(ref)))
+	return hex.EncodeToString(sum[:])[:10]
+}
+
 func pickStrmFileName(safeName, remoteRef string, usedInDir map[string]string) string {
 	ext := filepath.Ext(safeName)
-	cand := safeName + ".strm"
+	base := safeName
 	if knownStrmVideoExt[strings.ToLower(ext)] {
-		cand = strings.TrimSuffix(safeName, ext) + ".strm"
+		base = strings.TrimSuffix(safeName, ext)
 	}
+	cand := base + ".strm"
 	if prevRef, exists := usedInDir[cand]; exists && prevRef != remoteRef {
-		cand = safeName + ".strm"
+		// R-G05 (B2-10): deterministic hash suffix instead of order-dependent
+		// fallback names, so colliding basenames do not flip across sync rounds.
+		h := stableRefHash(remoteRef)
+		cand = base + "_" + h + ".strm"
+		for i := 1; ; i++ {
+			prev, taken := usedInDir[cand]
+			if !taken || prev == remoteRef {
+				break
+			}
+			cand = fmt.Sprintf("%s_%s_%d.strm", base, h, i)
+		}
 	}
 	usedInDir[cand] = remoteRef
 	return cand
@@ -291,9 +314,10 @@ func loadExistingStrmRefsInDir(dir, pluginID string) map[string]string {
 	return used
 }
 
-func safeCleanupStaleStrms(root, pluginID string, seen map[string]bool, maxEmptyWipe int) (int, bool) {
+func safeCleanupStaleStrms(root, pluginID string, seen map[string]bool, maxEmptyWipe int) (deleted int, skipped bool, reason string) {
 	cleanRoot := filepath.Clean(root)
 	var stalePaths []string
+	totalOwned := 0
 	_ = filepath.WalkDir(cleanRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -310,6 +334,7 @@ func safeCleanupStaleStrms(root, pluginID string, seen map[string]bool, maxEmpty
 		if _, ok := parsePluginStrmRef(p, pluginID); !ok {
 			return nil
 		}
+		totalOwned++
 		rel, rErr := filepath.Rel(cleanRoot, p)
 		if rErr != nil {
 			return nil
@@ -321,9 +346,15 @@ func safeCleanupStaleStrms(root, pluginID string, seen map[string]bool, maxEmpty
 		return nil
 	})
 	if len(seen) == 0 && maxEmptyWipe > 0 && len(stalePaths) > maxEmptyWipe {
-		return 0, true
+		return 0, true, fmt.Sprintf("远端返回空列表且本地存在 %d 个 .strm（阈值 %d）", len(stalePaths), maxEmptyWipe)
 	}
-	deleted := 0
+	// R-G05: partial/truncated remote listings must not wipe most local files.
+	// Skip cleanup entirely when this round's seen set is below 80% of the
+	// pre-cleanup owned file count (only for non-trivial directories).
+	if totalOwned >= 5 && len(seen)*100 < totalOwned*80 {
+		return 0, true, fmt.Sprintf("本轮远端可见 %d 个条目，低于上轮本地 %d 个的 80%%", len(seen), totalOwned)
+	}
+	deleted = 0
 	var toPrune []string
 	for _, p := range stalePaths {
 		if os.Remove(p) == nil {
@@ -334,7 +365,7 @@ func safeCleanupStaleStrms(root, pluginID string, seen map[string]bool, maxEmpty
 	for _, d := range toPrune {
 		pruneEmptyDirs(d, cleanRoot)
 	}
-	return deleted, false
+	return deleted, false, ""
 }
 
 func (s *Service) handleSyncRiskControl(ctx context.Context, mount VirtualMount, err error, checkpointJSON string) (time.Duration, time.Time) {
@@ -488,6 +519,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 						s.persistMountOutcome(ctx, mountOutcome{
 							mountID:     mount.ID,
 							status:      "completed",
+							success:     true,
 							errMsg:      "插件未实现增量监听，已跳过增量同步（请手动执行全部重扫或配置低频周期）",
 							syncCursor:  mount.SyncCursor,
 							initialDone: true,
@@ -508,6 +540,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					s.persistMountOutcome(ctx, mountOutcome{
 						mountID:     mount.ID,
 						status:      "completed",
+						success:     true,
 						errMsg:      "增量游标已过期，等待下次全部重扫",
 						syncCursor:  "",
 						initialDone: true,
@@ -572,6 +605,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 			s.persistMountOutcome(ctx, mountOutcome{
 				mountID:     mount.ID,
 				status:      "completed",
+				success:     true,
 				syncCursor:  res.SyncCursor,
 				initialDone: true,
 			})
@@ -623,7 +657,13 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 	for len(queue) > 0 {
 		cur := queue[0]
 		restQueue := queue[1:]
-		usedInDir := make(map[string]string)
+		// R-G05: preload existing local refs so collision-hash naming stays
+		// stable across rounds regardless of plugin entry order.
+		dirOut := mount.LocalStrmDir
+		if cur.RelLocal != "" {
+			dirOut = filepath.Join(mount.LocalStrmDir, cur.RelLocal)
+		}
+		usedInDir := loadExistingStrmRefsInDir(dirOut, mount.PluginID)
 
 		for {
 			if ctx.Err() != nil {
@@ -755,12 +795,12 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 	// Full traversal succeeded with zero errors: remove stale .strm files belonging strictly to this plugin,
 	// unless another enabled mount for the same plugin shares LocalStrmDir or mass-wipe circuit breaker triggers.
 	if !s.hasSiblingMountOnSameDir(ctx, mount) {
-		deleted, skippedMassWipe := safeCleanupStaleStrms(mount.LocalStrmDir, mount.PluginID, seenSet, 50)
+		deleted, skippedMassWipe, skipReason := safeCleanupStaleStrms(mount.LocalStrmDir, mount.PluginID, seenSet, 50)
 		res.Deleted = deleted
 		res.Removed = deleted
 		if skippedMassWipe && s.events != nil {
 			s.events.RecordAlert(ctx, "warn", "strm_sync", "STRM_MASS_WIPE_SKIPPED",
-				fmt.Sprintf("挂载 %s 远端返回空列表，但本地存在超过 50 个 .strm 文件，已触发防误清空保护", mount.Name))
+				fmt.Sprintf("挂载 %s 已触发 .strm 防误清保护（%s），本轮未删除任何本地 .strm", mount.Name, skipReason))
 		}
 	}
 	res.SyncCursor = cp.RootChangeCursor
@@ -770,6 +810,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 	s.persistMountOutcome(ctx, mountOutcome{
 		mountID:        mount.ID,
 		status:         "completed",
+		success:        true,
 		syncCursor:     res.SyncCursor,
 		lastFullSyncAt: nowStr,
 		checkpointJSON: "",

@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -109,7 +110,11 @@ func main() {
 	defer logger.Close()
 	slog := logger.Slog()
 
-	database, err := db.OpenWithBackupDir(cfgMgr.DBPath(), cfgMgr.BackupsDir())
+	backupTimeout := time.Duration(cfg.BackupTimeoutSec) * time.Second
+	if backupTimeout <= 0 {
+		backupTimeout = db.DefaultBackupTimeout
+	}
+	database, err := db.OpenWithBackupTimeout(cfgMgr.DBPath(), cfgMgr.BackupsDir(), backupTimeout)
 	if err != nil {
 		slog.Error("database open/migration failed", "err", err.Error())
 		os.Exit(1)
@@ -289,6 +294,49 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	// R-G16: EventBus drops are no longer silent — throttle-log + system alert
+	// per topic and trigger a persisted-state compensating reconcile sweep.
+	dropReconcileCh := make(chan kernel.EventTopic, 1)
+	var dropAlertMu sync.Mutex
+	lastDropAlertAt := make(map[kernel.EventTopic]time.Time)
+	eventBus.SetDropObserver(func(topic kernel.EventTopic, total uint64) {
+		select {
+		case dropReconcileCh <- topic:
+		default:
+		}
+		nowT := time.Now().UTC()
+		dropAlertMu.Lock()
+		fire := nowT.Sub(lastDropAlertAt[topic]) >= time.Minute
+		if fire {
+			lastDropAlertAt[topic] = nowT
+		}
+		dropAlertMu.Unlock()
+		if !fire {
+			return
+		}
+		slog.Warn("eventbus subscriber buffer full, events dropped", "topic", string(topic), "dropped_total", total)
+		if events != nil {
+			aCtx, aCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			events.RecordAlert(aCtx, "warning", "kernel_eventbus", "EVENTBUS_DROPPED",
+				fmt.Sprintf("事件总线订阅 %s 缓冲已满，已丢弃 %d 条事件；已触发补偿对账，请检查负载或订阅消费速度", topic, total))
+			aCancel()
+		}
+	})
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case topic := <-dropReconcileCh:
+				slog.Warn("eventbus drop compensation reconcile triggered", "topic", string(topic))
+				cCtx, cCancel := context.WithTimeout(ctx, 30*time.Second)
+				_, _ = reconciler.ReconcileDueSubscriptions(cCtx)
+				_, _ = reconciler.PollActiveAcquisitions(cCtx)
+				cCancel()
+			}
+		}
+	}()
 
 	// Start UDP 7359 Jellyfin LAN discovery (FR-14).
 	if err := jellyfin.StartUDPDiscovery(ctx, cfgMgr, slog); err != nil {
@@ -471,6 +519,34 @@ func main() {
 		Interval: 24 * time.Hour,
 		Run: func(jobCtx context.Context) error {
 			return events.PruneOld(jobCtx, cfgMgr.Get().TelemetryRetention, 100000)
+		},
+	})
+	// R-G15: scheduled online backup (checked every 10m; actual cadence from
+	// backup_interval_hours) with retention and optional off-volume export.
+	_ = scheduler.Register(kernel.SchedulerJobSpec{
+		ID:       "scheduled_backup",
+		Name:     "定时在线数据库备份",
+		Interval: 10 * time.Minute,
+		Run: func(jobCtx context.Context) error {
+			c := cfgMgr.Get()
+			if c.BackupIntervalHours <= 0 {
+				return nil
+			}
+			path, bErr := db.RunScheduledBackupIfDue(jobCtx, database, db.ScheduledBackupOptions{
+				BackupDir: cfgMgr.BackupsDir(),
+				ExportDir: c.BackupExportDir,
+				Retention: c.BackupRetentionCount,
+				Interval:  time.Duration(c.BackupIntervalHours) * time.Hour,
+				Timeout:   time.Duration(c.BackupTimeoutSec) * time.Second,
+			})
+			if bErr != nil {
+				slog.Warn("scheduled backup failed", "err", bErr.Error())
+				return bErr
+			}
+			if path != "" {
+				slog.Info("scheduled backup completed", "backup", path)
+			}
+			return nil
 		},
 	})
 	_ = scheduler.Register(kernel.SchedulerJobSpec{

@@ -277,8 +277,8 @@ func (p *EnrichmentPipeline) StartEventListener(ctx context.Context) func() {
 		return func() {}
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	srcCh, unsubSrc := p.bus.Subscribe(TopicSourceMounted, 64)
-	wrkCh, unsubWrk := p.bus.Subscribe(TopicWorkUpserted, 64)
+	srcCh, unsubSrc := p.bus.Subscribe(TopicSourceMounted, CoreSubscriberBuffer)
+	wrkCh, unsubWrk := p.bus.Subscribe(TopicWorkUpserted, CoreSubscriberBuffer)
 	queue := make(chan string, 64)
 
 	var wg sync.WaitGroup

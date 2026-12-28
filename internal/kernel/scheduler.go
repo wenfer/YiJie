@@ -254,7 +254,7 @@ func (s *KernelScheduler) startPeriodic(ctx context.Context, job *scheduledJob) 
 
 func (s *KernelScheduler) startEventTriggers(ctx context.Context, job *scheduledJob) {
 	for _, topic := range job.spec.TriggerTopics {
-		ch, unsub := s.bus.Subscribe(topic, 16)
+		ch, unsub := s.bus.Subscribe(topic, CoreSubscriberBuffer)
 		s.mu.Lock()
 		s.unsubs = append(s.unsubs, unsub)
 		s.mu.Unlock()

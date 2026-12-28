@@ -74,6 +74,10 @@ type Config struct {
 	WatchStableSeconds             int             `json:"watch_stable_seconds"`
 	WatchMinSizeMB                 int64           `json:"watch_min_size_mb"`
 	OrganizePollIntervalSec        int             `json:"organize_poll_interval_sec"`
+	BackupIntervalHours            int             `json:"backup_interval_hours"`
+	BackupRetentionCount           int             `json:"backup_retention_count"`
+	BackupTimeoutSec               int             `json:"backup_timeout_sec"`
+	BackupExportDir                string          `json:"backup_export_dir,omitempty"`
 	DirectLinkMaxTTLSec            int             `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec               int             `json:"plugin_timeout_sec"`
 	PluginMaxMemoryMB              int             `json:"plugin_max_memory_mb,omitempty"`
@@ -125,6 +129,9 @@ func DefaultConfig() Config {
 		WatchStableSeconds:             15,
 		WatchMinSizeMB:                 50,
 		OrganizePollIntervalSec:        30,
+		BackupIntervalHours:            24,
+		BackupRetentionCount:           7,
+		BackupTimeoutSec:               600,
 		DirectLinkMaxTTLSec:            3600,
 		PluginTimeoutSec:               10,
 		PluginUpdateCheckIntervalHours: 24,
@@ -280,6 +287,7 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 	} else if cfg.PluginUpdateCheckIntervalHours > 168 {
 		cfg.PluginUpdateCheckIntervalHours = 168
 	}
+	normalizeBackupConfig(&cfg)
 	m.cfg = cfg.clone()
 	if needSave {
 		if err := writeFileAtomic(cfgPath, m.cfg, m.masterKey); err != nil {
@@ -287,6 +295,26 @@ func NewManager(configDir, dataDir string) (*Manager, error) {
 		}
 	}
 	return m, nil
+}
+
+// normalizeBackupConfig clamps scheduled backup settings (R-G15).
+func normalizeBackupConfig(c *Config) {
+	if c.BackupIntervalHours < 0 {
+		c.BackupIntervalHours = 0 // 0 disables scheduled backups
+	} else if c.BackupIntervalHours > 720 {
+		c.BackupIntervalHours = 720
+	}
+	if c.BackupRetentionCount <= 0 {
+		c.BackupRetentionCount = 7
+	} else if c.BackupRetentionCount > 100 {
+		c.BackupRetentionCount = 100
+	}
+	if c.BackupTimeoutSec < 10 {
+		c.BackupTimeoutSec = 600
+	} else if c.BackupTimeoutSec > 7200 {
+		c.BackupTimeoutSec = 7200
+	}
+	c.BackupExportDir = strings.TrimSpace(c.BackupExportDir)
 }
 
 func (m *Manager) Get() Config {
@@ -319,6 +347,7 @@ func (m *Manager) Update(fn func(*Config) error) error {
 	} else if next.PluginUpdateCheckIntervalHours > 168 {
 		next.PluginUpdateCheckIntervalHours = 168
 	}
+	normalizeBackupConfig(&next)
 	if err := writeFileAtomic(filepath.Join(m.configDir, "config.json"), next, m.masterKey); err != nil {
 		return err
 	}
