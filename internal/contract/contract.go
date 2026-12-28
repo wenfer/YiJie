@@ -62,6 +62,71 @@ func NewRunner() *Runner { return &Runner{} }
 
 var guidRe = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// contractSeedEpisodeCount is the exact number of Episode rows seeded by the
+// contract fixture (TestShow.S01E01 / TestShow.S01E02 under Season 01).
+const contractSeedEpisodeCount = 2
+
+// verifyEpisodesSeedContract validates the Episodes payload returned by
+// GET /Shows/{id}/Episodes beyond a bare HTTP 200: exact seed count (no
+// duplicate projection rows), unique item ids and correct field ownership
+// (SeriesId / SeasonId / ParentId / IndexNumber / ParentIndexNumber).
+// It returns the list of violations; an empty list means the case passed.
+func verifyEpisodesSeedContract(episodes []jellyfin.BaseItemDto, total int, seasons []jellyfin.BaseItemDto, seriesID string) []string {
+	var violations []string
+	add := func(format string, args ...any) {
+		violations = append(violations, fmt.Sprintf(format, args...))
+	}
+	// Exact seed count: "at least N" would let duplicate projection rows
+	// (the R-M07 class of defect) slip through as "contract passed".
+	if total != contractSeedEpisodeCount || len(episodes) != contractSeedEpisodeCount {
+		add("expected exactly %d episodes, got total=%d items=%d", contractSeedEpisodeCount, total, len(episodes))
+	}
+	seasonIDs := make(map[string]bool, len(seasons))
+	for _, s := range seasons {
+		if s.Type == "Season" {
+			seasonIDs[s.Id] = true
+		}
+	}
+	seenIDs := make(map[string]bool, len(episodes))
+	seenIndexes := make(map[int]bool, len(episodes))
+	for _, it := range episodes {
+		if seenIDs[it.Id] {
+			add("duplicate Episode item Id=%s", it.Id)
+		}
+		seenIDs[it.Id] = true
+		if it.Type != "Episode" {
+			add("item %s has Type=%q, want Episode", it.Id, it.Type)
+		}
+		if it.SeriesId != seriesID {
+			add("item %s has SeriesId=%q, want %q", it.Id, it.SeriesId, seriesID)
+		}
+		if it.ParentId != it.SeasonId {
+			add("item %s has ParentId=%q, want its Season item %q", it.Id, it.ParentId, it.SeasonId)
+		}
+		if it.SeasonId == "" {
+			add("item %s has empty SeasonId", it.Id)
+		} else if !seasonIDs[it.SeasonId] {
+			add("item %s has SeasonId=%q not among the returned Season items", it.Id, it.SeasonId)
+		}
+		if it.IndexNumber == nil {
+			add("item %s has no IndexNumber", it.Id)
+		} else if it.IndexNumber != nil {
+			if *it.IndexNumber < 1 || *it.IndexNumber > contractSeedEpisodeCount {
+				add("item %s has IndexNumber=%d, want 1..%d", it.Id, *it.IndexNumber, contractSeedEpisodeCount)
+			} else if seenIndexes[*it.IndexNumber] {
+				add("item %s duplicates IndexNumber=%d", it.Id, *it.IndexNumber)
+			}
+			seenIndexes[*it.IndexNumber] = true
+		}
+		if it.ParentIndexNumber == nil {
+			add("item %s has no ParentIndexNumber", it.Id)
+		} else if *it.ParentIndexNumber != 1 {
+			add("item %s has ParentIndexNumber=%d, want 1 (Season 01)", it.Id, *it.ParentIndexNumber)
+		}
+	}
+	return violations
+}
+
 func (r *Runner) RunReport(ctx context.Context) (any, error) {
 	return r.Execute(ctx)
 }
@@ -276,18 +341,26 @@ func (r *Runner) Execute(ctx context.Context) (*Report, error) {
 	if resp != nil {
 		stEp = resp.StatusCode
 	}
-	epOK := resp != nil && resp.StatusCode == 200 && epRes.TotalRecordCount >= 2 && len(epRes.Items) >= 2
+	// R-M18: beyond HTTP 200, enforce the exact seeded episode count and
+	// per-item field ownership (SeriesId/SeasonId/ParentId/IndexNumber/
+	// ParentIndexNumber) so empty or duplicated projection rows fail the gate.
+	epViolations := verifyEpisodesSeedContract(epRes.Items, epRes.TotalRecordCount, seasonsRes.Items, seriesID)
 	foundEp1 := false
 	for _, it := range epRes.Items {
-		if it.Type != "Episode" || it.SeriesId != seriesID {
-			epOK = false
-		}
 		if it.Id == ep1ID {
 			foundEp1 = true
 		}
 	}
-	check(TierP0, "GET /Shows/{id}/Episodes (non-empty, correct series)", epOK && foundEp1,
-		fmt.Sprintf("status=%d total=%d items=%d foundEp1=%v series=%s", stEp, epRes.TotalRecordCount, len(epRes.Items), foundEp1, seriesID))
+	epOK := resp != nil && resp.StatusCode == 200 && len(epViolations) == 0 && foundEp1
+	if resp == nil || resp.StatusCode != 200 {
+		epViolations = append(epViolations, fmt.Sprintf("HTTP status=%d, want 200", stEp))
+	}
+	if !foundEp1 {
+		epViolations = append(epViolations, "seeded episode 1 not found in the payload")
+	}
+	check(TierP0, "GET /Shows/{id}/Episodes (exact seed, correct ownership)", epOK,
+		fmt.Sprintf("status=%d total=%d items=%d foundEp1=%v series=%s violations=%s",
+			stEp, epRes.TotalRecordCount, len(epRes.Items), foundEp1, seriesID, strings.Join(epViolations, "; ")))
 
 	// P0: PlaybackInfo (GET & POST) + explicit unsupported transcoding check
 	resp, b = doReq("POST", "/Items/"+movieID+"/PlaybackInfo", tok, []byte(`{"EnableDirectPlay":true}`), nil)
