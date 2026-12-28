@@ -58,21 +58,26 @@ type Service struct {
 	running     map[string]bool
 	cancels     map[string]context.CancelFunc
 	pluginLocks map[string]*sync.Mutex
+
+	// pluginLockHeldSince tracks which plugin sync locks are currently held
+	// and since when, for the deep health check (R-M15). Guarded by taskMu.
+	pluginLockHeldSince map[string]time.Time
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, libSvc *library.Service, events *telemetry.EventStore) *Service {
 	s := &Service{
-		db:              db,
-		cfg:             cfg,
-		plugins:         plugins,
-		libSvc:          libSvc,
-		events:          events,
-		now:             func() time.Time { return time.Now().UTC() },
-		minVideoBytes:   defaultMinVideoBytes,
-		maxPagesPerPass: defaultMaxPagesPerPass,
-		running:         make(map[string]bool),
-		cancels:         make(map[string]context.CancelFunc),
-		pluginLocks:     make(map[string]*sync.Mutex),
+		db:                  db,
+		cfg:                 cfg,
+		plugins:             plugins,
+		libSvc:              libSvc,
+		events:              events,
+		now:                 func() time.Time { return time.Now().UTC() },
+		minVideoBytes:       defaultMinVideoBytes,
+		maxPagesPerPass:     defaultMaxPagesPerPass,
+		running:             make(map[string]bool),
+		cancels:             make(map[string]context.CancelFunc),
+		pluginLocks:         make(map[string]*sync.Mutex),
+		pluginLockHeldSince: make(map[string]time.Time),
 	}
 	s.delivery = delivery.NewEngine(delivery.Options{
 		DB:       db,
@@ -244,6 +249,9 @@ func (s *Service) lockPlugin(pluginID string) func() {
 	if s.pluginLocks == nil {
 		s.pluginLocks = make(map[string]*sync.Mutex)
 	}
+	if s.pluginLockHeldSince == nil {
+		s.pluginLockHeldSince = make(map[string]time.Time)
+	}
 	mu := s.pluginLocks[key]
 	if mu == nil {
 		mu = &sync.Mutex{}
@@ -251,15 +259,47 @@ func (s *Service) lockPlugin(pluginID string) func() {
 	}
 	s.taskMu.Unlock()
 	mu.Lock()
-	return mu.Unlock
+	s.taskMu.Lock()
+	s.pluginLockHeldSince[key] = s.now().UTC()
+	s.taskMu.Unlock()
+	return func() {
+		s.taskMu.Lock()
+		delete(s.pluginLockHeldSince, key)
+		s.taskMu.Unlock()
+		mu.Unlock()
+	}
 }
 
-func (s *Service) waitBudget(ctx context.Context, pluginID string) error {
-	rb := s.getRateBudget()
-	if rb == nil {
-		return nil
+// PluginLockHealth reports per-plugin sync locks currently held longer than
+// threshold, for the deep health endpoint (R-M15). A lock held for hours
+// means a wedged plugin RPC is blocking every sync of that provider.
+func (s *Service) PluginLockHealth(threshold time.Duration) map[string]time.Duration {
+	s.taskMu.Lock()
+	held := make(map[string]time.Time, len(s.pluginLockHeldSince))
+	for k, v := range s.pluginLockHeldSince {
+		held[k] = v
 	}
-	return rb.WaitWithJitter(ctx, pluginID, 0.25)
+	s.taskMu.Unlock()
+
+	now := s.now().UTC()
+	out := make(map[string]time.Duration)
+	for k, since := range held {
+		if d := now.Sub(since); d > threshold {
+			out[k] = d
+		}
+	}
+	return out
+}
+
+// SetPluginLockHeldForTest injects a synthetic held-lock timestamp (deep
+// health fixture support; not for production use).
+func (s *Service) SetPluginLockHeldForTest(pluginID string, since time.Time) {
+	s.taskMu.Lock()
+	if s.pluginLockHeldSince == nil {
+		s.pluginLockHeldSince = make(map[string]time.Time)
+	}
+	s.pluginLockHeldSince[pluginID] = since
+	s.taskMu.Unlock()
 }
 
 func (s *Service) deliveryEngine() *delivery.Engine {

@@ -132,6 +132,9 @@ func main() {
 	eventBus := kernel.NewEventBus()
 	defer eventBus.Close()
 	rateBudget := kernel.NewRateBudget(kernel.ConservativeProviderBudgetConfig())
+	// R-M14: pace every plugin storage/resolver RPC (sync, playback resolve,
+	// candidate search, manual browse) through one shared per-provider budget.
+	pm.SetRateBudget(rateBudget)
 	workGraph := kernel.NewWorkGraph(database.DB, eventBus)
 	collectionsSvc := kernel.NewSmartCollections(database.DB)
 	scheduler := kernel.NewKernelScheduler(eventBus)
@@ -236,16 +239,16 @@ func main() {
 	jfSrv.SetLibraryService(libSvc)
 
 	admSrv := adminapi.NewServer(adminapi.Deps{
-		DB:         database.DB,
-		Cfg:        cfgMgr,
-		Auth:       authSvc,
-		Lib:        libSvc,
-		Org:        orgSvc,
-		Scr:        scrSvc,
-		Discover:   discoverSvc,
-		Plugins:    pm,
-		Strm:       strmSvc,
-		LiveTV:     liveTVSvc,
+		DB:          database.DB,
+		Cfg:         cfgMgr,
+		Auth:        authSvc,
+		Lib:         libSvc,
+		Org:         orgSvc,
+		Scr:         scrSvc,
+		Discover:    discoverSvc,
+		Plugins:     pm,
+		Strm:        strmSvc,
+		LiveTV:      liveTVSvc,
 		WorkGraph:   workGraph,
 		Reconciler:  reconciler,
 		Delivery:    deliveryEng,
@@ -257,12 +260,12 @@ func main() {
 		Bots:        botMgr,
 		Enrichment:  enrichmentSvc,
 		Transcode:   transcodeMgr,
-		Thumbs:     thumbSvc,
-		CfgPkg:     cfgPkgSvc,
-		Tasks:      taskMgr,
-		Events:     events,
-		Logger:     logger,
-		Contract:   runner,
+		Thumbs:      thumbSvc,
+		CfgPkg:      cfgPkgSvc,
+		Tasks:       taskMgr,
+		Events:      events,
+		Logger:      logger,
+		Contract:    runner,
 		OnLibraryChanged: func(libID string, items []string) {
 			jfSrv.NotifyLibraryChanged(libID, items...)
 		},
@@ -404,6 +407,9 @@ func main() {
 		Name:          "想看与追更自动匹配",
 		Interval:      60 * time.Second,
 		TriggerTopics: []kernel.EventTopic{kernel.TopicIntentChanged, kernel.TopicSourceMounted},
+		// R-M13: coalesce resolver/organize event bursts into one follow-up
+		// run instead of firing a resolver fan-out per event.
+		Debounce: 5 * time.Second,
 		Run: func(jobCtx context.Context) error {
 			_, err1 := reconciler.ReconcileDueSubscriptions(jobCtx)
 			_, err2 := reconciler.PollActiveAcquisitions(jobCtx)

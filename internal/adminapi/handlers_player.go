@@ -34,6 +34,14 @@ type cachedEmbeddedSubVTT struct {
 	expiresAt time.Time
 }
 
+// vttCacheBudget bounds the embedded-subtitle VTT cache by total bytes (R-M16).
+// Previously 32 entries × up to 10 MiB each could reach 320 MiB; a shared
+// 32 MiB budget keeps resident memory predictable on 1-2 GB NAS hosts.
+const (
+	vttCacheMaxBytes   = 32 << 20 // 32 MiB
+	vttCacheMaxEntries = 32
+)
+
 type playerMediaSourceRow struct {
 	id              string
 	itemID          string
@@ -233,20 +241,33 @@ func (s *Server) getCachedEmbeddedSubVTT(ctx context.Context, sourceID, inputPat
 		return nil, err
 	}
 	s.playerCacheMu.Lock()
-	if len(s.embeddedSubVTTCache) >= 32 {
-		for k, v := range s.embeddedSubVTTCache {
-			if now.After(v.expiresAt) {
-				delete(s.embeddedSubVTTCache, k)
-			}
-		}
-		if len(s.embeddedSubVTTCache) >= 32 {
-			for k := range s.embeddedSubVTTCache {
-				delete(s.embeddedSubVTTCache, k)
-				break
-			}
-		}
+	// R-M16: bound the VTT cache by total bytes AND entry count, evicting
+	// expired entries first and then the oldest ones.
+	totalBytes := 0
+	for _, v := range s.embeddedSubVTTCache {
+		totalBytes += len(v.body)
 	}
-	s.embeddedSubVTTCache[key] = cachedEmbeddedSubVTT{body: data, expiresAt: now.Add(10 * time.Minute)}
+	totalBytes += len(data)
+	for (totalBytes > vttCacheMaxBytes || len(s.embeddedSubVTTCache)+1 > vttCacheMaxEntries) && len(s.embeddedSubVTTCache) > 0 {
+		var oldestKey string
+		var oldestExp time.Time
+		first := true
+		for k, v := range s.embeddedSubVTTCache {
+			if now.After(v.expiresAt) || first || v.expiresAt.Before(oldestExp) {
+				oldestKey = k
+				oldestExp = v.expiresAt
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		totalBytes -= len(s.embeddedSubVTTCache[oldestKey].body)
+		delete(s.embeddedSubVTTCache, oldestKey)
+	}
+	if len(data) <= vttCacheMaxBytes {
+		s.embeddedSubVTTCache[key] = cachedEmbeddedSubVTT{body: data, expiresAt: now.Add(10 * time.Minute)}
+	}
 	s.playerCacheMu.Unlock()
 	return data, nil
 }

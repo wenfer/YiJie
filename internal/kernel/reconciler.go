@@ -339,8 +339,16 @@ func (r *Reconciler) fulfillOpenIntentsForWork(ctx context.Context, workID, reas
 	if err != nil {
 		return err
 	}
+	work, _ := r.graph.GetWork(ctx, workID)
 	for _, it := range intents {
 		if it.State == IntentStateFulfilled {
+			continue
+		}
+		// R-M13: a series-level subscribe intent must not be marked fulfilled
+		// merely because one child episode became playable. Gap-based progress
+		// decides fulfillment for series subscriptions.
+		if it.IntentType == IntentSubscribe && work != nil && work.Kind == WorkKindSeries {
+			_, _, _ = r.refreshSeriesSubscriptionProgress(ctx, &it, reason)
 			continue
 		}
 		if _, err := r.graph.BestPlayableSource(ctx, workID); err == nil {
@@ -1356,6 +1364,16 @@ func scanAcquisitionTaskRow(row interface{ Scan(dest ...any) error }) (*Acquisit
 }
 
 func (r *Reconciler) updateIntentState(ctx context.Context, intentID, userID, workID string, prevState, nextState IntentState, reason string, candidates []ScoredCandidate) error {
+	// R-M13: identical state and reason must not write nor publish; otherwise
+	// every reconcile pass fans out a TopicIntentChanged storm that re-triggers
+	// the scheduler against upstream resolvers.
+	var curState, curReason string
+	if err := r.db.QueryRowContext(ctx,
+		`SELECT COALESCE(state,''), COALESCE(last_reason,'') FROM work_intents WHERE id = ?`, intentID,
+	).Scan(&curState, &curReason); err == nil && curState == string(nextState) && curReason == reason {
+		return nil
+	}
+
 	now := r.nowRFC3339()
 	if candidates != nil {
 		raw, _ := json.Marshal(candidates)

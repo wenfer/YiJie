@@ -13,6 +13,11 @@ import (
 // ErrJobRunning is returned by RunNow when the target job is already executing.
 var ErrJobRunning = errors.New("kernel: scheduler job already running")
 
+// defaultJobExecTimeout bounds every job execution unless the spec overrides it.
+// This prevents a hung plugin RPC or stuck scan from permanently occupying the
+// job slot and never releasing the non-overlapping guard (R-M15).
+const defaultJobExecTimeout = 30 * time.Minute
+
 // SchedulerJobSpec defines one periodic and/or event-triggered kernel job.
 type SchedulerJobSpec struct {
 	ID            string
@@ -20,6 +25,13 @@ type SchedulerJobSpec struct {
 	Interval      time.Duration
 	TriggerTopics []EventTopic
 	Run           func(ctx context.Context) error
+	// Debounce coalesces bursts of trigger events into a single run. Events
+	// arriving while a run is executing (or inside the debounce window) are
+	// never dropped: they set a dirty flag that schedules a follow-up run
+	// after the current execution completes (R-M13).
+	Debounce time.Duration
+	// ExecTimeout bounds each run. Zero uses defaultJobExecTimeout.
+	ExecTimeout time.Duration
 }
 
 // SchedulerJobStatus exposes runtime observability for one registered job.
@@ -38,26 +50,100 @@ type SchedulerJobStatus struct {
 type scheduledJob struct {
 	spec           SchedulerJobSpec
 	running        atomic.Bool
+	dirty          atomic.Bool
 	mu             sync.RWMutex
 	lastRunAt      time.Time
 	nextRunAt      time.Time
 	lastDurationMs int64
 	lastError      string
 	runCount       int64
+	// trigger bookkeeping (guarded by triggerMu, R-M13 debounce)
+	triggerMu     sync.Mutex
+	lastTriggerAt time.Time
+	// runningSince records when the current execution started, for deep health.
+	runningSince time.Time
+}
+
+// SchedulerDeepHealth summarizes whether the scheduler loop is alive and no
+// job is stuck beyond its execution timeout (R-M15 deep health check).
+type SchedulerDeepHealth struct {
+	Healthy   bool                 `json:"healthy"`
+	Started   bool                 `json:"started"`
+	StuckJobs []string             `json:"stuck_jobs,omitempty"`
+	StaleJobs []string             `json:"stale_jobs,omitempty"`
+	JobCount  int                  `json:"job_count"`
+	Details   []SchedulerJobStatus `json:"jobs,omitempty"`
+}
+
+// DeepHealth reports scheduler liveness: periodic jobs whose next run is
+// massively overdue or jobs running longer than their exec timeout are
+// reported as unhealthy with the offending job IDs.
+func (s *KernelScheduler) DeepHealth() SchedulerDeepHealth {
+	now := s.nowFn()
+	out := SchedulerDeepHealth{Healthy: true}
+
+	s.mu.RLock()
+	started := s.started
+	jobs := make([]*scheduledJob, 0, len(s.order))
+	for _, id := range s.order {
+		if j, ok := s.jobs[id]; ok {
+			jobs = append(jobs, j)
+		}
+	}
+	startedAt := s.startedAt
+	s.mu.RUnlock()
+	out.Started = started
+	out.JobCount = len(jobs)
+
+	for _, j := range jobs {
+		j.mu.RLock()
+		running := j.running.Load()
+		runStart := j.runningSince
+		interval := j.spec.Interval
+		lastRun := j.lastRunAt
+		id := j.spec.ID
+		j.mu.RUnlock()
+
+		// Stuck: still running far beyond its execution timeout.
+		if running && !runStart.IsZero() {
+			limit := j.spec.ExecTimeout
+			if limit <= 0 {
+				limit = defaultJobExecTimeout
+			}
+			if elapsed := now.Sub(runStart); elapsed > limit+limit/2 {
+				out.StuckJobs = append(out.StuckJobs, id)
+			}
+		}
+		// Stale: a periodic job that should have fired but never recorded a run.
+		if interval > 0 && !running && lastRun.IsZero() && started {
+			anchor := startedAt
+			if anchor.IsZero() {
+				anchor = now
+			}
+			if anchor.Add(3 * interval).Before(now) {
+				out.StaleJobs = append(out.StaleJobs, id)
+			}
+		}
+	}
+	if len(out.StuckJobs) > 0 || len(out.StaleJobs) > 0 {
+		out.Healthy = false
+	}
+	return out
 }
 
 // KernelScheduler unifies periodic and event-triggered background tasks with
 // non-overlapping execution guards, panic recovery, observability, and clean shutdown.
 type KernelScheduler struct {
-	bus     *EventBus
-	nowFn   func() time.Time
-	mu      sync.RWMutex
-	jobs    map[string]*scheduledJob
-	order   []string
-	started bool
-	cancel  context.CancelFunc
-	unsubs  []func()
-	wg      sync.WaitGroup
+	bus       *EventBus
+	nowFn     func() time.Time
+	mu        sync.RWMutex
+	jobs      map[string]*scheduledJob
+	order     []string
+	started   bool
+	startedAt time.Time
+	cancel    context.CancelFunc
+	unsubs    []func()
+	wg        sync.WaitGroup
 }
 
 // NewKernelScheduler creates a unified scheduler optionally wired to EventBus.
@@ -112,6 +198,7 @@ func (s *KernelScheduler) Start(ctx context.Context) {
 		return
 	}
 	s.started = true
+	s.startedAt = s.nowFn()
 	runCtx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
 
@@ -183,18 +270,56 @@ func (s *KernelScheduler) startEventTriggers(ctx context.Context, job *scheduled
 					if !ok {
 						return
 					}
-					if !job.running.CompareAndSwap(false, true) {
-						continue
-					}
-					s.wg.Add(1)
-					go func() {
-						defer s.wg.Done()
-						_ = s.executeHeld(ctx, job)
-					}()
+					s.tryTrigger(ctx, job)
 				}
 			}
 		}(ch)
 	}
+}
+
+// tryTrigger coalesces trigger events without ever dropping them (R-M13):
+// events arriving while a run executes (or inside the debounce window) set a
+// dirty flag; the active runner performs follow-up runs covering all
+// coalesced events. Consecutive reruns are bounded so a pathological event
+// storm degrades gracefully instead of looping forever.
+func (s *KernelScheduler) tryTrigger(ctx context.Context, job *scheduledJob) {
+	const maxDirtyReruns = 8
+
+	if !job.running.CompareAndSwap(false, true) {
+		job.dirty.Store(true)
+		return
+	}
+	if debounce := job.spec.Debounce; debounce > 0 {
+		job.triggerMu.Lock()
+		now := s.nowFn()
+		deferred := !job.lastTriggerAt.IsZero() && now.Sub(job.lastTriggerAt) < debounce
+		job.lastTriggerAt = now
+		job.triggerMu.Unlock()
+		if deferred {
+			job.dirty.Store(true)
+			job.running.Store(false)
+			return
+		}
+	}
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		for i := 0; ; i++ {
+			s.executeHeld(ctx, job)
+			// Swap (not Store+Load): preserves dirty marks set during the run.
+			if !job.dirty.Swap(false) {
+				return // running guard already released by executeHeld
+			}
+			if i >= maxDirtyReruns {
+				return // bounded degradation: drop further coalescing
+			}
+			if !job.running.CompareAndSwap(false, true) {
+				// Another runner owns the job and will cover our dirty flag.
+				return
+			}
+		}
+	}()
 }
 
 // Stop cancels all scheduled loops, unsubscribes EventBus listeners, and waits for active runs to finish.
@@ -231,6 +356,9 @@ func (s *KernelScheduler) RunNow(ctx context.Context, jobID string) error {
 
 func (s *KernelScheduler) executeHeld(ctx context.Context, job *scheduledJob) (runErr error) {
 	started := s.nowFn()
+	job.mu.Lock()
+	job.runningSince = started
+	job.mu.Unlock()
 	defer func() {
 		if rec := recover(); rec != nil {
 			runErr = fmt.Errorf("panic: %v", rec)
@@ -244,6 +372,7 @@ func (s *KernelScheduler) executeHeld(ctx context.Context, job *scheduledJob) (r
 		job.lastRunAt = finished
 		job.lastDurationMs = durMs
 		job.runCount++
+		job.runningSince = time.Time{}
 		if runErr != nil {
 			job.lastError = runErr.Error()
 		} else {
@@ -256,7 +385,24 @@ func (s *KernelScheduler) executeHeld(ctx context.Context, job *scheduledJob) (r
 		job.running.Store(false)
 	}()
 
-	runErr = job.spec.Run(ctx)
+	// R-M15: bound every execution so a hung plugin RPC or scan cannot hold the
+	// job slot forever. A caller-provided earlier deadline always wins.
+	limit := job.spec.ExecTimeout
+	if limit <= 0 {
+		limit = defaultJobExecTimeout
+	}
+	if dl, ok := ctx.Deadline(); ok {
+		if until := time.Until(dl); until < limit {
+			limit = until
+		}
+	}
+	if limit <= 0 {
+		runErr = job.spec.Run(ctx)
+		return runErr
+	}
+	runCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
+	runErr = job.spec.Run(runCtx)
 	return runErr
 }
 

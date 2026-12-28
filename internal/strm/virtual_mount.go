@@ -443,9 +443,7 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 		cursor := mount.SyncCursor
 		needFull := false
 		for {
-			if wErr := s.waitBudget(ctx, mount.PluginID); wErr != nil {
-				return res, wErr
-			}
+			// R-M14: pacing moved into Manager.WatchChanges (single RateBudget choke point).
 			wc, wErr := browser.WatchChanges(ctx, mount.PluginID, pluginv2.WatchChangesRequest{
 				RootPath: mount.RemotePath,
 				Cursor:   cursor,
@@ -584,9 +582,7 @@ func (s *Service) syncVirtualMountNative(ctx context.Context, browser StorageBro
 				})
 				return res, nil
 			}
-			if wErr := s.waitBudget(ctx, mount.PluginID); wErr != nil {
-				return res, wErr
-			}
+			// R-M14: pacing moved into Manager.ListDir (single RateBudget choke point).
 			resp, lErr := browser.ListDir(ctx, mount.PluginID, pluginv2.ListDirRequest{
 				Path:      cur.RemotePath,
 				RemoteRef: cur.RemoteRef,
