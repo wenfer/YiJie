@@ -1,0 +1,277 @@
+package organize
+
+import (
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	sqlitedrv "modernc.org/sqlite"
+
+	"yijie/internal/config"
+	"yijie/internal/db"
+	"yijie/internal/library"
+	"yijie/internal/telemetry"
+)
+
+// countingConnector wraps the modernc sqlite driver and counts top-level
+// Query/Exec calls, so tests can assert that steady-state polls no longer
+// issue per-file SQL (R-G13).
+type countingConnector struct {
+	inner   driver.Connector
+	queries *atomic.Int64
+}
+
+func (c countingConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.inner.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &countingConn{Conn: conn, n: c.queries}, nil
+}
+
+func (c countingConnector) Driver() driver.Driver { return c.inner.Driver() }
+
+type countingConn struct {
+	driver.Conn
+	n *atomic.Int64
+}
+
+func (c *countingConn) n1() { c.n.Add(1) }
+
+func (c *countingConn) QueryContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	c.n1()
+	return c.Conn.(driver.QueryerContext).QueryContext(ctx, query, args)
+}
+
+func (c *countingConn) ExecContext(ctx context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.n1()
+	return c.Conn.(driver.ExecerContext).ExecContext(ctx, query, args)
+}
+
+func (c *countingConn) PrepareContext(ctx context.Context, query string) (driver.Stmt, error) {
+	return c.Conn.(driver.ConnPrepareContext).PrepareContext(ctx, query)
+}
+
+func (c *countingConn) Close() error { return c.Conn.Close() }
+
+func openCountingDB(t *testing.T, dbPath string) (*countingDBHandle, error) {
+	t.Helper()
+	inner, err := sqlitedrv.NewConnector("file:" + dbPath + "?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	var queries atomic.Int64
+	sqlDB := sql.OpenDB(countingConnector{inner: inner, queries: &queries})
+	return &countingDBHandle{sqlDB: sqlDB, queries: &queries}, nil
+}
+
+type countingDBHandle struct {
+	sqlDB   *sql.DB
+	queries *atomic.Int64
+}
+
+func (h *countingDBHandle) Close() error { return h.sqlDB.Close() }
+
+// TestRG13NoPerFileSQLForProcessedFiles: R-G13 — once every file in a watch
+// dir is already recorded as an organize task, steady-state polls must NOT
+// issue any per-file SELECT COUNT anymore. The defective implementation
+// queried SQL for every video file on every 10s poll before ever consulting
+// the in-memory seen state (10k files → 60k SQL per minute).
+func TestRG13NoPerFileSQLForProcessedFiles(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	libSvc := library.NewService(d.DB, cfg, events)
+	lib, err := libSvc.CreateLibrary(ctx, "RG13电影", library.TypeMovie, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srcDir := filepath.Join(tmp, "watch")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	video := filepath.Join(srcDir, "Processed.Movie.2020.mkv")
+	if err := os.WriteFile(video, []byte("fake video content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-seed: watch dir row + an organize task for this exact file, so the
+	// file is already organized and the poll is steady state.
+	if _, err := d.DB.ExecContext(ctx,
+		`INSERT INTO watch_dirs(id, name, source_path, target_library_id, target_root_path, mode, min_size_mb, stable_seconds, auto_execute, enabled, status, created_at, updated_at)
+		 VALUES('rg13wd0000000000000000000001', 'rg13', ?, ?, ?, 'move', 0, 0, 0, 1, 'active', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')`,
+		srcDir, lib.ID, filepath.Join(tmp, "target")); err != nil {
+		t.Fatalf("seed watch dir: %v", err)
+	}
+	if _, err := d.DB.ExecContext(ctx,
+		`INSERT INTO organize_tasks(id, watch_dir_id, source_path, source_size, source_mtime, planned_mode, status, created_at, updated_at)
+		 VALUES('rg13task000000000000000000001', 'rg13wd0000000000000000000001', ?, ?, ?, 'move', 'completed', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')`,
+		video, info.Size(), info.ModTime().Unix()); err != nil {
+		t.Fatalf("seed task: %v", err)
+	}
+
+	handle, err := openCountingDB(t, cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handle.Close()
+
+	svc := &Service{
+		db:   handle.sqlDB,
+		cfg:  cfg,
+		now:  func() time.Time { return time.Now().UTC() },
+		seen: make(map[string]stabilityEntry),
+	}
+
+	// First poll: discovers the file, hits the task-exists SQL once.
+	if _, err := svc.PollOnce(ctx); err != nil {
+		t.Fatalf("PollOnce #1: %v", err)
+	}
+	// Subsequent polls: fully steady state — only the ListWatchDirs SELECT
+	// remains; per-file task-existence SQL must be gone.
+	for i := 2; i <= 4; i++ {
+		handle.queries.Store(0)
+		if _, err := svc.PollOnce(ctx); err != nil {
+			t.Fatalf("PollOnce #%d: %v", i, err)
+		}
+		if n := handle.queries.Load(); n > 1 {
+			t.Fatalf("steady-state poll #%d issued %d SQL queries (want only the watch-dir list), per-file SQL regression", i, n)
+		}
+	}
+}
+
+// TestRG13UnchangedDirSkipStillDetectsBackdatedAdditions: the dir-mtime skip
+// must not miss new files added with a backdated mtime inside a directory
+// whose mtime did change, and the periodic full re-scan must recover
+// in-place changes made inside a directory whose mtime stayed unchanged.
+func TestRG13UnchangedDirSkipStillDetectsBackdatedAdditions(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	cfg, err := config.NewManager(filepath.Join(tmp, "cfg"), filepath.Join(tmp, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := db.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+
+	events := telemetry.NewEventStore(d.DB, nil)
+	libSvc := library.NewService(d.DB, cfg, events)
+	lib, err := libSvc.CreateLibrary(ctx, "RG13剧集", library.TypeMovie, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srcDir := filepath.Join(tmp, "watch")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(d.DB, cfg, libSvc, events)
+	svc.now = func() time.Time { return time.Now().UTC() }
+	if _, err := d.DB.ExecContext(ctx,
+		`INSERT INTO watch_dirs(id, name, source_path, target_library_id, target_root_path, mode, min_size_mb, stable_seconds, auto_execute, enabled, status, created_at, updated_at)
+		 VALUES('rg13wd0000000000000000000002', 'rg13b', ?, ?, ?, 'move', 0, 0, 0, 1, 'active', '2026-12-28T00:00:00Z', '2026-12-28T00:00:00Z')`,
+		srcDir, lib.ID, filepath.Join(tmp, "target")); err != nil {
+		t.Fatalf("seed watch dir: %v", err)
+	}
+
+	taskCount := func(path string) int {
+		var cnt int
+		_ = d.DB.QueryRowContext(ctx, `SELECT COUNT(1) FROM organize_tasks WHERE source_path = ?`, path).Scan(&cnt)
+		return cnt
+	}
+
+	// Baseline poll on an empty dir registers the dir mtime.
+	if _, err := svc.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Phase A: a new file with an ancient mtime inside a directory whose mtime
+	// DID change (file creation bumps dir mtime) must be discovered.
+	video := filepath.Join(srcDir, "Backdated.Addition.2021.mkv")
+	old := time.Now().Add(-72 * time.Hour)
+	if err := os.WriteFile(video, []byte("content"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(video, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if taskCount(video) == 0 {
+		t.Fatal("backdated file in a changed dir was not discovered")
+	}
+
+	// Phase B: in-place modification of the ALREADY-PROCESSED file inside a
+	// dir whose mtime is forced back to the recorded value — the dir is
+	// skipped within the full-rescan window (no pending files), and only the
+	// periodic full re-scan recovers the change.
+	recorded, err := os.Stat(srcDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grown, err := os.Stat(video)
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := []byte("content")
+	if err := os.WriteFile(video, append(original, []byte("+in-place-update")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(video, old, old); err != nil {
+		t.Fatal(err)
+	}
+	// Force the dir mtime back to the recorded value, simulating an in-place
+	// modification that never changed the directory entry.
+	if err := os.Chtimes(srcDir, recorded.ModTime(), recorded.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	_ = grown
+	// Within the full-rescan window the unchanged dir (no pending files) is
+	// skipped, so the modified file is not re-discovered.
+	if _, err := svc.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var cntNew int
+	_ = d.DB.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM organize_tasks WHERE source_path = ? AND source_size = ?`,
+		video, int64(len(original)+len("+in-place-update"))).Scan(&cntNew)
+	if cntNew != 0 {
+		t.Fatal("unchanged dir with no pending files should be skipped within the full-rescan window")
+	}
+	// Beyond the window the periodic full re-scan recovers the change.
+	now := time.Now().UTC()
+	svc.now = func() time.Time { return now.Add(31 * time.Minute) }
+	if _, err := svc.PollOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = d.DB.QueryRowContext(ctx,
+		`SELECT COUNT(1) FROM organize_tasks WHERE source_path = ? AND source_size = ?`,
+		video, int64(len(original)+len("+in-place-update"))).Scan(&cntNew)
+	if cntNew == 0 {
+		t.Fatal("periodic full re-scan did not recover the in-place modification")
+	}
+}

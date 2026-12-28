@@ -156,6 +156,9 @@ func (s *SQLiteTraceStore) effectiveMaxRows() int {
 // EnsureSchema creates the canonical delivery_traces table and indexes if they do not exist yet.
 // Existing databases get the R-G07 target_ref column via an idempotent ALTER.
 func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
+	// R-G11: execute each statement separately — a single multi-statement Exec
+	// depends on driver-level batching that silently breaks on some SQLite
+	// driver versions, and an early failure would skip the remaining DDL.
 	if _, err := s.db.ExecContext(ctx, `
 		CREATE TABLE IF NOT EXISTS delivery_traces (
 			id TEXT PRIMARY KEY,
@@ -170,13 +173,18 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 			upstream_status INTEGER NOT NULL DEFAULT 0,
 			latency_ms INTEGER NOT NULL DEFAULT 0,
 			created_at TEXT NOT NULL
-		);
-		CREATE INDEX IF NOT EXISTS idx_delivery_traces_work ON delivery_traces(work_id, created_at DESC);
-		CREATE INDEX IF NOT EXISTS idx_delivery_traces_source ON delivery_traces(source_id, created_at DESC);
-		CREATE INDEX IF NOT EXISTS idx_delivery_traces_target ON delivery_traces(target_ref, created_at DESC);
-		CREATE INDEX IF NOT EXISTS idx_delivery_traces_created ON delivery_traces(created_at DESC);
-	`); err != nil {
+		)`); err != nil {
 		return err
+	}
+	for _, stmt := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_work ON delivery_traces(work_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_source ON delivery_traces(source_id, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_target ON delivery_traces(target_ref, created_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_delivery_traces_created ON delivery_traces(created_at DESC)`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
 	}
 	// Idempotent column add for databases created before R-G07.
 	var hasTargetRef int

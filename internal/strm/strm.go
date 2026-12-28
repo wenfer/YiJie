@@ -62,6 +62,14 @@ type Service struct {
 	// pluginLockHeldSince tracks which plugin sync locks are currently held
 	// and since when, for the deep health check (R-M15). Guarded by taskMu.
 	pluginLockHeldSince map[string]time.Time
+
+	// fallbackWorkGraph is the lazily-created shared-instance WorkGraph used
+	// when SetWorkGraph was never called (R-G11). Guarded by mu.
+	fallbackWorkGraph *kernel.WorkGraph
+
+	// checkpointPersistHook counts checkpoint persistence calls (R-G14 test
+	// instrumentation; nil in production).
+	checkpointPersistHook func()
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, libSvc *library.Service, events *telemetry.EventStore) *Service {
@@ -88,6 +96,14 @@ func NewService(db *sql.DB, cfg *config.Manager, plugins *pluginmgr.Manager, lib
 					return nil
 				}
 				return cfg.Get().AllowedLANHosts
+			},
+			// R-G11: the fallback engine must honor the same outbound proxy as
+			// the shared engine, otherwise fallback playback bypasses egress policy.
+			ProxyURL: func() string {
+				if cfg == nil {
+					return ""
+				}
+				return cfg.Get().ScrapeProxyURL
 			},
 		},
 		ResolveTimeout: func() time.Duration {
@@ -312,11 +328,23 @@ func (s *Service) deliveryEngine() *delivery.Engine {
 func (s *Service) getWorkGraph() *kernel.WorkGraph {
 	s.mu.RLock()
 	wg := s.workGraph
+	bus := s.bus
 	s.mu.RUnlock()
 	if wg != nil {
 		return wg
 	}
-	return kernel.NewWorkGraph(s.db, nil)
+	// R-G11: build the fallback WorkGraph exactly once and wire the shared
+	// EventBus. Constructing a fresh nil-bus graph per call dropped sync
+	// events and rebuilt state on every invocation.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.workGraph != nil {
+		return s.workGraph
+	}
+	if s.fallbackWorkGraph == nil {
+		s.fallbackWorkGraph = kernel.NewWorkGraph(s.db, bus)
+	}
+	return s.fallbackWorkGraph
 }
 
 // DeliverHTTPStrm validates scheme and redirects 302 to an http(s) strm target via Delivery Engine.
