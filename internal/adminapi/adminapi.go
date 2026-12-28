@@ -39,80 +39,80 @@ type ContractRunner interface {
 }
 
 type Server struct {
-	db        *sql.DB
-	cfg       *config.Manager
-	auth      *auth.Service
-	lib       *library.Service
-	org       *organize.Service
-	scr       *scraper.Service
-	discover   *discover.Service
-	plugins    *pluginmgr.Manager
-	strm       *strm.Service
-	livetv     *livetv.Service
-	workGraph   *kernel.WorkGraph
-	reconciler  *kernel.Reconciler
-	delivery    *delivery.Engine
-	eventBus    *kernel.EventBus
-	rateBudget  *kernel.RateBudget
-	scheduler   *kernel.KernelScheduler
-	collections *kernel.SmartCollections
-	notify      *notify.Service
-	bots        *bot.Manager
-	enrichment  *kernel.EnrichmentPipeline
-	transcode   *transcode.Manager
-	thumbs    *thumbs.Service
-	cfgpkg    *cfgpkg.Service
-	tasks     *tasks.Manager
-	events    *telemetry.EventStore
-	logger    *telemetry.Logger
-	slog      *slog.Logger
-	probeData        probe.SystemProbeReport
-	gpuMon           *probe.GPUMonitor
-	contract         ContractRunner
-	onLibraryChanged      func(libraryID string, itemIDs []string)
-	onLibraryItemsRemoved func(libraryID string, itemIDs []string)
+	db                      *sql.DB
+	cfg                     *config.Manager
+	auth                    *auth.Service
+	lib                     *library.Service
+	org                     *organize.Service
+	scr                     *scraper.Service
+	discover                *discover.Service
+	plugins                 *pluginmgr.Manager
+	strm                    *strm.Service
+	livetv                  *livetv.Service
+	workGraph               *kernel.WorkGraph
+	reconciler              *kernel.Reconciler
+	delivery                *delivery.Engine
+	eventBus                *kernel.EventBus
+	rateBudget              *kernel.RateBudget
+	scheduler               *kernel.KernelScheduler
+	collections             *kernel.SmartCollections
+	notify                  *notify.Service
+	bots                    *bot.Manager
+	enrichment              *kernel.EnrichmentPipeline
+	transcode               *transcode.Manager
+	thumbs                  *thumbs.Service
+	cfgpkg                  *cfgpkg.Service
+	tasks                   *tasks.Manager
+	events                  *telemetry.EventStore
+	logger                  *telemetry.Logger
+	slog                    *slog.Logger
+	probeData               probe.SystemProbeReport
+	gpuMon                  *probe.GPUMonitor
+	contract                ContractRunner
+	onLibraryChanged        func(libraryID string, itemIDs []string)
+	onLibraryItemsRemoved   func(libraryID string, itemIDs []string)
 	onAuthorizeQuickConnect func(code, userID string) error
-	mux                   *http.ServeMux
-	setupMu               sync.Mutex
-	playMu                sync.Mutex
-	playerCacheMu         sync.Mutex
-	probeDetailedCache    map[string]cachedDetailedProbe
-	embeddedSubVTTCache   map[string]cachedEmbeddedSubVTT
-	autoScrapeMu          sync.Mutex
-	autoScrapePending     map[string][]string
-	autoScrapeRunning     map[string]bool
+	mux                     *http.ServeMux
+	setupMu                 sync.Mutex
+	playMu                  sync.Mutex
+	playerCacheMu           sync.Mutex
+	probeDetailedCache      map[string]cachedDetailedProbe
+	embeddedSubVTTCache     map[string]cachedEmbeddedSubVTT
+	autoScrapeMu            sync.Mutex
+	autoScrapePending       map[string][]string
+	autoScrapeRunning       map[string]bool
 }
 
 type Deps struct {
-	DB                    *sql.DB
-	Cfg                   *config.Manager
-	Auth                  *auth.Service
-	Lib                   *library.Service
-	Org                   *organize.Service
-	Scr                   *scraper.Service
-	Discover              *discover.Service
-	Plugins               *pluginmgr.Manager
-	Strm                  *strm.Service
-	LiveTV                *livetv.Service
-	WorkGraph             *kernel.WorkGraph
-	Reconciler            *kernel.Reconciler
-	Delivery              *delivery.Engine
-	EventBus              *kernel.EventBus
-	RateBudget            *kernel.RateBudget
-	Scheduler             *kernel.KernelScheduler
-	Collections           *kernel.SmartCollections
-	Notify                *notify.Service
-	Bots                  *bot.Manager
-	Enrichment            *kernel.EnrichmentPipeline
-	Transcode             *transcode.Manager
-	Thumbs                *thumbs.Service
-	CfgPkg                *cfgpkg.Service
-	Tasks                 *tasks.Manager
-	Events                *telemetry.EventStore
-	Logger                *telemetry.Logger
-	Contract              ContractRunner
-	OnLibraryChanged      func(libraryID string, itemIDs []string)
-	OnLibraryItemsRemoved func(libraryID string, itemIDs []string)
+	DB                      *sql.DB
+	Cfg                     *config.Manager
+	Auth                    *auth.Service
+	Lib                     *library.Service
+	Org                     *organize.Service
+	Scr                     *scraper.Service
+	Discover                *discover.Service
+	Plugins                 *pluginmgr.Manager
+	Strm                    *strm.Service
+	LiveTV                  *livetv.Service
+	WorkGraph               *kernel.WorkGraph
+	Reconciler              *kernel.Reconciler
+	Delivery                *delivery.Engine
+	EventBus                *kernel.EventBus
+	RateBudget              *kernel.RateBudget
+	Scheduler               *kernel.KernelScheduler
+	Collections             *kernel.SmartCollections
+	Notify                  *notify.Service
+	Bots                    *bot.Manager
+	Enrichment              *kernel.EnrichmentPipeline
+	Transcode               *transcode.Manager
+	Thumbs                  *thumbs.Service
+	CfgPkg                  *cfgpkg.Service
+	Tasks                   *tasks.Manager
+	Events                  *telemetry.EventStore
+	Logger                  *telemetry.Logger
+	Contract                ContractRunner
+	OnLibraryChanged        func(libraryID string, itemIDs []string)
+	OnLibraryItemsRemoved   func(libraryID string, itemIDs []string)
 	OnAuthorizeQuickConnect func(code, userID string) error
 }
 
@@ -182,44 +182,44 @@ func NewServer(d Deps) *Server {
 		enr = kernel.NewEnrichmentPipeline(d.DB, wg, bus, d.RateBudget, nil, nil)
 	}
 	s := &Server{
-		db:          d.DB,
-		cfg:         d.Cfg,
-		auth:        d.Auth,
-		lib:         d.Lib,
-		org:         d.Org,
-		scr:         d.Scr,
-		discover:    disc,
-		plugins:     d.Plugins,
-		strm:        d.Strm,
-		livetv:      d.LiveTV,
-		workGraph:   wg,
-		reconciler:  rec,
-		delivery:    del,
-		eventBus:    bus,
-		rateBudget:  d.RateBudget,
-		scheduler:   d.Scheduler,
-		collections: cols,
-		notify:      noti,
-		bots:        botsMgr,
-		enrichment:  enr,
-		transcode:   d.Transcode,
-		thumbs:    d.Thumbs,
-		cfgpkg:    cp,
-		tasks:     d.Tasks,
-		events:    d.Events,
-		logger:    d.Logger,
-		slog:             sl,
-		contract:              d.Contract,
-		onLibraryChanged:      d.OnLibraryChanged,
-		onLibraryItemsRemoved: d.OnLibraryItemsRemoved,
+		db:                      d.DB,
+		cfg:                     d.Cfg,
+		auth:                    d.Auth,
+		lib:                     d.Lib,
+		org:                     d.Org,
+		scr:                     d.Scr,
+		discover:                disc,
+		plugins:                 d.Plugins,
+		strm:                    d.Strm,
+		livetv:                  d.LiveTV,
+		workGraph:               wg,
+		reconciler:              rec,
+		delivery:                del,
+		eventBus:                bus,
+		rateBudget:              d.RateBudget,
+		scheduler:               d.Scheduler,
+		collections:             cols,
+		notify:                  noti,
+		bots:                    botsMgr,
+		enrichment:              enr,
+		transcode:               d.Transcode,
+		thumbs:                  d.Thumbs,
+		cfgpkg:                  cp,
+		tasks:                   d.Tasks,
+		events:                  d.Events,
+		logger:                  d.Logger,
+		slog:                    sl,
+		contract:                d.Contract,
+		onLibraryChanged:        d.OnLibraryChanged,
+		onLibraryItemsRemoved:   d.OnLibraryItemsRemoved,
 		onAuthorizeQuickConnect: d.OnAuthorizeQuickConnect,
-		probeData:             probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
-		gpuMon:                probe.NewGPUMonitor(),
-		mux:                   http.NewServeMux(),
-		probeDetailedCache:    make(map[string]cachedDetailedProbe),
-		embeddedSubVTTCache:   make(map[string]cachedEmbeddedSubVTT),
-		autoScrapePending:     make(map[string][]string),
-		autoScrapeRunning:     make(map[string]bool),
+		probeData:               probe.DetectSystem(context.Background(), c.FFprobePath, c.FFmpegPath),
+		gpuMon:                  probe.NewGPUMonitor(),
+		mux:                     http.NewServeMux(),
+		probeDetailedCache:      make(map[string]cachedDetailedProbe),
+		embeddedSubVTTCache:     make(map[string]cachedEmbeddedSubVTT),
+		autoScrapePending:       make(map[string][]string),
+		autoScrapeRunning:       make(map[string]bool),
 	}
 	if s.lib != nil {
 		s.lib.SetOnScanCompleted(func(libID string, sum *library.ScanSummary) {
@@ -577,6 +577,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("PUT /api/v1/plugins/settings", s.requirePerm(auth.PermAdminPlugins, s.handleUpdatePluginsSettings))
 	s.mux.HandleFunc("GET /api/v1/plugins/marketplace", s.requirePerm(auth.PermAdminPlugins, s.handleListPluginMarketplace))
 	s.mux.HandleFunc("PUT /api/v1/plugins/marketplace/source", s.requirePerm(auth.PermAdminPlugins, s.handleUpdatePluginMarketplaceSource))
+	s.mux.HandleFunc("GET /api/v1/plugins/marketplace/{id}/upgrade-preview", s.requirePerm(auth.PermAdminPlugins, s.handlePreviewMarketplaceUpgrade))
 	s.mux.HandleFunc("POST /api/v1/plugins/marketplace/{id}/install", s.requirePerm(auth.PermAdminPlugins, s.handleInstallMarketplacePlugin))
 	s.mux.HandleFunc("GET /api/v1/plugins/marketplace/{id}/install-status", s.requirePerm(auth.PermAdminPlugins, s.handleGetMarketplaceInstallStatus))
 	s.mux.HandleFunc("POST /api/v1/plugins/install", s.requirePerm(auth.PermAdminPlugins, s.handleInstallPlugin))
@@ -803,4 +804,3 @@ func nonNilStrings(in []string) []string {
 }
 
 // --- Setup Wizard (FR-39) ---
-

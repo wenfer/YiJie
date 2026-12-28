@@ -338,10 +338,34 @@ export default function PluginsPage() {
     setInstallProgressOpen(true)
 
     try {
+      let confirmToken = ''
+      if (isUpgrade) {
+        const preview = await api<{
+          requires_confirmation?: boolean
+          added_permissions?: string[]
+          confirm_token?: string
+        }>(`/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/upgrade-preview`, {
+          timeoutMs: 60_000
+        })
+        if (preview?.requires_confirmation) {
+          const delta = (preview.added_permissions || []).map((p) => `• ${p}`).join('\n')
+          const ok = window.confirm(
+            `插件 ${item.name} 新版本请求扩张沙箱权限：\n${delta}\n\n请核验来源与权限后确认升级。`
+          )
+          if (!ok) {
+            setInstallingMarketId('')
+            setInstallRetryTarget(null)
+            setInstallTask(null)
+            return
+          }
+          confirmToken = preview.confirm_token || ''
+        }
+      }
       const st = await api<PluginInstallTaskState>(
         `/api/v1/plugins/marketplace/${encodeURIComponent(item.id)}/install?async=1`,
         {
           method: 'POST',
+          body: JSON.stringify({ confirm_token: confirmToken }),
           timeoutMs: 30_000
         }
       )

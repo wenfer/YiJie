@@ -263,10 +263,21 @@ func validatePermissions(p Permissions) error {
 	return nil
 }
 
+// blockedSystemPathRoots are OS/system directories a sandboxed plugin must never be granted
+// read or write access to (R-M02 / CONSTITUTION.md axiom 4 least privilege).
+var blockedSystemPathRoots = []string{
+	"/etc", "/proc", "/sys", "/dev", "/root", "/boot",
+	"/run", "/var/run", "/var/log", "/usr", "/bin", "/sbin",
+	"/lib", "/lib64", "/home",
+}
+
 func validatePermissionPath(field, rawPath string) error {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return fmt.Errorf("permissions.%s contains empty path", field)
+	}
+	if strings.ContainsRune(p, 0) {
+		return fmt.Errorf("permissions.%s entry contains NUL byte", field)
 	}
 	if !strings.HasPrefix(p, "/") {
 		return fmt.Errorf("permissions.%s entry %q must be an absolute path", field, rawPath)
@@ -274,6 +285,12 @@ func validatePermissionPath(field, rawPath string) error {
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." {
 			return fmt.Errorf("permissions.%s entry %q must not contain '..'", field, rawPath)
+		}
+	}
+	clean := filepath.Clean(p)
+	for _, root := range blockedSystemPathRoots {
+		if clean == root || strings.HasPrefix(clean, root+"/") {
+			return fmt.Errorf("permissions.%s entry %q targets protected system path %q", field, rawPath, root)
 		}
 	}
 	return nil
