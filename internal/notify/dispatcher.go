@@ -31,18 +31,22 @@ func buildOutboundPayload(kind, endpoint, secret, eventName, title, body string,
 
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case KindWebhook:
+		ts := now.UTC().Format(time.RFC3339)
 		payload := map[string]any{
 			"event":     eventName,
 			"title":     title,
 			"body":      body,
 			"metadata":  metadata,
-			"timestamp": now.UTC().Format(time.RFC3339),
+			"timestamp": ts,
 		}
 		raw, err := json.Marshal(payload)
 		if err != nil {
 			return nil, err
 		}
 		headers["X-YiJie-Event"] = eventName
+		// R-O3: 显式时间戳头便于接收方在验签前做 ±5min 新鲜度检查与重放去重，
+		// 无需先解析 JSON body；与 body.timestamp 使用同一 RFC3339 值。
+		headers["X-YiJie-Timestamp"] = ts
 		if secret != "" {
 			headers["X-YiJie-Signature"] = "sha256=" + computeWebhookHMAC(secret, raw)
 		}

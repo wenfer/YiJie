@@ -151,3 +151,6 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 - [ADR-022：调度防抖、限速收口、RPC 超时与内存预算](adr/022-scheduler-debounce-ratebudget-rpc-timeout-memory-budget.md)
 - [ADR-023：契约自检 Episodes 种子精确断言](adr/023-contract-episodes-seed-assertions.md)
 - [ADR-024：播放交付双闭环与轨迹可观测性（R-G06~G08）](adr/024-playback-delivery-rg06-rg08.md)
+- [ADR-025：`.strm` 单行净化、fallback 引擎收口、内部字段裁剪与组织轮询 checkpoint 治理](adr/025-strm-single-line-engine-fallback-internal-fields-polling-checkpoint.md)
+- [ADR-026：资源稳定性与同步/契约收口（R-G15/G16/G05/G09）](adr/026-resource-stability-sync-contract-rg15-rg16-rg05-rg09.md)
+- [ADR-027：优化建议批次收口（R-O1 ~ R-O5）](adr/027-optimization-batch-ro1-ro5.md)

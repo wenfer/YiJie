@@ -19,9 +19,9 @@ RUN LDFLAGS="-s -w -X yijie/internal/config.AppVersion=${APP_VERSION} -X yijie/i
     CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="${LDFLAGS}" -o /out/yijie ./cmd/yijie
 
 FROM debian:trixie-slim
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl fontconfig fonts-noto-cjk wget && \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fontconfig fonts-noto-cjk wget && \
     mkdir -p /etc/apt/keyrings && \
-    curl -fsSL https://repo.jellyfin.org/jellyfin_team.gpg.key -o /etc/apt/keyrings/jellyfin.asc && \
+    wget -qO /etc/apt/keyrings/jellyfin.asc https://repo.jellyfin.org/jellyfin_team.gpg.key && \
     chmod 0644 /etc/apt/keyrings/jellyfin.asc && \
     printf 'Types: deb\nURIs: https://repo.jellyfin.org/debian\nSuites: trixie\nComponents: main\nArchitectures: %s\nSigned-By: /etc/apt/keyrings/jellyfin.asc\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/jellyfin.sources && \
     apt-get update && apt-get install -y --no-install-recommends jellyfin-ffmpeg7 && \
@@ -48,7 +48,8 @@ ENV YIJIE_CONFIG_DIR=/config \
 EXPOSE 8096 7359/udp
 VOLUME ["/config", "/data"]
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+# 60s 探测一次（原 30s 每天 fork 2880 次 wget）；retries=3 仍保证 3 分钟内发现异常
+HEALTHCHECK --interval=60s --timeout=5s --start-period=10s --retries=3 \
   CMD PORT="${YIJIE_LISTEN##*:}"; wget -qO- "http://127.0.0.1:${PORT:-8096}/health/deep" >/dev/null || exit 1
 
 ENTRYPOINT ["/usr/local/bin/docker-entrypoint.sh"]
