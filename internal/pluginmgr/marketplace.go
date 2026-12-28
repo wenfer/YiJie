@@ -2,6 +2,7 @@ package pluginmgr
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -51,9 +52,10 @@ type RegistryPlugin struct {
 }
 
 type RegistryAsset struct {
-	URL    string `json:"url"`
-	SHA256 string `json:"sha256"`
-	Size   int64  `json:"size"`
+	URL       string `json:"url"`
+	SHA256    string `json:"sha256"`
+	Size      int64  `json:"size"`
+	Signature string `json:"signature,omitempty"` // Ed25519 release signature over the asset SHA256
 }
 
 type MarketplaceSource struct {
@@ -97,11 +99,11 @@ type marketplaceCacheEntry struct {
 }
 
 var githubMirrorHosts = map[string]bool{
-	"github.com":                         true,
-	"raw.githubusercontent.com":          true,
-	"objects.githubusercontent.com":      true,
+	"github.com":                           true,
+	"raw.githubusercontent.com":            true,
+	"objects.githubusercontent.com":        true,
 	"release-assets.githubusercontent.com": true,
-	"codeload.github.com":                true,
+	"codeload.github.com":                  true,
 }
 
 func (m *Manager) currentPlatform() string {
@@ -154,7 +156,7 @@ func (m *Manager) marketplaceDownloadClient(guard *delivery.Guard, mirrorPrefix 
 		} else if len(via) >= 8 {
 			return errors.New("重定向次数过多")
 		}
-		if err := guard.ValidateHTTPURL(req.URL.String()); err != nil {
+		if err := validateMarketHTTPSURL(guard, req.URL.String()); err != nil {
 			return err
 		}
 		if len(via) > 0 {
@@ -171,7 +173,7 @@ func (m *Manager) marketplaceDownloadClient(guard *delivery.Guard, mirrorPrefix 
 				if err != nil {
 					return err
 				}
-				if err := guard.ValidateHTTPURL(u.String()); err != nil {
+				if err := validateMarketHTTPSURL(guard, u.String()); err != nil {
 					return err
 				}
 				req.URL = u
@@ -223,12 +225,12 @@ func (m *Manager) UpdateMarketplaceSource(registryURL, mirrorPrefix string) erro
 	mirror := strings.TrimSpace(mirrorPrefix)
 	guard := m.newMarketplaceGuard()
 	if reg != "" {
-		if err := guard.ValidateHTTPURL(reg); err != nil {
+		if err := validateMarketHTTPSURL(guard, reg); err != nil {
 			return fmt.Errorf("无效的市场索引地址: %w", err)
 		}
 	}
 	if mirror != "" {
-		if err := guard.ValidateHTTPURL(mirror); err != nil {
+		if err := validateMarketHTTPSURL(guard, mirror); err != nil {
 			return fmt.Errorf("无效的下载加速前缀: %w", err)
 		}
 	}
@@ -305,7 +307,7 @@ func (m *Manager) ListMarketplace(ctx context.Context, forceRefresh bool) (*Mark
 			continue
 		}
 
-		asset, compatible, _ := resolveCompatibleAsset(guard, p, regURL, mirror, platform)
+		asset, compatible, _ := resolveCompatibleAsset(guard, m.marketplacePublicKey(), p, regURL, mirror, platform)
 		state := "not_installed"
 		installedVer := ""
 		if rec, ok := installedByID[p.ID]; ok {
@@ -355,12 +357,19 @@ func (m *Manager) ListMarketplace(ctx context.Context, forceRefresh bool) (*Mark
 	}, nil
 }
 
-// InstallFromMarketplace downloads, verifies SHA256, and installs or upgrades a plugin from the marketplace.
+// InstallFromMarketplace downloads, verifies SHA256 and Ed25519 release signature, and installs
+// or upgrades a plugin from the marketplace. Permission escalation requires explicit confirmation.
 func (m *Manager) InstallFromMarketplace(ctx context.Context, pluginID string) (*PluginRecord, error) {
-	return m.installFromMarketplaceWithTask(ctx, pluginID, nil, false)
+	return m.installFromMarketplaceWithTask(ctx, pluginID, nil, false, "")
 }
 
-func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID string, task *installTask, autoUpdate bool) (*PluginRecord, error) {
+// InstallFromMarketplaceWithConfirmation upgrades a plugin with a single-use confirmation token
+// obtained from PreviewMarketplaceUpgrade when the new version expands sandbox permissions.
+func (m *Manager) InstallFromMarketplaceWithConfirmation(ctx context.Context, pluginID, confirmToken string) (*PluginRecord, error) {
+	return m.installFromMarketplaceWithTask(ctx, pluginID, nil, false, confirmToken)
+}
+
+func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID string, task *installTask, autoUpdate bool, confirmToken string) (*PluginRecord, error) {
 	targetID := strings.TrimSpace(pluginID)
 	if targetID == "" {
 		return nil, errors.New("缺少插件 ID")
@@ -401,9 +410,9 @@ func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID s
 	}
 
 	guard := m.newMarketplaceGuard()
-	asset, compatible, downloadURL := resolveCompatibleAsset(guard, targetPlugin, regURL, mirror, platform)
+	asset, compatible, downloadURL := resolveCompatibleAsset(guard, m.marketplacePublicKey(), targetPlugin, regURL, mirror, platform)
 	if !compatible {
-		return nil, fmt.Errorf("插件 %q 暂不支持当前平台 %s 或安装包元数据无效", targetID, platform)
+		return nil, fmt.Errorf("插件 %q 暂不支持当前平台 %s 或安装包元数据/独立签名无效", targetID, platform)
 	}
 	ext := archiveExtFromURL(downloadURL)
 	if ext == "" {
@@ -428,7 +437,7 @@ func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID s
 	}
 	task.log("info", "开始下载安装包: %s", downloadURL)
 
-	tmpPath, err := m.downloadAndVerifyAssetWithTask(ctx, guard, downloadURL, mirror, ext, asset.SHA256, asset.Size, task)
+	tmpPath, err := m.downloadAndVerifyAssetWithTask(ctx, guard, downloadURL, mirror, ext, asset.SHA256, asset.Signature, asset.Size, task)
 	if err != nil {
 		return nil, err
 	}
@@ -436,8 +445,11 @@ func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID s
 
 	if isUpgrade {
 		if err := m.upgradeFromArchiveWithTask(ctx, targetID, tmpPath, task, upgradeOptions{
-			blockPermissionEscalation: autoUpdate,
-			restoreOldOnRollback:      autoUpdate,
+			blockPermissionEscalation:     autoUpdate,
+			restoreOldOnRollback:          autoUpdate,
+			requirePermissionConfirmation: !autoUpdate,
+			expectedAssetSHA:              asset.SHA256,
+			confirmToken:                  confirmToken,
 		}); err != nil {
 			return nil, err
 		}
@@ -449,6 +461,12 @@ func (m *Manager) installFromMarketplaceWithTask(ctx context.Context, pluginID s
 // StartInstallFromMarketplaceAsync launches an asynchronous marketplace plugin install/upgrade
 // insulated from client/reverse-proxy request timeouts and tracks its progress and logs in memory.
 func (m *Manager) StartInstallFromMarketplaceAsync(pluginID string) (MarketplaceInstallState, error) {
+	return m.StartInstallFromMarketplaceAsyncWithConfirmation(pluginID, "")
+}
+
+// StartInstallFromMarketplaceAsyncWithConfirmation additionally accepts the single-use
+// permission escalation confirmation token from PreviewMarketplaceUpgrade.
+func (m *Manager) StartInstallFromMarketplaceAsyncWithConfirmation(pluginID, confirmToken string) (MarketplaceInstallState, error) {
 	targetID := strings.TrimSpace(pluginID)
 	if targetID == "" {
 		return MarketplaceInstallState{}, errors.New("缺少插件 ID")
@@ -495,7 +513,7 @@ func (m *Manager) StartInstallFromMarketplaceAsync(pluginID string) (Marketplace
 	go func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), defaultMarketAsyncTimeout)
 		defer cancel()
-		rec, err := m.installFromMarketplaceWithTask(bgCtx, targetID, task, false)
+		rec, err := m.installFromMarketplaceWithTask(bgCtx, targetID, task, false, confirmToken)
 		if err != nil {
 			task.fail(err)
 			return
@@ -602,7 +620,7 @@ func (m *Manager) CheckAndAutoUpdate(ctx context.Context, force bool) (AutoUpdat
 			break
 		}
 
-		if _, err := m.installFromMarketplaceWithTask(ctx, item.ID, nil, true); err != nil {
+		if _, err := m.installFromMarketplaceWithTask(ctx, item.ID, nil, true, ""); err != nil {
 			if summary.Failed == nil {
 				summary.Failed = make(map[string]string)
 			}
@@ -644,35 +662,52 @@ func (m *Manager) findCachedPlugin(pluginID, regURL, mirror string) (RegistryPlu
 }
 
 func (m *Manager) fetchRegistry(ctx context.Context, guard *delivery.Guard, regURL, mirrorPrefix string) (Registry, error) {
-	fetchURL := applyMirrorPrefix(regURL, mirrorPrefix)
-	if err := guard.ValidateHTTPURL(fetchURL); err != nil {
+	// R-M02: the index and its detached signature ALWAYS come from the trusted origin URL;
+	// mirrorPrefix is strictly limited to final release asset downloads.
+	_ = mirrorPrefix
+	fetchURL := strings.TrimSpace(regURL)
+	if err := validateMarketHTTPSURL(guard, fetchURL); err != nil {
 		return Registry{}, fmt.Errorf("无效的市场索引地址: %w", err)
 	}
+	sigURL := marketplaceIndexSignatureURL(fetchURL)
+	if err := validateMarketHTTPSURL(guard, sigURL); err != nil {
+		return Registry{}, fmt.Errorf("无效的市场索引签名地址: %w", err)
+	}
 
+	client := m.marketplaceHTTPClient(guard, 30*time.Second)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fetchURL, nil)
 	if err != nil {
 		return Registry{}, fmt.Errorf("构造市场索引请求失败: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "YiJie/"+config.AppVersion)
-
-	client := m.marketplaceHTTPClient(guard, 30*time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return Registry{}, fmt.Errorf("拉取插件市场索引失败: %w", err)
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode != http.StatusOK {
 		return Registry{}, fmt.Errorf("拉取插件市场索引失败（HTTP %d）", resp.StatusCode)
 	}
-
+	if resp.Request != nil && resp.Request.URL != nil {
+		if err := validateMarketHTTPSURL(guard, resp.Request.URL.String()); err != nil {
+			return Registry{}, fmt.Errorf("市场索引重定向目标不安全: %w", err)
+		}
+	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMarketplaceIndexBytes+1))
 	if err != nil {
 		return Registry{}, fmt.Errorf("读取插件市场索引失败: %w", err)
 	}
 	if len(raw) > maxMarketplaceIndexBytes {
 		return Registry{}, errors.New("插件市场索引超过 4 MB 大小限制")
+	}
+
+	sigText, err := m.fetchRegistrySignature(ctx, client, guard, sigURL)
+	if err != nil {
+		return Registry{}, err
+	}
+	if err := verifyMarketplaceIndex(m.marketplacePublicKey(), raw, sigText); err != nil {
+		return Registry{}, fmt.Errorf("插件市场索引验签失败（拒绝未签名或被篡改的索引）: %w", err)
 	}
 
 	var reg Registry
@@ -685,13 +720,46 @@ func (m *Manager) fetchRegistry(ctx context.Context, guard *delivery.Guard, regU
 	return reg, nil
 }
 
-func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string) (string, error) {
-	return m.downloadAndVerifyAssetWithTask(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, 0, nil)
+func (m *Manager) fetchRegistrySignature(ctx context.Context, client *http.Client, guard *delivery.Guard, sigURL string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sigURL, nil)
+	if err != nil {
+		return "", fmt.Errorf("构造市场索引签名请求失败: %w", err)
+	}
+	req.Header.Set("Accept", "text/plain")
+	req.Header.Set("User-Agent", "YiJie/"+config.AppVersion)
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("拉取插件市场索引签名失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("%w: HTTP %d", errMarketplaceSignatureMissing, resp.StatusCode)
+	}
+	if resp.Request != nil && resp.Request.URL != nil {
+		if err := validateMarketHTTPSURL(guard, resp.Request.URL.String()); err != nil {
+			return "", fmt.Errorf("市场索引签名重定向目标不安全: %w", err)
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxMarketplaceSignatureBytes+1))
+	if err != nil {
+		return "", fmt.Errorf("读取插件市场索引签名失败: %w", err)
+	}
+	if len(raw) == 0 || len(raw) > maxMarketplaceSignatureBytes {
+		return "", fmt.Errorf("%w: 签名长度异常", errMarketplaceSignatureInvalid)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
-func (m *Manager) downloadAndVerifyAssetWithTask(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string, expectedSize int64, task *installTask) (string, error) {
-	if err := guard.ValidateHTTPURL(downloadURL); err != nil {
+func (m *Manager) downloadAndVerifyAsset(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSignature string) (string, error) {
+	return m.downloadAndVerifyAssetWithTask(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSignature, 0, nil)
+}
+
+func (m *Manager) downloadAndVerifyAssetWithTask(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSignature string, expectedSize int64, task *installTask) (string, error) {
+	if err := validateMarketHTTPSURL(guard, downloadURL); err != nil {
 		return "", fmt.Errorf("插件下载地址不安全: %w", err)
+	}
+	if err := verifyMarketplaceAsset(m.marketplacePublicKey(), expectedSHA256, expectedSignature); err != nil {
+		return "", err
 	}
 
 	stallTimeout := m.marketReadStallTimeout
@@ -708,7 +776,7 @@ func (m *Manager) downloadAndVerifyAssetWithTask(ctx context.Context, guard *del
 			task.resetTransferForRetry("重试下载安装包", 10)
 			task.log("warn", "正在进行第 %d 次下载重试…", attempt+1)
 		}
-		tmpPath, retryable, err := m.downloadAndVerifyAttemptWithTask(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSize, stallTimeout, task)
+		tmpPath, retryable, err := m.downloadAndVerifyAttemptWithTask(ctx, guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSignature, expectedSize, stallTimeout, task)
 		if err == nil {
 			return tmpPath, nil
 		}
@@ -787,7 +855,7 @@ func (pw *progressCountingWriter) emit(now time.Time) {
 	pw.task.updateTransfer(pw.written, pw.totalBytes, speed, pct)
 }
 
-func (m *Manager) downloadAndVerifyAttemptWithTask(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256 string, expectedSize int64, stallTimeout time.Duration, task *installTask) (string, bool, error) {
+func (m *Manager) downloadAndVerifyAttemptWithTask(ctx context.Context, guard *delivery.Guard, downloadURL, mirrorPrefix, ext, expectedSHA256, expectedSignature string, expectedSize int64, stallTimeout time.Duration, task *installTask) (string, bool, error) {
 	attemptCtx, cancelAttempt := context.WithTimeout(ctx, defaultMarketAsyncTimeout)
 	defer cancelAttempt()
 
@@ -808,6 +876,11 @@ func (m *Manager) downloadAndVerifyAttemptWithTask(ctx context.Context, guard *d
 	if resp.StatusCode != http.StatusOK {
 		retryable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout
 		return "", retryable, fmt.Errorf("下载插件安装包失败（HTTP %d）", resp.StatusCode)
+	}
+	if resp.Request != nil && resp.Request.URL != nil {
+		if err := validateMarketHTTPSURL(guard, resp.Request.URL.String()); err != nil {
+			return "", false, fmt.Errorf("插件下载重定向目标不安全: %w", err)
+		}
 	}
 
 	totalBytes := expectedSize
@@ -875,18 +948,22 @@ func (m *Manager) downloadAndVerifyAttemptWithTask(ctx context.Context, guard *d
 	task.updateTransfer(written, written, avgSpeed, 75)
 	task.log("info", "安装包下载完成（%s，平均 %s/s）", formatByteSize(written), formatByteSize(avgSpeed))
 
-	task.setStage("verifying", "校验 SHA256 摘要", 78)
+	task.setStage("verifying", "校验 SHA256 与独立发布签名", 78)
 	actualSHA := hex.EncodeToString(h.Sum(nil))
 	wantSHA := strings.ToLower(strings.TrimSpace(expectedSHA256))
 	if actualSHA != wantSHA {
 		cleanup()
 		return "", false, fmt.Errorf("插件安装包 SHA256 校验失败（期望 %s，实际 %s）", wantSHA, actualSHA)
 	}
-	task.log("info", "SHA256 校验通过 (%s…)", actualSHA[:12])
+	if err := verifyMarketplaceAsset(m.marketplacePublicKey(), actualSHA, expectedSignature); err != nil {
+		cleanup()
+		return "", false, err
+	}
+	task.log("info", "SHA256 与 Ed25519 发布签名校验通过 (%s…)", actualSHA[:12])
 	return tmpPath, false, nil
 }
 
-func resolveCompatibleAsset(guard *delivery.Guard, p RegistryPlugin, regURL, mirrorPrefix, platform string) (RegistryAsset, bool, string) {
+func resolveCompatibleAsset(guard *delivery.Guard, pub ed25519.PublicKey, p RegistryPlugin, regURL, mirrorPrefix, platform string) (RegistryAsset, bool, string) {
 	if len(p.Assets) == 0 {
 		return RegistryAsset{}, false, ""
 	}
@@ -897,6 +974,9 @@ func resolveCompatibleAsset(guard *delivery.Guard, p RegistryPlugin, regURL, mir
 	if !isValidSHA256Hex(asset.SHA256) {
 		return RegistryAsset{}, false, ""
 	}
+	if err := verifyMarketplaceAsset(pub, asset.SHA256, asset.Signature); err != nil {
+		return RegistryAsset{}, false, ""
+	}
 	absURL, err := resolveAssetURL(asset.URL, regURL, mirrorPrefix)
 	if err != nil {
 		return RegistryAsset{}, false, ""
@@ -904,7 +984,7 @@ func resolveCompatibleAsset(guard *delivery.Guard, p RegistryPlugin, regURL, mir
 	if archiveExtFromURL(absURL) == "" {
 		return RegistryAsset{}, false, ""
 	}
-	if err := guard.ValidateHTTPURL(absURL); err != nil {
+	if err := validateMarketHTTPSURL(guard, absURL); err != nil {
 		return RegistryAsset{}, false, ""
 	}
 	return asset, true, absURL

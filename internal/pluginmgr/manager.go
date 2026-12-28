@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -34,10 +35,10 @@ import (
 )
 
 const (
-	maxArchiveBytes  = 128 * 1024 * 1024 // 128MB decompression bomb protection (D17)
-	maxRestartIn10m  = 3                 // FR-32: max 3 restarts in 10 minutes
-	restartWindow    = 10 * time.Minute
-	maxLogLines      = 200
+	maxArchiveBytes = 128 * 1024 * 1024 // 128MB decompression bomb protection (D17)
+	maxRestartIn10m = 3                 // FR-32: max 3 restarts in 10 minutes
+	restartWindow   = 10 * time.Minute
+	maxLogLines     = 200
 )
 
 var ErrCapabilityUnsupported = errors.New("插件未声明所需能力槽位")
@@ -98,25 +99,28 @@ type Manager struct {
 	installTaskOrder       []string
 	installTaskSeq         atomic.Uint64
 	marketHTTPClient       *http.Client
+	marketPublicKey        ed25519.PublicKey // test-only pin override; production always uses the built-in key
+	upgradeConfirmations   map[string]upgradeConfirmation
 	marketPlatform         string
 	marketReadStallTimeout time.Duration
 }
 
 func NewManager(db *sql.DB, cfg *config.Manager, events *telemetry.EventStore, logger *slog.Logger) *Manager {
 	m := &Manager{
-		db:                  db,
-		cfg:                 cfg,
-		events:              events,
-		logger:              logger,
-		procs:               make(map[string]*runningProc),
-		degradedApproved:    make(map[string]bool),
-		marketInstalling:    make(map[string]bool),
-		marketInstallTaskID: make(map[string]string),
-		enableTaskID:        make(map[string]string),
-		enableCancel:        make(map[string]context.CancelFunc),
-		installTasks:        make(map[string]*installTask),
-		now:                 func() time.Time { return time.Now().UTC() },
-		sandboxHost:         sandbox.ProbeHost(),
+		db:                   db,
+		cfg:                  cfg,
+		events:               events,
+		logger:               logger,
+		procs:                make(map[string]*runningProc),
+		degradedApproved:     make(map[string]bool),
+		marketInstalling:     make(map[string]bool),
+		marketInstallTaskID:  make(map[string]string),
+		enableTaskID:         make(map[string]string),
+		enableCancel:         make(map[string]context.CancelFunc),
+		installTasks:         make(map[string]*installTask),
+		upgradeConfirmations: make(map[string]upgradeConfirmation),
+		now:                  func() time.Time { return time.Now().UTC() },
+		sandboxHost:          sandbox.ProbeHost(),
 	}
 	// 从持久化存储恢复管理员已确认的降级许可（仅管理员确认来源，manifest 声明不入此表）。
 	if db != nil {
@@ -142,9 +146,9 @@ func (m *Manager) DefaultTransferPluginID() string {
 	}
 	return strings.TrimSpace(m.cfg.Get().DefaultTransferPluginID)
 }
-func (m *Manager) WithSandboxHost(rep sandbox.HostReport)      { m.sandboxHost = rep }
-func (m *Manager) WithSandboxHelperBin(binPath string)         { m.sandboxHelperBin = binPath }
-func (m *Manager) SandboxReport() sandbox.HostReport           { return m.sandboxHost }
+func (m *Manager) WithSandboxHost(rep sandbox.HostReport) { m.sandboxHost = rep }
+func (m *Manager) WithSandboxHelperBin(binPath string)    { m.sandboxHelperBin = binPath }
+func (m *Manager) SandboxReport() sandbox.HostReport      { return m.sandboxHost }
 
 // InstallFromBinary installs a manifest + executable directly (useful for local/SDK development & tests).
 func (m *Manager) InstallFromBinary(ctx context.Context, manifest pluginv2.Manifest, srcBinPath string) (*PluginRecord, error) {
@@ -545,8 +549,11 @@ func (m *Manager) Disable(ctx context.Context, pluginID string) error {
 }
 
 type upgradeOptions struct {
-	blockPermissionEscalation bool
-	restoreOldOnRollback      bool
+	blockPermissionEscalation     bool
+	restoreOldOnRollback          bool
+	requirePermissionConfirmation bool   // manual marketplace upgrades must present an explicit token
+	expectedAssetSHA              string // signed marketplace asset digest bound to confirmation token
+	confirmToken                  string // single-use admin confirmation token for permission expansion
 }
 
 func diffStringSet(prefix string, oldVals, newVals []string, norm func(string) string) []string {
@@ -640,6 +647,15 @@ func (m *Manager) upgradeWithTask(ctx context.Context, pluginID string, newManif
 				m.events.RecordAlert(ctx, "warn", "plugin", "PLUGIN_PERMISSION_ESCALATION", msg)
 			}
 			return errors.New(msg)
+		}
+		if opts.requirePermissionConfirmation {
+			if !m.consumeUpgradeConfirmation(pluginID, opts.expectedAssetSHA, added, opts.confirmToken) {
+				msg := fmt.Sprintf("插件 %s 新版本 v%s 请求额外权限 (%s)，已阻止升级；请先核验权限差异并获取管理员确认令牌后重试", pluginID, newManifest.Version, strings.Join(added, ", "))
+				if m.events != nil {
+					m.events.RecordAlert(ctx, "warn", "plugin", "PLUGIN_PERMISSION_ESCALATION", msg)
+				}
+				return errors.New(msg)
+			}
 		}
 		if m.events != nil {
 			m.events.RecordEvent(ctx, "plugin_permission_expanded", map[string]any{
@@ -1453,9 +1469,9 @@ func (m *Manager) isPluginConfigured(schema []pluginv2.ConfigField, encCfg strin
 
 func (m *Manager) scanPluginRecord(scanner interface{ Scan(dest ...any) error }) (PluginRecord, error) {
 	var (
-		p                                      PluginRecord
-		capsRaw, permsRaw, schemaRaw, encCfg   string
-		enabled, riskConfirmed, autoUpdate     int
+		p                                    PluginRecord
+		capsRaw, permsRaw, schemaRaw, encCfg string
+		enabled, riskConfirmed, autoUpdate   int
 	)
 	if err := scanner.Scan(&p.ID, &p.Name, &p.Version, &p.ContractVersion, &capsRaw, &permsRaw, &schemaRaw, &encCfg, &p.BinaryPath, &p.Status, &enabled, &riskConfirmed, &autoUpdate, &p.LastError, &p.InstalledAt, &p.UpdatedAt); err != nil {
 		return PluginRecord{}, err

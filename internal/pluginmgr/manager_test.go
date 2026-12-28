@@ -198,6 +198,8 @@ func setupMarketplaceTestManager(t *testing.T) (*Manager, *config.Manager) {
 
 	pm := NewManager(d.DB, cfg, nil, nil)
 	pm.marketPlatform = "linux/amd64"
+	pm.marketPublicKey = testMarketPub()
+	pm.marketHTTPClient = testMarketHTTPClient()
 	t.Cleanup(pm.ShutdownAll)
 	return pm, cfg
 }
@@ -415,58 +417,61 @@ func TestCheckAndAutoUpdate(t *testing.T) {
 
 	var registryHits atomic.Int32
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	buildRegistry := func() Registry {
+		return Registry{
+			SchemaVersion: 1,
+			Release:       "v1.1.0",
+			Plugins: []RegistryPlugin{
+				{
+					ID:              "p-auto",
+					Name:            "Auto Plugin",
+					Version:         "1.1.0",
+					ContractVersion: pluginv2.ContractVersion,
+					Capabilities:    []string{pluginv2.CapabilityCatalog},
+					Assets: map[string]RegistryAsset{
+						"linux/amd64": {URL: srv.URL + "/p-auto.zip", SHA256: shaAuto, Size: int64(len(zipAuto)), Signature: signedTestAssetSignature(shaAuto)},
+					},
+				},
+				{
+					ID:              "p-manual",
+					Name:            "Manual Plugin",
+					Version:         "1.1.0",
+					ContractVersion: pluginv2.ContractVersion,
+					Capabilities:    []string{pluginv2.CapabilityCatalog},
+					Assets: map[string]RegistryAsset{
+						"linux/amd64": {URL: srv.URL + "/p-manual.zip", SHA256: shaManual, Size: int64(len(zipManual)), Signature: signedTestAssetSignature(shaManual)},
+					},
+				},
+				{
+					ID:              "p-incompat",
+					Name:            "Incompatible Plugin",
+					Version:         "1.1.0",
+					ContractVersion: pluginv2.ContractVersion,
+					Capabilities:    []string{pluginv2.CapabilityCatalog},
+					Assets: map[string]RegistryAsset{
+						"darwin/arm64": {URL: srv.URL + "/p-incompat.zip", SHA256: shaAuto, Size: int64(len(zipAuto)), Signature: signedTestAssetSignature(shaAuto)},
+					},
+				},
+				{
+					ID:              "p-new",
+					Name:            "Uninstalled Plugin",
+					Version:         "1.0.0",
+					ContractVersion: pluginv2.ContractVersion,
+					Capabilities:    []string{pluginv2.CapabilityCatalog},
+					Assets: map[string]RegistryAsset{
+						"linux/amd64": {URL: srv.URL + "/p-new.zip", SHA256: shaNew, Size: int64(len(zipNew)), Signature: signedTestAssetSignature(shaNew)},
+					},
+				},
+			},
+		}
+	}
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/registry.json":
 			registryHits.Add(1)
-			reg := Registry{
-				SchemaVersion: 1,
-				Release:       "v1.1.0",
-				Plugins: []RegistryPlugin{
-					{
-						ID:              "p-auto",
-						Name:            "Auto Plugin",
-						Version:         "1.1.0",
-						ContractVersion: pluginv2.ContractVersion,
-						Capabilities:    []string{pluginv2.CapabilityCatalog},
-						Assets: map[string]RegistryAsset{
-							"linux/amd64": {URL: srv.URL + "/p-auto.zip", SHA256: shaAuto, Size: int64(len(zipAuto))},
-						},
-					},
-					{
-						ID:              "p-manual",
-						Name:            "Manual Plugin",
-						Version:         "1.1.0",
-						ContractVersion: pluginv2.ContractVersion,
-						Capabilities:    []string{pluginv2.CapabilityCatalog},
-						Assets: map[string]RegistryAsset{
-							"linux/amd64": {URL: srv.URL + "/p-manual.zip", SHA256: shaManual, Size: int64(len(zipManual))},
-						},
-					},
-					{
-						ID:              "p-incompat",
-						Name:            "Incompatible Plugin",
-						Version:         "1.1.0",
-						ContractVersion: pluginv2.ContractVersion,
-						Capabilities:    []string{pluginv2.CapabilityCatalog},
-						Assets: map[string]RegistryAsset{
-							"darwin/arm64": {URL: srv.URL + "/p-incompat.zip", SHA256: shaAuto, Size: int64(len(zipAuto))},
-						},
-					},
-					{
-						ID:              "p-new",
-						Name:            "Uninstalled Plugin",
-						Version:         "1.0.0",
-						ContractVersion: pluginv2.ContractVersion,
-						Capabilities:    []string{pluginv2.CapabilityCatalog},
-						Assets: map[string]RegistryAsset{
-							"linux/amd64": {URL: srv.URL + "/p-new.zip", SHA256: shaNew, Size: int64(len(zipNew))},
-						},
-					},
-				},
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(reg)
+			writeSignedTestRegistry(w, buildRegistry())
+		case "/registry.json.sig":
+			writeTestRegistrySignature(w, buildRegistry())
 		case "/p-auto.zip":
 			w.Header().Set("Content-Type", "application/zip")
 			_, _ = w.Write(zipAuto)
@@ -586,25 +591,28 @@ func TestAutoUpdateBlocksPermissionEscalation(t *testing.T) {
 	zipV2, shaV2 := buildZip(mV2)
 
 	var srv *httptest.Server
-	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	buildRegistry := func() Registry {
+		return Registry{
+			SchemaVersion: 1,
+			Release:       "v2.0.0",
+			Plugins: []RegistryPlugin{{
+				ID:              "p-esc",
+				Name:            "Escalation Plugin",
+				Version:         "2.0.0",
+				ContractVersion: pluginv2.ContractVersion,
+				Capabilities:    mV2.Capabilities,
+				Assets: map[string]RegistryAsset{
+					"linux/amd64": {URL: srv.URL + "/p-esc-v2.zip", SHA256: shaV2, Size: int64(len(zipV2)), Signature: signedTestAssetSignature(shaV2)},
+				},
+			}},
+		}
+	}
+	srv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/registry.json":
-			reg := Registry{
-				SchemaVersion: 1,
-				Release:       "v2.0.0",
-				Plugins: []RegistryPlugin{{
-					ID:              "p-esc",
-					Name:            "Escalation Plugin",
-					Version:         "2.0.0",
-					ContractVersion: pluginv2.ContractVersion,
-					Capabilities:    mV2.Capabilities,
-					Assets: map[string]RegistryAsset{
-						"linux/amd64": {URL: srv.URL + "/p-esc-v2.zip", SHA256: shaV2, Size: int64(len(zipV2))},
-					},
-				}},
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(reg)
+			writeSignedTestRegistry(w, buildRegistry())
+		case "/registry.json.sig":
+			writeTestRegistrySignature(w, buildRegistry())
 		case "/p-esc-v2.zip":
 			w.Header().Set("Content-Type", "application/zip")
 			_, _ = w.Write(zipV2)

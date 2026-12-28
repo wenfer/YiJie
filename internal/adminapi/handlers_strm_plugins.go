@@ -285,15 +285,33 @@ func (s *Server) handleUpdatePluginMarketplaceSource(w http.ResponseWriter, r *h
 	writeJSON(w, http.StatusOK, s.plugins.GetMarketplaceSource())
 }
 
+func (s *Server) handlePreviewMarketplaceUpgrade(w http.ResponseWriter, r *http.Request) {
+	if s.plugins == nil {
+		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
+		return
+	}
+	preview, err := s.plugins.PreviewMarketplaceUpgrade(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, preview)
+}
+
 func (s *Server) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.Request) {
 	if s.plugins == nil {
 		writeErr(w, http.StatusServiceUnavailable, "插件服务未启用")
 		return
 	}
 	id := r.PathValue("id")
+	var req struct {
+		ConfirmToken string `json:"confirm_token"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	req.ConfirmToken = strings.TrimSpace(req.ConfirmToken)
 	qAsync := strings.TrimSpace(r.URL.Query().Get("async"))
 	if qAsync == "1" || strings.EqualFold(qAsync, "true") {
-		st, err := s.plugins.StartInstallFromMarketplaceAsync(id)
+		st, err := s.plugins.StartInstallFromMarketplaceAsyncWithConfirmation(id, req.ConfirmToken)
 		if err != nil {
 			writeErr(w, http.StatusConflict, err.Error())
 			return
@@ -301,7 +319,7 @@ func (s *Server) handleInstallMarketplacePlugin(w http.ResponseWriter, r *http.R
 		writeJSON(w, http.StatusAccepted, st)
 		return
 	}
-	rec, err := s.plugins.InstallFromMarketplace(r.Context(), id)
+	rec, err := s.plugins.InstallFromMarketplaceWithConfirmation(r.Context(), id, req.ConfirmToken)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -631,4 +649,3 @@ func (s *Server) handlePluginStats(w http.ResponseWriter, r *http.Request) {
 }
 
 // --- Users & Devices ---
-
