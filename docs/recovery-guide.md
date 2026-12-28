@@ -91,3 +91,54 @@
 - **客户端连接类型**：客户端（VidHub / SenPlayer / Infuse / Fileball）添加服务器时请务必选择 **Jellyfin 服务器类型**；`/emby/*` 仅作为兜底别名，不承诺 Emby 协议兼容。
 - **UDP 局域网发现**：如需客户端通过 `7359/udp` 局域网广播自动发现服务器，Docker 容器必须使用 `network_mode: host`（bridge 网络会隔离二层广播）；否则请在客户端手动输入服务器地址。
 - **媒体目录写权限等同服务器受信边界**：部署 `yijie` 容器或裸机服务时，凡被赋予读写权限（RW）的宿主媒体目录与监控目录，均属于服务端受信操作边界。请勿将系统敏感目录（如 `/etc`、`/root`、`/var/run/docker.sock`、宿主机根目录 `/`）挂载或配置为监控/媒体目录；仅对专用影音目录授权最小必要读写权限（非必需写权限的纯播放目录建议在 Docker 中以 `:ro` 只读挂载）。
+
+---
+
+## 5. 季度恢复演练 Checklist（R-O5）
+
+每季度（或每次大版本发布前）在**隔离临时目录**执行一次完整恢复演练，**禁止直接对着生产数据目录操作**。演练目标：把「备份工具跑通」升级为「用户真能恢复」。
+
+| # | 步骤 | 操作 / 判据 | 结果 |
+|---|---|---|---|
+| 1 | 准备演练沙箱 | `mkdir -p /tmp/yijie-drill/{config,data,media}`，使用当前正式版本镜像（与备份同版本或更新版本） | ☐ |
+| 2 | 取集素材 | 从生产拷贝或从异地同步最新 `backups/scheduled-backup-*.db`（或 `yijie-unified-*.tar.gz`）、`config.json`、`.master.key`（保持 `0600`）、`plugins/` 到演练 `config/`、`data/backups/` | ☐ |
+| 3 | 数据库完整性 | `sqlite3 /tmp/yijie-drill/data/backups/<备份>.db "PRAGMA integrity_check;"` 输出 `ok`；记录文件大小与生成时间 | ☐ |
+| 4 | 隔离启动 | 映射 `-p 18096:8096`、独立 volume 路径启动容器（设置 `YIJIE_CONFIG_DIR=/config`、`YIJIE_DATA_DIR=/data`），不挂载任何生产目录；等待日志出现 `yijie server started` | ☐ |
+| 5 | 服务就绪与数据一致 | `curl -sf http://127.0.0.1:18096/health/deep` 返回 200；登录管理员，核对媒体库数量、用户数、最近播放进度与收藏条目与备份时刻一致 | ☐ |
+| 6 | 插件凭据可解密 | 在插件页确认已启用插件状态正常、已保存的网盘/Cookie 等加密字段可解密加载（不出现密钥解密失败/请重新配置错误）；抽查一次外部源列表或播放解析 | ☐ |
+| 7 | `.master.key` 异地副本核对 | 确认离线/异盘保存的 `.master.key` 与演练使用的密钥 SHA-256 一致（`sha256sum`），并记录最近一次更新时间；缺异地副本即列为高优整改项 | ☐ |
+| 8 | 统一备份包（可选但推荐） | 演练一次统一备份导出 → 另一临时目录执行 `/api/v1/system/unified-backup/preflight` → 重启替换恢复，核对 SHA-256 回执与数据一致 | ☐ |
+| 9 | 清理与留痕 | `docker compose -f <drill compose> down`，删除 `/tmp/yijie-drill` 中含 `.master.key` 的临时文件；把演练日期、镜像 tag、耗时、异常项写入本节表格 | ☐ |
+
+**演练记录**
+
+| 日期 | 镜像版本 / tag | 素材来源（scheduled / pre-upgrade / unified） | 耗时 | 结论 / 异常项 |
+|---|---|---|---|---|
+| （待填写） |  |  |  |  |
+
+> 安全提示：演练临时目录包含数据库与 `.master.key`，演练结束后必须彻底删除，不得上传到公开位置或提交进 Git。
+
+---
+
+## 6. 发版质量指标公示（R-O5）
+
+每次推送 `vYY.WW.N` 标签发布正式镜像时，在发布说明（Release Notes）中附以下质量门禁记录，引用 GitHub Actions `quality-gate`（调用 `ci.yml`）的实际运行结果，禁止以「本地已跑过」替代：
+
+| 门禁项 | 命令 / 来源 | 状态 |
+|---|---|---|
+| Go 静态检查 | `go vet ./...` | ☐ 通过 |
+| 核心并发包竞态测试 | `go test -race -count=1 ./internal/kernel ./internal/organize ./internal/library ./internal/transcode ./internal/sandbox` | ☐ 通过 |
+| 全量功能与集成测试 | `go test -count=1 -skip TestScale100kItemsAnd1000ProgressUpdates ./...` | ☐ 通过 |
+| Jellyfin 契约门禁 | `go run -race ./cmd/yijie contract-test` | ☐ 通过 |
+| 交叉编译 | Linux amd64 + arm64（yijie 与 example-v2-plugin） | ☐ 通过 |
+| 恢复演练状态 | 最近一次第 5 节演练日期与结论（未做过须标注） |  |
+
+**记录模板**
+
+```text
+Version: vYY.WW.N (commit <sha>)
+CI run: <actions run URL>
+vet: pass | core -race: pass | full tests: pass | contract-test: pass | cross-compile: pass
+Last restore drill: <YYYY-MM-DD> <result>
+Known issues: <none / list with links>
+```

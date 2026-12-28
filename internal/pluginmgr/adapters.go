@@ -114,16 +114,14 @@ func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req ke
 		}
 	}
 
-	var (
-		all     []kernel.Candidate
-		lastErr error
-	)
-	for _, rp := range resolvers {
-		resp, err := a.mgr.ResolveCandidates(ctx, rp.ID, v2Req)
+	// R-O1: bounded parallel fan-out; results are reassembled in resolver order.
+	results, errs := fanOutRPC(ctx, len(resolvers), pluginFanoutConcurrency, pluginv2.DefaultRPCTimeout("ResolveCandidates"), func(callCtx context.Context, i int) ([]kernel.Candidate, error) {
+		rp := resolvers[i]
+		resp, err := a.mgr.ResolveCandidates(callCtx, rp.ID, v2Req)
 		if err != nil {
-			lastErr = err
-			continue
+			return nil, err
 		}
+		out := make([]kernel.Candidate, 0, len(resp.Candidates))
 		for _, c := range resp.Candidates {
 			extra := make(map[string]any, len(c.Extra)+2)
 			for k, v := range c.Extra {
@@ -135,7 +133,7 @@ func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req ke
 			if c.Seeders > 0 {
 				extra["seeders"] = c.Seeders
 			}
-			all = append(all, kernel.Candidate{
+			out = append(out, kernel.Candidate{
 				CandidateID:      c.CandidateID,
 				ResolverPluginID: rp.ID,
 				Title:            c.Title,
@@ -150,6 +148,18 @@ func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req ke
 				Extra:            extra,
 			})
 		}
+		return out, nil
+	})
+	var (
+		all     []kernel.Candidate
+		lastErr error
+	)
+	for i := range resolvers {
+		if errs[i] != nil {
+			lastErr = errs[i]
+			continue
+		}
+		all = append(all, results[i]...)
 	}
 	if len(all) == 0 && lastErr != nil {
 		return nil, wrapRateLimitError(lastErr)
@@ -451,68 +461,86 @@ func (a *CatalogProviderAdapter) ListPluginFeeds(ctx context.Context) ([]discove
 		return nil, nil
 	}
 
+	// R-O1: fan out per plugin with bounded concurrency, keep plugin order stable.
+	results, errs := fanOutRPC(ctx, len(plugins), pluginFanoutConcurrency, pluginv2.DefaultRPCTimeout("ListFeed"), func(callCtx context.Context, i int) ([]discover.ExternalFeedSection, error) {
+		return a.listPluginFeedsFor(callCtx, plugins[i])
+	})
 	var (
 		sections []discover.ExternalFeedSection
 		lastErr  error
 	)
-	for _, p := range plugins {
-		feedIDs := a.resolvePluginFeedIDs(ctx, p)
-		seenFeed := make(map[string]bool, len(feedIDs))
-		for _, requestedFeed := range feedIDs {
-			resp, lErr := a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
-				FeedID:   requestedFeed,
-				Page:     1,
-				PageSize: 20,
-			})
-			if (lErr != nil || len(resp.Items) == 0) && requestedFeed == "" {
-				// Graceful fallback for plugins that require an explicit default feed name.
-				resp, lErr = a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
-					FeedID:   "trending",
-					Page:     1,
-					PageSize: 20,
-				})
-			}
-			if lErr != nil {
-				lastErr = lErr
-				continue
-			}
-			if len(resp.Items) == 0 {
-				continue
-			}
-			feedID := strings.TrimSpace(resp.FeedID)
-			if feedID == "" {
-				feedID = strings.TrimSpace(requestedFeed)
-			}
-			if feedID == "" {
-				feedID = "default"
-			}
-			if seenFeed[feedID] {
-				continue
-			}
-			seenFeed[feedID] = true
-
-			items := make([]discover.ExternalCatalogItem, 0, len(resp.Items))
-			for _, wc := range resp.Items {
-				items = append(items, mapWorkCandidateToExternalItem(p, wc))
-			}
-			title := strings.TrimSpace(resp.Title)
-			if title == "" {
-				title = p.Name
-			}
-			sections = append(sections, discover.ExternalFeedSection{
-				PluginID:   p.ID,
-				PluginName: p.Name,
-				FeedID:     feedID,
-				Title:      title,
-				MediaType:  "all",
-				Items:      items,
-			})
+	for i := range plugins {
+		// Keep partial sections even when a plugin reports an error on another feed.
+		sections = append(sections, results[i]...)
+		if errs[i] != nil {
+			lastErr = errs[i]
 		}
 	}
 	if len(sections) == 0 && lastErr != nil {
 		return nil, lastErr
 	}
 	return sections, nil
+}
+
+// listPluginFeedsFor fetches all configured feeds of a single Catalog plugin.
+func (a *CatalogProviderAdapter) listPluginFeedsFor(ctx context.Context, p PluginRecord) ([]discover.ExternalFeedSection, error) {
+	feedIDs := a.resolvePluginFeedIDs(ctx, p)
+	seenFeed := make(map[string]bool, len(feedIDs))
+	var (
+		sections []discover.ExternalFeedSection
+		lastErr  error
+	)
+	for _, requestedFeed := range feedIDs {
+		resp, lErr := a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
+			FeedID:   requestedFeed,
+			Page:     1,
+			PageSize: 20,
+		})
+		if (lErr != nil || len(resp.Items) == 0) && requestedFeed == "" {
+			// Graceful fallback for plugins that require an explicit default feed name.
+			resp, lErr = a.mgr.ListFeed(ctx, p.ID, pluginv2.ListFeedRequest{
+				FeedID:   "trending",
+				Page:     1,
+				PageSize: 20,
+			})
+		}
+		if lErr != nil {
+			lastErr = lErr
+			continue
+		}
+		if len(resp.Items) == 0 {
+			continue
+		}
+		feedID := strings.TrimSpace(resp.FeedID)
+		if feedID == "" {
+			feedID = strings.TrimSpace(requestedFeed)
+		}
+		if feedID == "" {
+			feedID = "default"
+		}
+		if seenFeed[feedID] {
+			continue
+		}
+		seenFeed[feedID] = true
+
+		items := make([]discover.ExternalCatalogItem, 0, len(resp.Items))
+		for _, wc := range resp.Items {
+			items = append(items, mapWorkCandidateToExternalItem(p, wc))
+		}
+		title := strings.TrimSpace(resp.Title)
+		if title == "" {
+			title = p.Name
+		}
+		sections = append(sections, discover.ExternalFeedSection{
+			PluginID:   p.ID,
+			PluginName: p.Name,
+			FeedID:     feedID,
+			Title:      title,
+			MediaType:  "all",
+			Items:      items,
+		})
+	}
+	return sections, lastErr
 }
 
 func (a *CatalogProviderAdapter) resolvePluginFeedIDs(ctx context.Context, p PluginRecord) []string {
@@ -625,24 +653,34 @@ func (a *CatalogProviderAdapter) SearchPluginCatalog(ctx context.Context, query,
 		page = 1
 	}
 
-	var (
-		all     []discover.ExternalCatalogItem
-		lastErr error
-	)
-	for _, p := range plugins {
-		resp, sErr := a.mgr.SearchCatalog(ctx, p.ID, pluginv2.SearchCatalogRequest{
+	// R-O1: bounded parallel search, reassembled in plugin list order.
+	results, errs := fanOutRPC(ctx, len(plugins), pluginFanoutConcurrency, pluginv2.DefaultRPCTimeout("SearchCatalog"), func(callCtx context.Context, i int) ([]discover.ExternalCatalogItem, error) {
+		p := plugins[i]
+		resp, sErr := a.mgr.SearchCatalog(callCtx, p.ID, pluginv2.SearchCatalogRequest{
 			Query:    q,
 			Kind:     kind,
 			Page:     int32(page),
 			PageSize: 20,
 		})
 		if sErr != nil {
-			lastErr = sErr
+			return nil, sErr
+		}
+		out := make([]discover.ExternalCatalogItem, 0, len(resp.Items))
+		for _, wc := range resp.Items {
+			out = append(out, mapWorkCandidateToExternalItem(p, wc))
+		}
+		return out, nil
+	})
+	var (
+		all     []discover.ExternalCatalogItem
+		lastErr error
+	)
+	for i := range plugins {
+		if errs[i] != nil {
+			lastErr = errs[i]
 			continue
 		}
-		for _, wc := range resp.Items {
-			all = append(all, mapWorkCandidateToExternalItem(p, wc))
-		}
+		all = append(all, results[i]...)
 	}
 	if len(all) == 0 && lastErr != nil {
 		return nil, wrapRateLimitError(lastErr)

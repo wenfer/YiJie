@@ -299,6 +299,13 @@ func TestWebhookHMACAndPlatformPayloads(t *testing.T) {
 	if err := json.Unmarshal(wh.body, &whPayload); err != nil || whPayload["event"] != EventIntentFulfilled || whPayload["title"] != "入库完成" {
 		t.Fatalf("unexpected webhook payload: %s", string(wh.body))
 	}
+	tsHeader := wh.headers.Get("X-YiJie-Timestamp")
+	if tsHeader == "" || tsHeader != whPayload["timestamp"] {
+		t.Fatalf("X-YiJie-Timestamp must match body timestamp: header=%q body=%v", tsHeader, whPayload["timestamp"])
+	}
+	if _, err := time.Parse(time.RFC3339, tsHeader); err != nil {
+		t.Fatalf("X-YiJie-Timestamp not RFC3339: %q err=%v", tsHeader, err)
+	}
 
 	// 2. Verify Telegram JSON payload
 	tg := got["/bot111:AAA/sendMessage"]

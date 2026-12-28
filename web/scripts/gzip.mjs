@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 /**
- * 构建后预压缩：为 dist 内文本资源生成 .gz 副本（gzip level 9）。
- * Go 端 web/embed.go 检测 Accept-Encoding 后优先返回预压缩产物，
- * NAS 低功耗设备无需实时压缩即可获得 gzip 传输体积。
+ * 构建后预压缩：为 dist 内文本资源生成 .gz 副本（gzip level 9），
+ * 并删除可压缩资源的原始副本（保留 index.html 与小于 1KB/已压缩格式文件），
+ * 让 Go 的 //go:embed 只内嵌 .gz，避免二进制双份内嵌原始文件与 .gz（R-O2，省约 1.2–1.6MB）。
+ * Go 端 web/embed.go：Accept-Encoding 含 gzip 时直出 .gz；不支持 gzip 的客户端
+ * 对 .gz 做实时解压兜底，保留极老客户端兼容性。
  * 已压缩格式（图片/字体/视频等）跳过；小于 1KB 的文件跳过。
  */
 import { createGzip } from 'node:zlib'
 import { pipeline } from 'node:stream/promises'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { readdir, stat, rm } from 'node:fs/promises'
-import { join, extname } from 'node:path'
+import { join, extname, relative } from 'node:path'
 
 import { fileURLToPath } from 'node:url'
 
@@ -54,6 +56,12 @@ async function main() {
     rawTotal += info.size
     gzTotal += gzSize
     count++
+
+    // index.html 保留原始副本（SPA 入口兜底与缓存策略简单）；其余可压缩资源只留 .gz
+    const rel = relative(DIST, file).split('\\').join('/')
+    if (rel !== 'index.html') {
+      await rm(file)
+    }
   }
 
   const pct = rawTotal > 0 ? ((1 - gzTotal / rawTotal) * 100).toFixed(1) : 0
