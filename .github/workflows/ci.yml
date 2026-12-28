@@ -33,7 +33,7 @@ jobs:
       - name: Run Full Unit & Integration Tests (Linux-only)
         run: go test -count=1 -timeout 15m -skip TestScale100kItemsAnd1000ProgressUpdates ./...
       - name: Run Built-in Jellyfin Contract Gate (FR-26)
-        run: go run ./cmd/yijie contract-test
+        run: go run -race ./cmd/yijie contract-test
       - name: Cross-compile Linux amd64 & arm64 binaries with build metadata
         run: |
           COMMIT_SHA="${GITHUB_SHA:-dev}"

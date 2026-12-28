@@ -22,8 +22,9 @@ test: web
 	go test -race -count=1 -timeout 20m $(RACE_PKGS)
 	go test -count=1 -timeout 15m -skip TestScale100kItemsAnd1000ProgressUpdates ./...
 
+# R-M18: 契约自检与 CI 门禁一致，同样在 -race 下运行，覆盖 jellyfin/delivery 并发路径
 contract-test: web
-	go run ./cmd/yijie contract-test
+	go run -race ./cmd/yijie contract-test
 
 cross-build: web
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$(LDFLAGS)" -o bin/yijie ./cmd/yijie
