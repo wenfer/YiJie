@@ -232,7 +232,7 @@ func TestLiveTVStreamChannelUsesUnifiedDeliveryEngine(t *testing.T) {
 		t.Fatalf("expected rewritten M3U8 via delivery engine, got code=%d body=%q", rec.Code, rec.Body.String())
 	}
 
-	traces, err := eng.ListTraces(ctx, delivery.TraceFilter{WorkID: channels[0].ID})
+	traces, err := eng.ListTraces(ctx, delivery.TraceFilter{TargetRef: channels[0].ID})
 	if err != nil || len(traces) != 1 || traces[0].Decision != delivery.DecisionProxy {
 		t.Fatalf("expected 1 proxy delivery trace for channel, got traces=%+v err=%v", traces, err)
 	}

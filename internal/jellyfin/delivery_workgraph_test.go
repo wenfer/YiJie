@@ -259,12 +259,16 @@ func TestJellyfinDeliveryEngineAndWorkGraphMirroring(t *testing.T) {
 		t.Fatalf("expected cloud source with low MaxStreamingBitrate to stay DirectPlay with SupportsTranscoding=false, got status=%d pb=%+v", pbCapResp.StatusCode, pbCapOut)
 	}
 
+	// R-G08: disabling direct play must keep the cloud source advertised as
+	// direct-play-only for client decision (no blanket 400 NoCompatibleStream).
 	pbNoDirectResp := doReq(http.MethodPost, "/Items/"+vSrc.ItemID+"/PlaybackInfo", []byte(`{"MediaSourceId":"`+vSrc.ID+`","EnableDirectPlay":false,"EnableDirectStream":false}`), map[string]string{"Content-Type": "application/json"})
 	var pbNoDirectOut PlaybackInfoResponse
 	_ = json.NewDecoder(pbNoDirectResp.Body).Decode(&pbNoDirectOut)
 	pbNoDirectResp.Body.Close()
-	if pbNoDirectResp.StatusCode != http.StatusBadRequest || pbNoDirectOut.ErrorCode != "NoCompatibleStream" {
-		t.Fatalf("expected 400 NoCompatibleStream when direct play disabled for cloud-only source, got status=%d pb=%+v", pbNoDirectResp.StatusCode, pbNoDirectOut)
+	if pbNoDirectResp.StatusCode != http.StatusOK || len(pbNoDirectOut.MediaSources) != 1 ||
+		!pbNoDirectOut.MediaSources[0].SupportsDirectPlay || pbNoDirectOut.MediaSources[0].SupportsTranscoding ||
+		pbNoDirectOut.MediaSources[0].TranscodingUrl != "" {
+		t.Fatalf("expected cloud source kept direct-play-only when direct disabled (R-G08), got status=%d pb=%+v", pbNoDirectResp.StatusCode, pbNoDirectOut)
 	}
 
 	for _, ep := range []string{"master.m3u8", "main.m3u8"} {

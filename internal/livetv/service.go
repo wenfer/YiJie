@@ -990,7 +990,7 @@ func (s *Service) streamChannel(ctx context.Context, w http.ResponseWriter, r *h
 
 	eng, _, _ := s.deliveryComponents()
 	return eng.DeliverRemoteStream(ctx, w, r, delivery.DeliveryRequest{
-		WorkID:           channelID,
+		TargetRef:        channelID,
 		SourceID:         sourceID,
 		ClientName:       resolvedClient,
 		ForceProxy:       forceProxy,

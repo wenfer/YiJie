@@ -389,7 +389,11 @@ func (e *Engine) RecordTrace(ctx context.Context, trace DeliveryTrace) error {
 func (e *Engine) recordTraceBestEffort(ctx context.Context, req DeliveryRequest, decision, fallbackReason string, upstreamStatus int, started time.Time) {
 	recCtx := ctx
 	if recCtx == nil || recCtx.Err() != nil {
-		recCtx = context.Background()
+		// R-G07: never record with an unbounded background context — a hung
+		// trace write must not leak goroutines past the 3s deadline.
+		var cancel context.CancelFunc
+		recCtx, cancel = context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
 	}
 	latency := time.Since(started).Milliseconds()
 	if latency < 0 {
@@ -398,6 +402,7 @@ func (e *Engine) recordTraceBestEffort(ctx context.Context, req DeliveryRequest,
 	_ = e.RecordTrace(recCtx, DeliveryTrace{
 		WorkID:         req.WorkID,
 		SourceID:       req.SourceID,
+		TargetRef:      req.TargetRef,
 		ClientName:     req.ClientName,
 		Decision:       decision,
 		FallbackReason: fallbackReason,

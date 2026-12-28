@@ -21,6 +21,7 @@
    - 备选标准 Query（适用于外部直链播放/图片下载）：`?ApiKey=...`
    - 历史兼容兜底：`X-Emby-Authorization`、`X-Emby-Token`、`?api_key=`
 9. **客户端识别**：解析 `Authorization`（及兜底 `X-Emby-Authorization`）中的 `Client`、`Device`、`DeviceId`、`Version`，结合 `User-Agent` 记录连接客户端类型。
+10. **302 直链失败重入（R-G06）**：插件/源声明 redirect 模式时，`/Videos/{id}/stream` 以 `302 Found` 下发直链；若客户端跟随直链失败（典型：直链过期上游 `403`），客户端应以**相同 URL 追加 `?force_proxy=1`** 重新请求，服务端改为走服务端中转返回媒体流。
 
 ## 2. 接口清单（P0 / P1 / P2）
 

@@ -981,8 +981,15 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			ClientIP:   auth.ExtractRemoteIP(r, s.cfg.Get().TrustedProxies),
 			UserAgent:  strings.TrimSpace(r.Header.Get("User-Agent")),
 			Container:  src.container,
-			ForceProxy: true,
+			// R-G06: honor provider-declared redirect mode by default (302
+			// direct link); ?force_proxy=1 re-enters the server-side proxy
+			// after an upstream direct-link failure (e.g. 403).
+			ForceProxy: strings.TrimSpace(r.URL.Query().Get("force_proxy")) == "1",
 			IsLive:     src.sourceKind == "live" || src.kind == "live",
+		}
+		remoteMode := delivery.ModeAuto
+		if strings.TrimSpace(r.URL.Query().Get("force_proxy")) == "1" {
+			remoteMode = delivery.ModeProxy
 		}
 		switch {
 		case src.kind == "local":
@@ -1003,7 +1010,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			if target == "" {
 				target = remoteRef
 			}
-			if dErr := s.delivery.DeliverRemoteStream(r.Context(), hw, r, dReq, target, nil, delivery.ModeProxy); dErr != nil && !hw.wroteHeader {
+			if dErr := s.delivery.DeliverRemoteStream(r.Context(), hw, r, dReq, target, nil, remoteMode); dErr != nil && !hw.wroteHeader {
 				http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 			}
 			return
@@ -1018,7 +1025,7 @@ func (s *Server) handlePlayerStream(w http.ResponseWriter, r *http.Request) {
 			if target == "" {
 				target = remoteRef
 			}
-			if dErr := s.delivery.DeliverRemoteStream(r.Context(), hw, r, dReq, target, nil, delivery.ModeProxy); dErr != nil && !hw.wroteHeader {
+			if dErr := s.delivery.DeliverRemoteStream(r.Context(), hw, r, dReq, target, nil, remoteMode); dErr != nil && !hw.wroteHeader {
 				http.Error(w, telemetry.RedactURLsInText(dErr.Error()), http.StatusBadGateway)
 			}
 			return
