@@ -906,10 +906,44 @@ type mountOutcome struct {
 	initialDone       bool
 }
 
+// maxCheckpointIntervalDirs spaces resumable BFS checkpoint writes far enough
+// apart that large crawls no longer serialize the full seenSet/visited state
+// every 20 directories (R-G14 write amplification).
+const maxCheckpointIntervalDirs = 200
+
+// maxCheckpointJSONBytes bounds the serialized checkpoint TEXT. When the
+// cumulative SeenPaths/Visited state blows past the budget it is dropped —
+// the resumed crawl re-derives both idempotently — instead of writing
+// multi-megabyte rows that hammer SQLite WAL and SD/SSD endurance (R-G14).
+const maxCheckpointJSONBytes = 4 << 20
+
+func trimCheckpointJSON(cp bfsCheckpoint, maxBytes int) string {
+	out := encodeCheckpoint(cp)
+	if out == "" || len(out) <= maxBytes {
+		return out
+	}
+	trimmed := cp
+	trimmed.Visited = nil // re-crawl is idempotent; rebuild on resume
+	out = encodeCheckpoint(trimmed)
+	if out == "" || len(out) <= maxBytes {
+		return out
+	}
+	trimmed.SeenPaths = nil
+	return encodeCheckpoint(trimmed)
+}
+
 func (s *Service) persistMountCheckpoint(ctx context.Context, mountID, checkpointJSON string) {
+	if s.checkpointPersistHook != nil {
+		s.checkpointPersistHook()
+	}
 	now := s.now().UTC().Format(time.RFC3339Nano)
-	_, _ = s.db.ExecContext(ctx, `UPDATE virtual_mounts SET sync_checkpoint_json = ?, updated_at = ? WHERE id = ?`,
-		checkpointJSON, now, mountID)
+	if _, err := s.db.ExecContext(ctx, `UPDATE virtual_mounts SET sync_checkpoint_json = ?, updated_at = ? WHERE id = ?`,
+		checkpointJSON, now, mountID); err != nil && s.events != nil {
+		// R-G14: checkpoint persistence failures are no longer silently
+		// swallowed — a lost checkpoint silently restarts the whole crawl.
+		s.events.RecordAlert(ctx, "warn", "strm_sync", "STRM_CHECKPOINT_PERSIST_FAILED",
+			fmt.Sprintf("挂载 %s 同步断点持久化失败（恢复时将重新爬取）: %v", mountID, err))
+	}
 }
 
 func (s *Service) persistMountOutcome(ctx context.Context, o mountOutcome) {

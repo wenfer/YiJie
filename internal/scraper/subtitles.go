@@ -202,10 +202,57 @@ func (s *Service) SearchSubtitles(ctx context.Context, query, localPath, provide
 	return res, nil
 }
 
+// validateSubtitleMediaPath ensures the subtitle is only ever written beside
+// an absolute local media file. URL-scheme paths (plugin://, http://...) or
+// relative paths must be rejected before any filesystem side effect
+// (R-G10: "plugin://video/x.mkv" used to create a "plugin:" directory in CWD).
+func validateSubtitleMediaPath(mediaPath string) error {
+	trimmed := strings.TrimSpace(mediaPath)
+	if trimmed == "" {
+		return errors.New("媒体文件路径为空")
+	}
+	if strings.Contains(trimmed, "://") {
+		return errors.New("字幕仅支持写入本地媒体文件旁边，不接受远程地址: " + trimmed)
+	}
+	if !filepath.IsAbs(trimmed) {
+		return errors.New("字幕仅支持写入绝对本地路径: " + trimmed)
+	}
+	return nil
+}
+
+// writeSubtitleAtomic writes data to targetPath via a unique temp file in the
+// same directory (os.CreateTemp) so concurrent downloads never share — and
+// tear — a fixed "<target>.yijie.tmp" file (R-G10, CWE-379).
+func writeSubtitleAtomic(targetPath string, data []byte) error {
+	dir := filepath.Dir(targetPath)
+	if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+		return mkErr
+	}
+	tmpFile, err := os.CreateTemp(dir, ".yijie-sub-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	if _, wErr := tmpFile.Write(data); wErr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return wErr
+	}
+	if cErr := tmpFile.Close(); cErr != nil {
+		_ = os.Remove(tmpPath)
+		return cErr
+	}
+	if rErr := os.Rename(tmpPath, targetPath); rErr != nil {
+		_ = os.Remove(tmpPath)
+		return rErr
+	}
+	return nil
+}
+
 // DownloadSubtitleToMedia validates, downloads, decompresses if gzipped, and atomically writes a sidecar subtitle beside mediaPath.
 func (s *Service) DownloadSubtitleToMedia(ctx context.Context, mediaPath, rawURL, ext, lang string) (string, error) {
-	if strings.TrimSpace(mediaPath) == "" {
-		return "", errors.New("媒体文件路径为空")
+	if err := validateSubtitleMediaPath(mediaPath); err != nil {
+		return "", err
 	}
 	if err := validateSubtitleDownloadURL(rawURL); err != nil {
 		return "", err
@@ -279,18 +326,8 @@ func (s *Service) DownloadSubtitleToMedia(ctx context.Context, mediaPath, rawURL
 	}
 
 	targetPath := buildSubtitleTargetPath(mediaPath, normLang, normExt)
-	dir := filepath.Dir(targetPath)
-	if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
-		return "", mkErr
-	}
-
-	tmpPath := targetPath + ".yijie.tmp"
-	if wErr := os.WriteFile(tmpPath, data, 0o644); wErr != nil {
+	if wErr := writeSubtitleAtomic(targetPath, data); wErr != nil {
 		return "", wErr
-	}
-	if rErr := os.Rename(tmpPath, targetPath); rErr != nil {
-		_ = os.Remove(tmpPath)
-		return "", rErr
 	}
 	return targetPath, nil
 }

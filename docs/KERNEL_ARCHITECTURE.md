@@ -106,7 +106,10 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 | 目录 | 职责说明 |
 |---|---|
 | `internal/kernel` | `WorkGraph`、意图调谐器（含剧集补齐）、`EventBus`、`KernelScheduler`、渐进式 `EnrichmentPipeline`、`SmartCollections` 与 `RateBudget` |
-| `internal/delivery` | 统一交付引擎、SSRF 与出站安全边界、302/中转缓存及 `delivery_traces` 轨迹存储（上限 5 条） |
+| `internal/library` / `internal/organize` / `internal/tasks` | 媒体库、扫描与条目模型、本地目录监控整理（稳定性检测/硬链搬家/回滚）与异步任务面 |
+| `internal/strm` / `internal/livetv` | 云端 `.strm` 镜像同步（断点续传、风控节流）、虚拟挂载与 Live TV 频道流转发 |
+| `internal/delivery` | 统一交付引擎、SSRF 与出站安全边界、302/中转缓存及 `delivery_traces` 轨迹存储（默认保留 100 条） |
+| `internal/thumbs` / `internal/telemetry` / `internal/scraper` 内字幕 | 缩略图缓存、播放/告警事件存储与字幕搜索下载（写媒体目录旁原子落盘） |
 | `internal/notify` | 复用统一 SSRF 防护与主密钥加密的事件通知分发（Webhook / Telegram / 飞书 / 企微 / 钉钉） |
 | `internal/bot` | 通讯软件私聊机器人底座与四平台适配（Telegram / 飞书 / 钉钉 / 企微），复用 `discover`、`Reconciler` 与 `EventBus` |
 | `internal/pluginmgr` / `internal/sandbox` | `yijie.plugin.v2` 宿主管理、Linux 5 层 OS 沙箱执行器与 UDS 出站域名白名单代理 |
@@ -142,3 +145,9 @@ Web 应用在路由、导航、样式与权限边界上拆分为两个职责纯�
 - [ADR-016：删除隔离暂存回滚与转存/多 artifact 入库原子幂等](adr/016-atomic-delete-transfer-and-artifact-intake.md)
 - [ADR-017：统一备份流式容量契约与「仅暂存-重启替换」恢复模型](adr/017-unified-backup-streaming-and-restart-only-restore.md)
 - [ADR-018：HTTP 代理 SSRF 盲区收敛、凭据头同源转发与 IM 回调防重放](adr/018-ssrf-proxy-origin-headers-and-im-replay-guard.md)
+- [ADR-019：B2 内核剧集身份与投影一致性](adr/019-b2-kernel-episode-identity-and-projection.md)
+- [ADR-020：用户观看状态单一权威](adr/020-user-work-state-single-source.md)
+- [ADR-021：插件市场签名信任链](adr/021-plugin-marketplace-signature-trust-chain.md)
+- [ADR-022：调度防抖、限速收口、RPC 超时与内存预算](adr/022-scheduler-debounce-ratebudget-rpc-timeout-memory-budget.md)
+- [ADR-023：契约自检 Episodes 种子精确断言](adr/023-contract-episodes-seed-assertions.md)
+- [ADR-024：播放交付双闭环与轨迹可观测性（R-G06~G08）](adr/024-playback-delivery-rg06-rg08.md)

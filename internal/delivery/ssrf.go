@@ -49,6 +49,15 @@ type Guard struct {
 	resolver              LookupIPAddrFunc
 }
 
+// GuardProxyURL reports the currently configured outbound proxy URL (empty
+// when none). Diagnostics accessor (R-G11 fallback-engine verification).
+func (g *Guard) GuardProxyURL() string {
+	if g == nil || g.proxyURLFn == nil {
+		return ""
+	}
+	return strings.TrimSpace(g.proxyURLFn())
+}
+
 // awsIPv6MetadataIP is the AWS IMDSv2 IPv6 endpoint (fd00:ec2::254), always blocked regardless of LAN allowlists.
 var awsIPv6MetadataIP = net.ParseIP("fd00:ec2::254")
 

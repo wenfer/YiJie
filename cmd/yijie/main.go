@@ -377,10 +377,18 @@ func main() {
 	// Clear abandoned playback sessions left from an unclean shutdown, then run all background work through KernelScheduler.
 	jfSrv.ReapStalePlaybackSessions(context.Background(), jellyfin.DefaultPlaybackSessionIdleTimeout)
 
+	// R-G13: the 10s full-tree organize poll kept mechanical disks from ever
+	// sleeping. The interval is configurable and defaults to 30s; combined
+	// with dir-mtime skipping and the steady-state SQL elimination inside
+	// PollOnce this bounds routine polling to O(#watch dirs) work.
+	organizePollInterval := 30 * time.Second
+	if sec := cfgMgr.Get().OrganizePollIntervalSec; sec > 0 {
+		organizePollInterval = time.Duration(sec) * time.Second
+	}
 	_ = scheduler.Register(kernel.SchedulerJobSpec{
 		ID:       "organize_poll",
 		Name:     "本地目录监控与整理",
-		Interval: 10 * time.Second,
+		Interval: organizePollInterval,
 		Run: func(jobCtx context.Context) error {
 			_, err := orgSvc.PollOnce(jobCtx)
 			return err

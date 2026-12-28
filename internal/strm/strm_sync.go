@@ -146,8 +146,21 @@ func pickStrmFileName(safeName, remoteRef string, usedInDir map[string]string) s
 	return cand
 }
 
+// sanitizeStrmSingleLine removes ASCII control characters (CR/LF, DEL and
+// other C0 controls) so a crafted remote path or plugin id can never inject
+// extra lines into the single-URL-line .strm format (R-G10, CWE-93).
+func sanitizeStrmSingleLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+}
+
 func buildStrmContent(pluginID string, e pluginv2.StorageEntry) string {
-	ref := strings.TrimLeft(strings.TrimSpace(e.RemoteRef), "/")
+	ref := sanitizeStrmSingleLine(strings.TrimLeft(strings.TrimSpace(e.RemoteRef), "/"))
+	pluginID = sanitizeStrmSingleLine(strings.TrimSpace(pluginID))
 	container := ""
 	if e.TechProfile != nil && strings.TrimSpace(e.TechProfile.Container) != "" {
 		container = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(e.TechProfile.Container)), ".")
@@ -163,7 +176,7 @@ func buildStrmContent(pluginID string, e pluginv2.StorageEntry) string {
 		size = e.TechProfile.SizeBytes
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "plugin://%s/%s\n", strings.TrimSpace(pluginID), ref)
+	fmt.Fprintf(&b, "plugin://%s/%s\n", pluginID, ref)
 	fmt.Fprintf(&b, "# yijie-meta: container=%s size=%d mtime=%d\n", container, size, e.ModifiedUnix)
 	return b.String()
 }
@@ -586,7 +599,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 		seenSet[p] = true
 	}
 
-	buildCP := func(queue []bfsDirNode) string {
+	buildCP := func(queue []bfsDirNode) bfsCheckpoint {
 		seenList := make([]string, 0, len(seenSet))
 		for p := range seenSet {
 			seenList = append(seenList, p)
@@ -595,12 +608,12 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 		for v := range visited {
 			visitedList = append(visitedList, v)
 		}
-		return encodeCheckpoint(bfsCheckpoint{
+		return bfsCheckpoint{
 			Queue:            queue,
 			SeenPaths:        seenList,
 			Visited:          visitedList,
 			RootChangeCursor: cp.RootChangeCursor,
-		})
+		}
 	}
 
 	const maxDepth = 16
@@ -620,7 +633,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					status:         "cancelled",
 					errMsg:         ctx.Err().Error(),
 					syncCursor:     mount.SyncCursor,
-					checkpointJSON: buildCP(pending),
+					checkpointJSON: encodeCheckpoint(buildCP(pending)),
 					initialDone:    mount.InitialSyncCompleted,
 				})
 				return res, ctx.Err()
@@ -634,7 +647,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 					status:         "paused",
 					errMsg:         fmt.Sprintf("已达单次分页上限（%d 页），已保存断点，下次同步将续扫", maxPages),
 					syncCursor:     mount.SyncCursor,
-					checkpointJSON: buildCP(pending),
+					checkpointJSON: encodeCheckpoint(buildCP(pending)),
 					initialDone:    mount.InitialSyncCompleted,
 				})
 				return res, nil
@@ -649,7 +662,7 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 			res.PagesFetched++
 			if lErr != nil {
 				pending := append([]bfsDirNode{cur}, restQueue...)
-				cpRaw := buildCP(pending)
+				cpRaw := encodeCheckpoint(buildCP(pending))
 				if isRiskControlError(lErr) {
 					res.RateLimited = true
 					s.handleSyncRiskControl(ctx, mount, lErr, cpRaw)
@@ -734,8 +747,8 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 
 		queue = restQueue
 		dirsProcessed++
-		if dirsProcessed%20 == 0 && len(queue) > 0 {
-			s.persistMountCheckpoint(ctx, mount.ID, buildCP(queue))
+		if dirsProcessed%maxCheckpointIntervalDirs == 0 && len(queue) > 0 {
+			s.persistMountCheckpoint(ctx, mount.ID, trimCheckpointJSON(buildCP(queue), maxCheckpointJSONBytes))
 		}
 	}
 

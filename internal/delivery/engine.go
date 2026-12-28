@@ -812,6 +812,15 @@ func sanitizeMediaFilename(container string) string {
 	return "media." + ext
 }
 
+// GuardProxyURL reports the outbound proxy URL configured on this engine's
+// SSRF guard (empty when none). Diagnostics accessor (R-G11).
+func (e *Engine) GuardProxyURL() string {
+	if e == nil || e.guard == nil {
+		return ""
+	}
+	return e.guard.GuardProxyURL()
+}
+
 func (e *Engine) resolveWithCoalesce(ctx context.Context, cacheKey string, req DeliveryRequest, forceRefresh bool) (*cachedEntry, resolveMeta, error) {
 	now := e.now()
 	var staleFallback *cachedEntry
@@ -831,7 +840,19 @@ func (e *Engine) resolveWithCoalesce(ctx context.Context, cacheKey string, req D
 	e.sfMu.Lock()
 	if f, inFlight := e.flights[cacheKey]; inFlight && (!forceRefresh || f.forceRefresh) {
 		e.sfMu.Unlock()
-		f.wg.Wait()
+		// R-G11: wait for the in-flight resolve while observing our own
+		// context. A plain wg.Wait() kept cancelled clients blocked in
+		// goroutines until the upstream resolve finished.
+		waitDone := make(chan struct{})
+		go func() {
+			f.wg.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-ctx.Done():
+			return nil, resolveMeta{}, ctx.Err()
+		case <-waitDone:
+		}
 		if f.err != nil && staleFallback != nil && e.now().Before(staleFallback.ExpiresAt) {
 			return staleFallback, resolveMeta{CacheHit: true, UsedStaleFallback: true}, nil
 		}

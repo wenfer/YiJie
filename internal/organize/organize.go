@@ -96,7 +96,26 @@ type stabilityEntry struct {
 	size      int64
 	mtime     int64
 	firstSeen time.Time
+	// processed marks files already recorded as an organize task for this
+	// exact size+mtime, so steady-state polls skip the per-file SQL
+	// (R-G13).
+	processed bool
+	// dir is the containing directory, used to maintain pendingDirs
+	// accounting (R-G13).
+	dir string
 }
+
+// dirScanEntry caches a directory's ModTime and the last time it was fully
+// scanned, so unchanged subtrees are skipped between periodic full re-scans
+// (R-G13). In-place file modifications do not change dir mtime; the periodic
+// re-scan bounds how long such a change can go unnoticed.
+type dirScanEntry struct {
+	mtime       int64
+	lastChecked time.Time
+}
+
+// fullRescanInterval bounds the staleness of dir-mtime skipping (R-G13).
+const fullRescanInterval = 10 * time.Minute
 
 // maxStabilitySeenEntries bounds the in-memory stability watch map (R-M16).
 // 50k watched paths × ~100 bytes ≈ 5 MiB, far below the old unbounded growth.
@@ -116,6 +135,11 @@ type Service struct {
 	onNewItems func(ctx context.Context, itemIDs []string)
 	mu         sync.Mutex
 	seen       map[string]stabilityEntry
+	dirScan    map[string]dirScanEntry
+	// pendingDirs counts unprocessed stability entries per directory. A
+	// directory with pending files can NEVER be skipped: stability detection
+	// requires re-observing its files every poll (R-G13).
+	pendingDirs map[string]int
 }
 
 func NewService(db *sql.DB, cfg *config.Manager, libSvc *library.Service, events *telemetry.EventStore) *Service {
@@ -319,6 +343,12 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 				if strings.HasPrefix(d.Name(), ".") {
 					return filepath.SkipDir
 				}
+				// R-G13: skip subtrees whose directory mtime has not changed
+				// since the last scan, so steady-state polls stop hammering
+				// the disk. The periodic full re-scan bounds staleness.
+				if !s.shouldScanDir(path, d, now) {
+					return filepath.SkipDir
+				}
 				return nil
 			}
 			if !isOrganizableVideo(path) {
@@ -329,14 +359,19 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 				return nil
 			}
 
-			// Skip if already recorded as an active/completed task for this source+size+mtime.
-			if s.hasProcessedTask(ctx, path, info.Size(), info.ModTime().Unix()) {
-				return nil
-			}
-
+			// R-G13: consult the in-memory seen state FIRST. Only files we
+			// have never observed (or whose size/mtime changed) fall through
+			// to a single task-existence SQL check; files already marked
+			// processed cost zero SQL per poll.
+			dirOf := filepath.Dir(path)
 			s.mu.Lock()
 			st, ok := s.seen[path]
-			if !ok || st.size != info.Size() || st.mtime != info.ModTime().Unix() {
+			if ok && st.processed && st.size == info.Size() && st.mtime == info.ModTime().Unix() {
+				s.mu.Unlock()
+				return nil
+			}
+			isNew := !ok || st.size != info.Size() || st.mtime != info.ModTime().Unix()
+			if isNew {
 				// R-M16: the seen map only grew before; cap it and evict the
 				// oldest firstSeen entries so long-lived NAS libraries cannot
 				// balloon resident memory.
@@ -352,12 +387,21 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 						}
 					}
 					if oldestPath != "" {
+						if evicted := s.seen[oldestPath]; !evicted.processed {
+							s.decPending(evicted.dir)
+						}
 						delete(s.seen, oldestPath)
 					}
 				}
-				s.seen[path] = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now}
-				s.mu.Unlock()
-				return nil
+				if s.hasProcessedTask(ctx, path, info.Size(), info.ModTime().Unix()) {
+					// Already organized: remember so future polls skip SQL entirely.
+					s.seen[path] = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now, processed: true, dir: dirOf}
+					s.mu.Unlock()
+					return nil
+				}
+				st = stabilityEntry{size: info.Size(), mtime: info.ModTime().Unix(), firstSeen: now, dir: dirOf}
+				s.seen[path] = st
+				s.incPending(dirOf)
 			}
 			elapsed := now.Sub(st.firstSeen)
 			s.mu.Unlock()
@@ -371,6 +415,14 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 				return nil
 			}
 			created++
+			// R-G13: mark processed so steady-state polls never re-check SQL
+			// for this exact size+mtime, and release the dir pending hold.
+			s.mu.Lock()
+			st2 := s.seen[path]
+			st2.processed = true
+			s.seen[path] = st2
+			s.decPending(st2.dir)
+			s.mu.Unlock()
 			if wd.AutoExecute && task.Status == "pending" {
 				_, _ = s.ExecuteTask(ctx, task.ID)
 			}
@@ -378,6 +430,50 @@ func (s *Service) PollOnce(ctx context.Context) (int, error) {
 		})
 	}
 	return created, nil
+}
+
+// shouldScanDir reports whether a directory needs (re)scanning this poll.
+// Unchanged directories (same ModTime, last full scan within
+// fullRescanInterval) are skipped so steady-state polling does not spin up
+// every disk in the watch tree (R-G13). Directories holding files that are
+// still pending stability observation are never skipped.
+func (s *Service) shouldScanDir(path string, d fs.DirEntry, now time.Time) bool {
+	info, err := d.Info()
+	if err != nil {
+		return true
+	}
+	mt := info.ModTime().UnixNano()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.dirScan == nil {
+		s.dirScan = make(map[string]dirScanEntry)
+	}
+	if e, ok := s.dirScan[path]; ok && e.mtime == mt && now.Sub(e.lastChecked) < fullRescanInterval {
+		// Pending stability files require re-observation every poll.
+		return s.pendingDirs[path] > 0
+	}
+	s.dirScan[path] = dirScanEntry{mtime: mt, lastChecked: now}
+	return true
+}
+
+// incPending / decPending maintain the per-directory count of unprocessed
+// stability entries guarding dir-skip eligibility (R-G13).
+func (s *Service) incPending(dir string) {
+	if s.pendingDirs == nil {
+		s.pendingDirs = make(map[string]int)
+	}
+	s.pendingDirs[dir]++
+}
+
+func (s *Service) decPending(dir string) {
+	if dir == "" || s.pendingDirs == nil {
+		return
+	}
+	if n := s.pendingDirs[dir]; n <= 1 {
+		delete(s.pendingDirs, dir)
+	} else {
+		s.pendingDirs[dir] = n - 1
+	}
 }
 
 func (s *Service) hasProcessedTask(ctx context.Context, path string, size, mtime int64) bool {

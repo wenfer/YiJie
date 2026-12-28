@@ -25,7 +25,7 @@
 ### 2. 风控预算、串行抖动、熔断退避与 BFS 断点续扫
 - `SyncDueVirtualMounts` 严格遵守 `sync_interval_mins > 0`（新建默认 `0`，即首次同步后仅手动触发）、`last_sync_at + interval`、`next_retry_at` 与 `RateBudget` 退避状态。
 - 解耦「扫描本地库」与「同步网盘」：`handleScanLibrary` 只扫描本地路径（含托管 `.strm` 目录），不再顺带调用网盘插件。
-- `internal/strm` 对同一 `plugin_id` 强制串行加锁，接入共享 `RateBudget.WaitWithJitter`（内核通过 `ConservativeProviderBudgetConfig()` 为云盘提供方统一默认 `0.6 req/s`、`burst=1`、`15m → 1h → 4h → 24h` 退避，不硬编码特定网盘名称），`ListDir` 透传子目录 `RemoteRef` 且单页 `PageSize=500`。
+- `internal/strm` 对同一 `plugin_id` 强制串行加锁，接入共享 `RateBudget.WaitWithJitter`（内核通过 `ConservativeProviderBudgetConfig()` 为云盘提供方统一默认 `0.6 req/s`、`burst=1`、`15m → 1h → 4h → 16h → 24h（上限）` 退避，不硬编码特定网盘名称），`ListDir` 透传子目录 `RemoteRef` 且单页 `PageSize=500`。
 - 收敛遗留双轨 `.strm` 调度：移除 `/api/v1/strm/tasks` 与 `RunScheduledTasks`，统一走 `virtual_mounts`；配置包导入历史 `strm_tasks` 时自动转换为 `virtual_mounts(sync_mode='strm')`。
 - 检测到 `429`/`403`/`405`/`ResourceExhausted`/风控关键词时立即熔断中止遍历，持久化 `next_retry_at` 与 BFS 队列断点 `sync_checkpoint_json`，发送去重告警与 `provider.rate_limited` 事件，并严禁在报错或空结果时删除任何本地 `.strm` 文件。
 

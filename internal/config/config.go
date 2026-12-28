@@ -73,6 +73,7 @@ type Config struct {
 	DefaultTransferPluginID        string          `json:"default_transfer_plugin_id,omitempty"`
 	WatchStableSeconds             int             `json:"watch_stable_seconds"`
 	WatchMinSizeMB                 int64           `json:"watch_min_size_mb"`
+	OrganizePollIntervalSec        int             `json:"organize_poll_interval_sec"`
 	DirectLinkMaxTTLSec            int             `json:"direct_link_max_ttl_sec"`
 	PluginTimeoutSec               int             `json:"plugin_timeout_sec"`
 	PluginMaxMemoryMB              int             `json:"plugin_max_memory_mb,omitempty"`
@@ -123,6 +124,7 @@ func DefaultConfig() Config {
 		LocalTransferIntakeMode:        LocalTransferIntakeHardlink,
 		WatchStableSeconds:             15,
 		WatchMinSizeMB:                 50,
+		OrganizePollIntervalSec:        30,
 		DirectLinkMaxTTLSec:            3600,
 		PluginTimeoutSec:               10,
 		PluginUpdateCheckIntervalHours: 24,

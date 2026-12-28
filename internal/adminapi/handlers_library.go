@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"yijie/internal/auth"
 	"yijie/internal/library"
 	"yijie/internal/scraper"
 	"yijie/internal/telemetry"
@@ -507,8 +508,15 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	}
 
 	userID := ""
+	canViewInternal := false
 	if sess := currentAdminSession(r); sess != nil {
 		userID = sess.User.ID
+		// R-G12: server-internal fields (nfo_*, file_path, strm_target,
+		// probe_error) are management data — visible to library administrators
+		// only, never to plain media-play viewers.
+		canViewInternal = sess.User.IsAdmin() ||
+			sess.User.HasPermission(auth.PermAdminLibraries) ||
+			sess.User.HasPermission(auth.PermAdminAccess)
 	}
 
 	var seriesTitle string
@@ -570,7 +578,30 @@ func (s *Server) handleAdminItemDetail(w http.ResponseWriter, r *http.Request) {
 	if resumeEpisode != nil {
 		resp["resume_episode"] = resumeEpisode
 	}
+	if !canViewInternal {
+		stripInternalFields(resp)
+	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// stripInternalFields removes server-internal keys from an item-detail
+// payload before returning it to plain media-play viewers (R-G12).
+func stripInternalFields(resp map[string]any) {
+	for _, k := range []string{"nfo_path", "nfo_root", "nfo_target_path", "nfo_exists", "nfo_preview_xml", "nfo_disk_xml"} {
+		delete(resp, k)
+	}
+	if raw, ok := resp["sources"].([]map[string]any); ok {
+		for _, src := range raw {
+			for _, k := range []string{"file_path", "strm_target", "probe_error"} {
+				delete(src, k)
+			}
+		}
+	}
+	if raw, ok := resp["subtitles"].([]map[string]any); ok {
+		for _, sub := range raw {
+			delete(sub, "file_path")
+		}
+	}
 }
 
 func (s *Server) loadSeriesSeasonsForDetail(ctx context.Context, seriesID, userID string) ([]map[string]any, map[string]any) {

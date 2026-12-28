@@ -1,4 +1,4 @@
--- 022_cloud_strm_sync.sql: Evolve virtual_mounts to support managed local .strm mirroring,
+-- 023_cloud_strm_sync.sql: Evolve virtual_mounts to support managed local .strm mirroring,
 -- safe manual/interval scheduling, persistent rate-limit backoff, and resumable BFS checkpoints.
 
 ALTER TABLE virtual_mounts ADD COLUMN sync_mode TEXT NOT NULL DEFAULT 'virtual';
