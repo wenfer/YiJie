@@ -10,7 +10,7 @@ import (
 type PlaybackProgressPolicy struct {
 	PlayedThresholdPct  float64
 	ResumeMinPct        float64
-	ResumeMinRemMinutes int
+	ResumeMinRemMinutes float64
 }
 
 // RecordPlaybackProgress computes played/resume state and persists it to user_work_state
