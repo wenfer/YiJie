@@ -287,8 +287,8 @@ func TestApplyPendingRestoreHandlesPostRestoreMarkerError(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Block writePostRestoreConfigMarker by placing a directory at its .tmp path.
-	blocker := filepath.Join(bakDir, postRestoreConfigMarker+".tmp")
+	// Block writePostRestoreConfigMarker by placing a directory at the marker path.
+	blocker := filepath.Join(bakDir, postRestoreConfigMarker)
 	if err := os.MkdirAll(blocker, 0o700); err != nil {
 		t.Fatal(err)
 	}

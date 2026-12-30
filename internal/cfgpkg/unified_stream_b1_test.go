@@ -402,9 +402,9 @@ func TestUnifiedRestoreStagingFailureCleansUpPlaintextOptsSidecar(t *testing.T) 
 		t.Fatalf("preflight failed: pre=%+v err=%v", pre, err)
 	}
 
-	// Force SchedulePendingRestoreWithDigest to fail after .opts.json is written by blocking .pending-restore.tmp with a dir.
+	// Force SchedulePendingRestoreWithDigest to fail after .opts.json is written by blocking .pending-restore with a dir.
 	bDir := dstSvc.cfg.BackupsDir()
-	blocker := filepath.Join(bDir, ".pending-restore.tmp")
+	blocker := filepath.Join(bDir, ".pending-restore")
 	if err := os.MkdirAll(blocker, 0o700); err != nil {
 		t.Fatal(err)
 	}

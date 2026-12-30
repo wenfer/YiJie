@@ -130,6 +130,7 @@ func RunScheduledBackupIfDue(ctx context.Context, d *DB, opts ScheduledBackupOpt
 	if err := d.ConsistentBackupVerified(ctx, dest, timeout); err != nil {
 		return "", fmt.Errorf("定时在线备份失败: %w", err)
 	}
+	_ = os.Chtimes(dest, now, now)
 	keep := opts.Retention
 	if keep <= 0 {
 		keep = DefaultScheduledBackupRetention
