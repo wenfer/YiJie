@@ -202,6 +202,37 @@ func (s *SQLiteTraceStore) EnsureSchema(ctx context.Context) error {
 	return nil
 }
 
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func (s *SQLiteTraceStore) pruneWithExec(ctx context.Context, exec sqlExecer) error {
+	_, err := exec.ExecContext(ctx, `
+		DELETE FROM delivery_traces
+		WHERE id NOT IN (
+			SELECT id FROM delivery_traces
+			ORDER BY created_at DESC, rowid DESC
+			LIMIT ?
+		)
+	`, s.effectiveMaxRows())
+	return err
+}
+
+func normalizeTraceListPage(f TraceFilter) (limit, offset int) {
+	limit = f.Limit
+	if limit <= 0 {
+		limit = DefaultMaxDeliveryTraces
+	}
+	if limit > 500 {
+		limit = 500
+	}
+	offset = f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	return limit, offset
+}
+
 // Record inserts a redacted DeliveryTrace row into delivery_traces and prunes older rows
 // inside the same transaction so the table never exceeds maxRows (R-G07: INSERT and
 // prune are atomic; concurrent writers cannot push the table past the cap).
@@ -218,14 +249,7 @@ func (s *SQLiteTraceStore) Record(ctx context.Context, trace DeliveryTrace) erro
 	`, trace.ID, trace.WorkID, trace.SourceID, trace.TargetRef, trace.ClientName, trace.Decision, trace.Device, trace.Codec, trace.FallbackReason, trace.UpstreamStatus, trace.LatencyMs, trace.CreatedAt); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `
-		DELETE FROM delivery_traces
-		WHERE id NOT IN (
-			SELECT id FROM delivery_traces
-			ORDER BY created_at DESC, rowid DESC
-			LIMIT ?
-		)
-	`, s.effectiveMaxRows()); err != nil {
+	if err := s.pruneWithExec(ctx, tx); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -236,15 +260,7 @@ func (s *SQLiteTraceStore) Prune(ctx context.Context) error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `
-		DELETE FROM delivery_traces
-		WHERE id NOT IN (
-			SELECT id FROM delivery_traces
-			ORDER BY created_at DESC, rowid DESC
-			LIMIT ?
-		)
-	`, s.effectiveMaxRows())
-	return err
+	return s.pruneWithExec(ctx, s.db)
 }
 
 // List queries delivery_traces ordered newest-first.
@@ -278,17 +294,7 @@ func (s *SQLiteTraceStore) List(ctx context.Context, f TraceFilter) ([]DeliveryT
 		where = append(where, "(upstream_status >= 400 OR fallback_reason != '')")
 	}
 
-	limit := f.Limit
-	if limit <= 0 {
-		limit = DefaultMaxDeliveryTraces
-	}
-	if limit > 500 {
-		limit = 500
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	limit, offset := normalizeTraceListPage(f)
 	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, `
@@ -332,6 +338,14 @@ func NewMemoryTraceStore(maxEntries int) *MemoryTraceStore {
 	}
 }
 
+func (m *MemoryTraceStore) pruneLocked() {
+	if len(m.traces) > m.maxEntries {
+		drop := len(m.traces) - m.maxEntries
+		copy(m.traces, m.traces[drop:])
+		m.traces = m.traces[:m.maxEntries]
+	}
+}
+
 // Prune trims in-memory traces to at most maxEntries newest entries.
 func (m *MemoryTraceStore) Prune(_ context.Context) error {
 	if m == nil {
@@ -339,11 +353,7 @@ func (m *MemoryTraceStore) Prune(_ context.Context) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.traces) > m.maxEntries {
-		drop := len(m.traces) - m.maxEntries
-		copy(m.traces, m.traces[drop:])
-		m.traces = m.traces[:m.maxEntries]
-	}
+	m.pruneLocked()
 	return nil
 }
 
@@ -353,11 +363,7 @@ func (m *MemoryTraceStore) Record(_ context.Context, trace DeliveryTrace) error 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.traces = append(m.traces, trace)
-	if len(m.traces) > m.maxEntries {
-		drop := len(m.traces) - m.maxEntries
-		copy(m.traces, m.traces[drop:])
-		m.traces = m.traces[:m.maxEntries]
-	}
+	m.pruneLocked()
 	return nil
 }
 
@@ -366,17 +372,7 @@ func (m *MemoryTraceStore) List(_ context.Context, f TraceFilter) ([]DeliveryTra
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 
-	limit := f.Limit
-	if limit <= 0 {
-		limit = DefaultMaxDeliveryTraces
-	}
-	if limit > 500 {
-		limit = 500
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	limit, offset := normalizeTraceListPage(f)
 
 	workID := strings.TrimSpace(f.WorkID)
 	sourceID := strings.TrimSpace(f.SourceID)

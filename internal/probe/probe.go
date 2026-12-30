@@ -167,7 +167,6 @@ type BackendStatus struct {
 	HEVCHWEncode        bool              `json:"hevc_hw_encode"`
 	AV1HWEncode         bool              `json:"av1_hw_encode"`
 	HDRToneMapSupported bool              `json:"hdr_tonemap_supported"`
-	Deprecated          bool              `json:"deprecated,omitempty"`
 	CapabilityNote      string            `json:"capability_note,omitempty"`
 	DevicePath          string            `json:"device_path,omitempty"`
 	DeviceName          string            `json:"device_name,omitempty"`
@@ -590,13 +589,12 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 		ffPath, _ = exec.LookPath(ffmpegBin)
 	}
 
-	checkBackend := func(backend, req string, detected bool, devPath string, devErr error, deprecated bool, capNote string) BackendStatus {
+	checkBackend := func(backend, req string, detected bool, devPath string, devErr error, capNote string) BackendStatus {
 		st := BackendStatus{
 			Backend:        backend,
 			Requirement:    req,
 			Tier:           "experimental",
 			TierLabel:      "实验",
-			Deprecated:     deprecated,
 			CapabilityNote: capNote,
 			Detected:       detected,
 			DevicePath:     devPath,
@@ -621,10 +619,10 @@ func detectHardwareNodes(ctx context.Context, now, ffmpegBin string, ffmpegFound
 	}
 
 	return []BackendStatus{
-		checkBackend("QSV", "必选", driErr == nil, driNode, driErr, false, "Intel QSV 实验通道（待真实 QSV TC-HW 基线）"),
-		checkBackend("VAAPI", "必选", driErr == nil, driNode, driErr, false, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
-		checkBackend("NVENC", "必选", nvidiaErr == nil, nvidiaNode, nvidiaErr, false, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
-		checkBackend("RKMPP", "推荐", rkmppErr == nil, rkmppNode, rkmppErr, false, rkmppCapNote),
+		checkBackend("QSV", "必选", driErr == nil, driNode, driErr, "Intel QSV 实验通道（待真实 QSV TC-HW 基线）"),
+		checkBackend("VAAPI", "必选", driErr == nil, driNode, driErr, "Intel/AMD VAAPI 主路径（支持 HEVC 10-bit/AV1/HDR 色调映射探测）"),
+		checkBackend("NVENC", "必选", nvidiaErr == nil, nvidiaNode, nvidiaErr, "NVIDIA CUDA/NVENC 实验通道（待真实 GPU TC-HW 基线）"),
+		checkBackend("RKMPP", "推荐", rkmppErr == nil, rkmppNode, rkmppErr, rkmppCapNote),
 	}
 }
 

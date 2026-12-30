@@ -7,6 +7,7 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { mediaTypeLabel } from '../lib/labels'
+import { libraryCoverUrl } from '../lib/format'
 import { navigateWithTransition, type AdminUserInfo, type NavKey } from '../layout/nav'
 import { Skeleton } from '../components/Skeleton'
 import Pagination from '../components/Pagination'
@@ -15,14 +16,11 @@ import CinemaPosterCard from '../components/cinema/CinemaPosterCard'
 import { IconLibrary } from '../components/icons'
 
 export interface LibrariesBrowseState {
-  viewMode: 'libraries' | 'items'
   libFilter: string
   page: number
   pageSize: number
   search: string
   searchApplied: string
-  onlyMissing: boolean
-  itemsDisplayMode: 'poster' | 'table'
 }
 
 interface Props {
@@ -37,12 +35,6 @@ interface Props {
 }
 
 const PAGE_SIZE_OPTIONS = [24, 48, 96]
-
-function libraryCoverUrl(lib: any): string {
-  if (!lib?.id || !lib?.has_cover) return ''
-  const tag = lib.cover_tag ? `&tag=${encodeURIComponent(lib.cover_tag)}` : ''
-  return `/Items/${lib.id}/Images/Primary?maxWidth=720${tag}`
-}
 
 function formatResumeSubtitle(it: CinemaSpotlightItem): string {
   const parts: string[] = []
@@ -169,14 +161,11 @@ export default function Libraries({
 
   useEffect(() => {
     onBrowseStateChange?.({
-      viewMode: 'libraries',
       libFilter,
       page,
       pageSize,
       search,
-      searchApplied,
-      onlyMissing: false,
-      itemsDisplayMode: 'poster'
+      searchApplied
     })
   }, [libFilter, page, pageSize, search, searchApplied, onBrowseStateChange])
 

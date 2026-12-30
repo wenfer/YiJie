@@ -8,7 +8,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -390,54 +389,7 @@ func isExistErr(err error) bool {
 
 // atomicCopyFileNoReplace 先写临时文件并 fsync，最后以不覆盖方式原子改名到 dst。
 func atomicCopyFileNoReplace(ctx context.Context, src, dst string) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-
-	out, err := os.CreateTemp(filepath.Dir(dst), ".yijie-intake-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmp := out.Name()
-	cleanup := true
-	defer func() {
-		_ = out.Close()
-		if cleanup {
-			_ = os.Remove(tmp)
-		}
-	}()
-
-	buf := make([]byte, 256*1024)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		n, rErr := in.Read(buf)
-		if n > 0 {
-			if _, wErr := out.Write(buf[:n]); wErr != nil {
-				return wErr
-			}
-		}
-		if rErr == io.EOF {
-			break
-		}
-		if rErr != nil {
-			return rErr
-		}
-	}
-	if err := out.Sync(); err != nil {
-		return err
-	}
-	if err := out.Close(); err != nil {
-		return err
-	}
-	if err := renameNoReplace(tmp, dst); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return atomicCopyFileWithRename(ctx, src, dst, ".yijie-intake-*.tmp", renameNoReplace)
 }
 
 func (s *Service) checkIntakeFreeSpace(ctx context.Context, targetRoot, mode string, minFreeMB, fileSize int64) error {

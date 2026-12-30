@@ -256,7 +256,7 @@ func (t *installTask) resetTransferForRetry(stageLabel string, progress int) {
 }
 
 func sanitizeInstallText(msg string) string {
-	return telemetry.RedactURLsInText(telemetry.RedactSensitive(strings.TrimSpace(msg)))
+	return telemetry.RedactURLsInText(strings.TrimSpace(msg))
 }
 
 func (t *installTask) appendLogLocked(level, msg string) {

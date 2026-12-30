@@ -567,24 +567,7 @@ func IPInAllowedCIDR(ip net.IP, allowlist []string) bool {
 // RedactURL preserves scheme, host, and path while stripping userinfo, query parameters, and fragments
 // so signed direct-link tokens and credentials never leak into logs, errors, or traces.
 func RedactURL(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return telemetry.RedactSensitive(trimmed)
-	}
-	if u.RawQuery != "" {
-		u.RawQuery = "redacted=1"
-	}
-	if u.Fragment != "" {
-		u.Fragment = ""
-	}
-	if u.User != nil {
-		u.User = url.User("REDACTED")
-	}
-	return u.String()
+	return telemetry.RedactURL(raw)
 }
 
 // RedactText redacts embedded URL query strings/userinfo as well as cookies, tokens, and headers.

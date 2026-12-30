@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"yijie/internal/crypto"
+	"yijie/internal/mediautil"
 )
 
 var (
@@ -237,24 +238,7 @@ func writeSubtitleAtomic(targetPath string, data []byte) error {
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	tmpFile, err := os.CreateTemp(dir, ".yijie-sub-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmpFile.Name()
-	if _, err = tmpFile.Write(data); err == nil {
-		err = tmpFile.Chmod(mode)
-	}
-	if closeErr := tmpFile.Close(); err == nil {
-		err = closeErr
-	}
-	if err == nil {
-		err = os.Rename(tmpPath, targetPath)
-	}
-	if err != nil {
-		_ = os.Remove(tmpPath)
-	}
-	return err
+	return mediautil.WriteFileAtomic(targetPath, data, mode, false, false)
 }
 
 // DownloadSubtitleToMedia validates, downloads, decompresses if gzipped, and atomically writes a sidecar subtitle beside mediaPath.

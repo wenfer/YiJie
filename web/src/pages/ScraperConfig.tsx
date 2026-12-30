@@ -4,7 +4,7 @@ import { useToast } from '../hooks/useToast'
 import LoadingButton from '../components/LoadingButton'
 import { SkeletonCard } from '../components/Skeleton'
 
-export default function ScraperConfig({ embedded = false }: { embedded?: boolean }) {
+export default function ScraperConfig() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [enriching, setEnriching] = useState(false)
@@ -138,28 +138,11 @@ export default function ScraperConfig({ embedded = false }: { embedded?: boolean
   }
 
   if (loading) {
-    return embedded ? <SkeletonCard /> : (
-      <div>
-        <div className="page-header">
-          <div>
-            <h1 style={{ margin: 0 }}>刮削设置</h1>
-          </div>
-        </div>
-        <SkeletonCard />
-      </div>
-    )
+    return <SkeletonCard />
   }
 
   return (
     <div>
-      {!embedded && (
-        <div className="page-header">
-          <div>
-            <h1 style={{ margin: 0 }}>刮削设置</h1>
-          </div>
-        </div>
-      )}
-
       {err && <div className="alert err">{err}</div>}
 
       <div className="card">

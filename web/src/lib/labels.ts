@@ -7,6 +7,7 @@ export function mediaTypeLabel(t?: string): string {
       return '电影'
     case 'series':
     case 'Series':
+    case 'tv':
       return '剧集'
     case 'Season':
       return '季'
@@ -53,25 +54,6 @@ export function scrapeStatusLabel(s?: string): string {
       return '已跳过'
     default:
       return s || '未知'
-  }
-}
-
-export function syncStatusLabel(s?: string): string {
-  switch (s) {
-    case 'ok':
-    case 'synced':
-      return '已同步'
-    case 'syncing':
-      return '同步中'
-    case 'error':
-    case 'failed':
-      return '同步失败'
-    case 'idle':
-    case '':
-    case undefined:
-      return '空闲'
-    default:
-      return s
   }
 }
 
@@ -143,6 +125,8 @@ export function taskStatusLabel(s?: string): string {
       return '失败'
     case 'pending':
       return '排队中'
+    case 'cancelled':
+      return '已取消'
     default:
       return s || '未知'
   }
@@ -281,6 +265,8 @@ export function opsTaskKindLabel(kind?: string): string {
       return '媒体库刮削'
     case 'auto_scrape':
       return '自动刮削'
+    case 'cloud_sync':
+      return '网盘同步'
     case 'enrichment':
       return '补全媒体信息'
     case 'backup':

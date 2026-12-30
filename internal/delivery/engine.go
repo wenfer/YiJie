@@ -359,7 +359,7 @@ func (e *Engine) ListTraces(ctx context.Context, filter TraceFilter) ([]Delivery
 	return e.traces.List(ctx, filter)
 }
 
-// PruneTraces trims persisted delivery_traces to the retention cap (default DefaultMaxDeliveryTraces = 5).
+// PruneTraces trims persisted delivery_traces to the retention cap (default DefaultMaxDeliveryTraces = 100).
 func (e *Engine) PruneTraces(ctx context.Context) error {
 	if e == nil || e.traces == nil {
 		return nil

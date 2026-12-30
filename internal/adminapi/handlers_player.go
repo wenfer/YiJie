@@ -1589,45 +1589,47 @@ func decodePlayerReportBody(r *http.Request, out *playerReportReq) error {
 }
 
 // checkWebPlayerWriteAccess 校验 Web 播放进度/停止写入的库可见性、会话属主与条目一致性（R-G04）。
-// 返回 code=0 表示允许写入；code=204 表示已停止会话按幂等空操作处理；其余为 HTTP 错误码。
-func (s *Server) checkWebPlayerWriteAccess(ctx context.Context, sess *auth.AuthSession, itemID, playSessionID string) (int, string) {
+// 返回 code=0 表示允许写入（sessionExists 表示 playSessionID 已存在且未停止）；code=204 表示已停止会话按幂等空操作处理；其余为 HTTP 错误码。
+func (s *Server) checkWebPlayerWriteAccess(ctx context.Context, sess *auth.AuthSession, itemID, playSessionID string) (int, string, bool) {
 	if sess == nil {
-		return http.StatusUnauthorized, "未登录或会话已失效"
+		return http.StatusUnauthorized, "未登录或会话已失效", false
 	}
 	if !sess.User.AllowsPlay() {
-		return http.StatusForbidden, "当前账号未开启播放权限"
+		return http.StatusForbidden, "当前账号未开启播放权限", false
 	}
 	if itemID != "" {
 		var libID string
 		err := s.db.QueryRowContext(ctx, `SELECT COALESCE(library_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&libID)
 		if errors.Is(err, sql.ErrNoRows) {
-			return http.StatusNotFound, "媒体条目不存在"
+			return http.StatusNotFound, "媒体条目不存在", false
 		}
 		if err != nil {
-			return http.StatusInternalServerError, "查询媒体条目失败"
+			return http.StatusInternalServerError, "查询媒体条目失败", false
 		}
 		if libID != "" && !sess.User.CanAccessLibrary(libID) {
-			return http.StatusForbidden, "当前账号无权访问该媒体库"
+			return http.StatusForbidden, "当前账号无权访问该媒体库", false
 		}
 	}
+	sessionExists := false
 	if playSessionID != "" {
 		var ownerID, sessItemID, state string
 		err := s.db.QueryRowContext(ctx, `SELECT user_id, COALESCE(item_id, ''), state FROM playback_sessions WHERE play_session_id = ?`, playSessionID).Scan(&ownerID, &sessItemID, &state)
 		if err == nil {
 			if ownerID != sess.User.ID {
-				return http.StatusForbidden, "播放会话属于其他用户"
+				return http.StatusForbidden, "播放会话属于其他用户", false
 			}
 			if itemID != "" && sessItemID != "" && sessItemID != itemID {
-				return http.StatusForbidden, "上报条目与播放会话条目不一致"
+				return http.StatusForbidden, "上报条目与播放会话条目不一致", false
 			}
 			if state == "stopped" {
-				return http.StatusNoContent, ""
+				return http.StatusNoContent, "", false
 			}
+			sessionExists = true
 		} else if !errors.Is(err, sql.ErrNoRows) {
-			return http.StatusInternalServerError, "查询播放会话失败"
+			return http.StatusInternalServerError, "查询播放会话失败", false
 		}
 	}
-	return 0, ""
+	return 0, "", sessionExists
 }
 
 func (s *Server) handlePlayerProgress(w http.ResponseWriter, r *http.Request) {
@@ -1655,7 +1657,8 @@ func (s *Server) handlePlayerProgress(w http.ResponseWriter, r *http.Request) {
 	s.playMu.Lock()
 	defer s.playMu.Unlock()
 
-	if code, msg := s.checkWebPlayerWriteAccess(r.Context(), sess, req.ItemID, req.PlaySessionID); code != 0 {
+	code, msg, sessionExists := s.checkWebPlayerWriteAccess(r.Context(), sess, req.ItemID, req.PlaySessionID)
+	if code != 0 {
 		if code == http.StatusNoContent {
 			w.WriteHeader(http.StatusNoContent)
 		} else {
@@ -1665,14 +1668,12 @@ func (s *Server) handlePlayerProgress(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.PlaySessionID != "" {
-		var ownerID, state string
-		err := s.db.QueryRowContext(r.Context(), `SELECT user_id, state FROM playback_sessions WHERE play_session_id = ?`, req.PlaySessionID).Scan(&ownerID, &state)
-		if errors.Is(err, sql.ErrNoRows) {
+		if !sessionExists {
 			_, _ = s.db.ExecContext(r.Context(), `
 				INSERT INTO playback_sessions(play_session_id, user_id, item_id, media_source_id, client_name, device_name, device_id, remote_ip, play_method, position_ticks, is_paused, state, seq_no, started_at, last_activity_at)
 				VALUES(?, ?, ?, ?, 'yijie Web', 'Web Browser', ?, ?, ?, ?, ?, 'playing', 1, ?, ?)
 			`, req.PlaySessionID, sess.User.ID, req.ItemID, req.MediaSourceID, devID, ip, req.PlayMethod, posTicks, boolToInt(req.IsPaused), now, now)
-		} else if err == nil && ownerID == sess.User.ID && state != "stopped" {
+		} else {
 			_, _ = s.db.ExecContext(r.Context(), `
 				UPDATE playback_sessions SET position_ticks = ?, is_paused = ?, play_method = ?, seq_no = seq_no + 1, last_activity_at = ?
 				WHERE play_session_id = ?
@@ -1702,7 +1703,8 @@ func (s *Server) handlePlayerStop(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 
 	s.playMu.Lock()
-	if code, msg := s.checkWebPlayerWriteAccess(r.Context(), sess, req.ItemID, req.PlaySessionID); code != 0 {
+	code, msg, sessionExists := s.checkWebPlayerWriteAccess(r.Context(), sess, req.ItemID, req.PlaySessionID)
+	if code != 0 {
 		s.playMu.Unlock()
 		if code == http.StatusNoContent {
 			w.WriteHeader(http.StatusNoContent)
@@ -1711,14 +1713,10 @@ func (s *Server) handlePlayerStop(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if req.PlaySessionID != "" {
-		var ownerID, state string
-		err := s.db.QueryRowContext(r.Context(), `SELECT user_id, state FROM playback_sessions WHERE play_session_id = ?`, req.PlaySessionID).Scan(&ownerID, &state)
-		if err == nil && ownerID == sess.User.ID && state != "stopped" {
-			_, _ = s.db.ExecContext(r.Context(),
-				`UPDATE playback_sessions SET position_ticks = ?, state = 'stopped', stopped_at = ?, last_activity_at = ? WHERE play_session_id = ?`,
-				posTicks, now, now, req.PlaySessionID)
-		}
+	if req.PlaySessionID != "" && sessionExists {
+		_, _ = s.db.ExecContext(r.Context(),
+			`UPDATE playback_sessions SET position_ticks = ?, state = 'stopped', stopped_at = ?, last_activity_at = ? WHERE play_session_id = ?`,
+			posTicks, now, now, req.PlaySessionID)
 	}
 	if req.ItemID != "" {
 		s.updatePlayerUserProgressLocked(r.Context(), sess.User.ID, req.ItemID, posTicks, true)
@@ -1732,84 +1730,12 @@ func (s *Server) handlePlayerStop(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) updatePlayerUserProgressLocked(ctx context.Context, userID, itemID string, positionTicks int64, isStop bool) {
-	var runtimeTicks int64
-	var workID string
-	_ = s.db.QueryRowContext(ctx, `SELECT runtime_ticks, COALESCE(work_id, '') FROM media_items WHERE id = ?`, itemID).Scan(&runtimeTicks, &workID)
-
 	c := s.cfg.Get()
-	playedPct := c.PlayedThresholdPct
-	if playedPct <= 0 {
-		playedPct = 90
-	}
-	resumeMinPct := c.ResumeMinPct
-	if resumeMinPct <= 0 {
-		resumeMinPct = 5
-	}
-	resumeMinRemTicks := int64(c.ResumeMinRemMinutes * 60 * 10_000_000)
-	if resumeMinRemTicks <= 0 {
-		resumeMinRemTicks = 5 * 60 * 10_000_000
-	}
-
-	var curPlayed, curPlayCount, curFav int
-	if s.workGraph != nil && workID != "" {
-		// Single authoritative source: user_work_state (R-M09); never merge with stale projection.
-		if prevState, wErr := s.workGraph.GetUserWorkState(ctx, userID, workID); wErr == nil && prevState != nil {
-			if prevState.Played {
-				curPlayed = 1
-			}
-			curPlayCount = prevState.PlayCount
-			if prevState.IsFavorite {
-				curFav = 1
-			}
-		}
-	} else {
-		_ = s.db.QueryRowContext(ctx, `SELECT played, play_count, is_favorite FROM user_item_data WHERE user_id = ? AND item_id = ?`, userID, itemID).
-			Scan(&curPlayed, &curPlayCount, &curFav)
-	}
-
-	savedPos := positionTicks
-	played := curPlayed
-	playCount := curPlayCount
-
-	if runtimeTicks > 0 && positionTicks > 0 {
-		pct := float64(positionTicks) / float64(runtimeTicks) * 100
-		remTicks := runtimeTicks - positionTicks
-		if pct >= playedPct {
-			played = 1
-			if isStop {
-				savedPos = 0
-				playCount++
-			}
-		} else if isStop && pct <= resumeMinPct && remTicks > resumeMinRemTicks {
-			savedPos = 0
-		}
-	} else if runtimeTicks == 0 && isStop && positionTicks > 0 && positionTicks < 30*10_000_000 {
-		savedPos = 0
-	}
-
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	if s.workGraph != nil && workID != "" {
-		playedBool := played != 0
-		_, _ = s.workGraph.PatchUserWorkState(ctx, kernel.UserWorkStatePatch{
-			UserID: userID, WorkID: workID,
-			PositionTicks: &savedPos,
-			Played:        &playedBool,
-			PlayCount:     &playCount,
-			LastPlayedAt:  &now,
-		})
-		return
-	}
-	_, _ = s.db.ExecContext(ctx, `
-		INSERT INTO user_item_data(user_id, item_id, position_ticks, played, play_count, is_favorite, last_played_at, updated_at)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(user_id, item_id) DO UPDATE SET
-			position_ticks = excluded.position_ticks,
-			played = excluded.played,
-			play_count = excluded.play_count,
-			is_favorite = excluded.is_favorite,
-			last_played_at = excluded.last_played_at,
-			updated_at = excluded.updated_at
-	`, userID, itemID, savedPos, played, playCount, curFav, now, now)
+	kernel.RecordPlaybackProgress(ctx, s.db, s.workGraph, userID, itemID, positionTicks, isStop, kernel.PlaybackProgressPolicy{
+		PlayedThresholdPct:  c.PlayedThresholdPct,
+		ResumeMinPct:        c.ResumeMinPct,
+		ResumeMinRemMinutes: c.ResumeMinRemMinutes,
+	})
 }
 
 func boolToInt(v bool) int {

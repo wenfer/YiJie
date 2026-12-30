@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { api, isAbortError } from '../../lib/api'
-import { sortEpisodesDesc } from '../../lib/format'
+import { formatSourceOrigin, formatSourceSpec, sortEpisodesDesc } from '../../lib/format'
 import type {
   PlayerSessionData,
   PlayerSource,
@@ -62,35 +62,11 @@ function appendForceProxyParam(rawUrl: string): string {
 }
 
 function sourceOriginText(src: PlayerSource): { text: string; isLocal: boolean } {
-  const sk = src.source_kind || (src.kind === 'local' ? 'local' : src.kind === 'live' ? 'live' : 'virtual')
-  if (sk === 'local') return { text: '本地', isLocal: true }
-  if (sk === 'live') return { text: '直播', isLocal: false }
-  if (src.provider_id && src.provider_id !== 'virtual' && src.provider_id !== 'http') {
-    return { text: `云端 · ${src.provider_id}`, isLocal: false }
-  }
-  return { text: '云端', isLocal: false }
+  return formatSourceOrigin(src)
 }
 
 function sourceSpecText(src: PlayerSource): string {
-  const rawRes = typeof src.resolution === 'string' ? src.resolution.trim() : ''
-  const res =
-    rawRes === '2160p'
-      ? '4K'
-      : rawRes ||
-        (src.width >= 3600 || src.height >= 1800
-          ? '4K'
-          : src.height >= 1440
-            ? '1440p'
-            : src.width >= 1800 || src.height >= 900
-              ? '1080p'
-              : src.width >= 1200 || src.height >= 600
-                ? '720p'
-                : src.height > 0
-                  ? `${src.height}p`
-                  : '')
-  const codec = src.video_codec ? src.video_codec.toUpperCase() : ''
-  const parts = [res, src.hdr ? 'HDR' : '', codec].filter(Boolean)
-  return parts.join(' ') || src.label || src.container?.toUpperCase() || '默认版本'
+  return formatSourceSpec(src) || src.label || src.container?.toUpperCase() || '默认版本'
 }
 
 export default function TheaterPlayer({

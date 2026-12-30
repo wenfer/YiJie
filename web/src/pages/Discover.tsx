@@ -5,6 +5,7 @@ import { useIntents } from '../hooks/useIntents'
 import { useToast } from '../hooks/useToast'
 import { type AdminUserInfo } from '../layout/nav'
 import {
+  DISCOVER_MEDIA_TABS,
   cardToFavoritePayload,
   resolveCardDetailTarget,
   type DiscoverBrowseState,
@@ -38,13 +39,6 @@ interface DiscoverProps {
 }
 
 const PAGE_SIZE = 24
-
-const MEDIA_TABS: ReadonlyArray<{ value: DiscoverMediaTab; label: string }> = [
-  { value: 'all', label: '全部' },
-  { value: 'movie', label: '电影' },
-  { value: 'tv', label: '剧集' },
-  { value: 'anime', label: '动画' }
-]
 
 const SORT_OPTIONS: ReadonlyArray<{ value: DiscoverSort; label: string }> = [
   { value: 'recommended', label: '综合推荐' },
@@ -640,7 +634,7 @@ export default function Discover({
         <div className="cinema-page-top-row">
           <h1 tabIndex={-1} className="cinema-page-heading">发现</h1>
           <div className="cinema-tabs-bar" role="tablist" aria-label="内容分类">
-            {MEDIA_TABS.map((t) => (
+            {DISCOVER_MEDIA_TABS.map((t) => (
               <button
                 key={t.value}
                 type="button"

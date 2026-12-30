@@ -3,7 +3,6 @@ package kernel
 import (
 	"context"
 	"math"
-	"math/rand"
 	"sort"
 	"strings"
 	"sync"
@@ -260,41 +259,6 @@ func (rb *RateBudget) WaitAvailable(ctx context.Context, providerID string, maxW
 			return ctx.Err()
 		case <-timer.C:
 		}
-	}
-}
-
-// WaitWithJitter acquires a token for providerID and adds bounded random jitter (up to ±jitterFrac of one token interval)
-// to break predictable periodic request bursts. Skips extra jitter for high-rate budgets (>= 100 req/s).
-func (rb *RateBudget) WaitWithJitter(ctx context.Context, providerID string, jitterFrac float64) error {
-	if err := rb.Wait(ctx, providerID); err != nil {
-		return err
-	}
-	if jitterFrac <= 0 {
-		return nil
-	}
-	rb.mu.Lock()
-	b := rb.getOrCreateLocked(providerID, rb.nowFn())
-	rate := b.cfg.RatePerSec
-	rb.mu.Unlock()
-	if rate <= 0 || rate >= 100 {
-		return nil
-	}
-	interval := time.Duration(float64(time.Second) / rate)
-	extraMax := float64(interval) * jitterFrac
-	if extraMax <= 0 {
-		return nil
-	}
-	extra := time.Duration(rand.Float64() * extraMax)
-	if extra <= 0 {
-		return nil
-	}
-	timer := time.NewTimer(extra)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
 	}
 }
 

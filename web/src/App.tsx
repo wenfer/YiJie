@@ -49,14 +49,11 @@ const DEFAULT_DISCOVER_BROWSE_STATE: DiscoverBrowseState = {
 }
 
 const DEFAULT_LIBRARIES_BROWSE_STATE: LibrariesBrowseState = {
-  viewMode: 'libraries',
   libFilter: '',
   page: 1,
   pageSize: 24,
   search: '',
-  searchApplied: '',
-  onlyMissing: false,
-  itemsDisplayMode: 'poster'
+  searchApplied: ''
 }
 
 /* ---- 页面全部懒加载（React.lazy + 代码分割，chunk 失效自动刷新恢复） ---- */
@@ -336,7 +333,6 @@ function Shell() {
     (key: NavKey, nextItemId = '', transitionOpts?: { sourceEl?: HTMLElement | null; transitionName?: string }) => {
       const targetItemId = key === 'detail' ? nextItemId : ''
       if (key === 'libraries') {
-        librariesBrowseRef.current = { ...librariesBrowseRef.current, viewMode: 'libraries' }
         setLibrariesResetNonce((n) => n + 1)
       }
       const applyUpdate = () => {
@@ -366,11 +362,10 @@ function Shell() {
       }
       return
     }
-    if (librariesBrowseRef.current.viewMode !== 'items') {
+    if (libraryId) {
       librariesBrowseRef.current = {
         ...librariesBrowseRef.current,
-        viewMode: 'items',
-        libFilter: libraryId || librariesBrowseRef.current.libFilter,
+        libFilter: libraryId,
         page: 1
       }
     }

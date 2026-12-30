@@ -42,3 +42,44 @@ export function sortEpisodesDesc<T extends { episode_number?: number | null; tit
     return String(b?.title || '').localeCompare(String(a?.title || ''))
   })
 }
+
+export function libraryCoverUrl(lib: any): string {
+  if (!lib?.id || !lib?.has_cover) return ''
+  const tag = lib.cover_tag ? `&tag=${encodeURIComponent(lib.cover_tag)}` : ''
+  return `/Items/${lib.id}/Images/Primary?maxWidth=720${tag}`
+}
+
+export function formatIntervalMinutes(mins?: number, zeroLabel = '仅手动'): string {
+  if (!mins || mins <= 0) return zeroLabel
+  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
+  return `每 ${mins} 分钟`
+}
+
+export function formatSourceOrigin(src: any): { text: string; isLocal: boolean } {
+  const sk = src?.source_kind || (src?.kind === 'local' ? 'local' : src?.kind === 'live' ? 'live' : 'virtual')
+  if (sk === 'local') return { text: '本地', isLocal: true }
+  if (sk === 'live') return { text: '直播', isLocal: false }
+  if (src?.provider_id && src.provider_id !== 'virtual' && src.provider_id !== 'http') {
+    return { text: `云端 · ${src.provider_id}`, isLocal: false }
+  }
+  return { text: '云端', isLocal: false }
+}
+
+export function formatSourceResolution(src: any): string {
+  const rawRes = typeof src?.resolution === 'string' ? src.resolution.trim() : ''
+  if (rawRes === '2160p') return '4K'
+  if (rawRes) return rawRes
+  const w = Number(src?.width || 0)
+  const h = Number(src?.height || 0)
+  if (w >= 3600 || h >= 1800) return '4K'
+  if (h >= 1440) return '1440p'
+  if (w >= 1800 || h >= 900) return '1080p'
+  if (w >= 1200 || h >= 600) return '720p'
+  return h > 0 ? `${h}p` : ''
+}
+
+export function formatSourceSpec(src: any): string {
+  const res = formatSourceResolution(src)
+  const codec = src?.video_codec ? String(src.video_codec).toUpperCase() : ''
+  return [res, src?.hdr ? 'HDR' : '', codec].filter(Boolean).join(' ')
+}

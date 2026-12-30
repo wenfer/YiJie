@@ -499,32 +499,8 @@ export function cancelVirtualMountSync(id: string): Promise<{ ok: boolean; cance
 }
 
 /* ============================================================
- * M2 Smart Collections, Work Multi-Source & Kernel Scheduler
+ * M2 Work Multi-Source & Kernel Scheduler
  * ============================================================ */
-
-export type SmartCollectionKind =
-  | 'favorites'
-  | 'subscribed_ready'
-  | 'top_rated'
-  | 'recently_added'
-
-export interface SmartCollectionItem {
-  id: string
-  work_id?: string
-  title: string
-  year?: number
-  type: string
-  poster_url?: string
-  community_rating?: number
-}
-
-export interface SmartCollection {
-  id: string
-  kind: SmartCollectionKind
-  name: string
-  item_count: number
-  items: SmartCollectionItem[]
-}
 
 export interface WorkSummary {
   id: string
@@ -584,11 +560,6 @@ export interface RateBudgetStatus {
 export interface SchedulerStatusResponse {
   jobs: SchedulerJobStatus[]
   rate_budgets: RateBudgetStatus[]
-}
-
-export async function listCollections(signal?: AbortSignal): Promise<SmartCollection[]> {
-  const res = await api<{ items: SmartCollection[] }>('/api/v1/collections', { signal })
-  return unwrapItems(res)
 }
 
 export function getWorkDetail(id: string, signal?: AbortSignal): Promise<WorkDetailResponse> {
