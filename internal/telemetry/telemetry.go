@@ -38,18 +38,26 @@ func RedactSensitive(s string) string {
 	return s
 }
 
-// RedactURL keeps scheme/host/path but redacts query strings and userinfo so direct-link tokens never leak in logs.
+// RedactURL keeps scheme/host/path but strips userinfo, query parameters, and fragments
+// so signed direct-link tokens never leak in logs.
 func RedactURL(raw string) string {
-	u, err := url.Parse(raw)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		// 解析失败时绝不保留 '?' 后内容，避免畸形 URL 中的签名/token 原样外泄。
-		if idx := strings.IndexByte(raw, '?'); idx >= 0 {
-			raw = raw[:idx]
+		if idx := strings.IndexByte(trimmed, '?'); idx >= 0 {
+			trimmed = trimmed[:idx]
 		}
-		return RedactSensitive(raw)
+		return RedactSensitive(trimmed)
 	}
 	if u.RawQuery != "" {
 		u.RawQuery = "redacted=1"
+	}
+	if u.Fragment != "" {
+		u.Fragment = ""
 	}
 	if u.User != nil {
 		u.User = url.User("REDACTED")

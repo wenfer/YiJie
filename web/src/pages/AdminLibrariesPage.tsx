@@ -11,7 +11,8 @@ import {
 } from '../lib/api'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
-import { mediaTypeLabel, scrapeStatusLabel, scanStatusLabel } from '../lib/labels'
+import { mediaTypeLabel, opsTaskKindLabel, scrapeStatusLabel, scanStatusLabel, taskStatusLabel } from '../lib/labels'
+import { formatIntervalMinutes, formatShortDateTime, libraryCoverUrl } from '../lib/format'
 import Modal from '../components/Modal'
 import DirPickerModal from '../components/DirPickerModal'
 import LoadingButton from '../components/LoadingButton'
@@ -56,46 +57,18 @@ interface StoragePluginInfo {
   configured: boolean
 }
 
-function libraryCoverUrl(lib: any): string {
-  if (!lib?.id || !lib?.has_cover) return ''
-  const tag = lib.cover_tag ? `&tag=${encodeURIComponent(lib.cover_tag)}` : ''
-  return `/Items/${lib.id}/Images/Primary?maxWidth=720${tag}`
-}
-
-function scanIntervalLabel(mins?: number): string {
-  if (!mins) return '手动扫描'
-  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
-  return `每 ${mins} 分钟`
-}
-
 function taskStatusTag(status: BgTask['status']) {
-  if (status === 'running') return <span className="tag warn">运行中</span>
-  if (status === 'completed') return <span className="tag ok">已完成</span>
-  if (status === 'cancelled') return <span className="tag warn">已取消</span>
-  return <span className="tag err">失败</span>
-}
-
-function taskKindLabel(kind: string): string {
-  if (kind === 'library_scrape') return '批量刮削'
-  if (kind === 'library_scan') return '媒体库扫描'
-  if (kind === 'cloud_sync') return '网盘同步'
-  if (kind === 'auto_scrape') return '自动刮削'
-  return kind
+  const cls =
+    status === 'completed' ? 'tag ok' : status === 'running' || status === 'cancelled' ? 'tag warn' : 'tag err'
+  return <span className={cls}>{taskStatusLabel(status)}</span>
 }
 
 function normalizeSyncModeValue(raw?: string): 'strm' | 'virtual' {
   return raw === 'strm' ? 'strm' : 'virtual'
 }
 
-function mountSyncIntervalLabel(mins?: number): string {
-  if (!mins || mins <= 0) return '仅手动'
-  if (mins === 30) return '每 30 分钟'
-  if (mins === 60) return '每 1 小时'
-  if (mins === 360) return '每 6 小时'
-  if (mins === 1440) return '每 24 小时'
-  if (mins >= 60 && mins % 60 === 0) return `每 ${mins / 60} 小时`
-  return `每 ${mins} 分钟`
-}
+const scanIntervalLabel = (mins?: number) => formatIntervalMinutes(mins, '手动扫描')
+const mountSyncIntervalLabel = (mins?: number) => formatIntervalMinutes(mins, '仅手动')
 
 function formatCooldownTime(iso?: string): string {
   if (!iso) return ''
@@ -104,13 +77,6 @@ function formatCooldownTime(iso?: string): string {
   const hh = String(d.getHours()).padStart(2, '0')
   const mm = String(d.getMinutes()).padStart(2, '0')
   return `${hh}:${mm}`
-}
-
-function formatDateTime(iso?: string): string {
-  if (!iso) return '—'
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return iso
-  return d.toLocaleString('zh-CN', { hour12: false })
 }
 
 export default function AdminLibrariesPage({
@@ -901,7 +867,7 @@ export default function AdminLibrariesPage({
         </div>
       </div>
 
-      {tab === 'scraper' && <ScraperConfig embedded />}
+      {tab === 'scraper' && <ScraperConfig />}
 
       {tab === 'items' && (
         <div className="card">
@@ -1212,7 +1178,7 @@ export default function AdminLibrariesPage({
                 {tasks.map((t) => (
                   <tr key={t.id}>
                     <td data-label="媒体库"><strong>{resolveTaskTarget(t)}</strong></td>
-                    <td data-label="任务类型">{taskKindLabel(t.kind)}</td>
+                    <td data-label="任务类型">{opsTaskKindLabel(t.kind)}</td>
                     <td data-label="状态">{taskStatusTag(t.status)}</td>
                     <td data-label="进度 / 结果" className="col-text" style={{ wordBreak: 'break-word' }}>
                       {t.error ? (
@@ -1222,7 +1188,7 @@ export default function AdminLibrariesPage({
                       )}
                     </td>
                     <td data-label="开始时间" className="muted col-nowrap">
-                      {formatDateTime(t.started_at)}
+                      {formatShortDateTime(t.started_at)}
                     </td>
                   </tr>
                 ))}

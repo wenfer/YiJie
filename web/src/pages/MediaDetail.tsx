@@ -1,9 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, getWorkDetail, isAbortError, type WorkSource } from '../lib/api'
-import { formatBytes, sortEpisodesDesc } from '../lib/format'
+import { formatBytes, formatSourceOrigin, formatSourceSpec, sortEpisodesDesc } from '../lib/format'
 import { hasUserPerm, type AdminUserInfo } from '../layout/nav'
 import { useToast } from '../hooks/useToast'
-import { mediaTypeLabel } from '../lib/labels'
 import { SkeletonCard } from '../components/Skeleton'
 import { IconHeart, IconLibrary, IconMore, IconPlayTriangle } from '../components/icons'
 import { formatTime } from '../components/player/playerPrefs'
@@ -37,30 +36,8 @@ interface NormalizedSourceOption {
 }
 
 function normalizeSourceOption(src: any): NormalizedSourceOption {
-  const sk = src.source_kind || (src.kind === 'local' ? 'local' : src.kind === 'live' ? 'live' : 'virtual')
-  const isLocal = sk === 'local'
-  let originLabel = isLocal ? '本地' : sk === 'live' ? '直播' : '云端'
-  if (!isLocal && sk === 'virtual' && src.provider_id && src.provider_id !== 'virtual' && src.provider_id !== 'http') {
-    originLabel = `云端 · ${src.provider_id}`
-  }
-  const rawRes = typeof src.resolution === 'string' ? src.resolution.trim() : ''
-  const res =
-    rawRes === '2160p'
-      ? '4K'
-      : rawRes ||
-        (src.width >= 3600 || src.height >= 1800
-          ? '4K'
-          : src.height >= 1440
-            ? '1440p'
-            : src.width >= 1800 || src.height >= 900
-              ? '1080p'
-              : src.width >= 1200 || src.height >= 600
-                ? '720p'
-                : src.height > 0
-                  ? `${src.height}p`
-                  : '')
-  const codec = src.video_codec ? String(src.video_codec).toUpperCase() : ''
-  const parts = [res, src.hdr ? 'HDR' : '', codec].filter(Boolean)
+  const { text: originLabel, isLocal } = formatSourceOrigin(src)
+  const spec = formatSourceSpec(src)
   const rawLabel = typeof src.label === 'string' ? src.label.trim() : ''
   const labelDuplicatesOrigin =
     !rawLabel ||
@@ -69,7 +46,7 @@ function normalizeSourceOption(src: any): NormalizedSourceOption {
     rawLabel === '云端' ||
     rawLabel === '直播'
   const specLabel =
-    parts.join(' ') ||
+    spec ||
     (!labelDuplicatesOrigin ? rawLabel : '') ||
     (src.container ? String(src.container).toUpperCase() : '')
   return {
@@ -278,11 +255,24 @@ export default function MediaDetail({
     }
   }
 
+  const seriesSeasons = useMemo<any[]>(
+    () => (Array.isArray(item?.seasons) ? item.seasons : []),
+    [item?.seasons]
+  )
+
+  const activeSeasonEpisodes = useMemo(() => {
+    if (seriesSeasons.length === 0) return []
+    const eps =
+      seriesSeasons.find((s: any) => s.season_number === activeSeasonNum)?.episodes ||
+      seriesSeasons[0]?.episodes ||
+      []
+    return sortEpisodesDesc(eps)
+  }, [activeSeasonNum, seriesSeasons])
+
   if (!item) return err ? <div className="card"><div className="alert err">{err}</div></div> : <SkeletonCard />
 
   const showSeason = item.type !== 'Movie' && item.type !== 'Video'
   const showEpisode = item.type === 'Episode'
-  const seriesSeasons: any[] = Array.isArray(item.seasons) ? item.seasons : []
   const isSeriesPlayable = item.type === 'Series' && seriesSeasons.some((s: any) => Array.isArray(s.episodes) && s.episodes.length > 0)
   const isSinglePlayable = item.type !== 'Series' && !item.missing && Array.isArray(item.sources) && item.sources.some((s: any) => !s.missing)
   const canPlay = Boolean(onPlayItem) && !item.missing && (isSeriesPlayable || isSinglePlayable)
@@ -302,13 +292,6 @@ export default function MediaDetail({
   const isPosterFallback = !item.has_backdrop && Boolean(item.has_poster)
   const genreText = Array.isArray(item.genres) ? item.genres.slice(0, 3).join(' / ') : ''
   const ratingVal = Number(item.community_rating || 0)
-  const activeSeasonEpisodes = useMemo(() => {
-    const eps =
-      seriesSeasons.find((s: any) => s.season_number === activeSeasonNum)?.episodes ||
-      seriesSeasons[0]?.episodes ||
-      []
-    return sortEpisodesDesc(eps)
-  }, [activeSeasonNum, seriesSeasons])
   const hasViewerFacts =
     (Array.isArray(item.studios) && item.studios.length > 0) ||
     Boolean(item.premiere_date) ||

@@ -20,6 +20,7 @@ import (
 
 	"yijie/internal/kernel"
 	"yijie/internal/library"
+	"yijie/internal/mediautil"
 	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
 )
@@ -54,12 +55,6 @@ const (
 	strmUpdated
 )
 
-var knownStrmVideoExt = map[string]bool{
-	".mkv": true, ".mp4": true, ".m4v": true, ".mov": true, ".avi": true,
-	".ts": true, ".m2ts": true, ".webm": true, ".flv": true, ".wmv": true,
-	".mpg": true, ".mpeg": true, ".iso": true, ".rmvb": true,
-}
-
 func isSyncableVideoEntry(e pluginv2.StorageEntry, minBytes int64) bool {
 	if !isVirtualMediaEntry(e) {
 		return false
@@ -84,25 +79,10 @@ func isRiskControlError(err error) bool {
 	if err == nil {
 		return false
 	}
-	// R-G05: structured signals first: kernel sentinel (preserved by pluginmgr
-	// sanitizeRPCError) and gRPC ResourceExhausted.
-	if errors.Is(err, kernel.ErrRateLimited) || status.Code(err) == codes.ResourceExhausted {
+	if status.Code(err) == codes.ResourceExhausted {
 		return true
 	}
-	lower := strings.ToLower(err.Error())
-	// Keep only explicit risk-control / rate-limit tokens. Broad substrings such
-	// as "403"/"405"/"验证" misclassified ordinary errors (bad file ids, partial
-	// auth messages) into a 24h circuit breaker.
-	for _, kw := range []string{
-		"too many requests", "rate limit", "rate_limit", "ratelimit",
-		"quota exceeded", "quota_exceeded", "risk_control", "risk-control",
-		"captcha", "验证码", "风控", "限流", "频繁",
-	} {
-		if strings.Contains(lower, kw) {
-			return true
-		}
-	}
-	return false
+	return kernel.IsRateLimitError(err)
 }
 
 func isUnimplementedError(err error) bool {
@@ -149,7 +129,7 @@ func stableRefHash(ref string) string {
 func pickStrmFileName(safeName, remoteRef string, usedInDir map[string]string) string {
 	ext := filepath.Ext(safeName)
 	base := safeName
-	if knownStrmVideoExt[strings.ToLower(ext)] {
+	if videoExtensions[strings.ToLower(ext)] {
 		base = strings.TrimSuffix(safeName, ext)
 	}
 	cand := base + ".strm"
@@ -237,26 +217,7 @@ func writeStrmAtomic(strmPath, content string, remoteModUnix int64) (strmWriteSt
 		}
 	}
 
-	tmpFile, err := os.CreateTemp(dir, ".yijie-strm-*.tmp")
-	if err != nil {
-		return strmSkipped, err
-	}
-	tmpName := tmpFile.Name()
-	_, wErr := tmpFile.WriteString(content)
-	cErr := tmpFile.Close()
-	if wErr != nil || cErr != nil {
-		_ = os.Remove(tmpName)
-		if wErr != nil {
-			return strmSkipped, wErr
-		}
-		return strmSkipped, cErr
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		_ = os.Remove(tmpName)
-		return strmSkipped, err
-	}
-	if err := os.Rename(tmpName, strmPath); err != nil {
-		_ = os.Remove(tmpName)
+	if err := mediautil.WriteFileAtomic(strmPath, []byte(content), 0o644, false, false); err != nil {
 		return strmSkipped, err
 	}
 
@@ -697,6 +658,10 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 		if cur.RelLocal != "" {
 			dirOut = filepath.Join(mount.LocalStrmDir, cur.RelLocal)
 		}
+		if !isPathWithinDir(dirOut, mount.LocalStrmDir) {
+			queue = restQueue
+			continue
+		}
 		usedInDir := loadExistingStrmRefsInDir(dirOut, mount.PluginID)
 
 		for {
@@ -796,15 +761,8 @@ func (s *Service) syncVirtualMountToStrm(ctx context.Context, browser StorageBro
 				if safeName == "" {
 					continue
 				}
-				outDir := mount.LocalStrmDir
-				if cur.RelLocal != "" {
-					outDir = filepath.Join(mount.LocalStrmDir, cur.RelLocal)
-				}
-				if !isPathWithinDir(outDir, mount.LocalStrmDir) {
-					continue
-				}
 				strmName := pickStrmFileName(safeName, e.RemoteRef, usedInDir)
-				strmPath := filepath.Join(outDir, strmName)
+				strmPath := filepath.Join(dirOut, strmName)
 				relStrm, rErr := filepath.Rel(mount.LocalStrmDir, strmPath)
 				if rErr == nil {
 					seenSet[filepath.ToSlash(relStrm)] = true

@@ -4,6 +4,7 @@ import { useIntents } from '../hooks/useIntents'
 import { useToast } from '../hooks/useToast'
 import { type AdminUserInfo, type NavKey } from '../layout/nav'
 import {
+  DISCOVER_MEDIA_TABS,
   cardToFavoritePayload,
   resolveCardDetailTarget,
   type DiscoverCard as DiscoverCardData,
@@ -31,13 +32,6 @@ interface FavoritesProps {
 }
 
 const PAGE_SIZE = 24
-
-const MEDIA_TABS: ReadonlyArray<{ value: DiscoverMediaTab; label: string }> = [
-  { value: 'all', label: '全部' },
-  { value: 'movie', label: '电影' },
-  { value: 'tv', label: '剧集' },
-  { value: 'anime', label: '动画' }
-]
 
 const SCOPE_OPTIONS: ReadonlyArray<{ value: 'uncollected' | 'all'; label: string }> = [
   { value: 'uncollected', label: '未入库' },
@@ -251,7 +245,7 @@ export default function Favorites({
         <div className="cinema-page-top-row">
           <h1 tabIndex={-1} className="cinema-page-heading">收藏</h1>
           <div className="cinema-tabs-bar" role="tablist" aria-label="收藏分类">
-            {MEDIA_TABS.map((t) => (
+            {DISCOVER_MEDIA_TABS.map((t) => (
               <button
                 key={t.value}
                 type="button"

@@ -1335,6 +1335,10 @@ func ensureInsideRoot(root, target string) error {
 }
 
 func atomicCopyFile(ctx context.Context, src, dst string) error {
+	return atomicCopyFileWithRename(ctx, src, dst, ".yijie-copy-*.tmp", os.Rename)
+}
+
+func atomicCopyFileWithRename(ctx context.Context, src, dst, tmpPattern string, renameFn func(oldpath, newpath string) error) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -1342,7 +1346,7 @@ func atomicCopyFile(ctx context.Context, src, dst string) error {
 	defer in.Close()
 
 	// Use os.CreateTemp (O_CREATE|O_EXCL) so pre-planted temp symlinks cannot be followed (V0.1-SEC-01).
-	out, err := os.CreateTemp(filepath.Dir(dst), ".yijie-copy-*.tmp")
+	out, err := os.CreateTemp(filepath.Dir(dst), tmpPattern)
 	if err != nil {
 		return err
 	}
@@ -1379,8 +1383,11 @@ func atomicCopyFile(ctx context.Context, src, dst string) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
+	if err := renameFn(tmp, dst); err != nil {
+		return err
+	}
 	cleanup = false
-	return os.Rename(tmp, dst)
+	return nil
 }
 
 func fastFileHash(path string) (string, error) {

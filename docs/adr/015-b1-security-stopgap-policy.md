@@ -28,5 +28,5 @@ Accepted（2026-12-26 评审整改批次 B1 第一批执行基线；细化 ADR-0
    - Web 端 `POST /api/v1/player/progress`、`/stop` 执行同样规则；`GET /api/v1/player/transcode/{playSessionId}` 校验 `playback_sessions.user_id` 与转码 `UserID` 属于当前用户，否则返回 403。
 
 ## Consequences & Invariants
-- 每个上述修复均配套「先红后绿」自动化回归测试（见 `docs/review/2026-12-26/06-B1第一批安全止血执行记录.md`），并纳入 CI 全量功能测试门禁。
+- 每个上述修复均配套「先红后绿」自动化回归测试，并纳入 CI 全量功能测试门禁。
 - 非严格沙箱环境下，已获管理员确认并持久化的插件在核心重启后可按 `StartEnabledPlugins` 自启；未经确认的插件或生产环境缺失 `sandbox-exec` 时必须 fail-closed。

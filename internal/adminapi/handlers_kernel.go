@@ -19,7 +19,6 @@ import (
 	"yijie/internal/kernel"
 	"yijie/internal/notify"
 	"yijie/internal/strm"
-	"yijie/internal/telemetry"
 	"yijie/sdk/pluginv2"
 )
 
@@ -1530,7 +1529,7 @@ func (s *Server) handleListDeliveryTraces(w http.ResponseWriter, r *http.Request
 	}
 	for i := range traces {
 		if traces[i].FallbackReason != "" {
-			traces[i].FallbackReason = telemetry.RedactSensitive(delivery.RedactText(traces[i].FallbackReason))
+			traces[i].FallbackReason = delivery.RedactText(traces[i].FallbackReason)
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": traces})
@@ -1568,7 +1567,7 @@ func (s *Server) handleGetSchedulerStatus(w http.ResponseWriter, r *http.Request
 		if list := s.scheduler.ListJobStatus(); list != nil {
 			for i := range list {
 				if list[i].LastError != "" {
-					list[i].LastError = telemetry.RedactSensitive(delivery.RedactText(list[i].LastError))
+					list[i].LastError = delivery.RedactText(list[i].LastError)
 				}
 			}
 			jobs = list

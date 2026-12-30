@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { api, isAbortError } from '../lib/api'
+import { formatIntervalMinutes } from '../lib/format'
 import { useToast } from '../hooks/useToast'
 import { useConfirm } from '../hooks/useConfirm'
 import Modal from '../components/Modal'
@@ -80,12 +81,7 @@ const REFRESH_OPTIONS = [
   { value: 1440, label: '每 24 小时' }
 ]
 
-function formatRefreshLabel(mins: number): string {
-  if (!mins || mins <= 0) return '仅手动'
-  if (mins < 60) return `每 ${mins} 分钟`
-  if (mins % 60 === 0) return `每 ${mins / 60} 小时`
-  return `每 ${mins} 分钟`
-}
+const formatRefreshLabel = (mins: number) => formatIntervalMinutes(mins, '仅手动')
 
 function formatSyncBadge(src: LiveSource, syncing: boolean) {
   if (syncing) return <span className="tag">拉取中…</span>

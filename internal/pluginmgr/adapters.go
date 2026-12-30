@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -153,10 +152,6 @@ func (a *CandidateResolverAdapter) ResolveCandidates(ctx context.Context, req ke
 	return mergeResolverResults(resolvers, results, errs, a.mgr.getRateBudget())
 }
 
-// Some plugins return only an HTTP status, without "Too Many Requests".
-// Require status context so a resource ID containing 429 is not a denial.
-var resolverHTTP429 = regexp.MustCompile(`(?i)(?:^|\b(?:http|status|upstream|desc)[ :=]+)429\b`)
-
 func mergeResolverResults(resolvers []PluginRecord, results [][]kernel.Candidate, errs []error, budget *kernel.RateBudget) ([]kernel.Candidate, error) {
 	var all []kernel.Candidate
 	for _, candidates := range results {
@@ -170,11 +165,11 @@ func mergeResolverResults(resolvers []PluginRecord, results [][]kernel.Candidate
 			continue
 		}
 		lastErr = err
-		if !isRateLimitError(err) && !resolverHTTP429.MatchString(err.Error()) {
+		if !isRateLimitError(err) {
 			continue
 		}
 		// Manager.allowRateBudget denied the call locally; never extend its cooldown.
-		if strings.Contains(err.Error(), "rate limited, retry after") {
+		if kernel.IsLocalRateBudgetDenial(err) {
 			continue
 		}
 		if len(all) == 0 && limited == nil {
@@ -759,38 +754,10 @@ func isRateLimitError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, kernel.ErrRateLimited) {
-		return true
-	}
 	if st, ok := status.FromError(err); ok && st.Code() == codes.ResourceExhausted {
 		return true
 	}
-	// R-G05: structured risk-control/rate-limit tokens only. Bare numeric
-	// substrings like "403" caused false positives on IDs/URLs/messages.
-	lower := strings.ToLower(err.Error())
-	for _, token := range []string{
-		"resourceexhausted",
-		"too many requests",
-		"rate limit",
-		"rate_limit",
-		"ratelimit",
-		"quota exceeded",
-		"quota_exceeded",
-		"risk_control",
-		"risk-control",
-		"captcha",
-		"验证码",
-		"限流",
-		"风控",
-		"请求过于频繁",
-		"操作频繁",
-		"请求频繁",
-	} {
-		if strings.Contains(lower, token) {
-			return true
-		}
-	}
-	return false
+	return kernel.IsRateLimitError(err)
 }
 
 func wrapRateLimitError(err error) error {

@@ -1261,7 +1261,9 @@ func extractRateLimitPluginID(err error) string {
 	return ""
 }
 
-func isLocalRateBudgetDenial(err error) bool {
+// IsLocalRateBudgetDenial reports whether err is a local RateBudget pacing/cooldown denial
+// (which must not extend remote backoff).
+func IsLocalRateBudgetDenial(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -1270,8 +1272,7 @@ func isLocalRateBudgetDenial(err error) bool {
 		return true
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "rate limited, retry after") ||
-		strings.Contains(lower, "rate budget wait timed out")
+	return strings.Contains(lower, "rate limited, retry after")
 }
 
 // rateLimitHTTP429Pattern matches an HTTP 429 status code only when it appears in
@@ -1279,21 +1280,51 @@ func isLocalRateBudgetDenial(err error) bool {
 // numeric IDs containing "429" are never misclassified as rate limits.
 var rateLimitHTTP429Pattern = regexp.MustCompile(`(?i)(?:(?:^|\b(?:http(?:\s+status)?|status(?:\s+code)?|upstream|error|code|desc)\s*[:=]?\s*)429\b|\b429\s+(?:too\s+many\s+requests|rate\s+limit(?:ed)?)\b)`)
 
-func isHTTP429RateLimitMessage(msg string) bool {
-	return rateLimitHTTP429Pattern.MatchString(msg)
+var rateLimitErrorTokens = []string{
+	"resourceexhausted",
+	"too many requests",
+	"rate limit",
+	"rate_limit",
+	"ratelimit",
+	"quota exceeded",
+	"quota_exceeded",
+	"risk_control",
+	"risk-control",
+	"captcha",
+	"验证码",
+	"风控",
+	"限流",
+	"频繁",
+}
+
+// IsRateLimitError reports whether err represents a structured rate-limit or
+// risk-control signal (sentinel ErrRateLimited, HTTP 429 with status context, or
+// explicit rate-limit/risk-control tokens).
+func IsRateLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrRateLimited) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	if rateLimitHTTP429Pattern.MatchString(msg) {
+		return true
+	}
+	for _, token := range rateLimitErrorTokens {
+		if strings.Contains(msg, token) {
+			return true
+		}
+	}
+	return false
 }
 
 func (r *Reconciler) recordIfRateLimited(providerID string, err error) bool {
 	if err == nil {
 		return false
 	}
-	msg := strings.ToLower(err.Error())
-	isRL := errors.Is(err, ErrRateLimited) ||
-		isHTTP429RateLimitMessage(msg) ||
-		strings.Contains(msg, "rate limit") ||
-		strings.Contains(msg, "too many requests") ||
-		strings.Contains(msg, "resourceexhausted")
-	if isRL && r.budget != nil && !isLocalRateBudgetDenial(err) {
+	isRL := IsRateLimitError(err)
+	if isRL && r.budget != nil && !IsLocalRateBudgetDenial(err) {
 		var retryAfter time.Duration
 		var pErr *ProviderRateLimitError
 		if errors.As(err, &pErr) {

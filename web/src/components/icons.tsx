@@ -134,15 +134,6 @@ export const IconInbox = (p: IconProps) =>
     </>
   ))
 
-export const IconScrape = (p: IconProps) =>
-  base(p.size, p.className, (
-    <>
-      <circle cx="10.5" cy="10.5" r="6" />
-      <path d="M15 15l5 5" />
-      <path d="M10.5 7.5v6M7.5 10.5h6" />
-    </>
-  ))
-
 export const IconTV = (p: IconProps) =>
   base(p.size, p.className, (
     <>

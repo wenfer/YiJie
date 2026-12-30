@@ -711,10 +711,6 @@ func allowedLibraryIDsForSession(sess *auth.AuthSession) []string {
 	return sess.User.AllowedLibraryIDs
 }
 
-func (s *Server) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
-	return s.requirePerm(auth.PermAdminAccess, next)
-}
-
 func (s *Server) requirePerm(perm string, next http.HandlerFunc) http.HandlerFunc {
 	return s.requireAnyPerm([]string{perm}, next)
 }

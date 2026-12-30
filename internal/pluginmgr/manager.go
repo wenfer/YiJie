@@ -1370,28 +1370,29 @@ func (m *Manager) validateSandboxLaunchPolicyFor(helperBin string, degradedOK, a
 	return nil
 }
 
-func loadPluginSandboxMeta(pluginDir string) *pluginv2.SandboxMeta {
+func loadPluginManifest(pluginDir string) (*pluginv2.Manifest, error) {
 	raw, err := os.ReadFile(filepath.Join(pluginDir, "manifest.json"))
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	var m pluginv2.Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+func loadPluginSandboxMeta(pluginDir string) *pluginv2.SandboxMeta {
+	m, err := loadPluginManifest(pluginDir)
+	if err != nil {
 		return nil
 	}
 	return m.Sandbox
 }
 
 func loadPluginTransferSchemes(pluginDir string) []string {
-	raw, err := os.ReadFile(filepath.Join(pluginDir, "manifest.json"))
-	if err != nil {
-		return nil
-	}
-	var m pluginv2.Manifest
-	if err := json.Unmarshal(raw, &m); err != nil {
-		return nil
-	}
-	if len(m.TransferSchemes) == 0 {
+	m, err := loadPluginManifest(pluginDir)
+	if err != nil || len(m.TransferSchemes) == 0 {
 		return nil
 	}
 	return append([]string(nil), m.TransferSchemes...)

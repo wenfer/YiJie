@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"yijie/internal/crypto"
+	"yijie/internal/mediautil"
 )
 
 const (
@@ -394,12 +395,7 @@ func loadOrCreateMasterKey(path string, allowCreate bool) ([]byte, error) {
 	if _, err := rand.Read(key); err != nil {
 		return nil, fmt.Errorf("generate master key: %w", err)
 	}
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, key, 0o600); err != nil {
-		return nil, fmt.Errorf("write master key: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := mediautil.WriteFileAtomic(path, key, 0o600, true, false); err != nil {
 		return nil, fmt.Errorf("commit master key: %w", err)
 	}
 	return key, nil
@@ -428,12 +424,7 @@ func writeFileAtomic(path string, cfg Config, masterKey []byte) error {
 		return fmt.Errorf("marshal config.json: %w", err)
 	}
 	data = append(data, '\n')
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
-		return fmt.Errorf("write config.json: %w", err)
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := mediautil.WriteFileAtomic(path, data, 0o600, true, false); err != nil {
 		return fmt.Errorf("commit config.json: %w", err)
 	}
 	return nil
@@ -451,20 +442,17 @@ func isASCIIDigits(s string) bool {
 	return true
 }
 
-// ValidateTranscodeDevice restricts hardware transcode device paths to known Linux render/video/GPU nodes.
+// ValidateTranscodeDevice restricts hardware transcode device paths to supported render/GPU/RKMPP nodes.
 func ValidateTranscodeDevice(dev string) error {
 	d := strings.TrimSpace(dev)
 	switch d {
-	case "", "/dev/mpp_service", "/dev/mpp-service", "/dev/vpu_service", "/dev/vpu-service", "/dev/hevc_service", "/dev/hevc-service", "/dev/rkvdec", "/dev/rga", "/dev/hi_vdec", "/dev/hi_venc":
+	case "", "/dev/mpp_service", "/dev/mpp-service", "/dev/vpu_service", "/dev/vpu-service", "/dev/hevc_service", "/dev/hevc-service", "/dev/rkvdec", "/dev/rga":
 		return nil
 	}
 	if strings.HasPrefix(d, "/dev/dri/renderD") && isASCIIDigits(strings.TrimPrefix(d, "/dev/dri/renderD")) {
 		return nil
 	}
 	if strings.HasPrefix(d, "/dev/nvidia") && isASCIIDigits(strings.TrimPrefix(d, "/dev/nvidia")) {
-		return nil
-	}
-	if strings.HasPrefix(d, "/dev/video") && isASCIIDigits(strings.TrimPrefix(d, "/dev/video")) {
 		return nil
 	}
 	return fmt.Errorf("不支持的转码设备节点路径: %q", dev)

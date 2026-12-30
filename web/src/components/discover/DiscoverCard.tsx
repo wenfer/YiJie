@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react'
 import type { DiscoverCard as DiscoverCardData } from '../../lib/discoverTypes'
 import type { WorkIntent } from '../../lib/api'
-import { intentStateLabel } from '../../lib/labels'
+import { intentStateLabel, mediaTypeLabel } from '../../lib/labels'
 import { IconBookmark, IconDiscover, IconHeart, IconNotInterested, IconPlayTriangle } from '../icons'
 import './discover-cinema.css'
 
@@ -20,10 +20,6 @@ interface DiscoverCardProps {
   onToggleFavorite?: (card: DiscoverCardData) => void
   onCreateIntent?: (card: DiscoverCardData) => void
   onPlayLocalItem?: (itemId: string) => void
-}
-
-function itemMediaTypeLabel(t: 'movie' | 'tv'): string {
-  return t === 'tv' ? '剧集' : '电影'
 }
 
 export default function DiscoverCard({
@@ -51,7 +47,7 @@ export default function DiscoverCard({
   const firstGenre = Array.isArray(card.genres) && card.genres.length > 0 ? card.genres[0] : ''
   const subParts = [
     card.year ? String(card.year) : '',
-    showMediaType ? itemMediaTypeLabel(card.media_type) : '',
+    showMediaType ? mediaTypeLabel(card.media_type) : '',
     firstGenre
   ].filter(Boolean)
 

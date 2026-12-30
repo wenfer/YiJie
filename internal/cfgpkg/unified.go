@@ -19,6 +19,7 @@ import (
 
 	"yijie/internal/config"
 	"yijie/internal/db"
+	"yijie/internal/mediautil"
 )
 
 const (
@@ -799,30 +800,7 @@ func writeReceiptJSON(path string, v any) error {
 }
 
 func writePrivateFileAtomic(path string, data []byte) error {
-	tmp := filepath.Join(filepath.Dir(path), "."+filepath.Base(path)+".tmp")
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
-	}
-	return nil
+	return mediautil.WriteFileAtomic(path, data, 0o600, true, false)
 }
 
 func randomHexSuffix(nBytes int) string {

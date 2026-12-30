@@ -2,6 +2,13 @@ export type DiscoverMode = 'tmdb_primary' | 'douban_only' | 'unconfigured'
 
 export type DiscoverMediaTab = 'all' | 'movie' | 'tv' | 'anime'
 
+export const DISCOVER_MEDIA_TABS: ReadonlyArray<{ value: DiscoverMediaTab; label: string }> = [
+  { value: 'all', label: '全部' },
+  { value: 'movie', label: '电影' },
+  { value: 'tv', label: '剧集' },
+  { value: 'anime', label: '动画' }
+]
+
 export type DiscoverItemMediaType = 'movie' | 'tv'
 
 export type DiscoverProvider = 'tmdb' | 'douban' | (string & {})
